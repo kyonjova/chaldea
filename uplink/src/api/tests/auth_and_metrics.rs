@@ -22,11 +22,18 @@ async fn health_is_open_and_everything_else_needs_a_key() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
     assert_eq!(body["healthy"], true);
+    assert!(
+        body["instance_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty()),
+        "health must include instance_id: {body}"
+    );
     assert_eq!(body["flare"]["version"], "flare fake");
     assert_eq!(body["metrics_stream"]["samples"], 15);
     let (r_status, r_body) = get_json(&router, "/api/ready", None).await;
     assert_eq!(r_status, StatusCode::OK);
     assert_eq!(r_body["status"], "ok");
+    assert_eq!(r_body["instance_id"], body["instance_id"]);
 
     // Degraded instance (no metrics samples, no flare version) reports "degraded" and 503 on /api/ready (CR-1).
     let deg = TestApp::builder("deg")
@@ -454,8 +461,8 @@ async fn api_key_scopes_and_expiry_enforce_least_privilege() {
 fn every_registered_route_has_explicit_scope_classification() {
     assert_eq!(
         PROTECTED_ROUTES.len(),
-        99,
-        "expected 99 protected (method, path) pairs in api::PROTECTED_ROUTES, got {}",
+        103,
+        "expected 103 protected (method, path) pairs in api::PROTECTED_ROUTES, got {}",
         PROTECTED_ROUTES.len()
     );
     let mut seen = std::collections::HashSet::new();
@@ -482,7 +489,7 @@ fn every_registered_route_has_explicit_scope_classification() {
             KeyScope::Admin => admin_n += 1,
         }
     }
-    assert_eq!((read_n, ctrl_n, admin_n), (44, 24, 31));
+    assert_eq!((read_n, ctrl_n, admin_n), (45, 25, 33));
     // Unclassified routes and mismatched methods fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),

@@ -132,7 +132,9 @@ fn detach(config_dir: Option<&Path>, state_dir: &Path, uplink: &Uplink) -> Resul
     if uplink.strict_config {
         command.arg("--strict-config");
     }
+    cli::strip_loaded_uplink_env(&mut command, &cli::loaded_uplink_env_keys());
     command
+        .env("CHALDEA_UPLINK_DETACHED", "1")
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -268,7 +270,7 @@ async fn shutdown_signal() {
     }
 }
 
-async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result<(), Failure> {
+async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result<bool, Failure> {
     let log_format = resolve_log_format(uplink.log_format.as_deref())?;
     observability::init_logging(log_format, uplink.log_level.as_deref())?;
 
@@ -401,18 +403,26 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     // Legacy `[comfy]` is synthesized into `ServiceRegistry` (`id = "comfy"`) and polled by
     // `services::supervise`, which also mirrors its status into `Store::comfy()` — avoiding a
     // second parallel 2 s HTTP poller.
-    let app = Arc::new(
-        api::App::new(
-            config,
-            flare,
-            store.clone(),
-            keys,
-            version,
-            state_dir.clone(),
-        )
-        .with_self_metrics(self_metrics.clone())
-        .with_config_warnings(config_warnings),
-    );
+    let is_detached = std::env::var_os("CHALDEA_UPLINK_DETACHED").is_some();
+    let restart_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut app_builder = api::App::new(
+        config,
+        flare,
+        store.clone(),
+        keys,
+        version,
+        state_dir.clone(),
+    )
+    .with_self_metrics(self_metrics.clone())
+    .with_config_warnings(config_warnings);
+    let detached_restart_rx = if is_detached {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app_builder = app_builder.with_detached_restart(tx);
+        Some(rx)
+    } else {
+        None
+    };
+    let app = Arc::new(app_builder);
     maint::resume_pending_verification(app.clone());
     {
         let services = app.services.clone();
@@ -478,6 +488,16 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     let signal_task = tokio::spawn(async move {
         shutdown_signal().await;
         let _ = signal_tx.send(true);
+    });
+    let restart_task = detached_restart_rx.map(|rx| {
+        let tx = shutdown_tx.clone();
+        let flag = restart_requested.clone();
+        tokio::spawn(async move {
+            if rx.await.is_ok() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx.send(true);
+            }
+        })
     });
     let mut graceful_rx = shutdown_rx.clone();
     let openai_server = if app.config.openai.enabled {
@@ -567,6 +587,9 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     };
     let _ = shutdown_tx.send(true);
     signal_task.abort();
+    if let Some(task) = restart_task {
+        task.abort();
+    }
     // Drain OpenAI streaming responses AND give any in-flight control operation a short window
     // to settle concurrently within OPENAI_SHUTDOWN_GRACE (strictly below STOP_CLI_PATIENCE).
     let op_drain = async {
@@ -596,7 +619,8 @@ async fn serve(directory: PathBuf, state_dir: PathBuf, uplink: Uplink) -> Result
     let _ = local_sampler.join();
     let _ = fs::remove_file(pid_file(&state_dir));
     tracing::info!("uplink stopped");
-    serve_result
+    serve_result?;
+    Ok(restart_requested.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 fn restart_uplink(
@@ -695,8 +719,15 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Doctor { json, fix, fabric } => {
-            let ok = init::run_doctor(&directory, &state_dir, json, fix, fabric.as_deref())?;
+        Command::Doctor(args) => {
+            let ok = init::run_doctor(
+                &directory,
+                &state_dir,
+                args.json,
+                args.fix,
+                args.fabric.as_deref(),
+                args.test_notify,
+            )?;
             Ok(if ok {
                 ExitCode::SUCCESS
             } else {
@@ -841,11 +872,17 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
                 // Tokio worker threads, so non-systemd and `--config-dir` launches see the same
                 // secrets as systemd's `EnvironmentFile=`.
                 cli::load_uplink_env_into_process(&directory);
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()?
-                    .block_on(serve(directory, state_dir, uplink))?;
+                let uplink_for_restart = uplink.clone();
+                let should_restart = {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(serve(directory, state_dir.clone(), uplink))?
+                };
+                if should_restart {
+                    detach(cli.config_dir.as_deref(), &state_dir, &uplink_for_restart)?;
+                }
                 Ok(ExitCode::SUCCESS)
             }
         },

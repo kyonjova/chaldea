@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use crate::keys::KeyScope;
 
-use axum::extract::{Extension, State};
-use axum::http::StatusCode;
+use axum::extract::{Extension, Path, State};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::Stream;
 use serde_json::json;
+use tokio::io::AsyncReadExt;
 
 use crate::bench::{self, BenchError, BenchmarkRequest};
 use crate::flare_update::{self, FlareUpdateSettings, StartFlareUpdateRequest, VerifyFlareRequest};
@@ -59,6 +60,81 @@ pub(super) async fn cancel_benchmark(
         Ok(run) => (StatusCode::ACCEPTED, Json(json!({"benchmark": run}))).into_response(),
         Err(err) => ApiError(StatusCode::CONFLICT, err).into_response(),
     }
+}
+
+/// Download a generated Astrolabe benchmark artifact (e.g. Tetris HTML) as a sandboxed attachment.
+pub(super) async fn download_benchmark_artifact(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    let artifact_dir = app
+        .config
+        .astrolabe
+        .effective_output_dir(&app.state_directory);
+    let name_for_open = name.clone();
+    let (std_file, _size) = tokio::task::spawn_blocking(move || {
+        bench::open_artifact_file(&artifact_dir, &name_for_open)
+    })
+    .await
+    .map_err(|err| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("artifact lookup failed: {err}"),
+        )
+    })?
+    .map_err(|err| match err {
+        bench::ArtifactError::InvalidName(msg) => ApiError(StatusCode::BAD_REQUEST, msg),
+        bench::ArtifactError::NotFound(msg) => ApiError(StatusCode::NOT_FOUND, msg),
+        bench::ArtifactError::TooLarge { bytes, max } => ApiError(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("artifact exceeds size limit ({bytes} bytes > {max} bytes)"),
+        ),
+        bench::ArtifactError::Io(msg) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    })?;
+
+    let file = tokio::fs::File::from_std(std_file);
+    let mut bytes = Vec::new();
+    file.take(bench::MAX_ARTIFACT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|err| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cannot read artifact: {err}"),
+            )
+        })?;
+    if bytes.len() as u64 > bench::MAX_ARTIFACT_BYTES {
+        return Err(ApiError(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "artifact exceeds size limit ({} bytes > {} bytes)",
+                bytes.len(),
+                bench::MAX_ARTIFACT_BYTES
+            ),
+        ));
+    }
+
+    let disposition = format!("attachment; filename=\"{name}\"");
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disposition)
+            .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid artifact filename".into()))?,
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox"),
+    );
+    Ok(resp)
 }
 
 /// Server-sent `state` and `line` events for active/recent `astrolabe` benchmarks.

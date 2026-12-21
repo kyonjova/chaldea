@@ -344,6 +344,14 @@
 				},
 				{
 					"configured": false,
+					"help": "Automatically wake sleeping groups via flare orbit wake before routing inference requests.",
+					"key": "openai.hotswap.wake_sleeping_groups",
+					"kind": "bool",
+					"label": "Wake sleeping groups on request",
+					"value": false
+				},
+				{
+					"configured": false,
 					"help": "Zero means unlimited (topology-overlap eviction only).",
 					"key": "openai.hotswap.max_loaded_groups",
 					"kind": "int",
@@ -354,6 +362,20 @@
 				}
 			],
 			"name": "Hotswap & Idle"
+		},
+		{
+			"fields": [
+				{
+					"configured": false,
+					"help": "Outbound HTTP webhooks fired when serving models change. Command hooks and env-backed headers remain config-file-only and are preserved.",
+					"key": "gateway_hooks",
+					"kind": "gateway_hooks",
+					"label": "Webhook gateway hooks",
+					"max_items": 32,
+					"value": []
+				}
+			],
+			"name": "Gateway Hooks"
 		},
 		{
 			"fields": [
@@ -509,6 +531,30 @@
 				}
 			],
 			"name": "Catalog"
+		},
+		{
+			"fields": [
+				{
+					"configured": false,
+					"format": "absolute_path",
+					"help": "Optional absolute directory for Astrolabe suite artifacts (e.g. Tetris HTML); empty uses <state_dir>/benchmarks/artifacts.",
+					"key": "astrolabe.output_dir",
+					"kind": "optional_string",
+					"label": "Artifact output directory",
+					"value": null
+				},
+				{
+					"configured": false,
+					"help": "Maximum time an astrolabe run may execute before termination.",
+					"key": "astrolabe.timeout_seconds",
+					"kind": "int",
+					"label": "Benchmark timeout (s)",
+					"max": 86400,
+					"min": 10,
+					"value": 1800
+				}
+			],
+			"name": "Astrolabe Benchmarks"
 		},
 		{
 			"fields": [

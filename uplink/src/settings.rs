@@ -5,13 +5,14 @@
 //! components continue using the configuration loaded at startup; changes take effect after an
 //! Uplink restart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::config::{CURRENT_SCHEMA_VERSION, Config};
+use crate::config::{CURRENT_SCHEMA_VERSION, Config, GatewayHookKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsErrorKind {
@@ -68,6 +69,7 @@ pub enum SettingsKind {
     Enum(&'static [&'static str]),
     Secret { format: StringFormat },
     TableList(&'static TableListSchema),
+    GatewayHooks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,7 +211,9 @@ const GROUPS: &[&str] = &[
     "Notifications",
     "OpenAI Router",
     "Hotswap & Idle",
+    "Gateway Hooks",
     "Catalog",
+    "Astrolabe Benchmarks",
     "SSH Telemetry",
     "Quiet Hours",
     "UPS",
@@ -481,11 +485,25 @@ const FIELDS: &[SettingsField] = &[
         kind: SettingsKind::Enum(SLEEP_LEVELS),
     },
     SettingsField {
+        key: "openai.hotswap.wake_sleeping_groups",
+        group: "Hotswap & Idle",
+        label: "Wake sleeping groups on request",
+        help: "Automatically wake sleeping groups via flare orbit wake before routing inference requests.",
+        kind: SettingsKind::Bool,
+    },
+    SettingsField {
         key: "openai.hotswap.max_loaded_groups",
         group: "Hotswap & Idle",
         label: "Max loaded groups",
         help: "Zero means unlimited (topology-overlap eviction only).",
         kind: int(0, 256),
+    },
+    SettingsField {
+        key: "gateway_hooks",
+        group: "Gateway Hooks",
+        label: "Webhook gateway hooks",
+        help: "Outbound HTTP webhooks fired when serving models change. Command hooks and env-backed headers remain config-file-only and are preserved.",
+        kind: SettingsKind::GatewayHooks,
     },
     SettingsField {
         key: "quiet_hours.enabled",
@@ -726,6 +744,20 @@ const FIELDS: &[SettingsField] = &[
         kind: SettingsKind::TableList(&CORE_SOURCES_SCHEMA),
     },
     SettingsField {
+        key: "astrolabe.output_dir",
+        group: "Astrolabe Benchmarks",
+        label: "Artifact output directory",
+        help: "Optional absolute directory for Astrolabe suite artifacts (e.g. Tetris HTML); empty uses <state_dir>/benchmarks/artifacts.",
+        kind: SettingsKind::OptionalAbsolutePath,
+    },
+    SettingsField {
+        key: "astrolabe.timeout_seconds",
+        group: "Astrolabe Benchmarks",
+        label: "Benchmark timeout (s)",
+        help: "Maximum time an astrolabe run may execute before termination.",
+        kind: int(10, 86_400),
+    },
+    SettingsField {
         key: "ssh.enabled",
         group: "SSH Telemetry",
         label: "Enable SSH telemetry",
@@ -778,6 +810,14 @@ fn kind_name(kind: SettingsKind) -> &'static str {
         SettingsKind::Enum(_) => "enum",
         SettingsKind::Secret { .. } => "secret",
         SettingsKind::TableList(_) => "table_list",
+        SettingsKind::GatewayHooks => "gateway_hooks",
+    }
+}
+
+fn toml_key_for_field(key: &str) -> &str {
+    match key {
+        "gateway_hooks" => "gateway_hook",
+        other => other,
     }
 }
 
@@ -1025,8 +1065,220 @@ fn table_list_toml(
     Ok(Some(toml::Value::Array(rows)))
 }
 
+const MAX_WEBHOOK_HOOKS: usize = 32;
+
+fn default_hook_enabled() -> bool {
+    true
+}
+
+fn default_hook_method() -> String {
+    "POST".to_owned()
+}
+
+fn default_hook_payload() -> String {
+    "chaldea".to_owned()
+}
+
+fn default_hook_timeout() -> u64 {
+    10
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebhookHookInput {
+    #[serde(default)]
+    original_name: Option<String>,
+    name: String,
+    #[serde(default = "default_hook_enabled")]
+    enabled: bool,
+    url: String,
+    #[serde(default = "default_hook_method")]
+    method: String,
+    #[serde(default = "default_hook_payload")]
+    payload: String,
+    #[serde(default = "default_hook_timeout")]
+    timeout_seconds: u64,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    clear_token: bool,
+}
+
+fn gateway_hooks_toml(
+    existing_table: &toml::Table,
+    value: &Value,
+) -> Result<Option<toml::Value>, SettingsError> {
+    let inputs: Vec<WebhookHookInput> = serde_json::from_value(value.clone()).map_err(|error| {
+        SettingsError::bad(format!("Webhook gateway hooks payload is invalid: {error}"))
+    })?;
+    if inputs.len() > MAX_WEBHOOK_HOOKS {
+        return Err(SettingsError::bad(format!(
+            "Webhook gateway hooks may contain at most {MAX_WEBHOOK_HOOKS} entries"
+        )));
+    }
+
+    let mut existing_webhooks: Vec<(String, toml::Table)> = Vec::new();
+    let mut existing_commands: Vec<(String, toml::Table)> = Vec::new();
+    if let Some(toml::Value::Array(existing_rows)) = existing_table.get("gateway_hook") {
+        let tables: Vec<&toml::Table> = existing_rows
+            .iter()
+            .filter_map(toml::Value::as_table)
+            .collect();
+        let eff_names = crate::gateway::disambiguate_hook_names(
+            tables
+                .iter()
+                .map(|tbl| tbl.get("name").and_then(toml::Value::as_str)),
+        );
+        for (tbl, eff_name) in tables.into_iter().zip(eff_names) {
+            let is_command = tbl
+                .get("kind")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("command"));
+            if is_command {
+                existing_commands.push((eff_name, tbl.clone()));
+            } else {
+                existing_webhooks.push((eff_name, tbl.clone()));
+            }
+        }
+    }
+
+    let mut used_names: BTreeSet<String> = existing_commands
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut matched_existing = vec![false; existing_webhooks.len()];
+    let mut out_rows: Vec<toml::Value> = Vec::with_capacity(inputs.len() + existing_commands.len());
+
+    for (index, input) in inputs.into_iter().enumerate() {
+        let item_label = format!("Webhook gateway hook {}", index + 1);
+        let name = input.name.trim().to_owned();
+        if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+            return Err(SettingsError::bad(format!(
+                "{item_label} name must be 1–64 characters without control characters"
+            )));
+        }
+        if name.contains('#') {
+            return Err(SettingsError::bad(
+                "gateway hook name must not contain '#' (reserved for duplicate disambiguation)",
+            ));
+        }
+        if !used_names.insert(name.clone()) {
+            return Err(SettingsError::bad(format!(
+                "gateway hook name '{name}' is duplicated or conflicts with an existing command hook"
+            )));
+        }
+
+        let url = input.url.trim().to_owned();
+        if url.is_empty()
+            || url.len() > 512
+            || url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(SettingsError::bad(format!(
+                "{item_label} ('{name}') URL must be a non-empty http:// or https:// URL without whitespace"
+            )));
+        }
+        crate::http::ensure_http_url(&url, &format!("{item_label} ('{name}') URL"))
+            .map_err(SettingsError::bad)?;
+        let parsed_url = reqwest::Url::parse(&url).map_err(|_| {
+            SettingsError::bad(format!("{item_label} ('{name}') URL is not a valid URL"))
+        })?;
+        if parsed_url.host_str().is_none() {
+            return Err(SettingsError::bad(format!(
+                "{item_label} ('{name}') URL must include a host"
+            )));
+        }
+
+        let method = input.method.trim().to_ascii_uppercase();
+        if method != "POST" && method != "PUT" {
+            return Err(SettingsError::bad(format!(
+                "{item_label} ('{name}') method must be POST or PUT"
+            )));
+        }
+
+        let payload = input.payload.trim().to_ascii_lowercase();
+        if payload != "chaldea" && payload != "empty" {
+            return Err(SettingsError::bad(format!(
+                "{item_label} ('{name}') payload must be 'chaldea' or 'empty'"
+            )));
+        }
+
+        if !(1..=60).contains(&input.timeout_seconds) {
+            return Err(SettingsError::bad(format!(
+                "{item_label} ('{name}') timeout_seconds must be between 1 and 60"
+            )));
+        }
+
+        let next_token = match input.token.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                let cleaned = clean_optional_text(raw, &format!("{item_label} token"))?;
+                Some(cleaned)
+            }
+            _ => None,
+        };
+
+        let lookup_name = input
+            .original_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name.as_str());
+        let prev_table = existing_webhooks
+            .iter()
+            .enumerate()
+            .find(|(idx, (existing_name, _))| {
+                !matched_existing[*idx] && existing_name == lookup_name
+            })
+            .map(|(idx, (_, tbl))| {
+                matched_existing[idx] = true;
+                tbl
+            });
+
+        let mut row = toml::Table::new();
+        row.insert("name".into(), toml::Value::String(name));
+        row.insert("enabled".into(), toml::Value::Boolean(input.enabled));
+        row.insert("kind".into(), toml::Value::String("webhook".into()));
+        row.insert("url".into(), toml::Value::String(url));
+        row.insert("method".into(), toml::Value::String(method));
+        row.insert("payload".into(), toml::Value::String(payload));
+        row.insert(
+            "timeout_seconds".into(),
+            toml::Value::Integer(input.timeout_seconds as i64),
+        );
+
+        if !input.clear_token {
+            if let Some(tok) = next_token {
+                row.insert("token".into(), toml::Value::String(tok));
+            } else if let Some(prev) = prev_table
+                && let Some(existing_tok) = prev.get("token")
+            {
+                row.insert("token".into(), existing_tok.clone());
+            }
+        }
+        if let Some(prev) = prev_table {
+            for preserved_key in ["token_env", "headers", "header_envs"] {
+                if let Some(val) = prev.get(preserved_key) {
+                    row.insert(preserved_key.to_owned(), val.clone());
+                }
+            }
+        }
+        out_rows.push(toml::Value::Table(row));
+    }
+
+    // Preserve all config-file-only `kind = "command"` hooks untouched.
+    for (_, cmd_table) in existing_commands {
+        out_rows.push(toml::Value::Table(cmd_table));
+    }
+
+    if out_rows.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(toml::Value::Array(out_rows)))
+    }
+}
+
 fn toml_for_value(
     field: &SettingsField,
+    existing_table: &toml::Table,
     value: &Value,
 ) -> Result<Option<toml::Value>, SettingsError> {
     match field.kind {
@@ -1159,6 +1411,7 @@ fn toml_for_value(
             )?)))
         }
         SettingsKind::TableList(schema) => table_list_toml(field, schema, value),
+        SettingsKind::GatewayHooks => gateway_hooks_toml(existing_table, value),
     }
 }
 
@@ -1292,8 +1545,80 @@ fn current_values(config: &Config) -> BTreeMap<String, Value> {
         serde_json::to_value(hotswap.idle_unload_sleep_level).unwrap_or(Value::Null),
     );
     values.insert(
+        "openai.hotswap.wake_sleeping_groups".into(),
+        json!(hotswap.wake_sleeping_groups),
+    );
+    values.insert(
         "openai.hotswap.max_loaded_groups".into(),
         json!(hotswap.max_loaded_groups),
+    );
+    let hook_views: Vec<Value> = config
+        .gateway_hooks
+        .iter()
+        .zip(crate::gateway::effective_hook_names(&config.gateway_hooks))
+        .map(|(hook, name)| match hook.kind {
+            GatewayHookKind::Webhook => {
+                let mut header_envs: Vec<String> = hook.header_envs.keys().cloned().collect();
+                header_envs.sort();
+                let mut inline_headers: Vec<String> = hook.headers.keys().cloned().collect();
+                inline_headers.sort();
+                let method = if hook.method.trim().is_empty() {
+                    "POST".to_owned()
+                } else {
+                    hook.method.trim().to_ascii_uppercase()
+                };
+                json!({
+                    "name": name,
+                    "enabled": hook.enabled,
+                    "kind": "webhook",
+                    "readonly": false,
+                    "url": hook.url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    "method": method,
+                    "payload": hook.payload.as_str(),
+                    "timeout_seconds": hook.timeout_seconds,
+                    "has_token": hook.token.as_deref().is_some_and(|t| !t.trim().is_empty()),
+                    "token_env": hook
+                        .token_env
+                        .as_deref()
+                        .map(crate::util::sanitize_env_var_display),
+                    "header_envs": header_envs,
+                    "inline_headers": inline_headers,
+                    "command_summary": Value::Null,
+                })
+            }
+            GatewayHookKind::Command => {
+                let prog = hook
+                    .command
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("(empty)");
+                let args = hook.command.len().saturating_sub(1);
+                json!({
+                    "name": name,
+                    "enabled": hook.enabled,
+                    "kind": "command",
+                    "readonly": true,
+                    "url": Value::Null,
+                    "method": Value::Null,
+                    "payload": Value::Null,
+                    "timeout_seconds": hook.timeout_seconds,
+                    "has_token": false,
+                    "token_env": Value::Null,
+                    "header_envs": [],
+                    "inline_headers": [],
+                    "command_summary": format!("{prog} ({args} args)"),
+                })
+            }
+        })
+        .collect();
+    values.insert("gateway_hooks".into(), Value::Array(hook_views));
+    values.insert(
+        "astrolabe.output_dir".into(),
+        json!(config.astrolabe.configured_output_dir()),
+    );
+    values.insert(
+        "astrolabe.timeout_seconds".into(),
+        json!(config.astrolabe.timeout_seconds),
     );
     let notify = &config.notify;
     values.insert(
@@ -1467,7 +1792,7 @@ fn build_view(config_dir: &Path, config: &Config, raw: &toml::Table, warnings: &
                         "help": field.help,
                         "kind": kind_name(field.kind),
                         "value": values.get(field.key),
-                        "configured": table_value(raw, field.key).is_some(),
+                        "configured": table_value(raw, toml_key_for_field(field.key)).is_some(),
                     });
                     if matches!(field.kind, SettingsKind::Secret { .. }) {
                         out["value"] = Value::Null;
@@ -1516,6 +1841,9 @@ fn build_view(config_dir: &Path, config: &Config, raw: &toml::Table, warnings: &
                                 .collect();
                             out["columns"] = Value::Array(columns);
                             out["max_items"] = json!(schema.max_items);
+                        }
+                        SettingsKind::GatewayHooks => {
+                            out["max_items"] = json!(MAX_WEBHOOK_HOOKS);
                         }
                         _ => {}
                     }
@@ -1575,12 +1903,13 @@ pub fn update_settings(
                 "setting '{key}' is not editable through this API"
             )));
         };
-        let next = toml_for_value(spec, value)?;
-        let previous = table_value(&table, key).cloned();
+        let next = toml_for_value(spec, &table, value)?;
+        let storage_key = toml_key_for_field(key);
+        let previous = table_value(&table, storage_key).cloned();
         if previous == next {
             continue;
         }
-        set_table_value(&mut table, key, next);
+        set_table_value(&mut table, storage_key, next);
         changed_keys.push(key.clone());
     }
     if changed_keys.is_empty() {
@@ -1592,14 +1921,10 @@ pub fn update_settings(
             view: build_view(config_dir, &report.config, &raw, &report.warnings),
         });
     }
-    let rendered = toml::to_string_pretty(&table)
-        .map_err(|error| SettingsError::internal(format!("cannot serialize settings: {error}")))?;
-    Config::parse_str(&rendered)
-        .map_err(|error| SettingsError::bad(format!("settings failed validation: {error}")))?;
-    crate::init::config_doc::save_with_comments(config_dir, &original, &table, true)
-        .map_err(|error| SettingsError::internal(format!("cannot save settings: {error}")))?;
-    let report = Config::load_with_report(config_dir).map_err(|error| {
-        SettingsError::internal(format!("cannot reload saved settings: {error}"))
+    let report = crate::init::config_doc::save_with_comments(config_dir, &original, &table, true)
+        .map_err(|error| match error {
+        crate::init::config_doc::ConfigDocError::Validation(msg) => SettingsError::bad(msg),
+        crate::init::config_doc::ConfigDocError::Io(msg) => SettingsError::internal(msg),
     })?;
     let raw = read_table(&path)?;
     Ok(SettingsUpdate {
@@ -2001,6 +2326,409 @@ enabled = false
             fixture["settings_path"],
             json!("/home/operator/.config/chaldea/uplink.toml")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_pass_validation_maps_validation_to_bad_request_and_io_to_internal() {
+        let dir = temp_dir("single-pass-errors");
+        let path = dir.join("uplink.toml");
+        // Existing file has schema_version = 0 -> Config::parse_str rejects during save_with_comments.
+        std::fs::write(&path, "schema_version = 0\n").unwrap();
+        let changes = BTreeMap::from([("cluster".to_owned(), json!("sparks"))]);
+        let err = update_settings(&dir, &changes).unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::BadRequest, "{err}");
+
+        // Non-directory path causes an I/O failure -> Internal (500).
+        let blocking = dir.join("not-a-directory");
+        std::fs::write(&blocking, "file").unwrap();
+        let err = update_settings(&blocking, &changes).unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::Internal, "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn astrolabe_settings_allow_output_dir_and_timeout_but_reject_program() {
+        let dir = temp_dir("astrolabe");
+        std::fs::write(dir.join("uplink.toml"), "schema_version = 1\n").unwrap();
+
+        let update = update_settings(
+            &dir,
+            &BTreeMap::from([
+                (
+                    "astrolabe.output_dir".to_owned(),
+                    json!("/var/lib/chaldea/artifacts"),
+                ),
+                ("astrolabe.timeout_seconds".to_owned(), json!(900)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            update.changed_keys,
+            vec!["astrolabe.output_dir", "astrolabe.timeout_seconds"]
+        );
+        let cfg = Config::load(&dir).unwrap();
+        assert_eq!(
+            cfg.astrolabe.configured_output_dir(),
+            Some(PathBuf::from("/var/lib/chaldea/artifacts"))
+        );
+        assert_eq!(cfg.astrolabe.timeout_seconds, 900);
+
+        // Clear output_dir back to default.
+        update_settings(
+            &dir,
+            &BTreeMap::from([("astrolabe.output_dir".to_owned(), json!(null))]),
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&dir)
+                .unwrap()
+                .astrolabe
+                .configured_output_dir(),
+            None
+        );
+
+        // Reject astrolabe.program and relative output_dir.
+        for (key, value) in [
+            ("astrolabe.program", json!("/tmp/evil-bin")),
+            ("astrolabe.output_dir", json!("relative/artifacts")),
+            ("astrolabe.output_dir", json!("/var/../etc")),
+            ("astrolabe.timeout_seconds", json!(5)),
+        ] {
+            let err =
+                update_settings(&dir, &BTreeMap::from([(key.to_owned(), value)])).unwrap_err();
+            assert_eq!(err.kind, SettingsErrorKind::BadRequest, "{key}: {err}");
+        }
+
+        let view = read_settings(&dir).unwrap();
+        let keys: Vec<&str> = view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["fields"].as_array().unwrap())
+            .filter_map(|f| f["key"].as_str())
+            .collect();
+        assert!(keys.contains(&"astrolabe.output_dir"));
+        assert!(keys.contains(&"astrolabe.timeout_seconds"));
+        assert!(!keys.contains(&"astrolabe.program"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gateway_hooks_crud_preserves_command_hooks_and_env_headers_and_rejects_forbidden_fields() {
+        let dir = temp_dir("gateway-hooks");
+        let path = dir.join("uplink.toml");
+        std::fs::write(
+            &path,
+            r#"schema_version = 1
+
+[[gateway_hook]]
+name = "bifrost-refresh"
+enabled = true
+kind = "webhook"
+url = "http://192.0.2.20:8080/refresh"
+method = "POST"
+payload = "empty"
+token = "old-secret-token"
+token_env = "BIFROST_TOKEN"
+timeout_seconds = 10
+[gateway_hook.headers]
+X-Custom = "secret-inline-header"
+[gateway_hook.header_envs]
+Authorization = "BIFROST_AUTH_HEADER"
+
+[[gateway_hook]]
+name = "local-script"
+enabled = true
+kind = "command"
+command = ["/usr/local/bin/sync-gateway", "--reload"]
+timeout_seconds = 15
+"#,
+        )
+        .unwrap();
+
+        // 1. Read view exposes webhook fields + readonly command hook with zero leaked secrets.
+        let view = read_settings(&dir).unwrap();
+        let view_json = serde_json::to_string(&view).unwrap();
+        assert!(!view_json.contains("old-secret-token"));
+        assert!(!view_json.contains("secret-inline-header"));
+        let gw_group = view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"] == "Gateway Hooks")
+            .unwrap();
+        let hooks_field = &gw_group["fields"][0];
+        assert_eq!(hooks_field["key"], "gateway_hooks");
+        assert_eq!(hooks_field["kind"], "gateway_hooks");
+        let rows = hooks_field["value"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], "bifrost-refresh");
+        assert_eq!(rows[0]["readonly"], false);
+        assert_eq!(rows[0]["has_token"], true);
+        assert_eq!(rows[0]["token_env"], "BIFROST_TOKEN");
+        assert_eq!(rows[0]["header_envs"], json!(["Authorization"]));
+        assert_eq!(rows[0]["inline_headers"], json!(["X-Custom"]));
+        assert_eq!(rows[1]["name"], "local-script");
+        assert_eq!(rows[1]["kind"], "command");
+        assert_eq!(rows[1]["readonly"], true);
+        assert_eq!(
+            rows[1]["command_summary"],
+            "/usr/local/bin/sync-gateway (1 args)"
+        );
+
+        // 2. Rename webhook keeping token, token_env, headers, header_envs, and command hook intact,
+        //    plus add a second webhook with a new token.
+        let update = update_settings(
+            &dir,
+            &BTreeMap::from([(
+                "gateway_hooks".to_owned(),
+                json!([
+                    {
+                        "original_name": "bifrost-refresh",
+                        "name": "bifrost-v2",
+                        "enabled": true,
+                        "url": "http://192.0.2.21:8080/refresh",
+                        "method": "put",
+                        "payload": "EMPTY",
+                        "timeout_seconds": 12
+                    },
+                    {
+                        "name": "metrics-hook",
+                        "enabled": false,
+                        "url": "https://198.51.100.5/hook",
+                        "method": "POST",
+                        "payload": "chaldea",
+                        "timeout_seconds": 5,
+                        "token": "new-hook-token"
+                    }
+                ]),
+            )]),
+        )
+        .unwrap();
+        assert_eq!(update.changed_keys, vec!["gateway_hooks"]);
+
+        let cfg = Config::load(&dir).unwrap();
+        assert_eq!(cfg.gateway_hooks.len(), 3);
+        let renamed = &cfg.gateway_hooks[0];
+        assert_eq!(renamed.name, "bifrost-v2");
+        assert_eq!(renamed.method, "PUT");
+        assert_eq!(renamed.payload, crate::config::GatewayHookPayload::Empty);
+        assert_eq!(renamed.token.as_deref(), Some("old-secret-token"));
+        assert_eq!(renamed.token_env.as_deref(), Some("BIFROST_TOKEN"));
+        assert_eq!(
+            renamed.headers.get("X-Custom").map(String::as_str),
+            Some("secret-inline-header")
+        );
+        assert_eq!(
+            renamed.header_envs.get("Authorization").map(String::as_str),
+            Some("BIFROST_AUTH_HEADER")
+        );
+        assert_eq!(cfg.gateway_hooks[1].name, "metrics-hook");
+        assert_eq!(
+            cfg.gateway_hooks[1].token.as_deref(),
+            Some("new-hook-token")
+        );
+        // Preserved command hook untouched.
+        assert_eq!(cfg.gateway_hooks[2].name, "local-script");
+        assert_eq!(cfg.gateway_hooks[2].kind, GatewayHookKind::Command);
+        assert_eq!(
+            cfg.gateway_hooks[2].command,
+            vec!["/usr/local/bin/sync-gateway", "--reload"]
+        );
+
+        // 3. Clear token on bifrost-v2 and delete metrics-hook; command hook still preserved.
+        update_settings(
+            &dir,
+            &BTreeMap::from([(
+                "gateway_hooks".to_owned(),
+                json!([
+                    {
+                        "original_name": "bifrost-v2",
+                        "name": "bifrost-v2",
+                        "enabled": true,
+                        "url": "http://192.0.2.21:8080/refresh",
+                        "method": "PUT",
+                        "payload": "empty",
+                        "timeout_seconds": 12,
+                        "clear_token": true
+                    }
+                ]),
+            )]),
+        )
+        .unwrap();
+        let cfg = Config::load(&dir).unwrap();
+        assert_eq!(cfg.gateway_hooks.len(), 2);
+        assert_eq!(cfg.gateway_hooks[0].token, None);
+        assert_eq!(
+            cfg.gateway_hooks[0].token_env.as_deref(),
+            Some("BIFROST_TOKEN")
+        );
+        assert_eq!(cfg.gateway_hooks[1].name, "local-script");
+
+        // 4. Reject forbidden fields (`kind`, `command`, `token_env`, `header_envs`, `headers`),
+        //    command-name collisions, bad URLs/methods/timeouts.
+        for bad in [
+            json!([{"name": "x", "enabled": true, "kind": "command", "url": "http://192.0.2.1/h", "method": "POST", "payload": "empty", "timeout_seconds": 5}]),
+            json!([{"name": "x", "enabled": true, "command": ["/bin/sh"], "url": "http://192.0.2.1/h", "method": "POST", "payload": "empty", "timeout_seconds": 5}]),
+            json!([{"name": "x", "enabled": true, "token_env": "EVIL", "url": "http://192.0.2.1/h", "method": "POST", "payload": "empty", "timeout_seconds": 5}]),
+            json!([{"name": "x", "enabled": true, "header_envs": {"A": "B"}, "url": "http://192.0.2.1/h", "method": "POST", "payload": "empty", "timeout_seconds": 5}]),
+            json!([{"name": "local-script", "enabled": true, "url": "http://192.0.2.1/h", "method": "POST", "payload": "empty", "timeout_seconds": 5}]),
+            json!([{"name": "bad-url", "enabled": true, "url": "ftp://192.0.2.1/h", "method": "POST", "payload": "empty", "timeout_seconds": 5}]),
+            json!([{"name": "bad-method", "enabled": true, "url": "http://192.0.2.1/h", "method": "DELETE", "payload": "empty", "timeout_seconds": 5}]),
+            json!([{"name": "bad-timeout", "enabled": true, "url": "http://192.0.2.1/h", "method": "POST", "payload": "empty", "timeout_seconds": 99}]),
+        ] {
+            let err = update_settings(&dir, &BTreeMap::from([("gateway_hooks".to_owned(), bad)]))
+                .unwrap_err();
+            assert_eq!(err.kind, SettingsErrorKind::BadRequest, "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gateway_hooks_disambiguated_rename_preserves_secrets_and_rejects_hash_in_new_name() {
+        let dir = temp_dir("gateway-hooks-disambig");
+        let path = dir.join("uplink.toml");
+        std::fs::write(
+            &path,
+            r#"schema_version = 1
+
+[[gateway_hook]]
+name = "bifrost"
+enabled = true
+kind = "webhook"
+url = "http://192.0.2.20:8080/primary"
+method = "POST"
+payload = "chaldea"
+token = "primary-secret"
+token_env = "PRIMARY_TOKEN"
+[gateway_hook.header_envs]
+X-Primary = "PRIMARY_HDR_ENV"
+
+[[gateway_hook]]
+name = "bifrost"
+enabled = true
+kind = "webhook"
+url = "http://192.0.2.21:8080/secondary"
+method = "POST"
+payload = "empty"
+token = "secondary-secret"
+token_env = "SECONDARY_TOKEN"
+[gateway_hook.headers]
+X-Inline = "secondary-inline"
+[gateway_hook.header_envs]
+Authorization = "SECONDARY_AUTH_ENV"
+"#,
+        )
+        .unwrap();
+
+        // GET /api/settings reports disambiguated names "bifrost" and "bifrost#2".
+        let view = read_settings(&dir).unwrap();
+        let gw_group = view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"] == "Gateway Hooks")
+            .unwrap();
+        let rows = gw_group["fields"][0]["value"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["name"], "bifrost");
+        assert_eq!(rows[1]["name"], "bifrost#2");
+
+        // Submitting a new hook name containing '#' is rejected with BadRequest.
+        let err = update_settings(
+            &dir,
+            &BTreeMap::from([(
+                "gateway_hooks".to_owned(),
+                json!([
+                    {
+                        "original_name": "bifrost#2",
+                        "name": "bifrost#2",
+                        "enabled": true,
+                        "url": "http://192.0.2.21:8080/secondary",
+                        "method": "POST",
+                        "payload": "empty",
+                        "timeout_seconds": 10
+                    }
+                ]),
+            )]),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, SettingsErrorKind::BadRequest);
+        assert!(err.message.contains("'#'"), "{err}");
+
+        // Renaming "bifrost#2" -> "bifrost-secondary" via original_name preserves its exact
+        // token, token_env, headers, and header_envs (and keeps the first hook's secrets intact).
+        update_settings(
+            &dir,
+            &BTreeMap::from([(
+                "gateway_hooks".to_owned(),
+                json!([
+                    {
+                        "original_name": "bifrost",
+                        "name": "bifrost",
+                        "enabled": true,
+                        "url": "http://192.0.2.20:8080/primary",
+                        "method": "POST",
+                        "payload": "chaldea",
+                        "timeout_seconds": 10
+                    },
+                    {
+                        "original_name": "bifrost#2",
+                        "name": "bifrost-secondary",
+                        "enabled": true,
+                        "url": "http://192.0.2.21:8080/secondary",
+                        "method": "POST",
+                        "payload": "empty",
+                        "timeout_seconds": 10
+                    }
+                ]),
+            )]),
+        )
+        .unwrap();
+
+        let cfg = Config::load(&dir).unwrap();
+        assert_eq!(cfg.gateway_hooks.len(), 2);
+        assert_eq!(cfg.gateway_hooks[0].name, "bifrost");
+        assert_eq!(
+            cfg.gateway_hooks[0].token.as_deref(),
+            Some("primary-secret")
+        );
+        assert_eq!(
+            cfg.gateway_hooks[0]
+                .header_envs
+                .get("X-Primary")
+                .map(String::as_str),
+            Some("PRIMARY_HDR_ENV")
+        );
+
+        assert_eq!(cfg.gateway_hooks[1].name, "bifrost-secondary");
+        assert_eq!(
+            cfg.gateway_hooks[1].token.as_deref(),
+            Some("secondary-secret")
+        );
+        assert_eq!(
+            cfg.gateway_hooks[1].token_env.as_deref(),
+            Some("SECONDARY_TOKEN")
+        );
+        assert_eq!(
+            cfg.gateway_hooks[1]
+                .headers
+                .get("X-Inline")
+                .map(String::as_str),
+            Some("secondary-inline")
+        );
+        assert_eq!(
+            cfg.gateway_hooks[1]
+                .header_envs
+                .get("Authorization")
+                .map(String::as_str),
+            Some("SECONDARY_AUTH_ENV")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

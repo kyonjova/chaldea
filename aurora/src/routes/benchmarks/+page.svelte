@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import {
-		AlertTriangle,
 		ChevronDown,
 		ChevronUp,
 		History,
@@ -13,6 +12,7 @@
 	} from '@lucide/svelte';
 	import { autoScroll } from '$lib/actions/autoScroll';
 	import { apiPost, fetchJsonOrNull } from '$lib/api';
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import BenchmarkReportView from '$lib/components/benchmarks/BenchmarkReportView.svelte';
 	import { subscribeJobStream, type SseHandle } from '$lib/sse';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -309,11 +309,7 @@
 	<!-- Last Crash OOM Badge -->
 	{#if cluster.lastCrash}
 		{@const cr = cluster.lastCrash}
-		<div
-			class="cockpit-card flex items-start gap-3 p-3.5 text-xs"
-			style="border-color: var(--c-crimson); background: color-mix(in srgb, var(--c-crimson) 10%, var(--c-surface))"
-		>
-			<AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" style="color: var(--c-crimson)" />
+		<AlertBanner tone="error" autoHideMs={0} ondismiss={() => void cluster.dismissCrash()}>
 			<div>
 				<span class="font-semibold" style="color: var(--c-text)">
 					Recent crash on {cr.group}:
@@ -328,7 +324,7 @@
 				{/if}
 				<span style="color: var(--c-subtext)">{cr.reason}</span>
 			</div>
-		</div>
+		</AlertBanner>
 	{/if}
 
 	<!-- Launch Configuration Card -->

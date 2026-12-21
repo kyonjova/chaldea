@@ -1,9 +1,42 @@
-import type { SettingsFieldView, SettingsView } from './types';
+import type { GatewayHookSettingRow, SettingsFieldView, SettingsView } from './types';
 
 export type DraftValue = string | boolean;
 export type TableRowDraft = Record<string, string>;
 export type TableDraft = Record<string, TableRowDraft[]>;
 export type ClearSecrets = Record<string, boolean>;
+
+export interface GatewayHookDraft {
+	original_name: string | null;
+	name: string;
+	enabled: boolean;
+	kind: 'webhook' | 'command';
+	readonly: boolean;
+	url: string;
+	method: 'POST' | 'PUT';
+	payload: 'chaldea' | 'empty';
+	timeout_seconds: string;
+	token: string;
+	clear_token: boolean;
+	has_token: boolean;
+	token_env: string | null;
+	header_envs: string[];
+	inline_headers: string[];
+	command_summary: string | null;
+}
+
+export type GatewayHooksDraft = Record<string, GatewayHookDraft[]>;
+
+export interface GatewayHookWriteRow {
+	original_name?: string;
+	name: string;
+	enabled: boolean;
+	url: string;
+	method: 'POST' | 'PUT';
+	payload: 'chaldea' | 'empty';
+	timeout_seconds: number;
+	token?: string;
+	clear_token?: boolean;
+}
 
 export interface FieldParseResult {
 	value?: unknown;
@@ -57,6 +90,69 @@ export function newTableRow(field: SettingsFieldView): TableRowDraft {
 		out[column.key] = column.kind === 'tri_state_bool' ? 'auto' : (column.default ?? '');
 	}
 	return out;
+}
+
+export function gatewayHooksFromValue(field: SettingsFieldView): GatewayHookDraft[] {
+	const rows = Array.isArray(field.value) ? (field.value as Partial<GatewayHookSettingRow>[]) : [];
+	return rows.map((row) => {
+		const isCommand =
+			row?.readonly === true ||
+			String(row?.kind ?? '')
+				.trim()
+				.toLowerCase() === 'command';
+		const name = String(row?.name ?? '').trim();
+		const method =
+			String(row?.method ?? 'POST')
+				.trim()
+				.toUpperCase() === 'PUT'
+				? 'PUT'
+				: 'POST';
+		const payload =
+			String(row?.payload ?? 'chaldea')
+				.trim()
+				.toLowerCase() === 'empty'
+				? 'empty'
+				: 'chaldea';
+		return {
+			original_name: isCommand ? null : name || null,
+			name,
+			enabled: row?.enabled !== false,
+			kind: isCommand ? 'command' : 'webhook',
+			readonly: isCommand,
+			url: row?.url == null ? '' : String(row.url),
+			method,
+			payload,
+			timeout_seconds: row?.timeout_seconds == null ? '10' : String(row.timeout_seconds),
+			token: '',
+			clear_token: false,
+			has_token: Boolean(row?.has_token),
+			token_env: row?.token_env == null ? null : String(row.token_env),
+			header_envs: Array.isArray(row?.header_envs) ? row.header_envs.map(String) : [],
+			inline_headers: Array.isArray(row?.inline_headers) ? row.inline_headers.map(String) : [],
+			command_summary: row?.command_summary == null ? null : String(row.command_summary)
+		};
+	});
+}
+
+export function newGatewayHookRow(): GatewayHookDraft {
+	return {
+		original_name: null,
+		name: '',
+		enabled: true,
+		kind: 'webhook',
+		readonly: false,
+		url: '',
+		method: 'POST',
+		payload: 'chaldea',
+		timeout_seconds: '10',
+		token: '',
+		clear_token: false,
+		has_token: false,
+		token_env: null,
+		header_envs: [],
+		inline_headers: [],
+		command_summary: null
+	};
 }
 
 export function stableJson(value: unknown): string {
@@ -140,10 +236,61 @@ function parseIntegerText(field: SettingsFieldView, raw: DraftValue | undefined)
 	return { value, error: null };
 }
 
+function gatewayHooksToJson(field: SettingsFieldView, rows: GatewayHookDraft[]): FieldParseResult {
+	const readonlyNames = new Set<string>();
+	const editable: GatewayHookDraft[] = [];
+	for (const row of rows) {
+		if (row.readonly || row.kind === 'command') {
+			const trimmed = row.name.trim();
+			if (trimmed) readonlyNames.add(trimmed);
+		} else {
+			editable.push(row);
+		}
+	}
+	const errors: string[] = [];
+	const payloadItems: Record<string, unknown>[] = [];
+	for (let index = 0; index < editable.length; index++) {
+		const row = editable[index];
+		const timeoutText = String(row.timeout_seconds ?? '').trim();
+		let timeout: unknown = timeoutText;
+		if (!/^-?\d+$/.test(timeoutText)) {
+			errors.push(`Hook ${index + 1}: Timeout must be an integer between 1 and 60`);
+			timeout = 10;
+		} else {
+			timeout = Number(timeoutText);
+		}
+		const item: Record<string, unknown> = {
+			name: row.name,
+			enabled: Boolean(row.enabled),
+			url: row.url,
+			method: row.method,
+			payload: row.payload,
+			timeout_seconds: timeout
+		};
+		if (row.original_name && row.original_name.trim()) {
+			item.original_name = row.original_name.trim();
+		}
+		if (row.clear_token) {
+			item.clear_token = true;
+		} else if (row.token.trim()) {
+			item.token = row.token;
+		}
+		payloadItems.push(item);
+	}
+	const normalized = normalizeGatewayHooksValue(field, payloadItems, readonlyNames);
+	if (errors.length > 0) {
+		return {
+			error: normalized.error ? `${errors.join('; ')}; ${normalized.error}` : errors.join('; ')
+		};
+	}
+	return normalized;
+}
+
 export function parseFieldValue(
 	field: SettingsFieldView,
 	raw: DraftValue | undefined,
-	tableRows?: TableRowDraft[]
+	tableRows?: TableRowDraft[],
+	hookRows?: GatewayHookDraft[]
 ): FieldParseResult {
 	switch (field.kind) {
 		case 'bool':
@@ -168,6 +315,8 @@ export function parseFieldValue(
 			return normalizeSettingValue(field, String(raw ?? ''));
 		case 'table_list':
 			return tableRowsToJson(field, tableRows ?? []);
+		case 'gateway_hooks':
+			return gatewayHooksToJson(field, hookRows ?? gatewayHooksFromValue(field));
 		case 'secret': {
 			const trimmed = String(raw ?? '').trim();
 			return normalizeSettingValue(field, trimmed ? trimmed : null);
@@ -190,6 +339,42 @@ function canonicalOriginal(field: SettingsFieldView): unknown {
 			return value == null ? null : String(value);
 		case 'table_list':
 			return Array.isArray(value) ? value : [];
+		case 'gateway_hooks': {
+			const rows = Array.isArray(value) ? (value as Partial<GatewayHookSettingRow>[]) : [];
+			return rows
+				.filter(
+					(row) =>
+						!(
+							row?.readonly === true ||
+							String(row?.kind ?? '')
+								.trim()
+								.toLowerCase() === 'command'
+						)
+				)
+				.map((row) => {
+					const name = String(row?.name ?? '').trim();
+					const out: GatewayHookWriteRow = {
+						name,
+						enabled: row?.enabled !== false,
+						url: String(row?.url ?? '').trim(),
+						method:
+							String(row?.method ?? 'POST')
+								.trim()
+								.toUpperCase() === 'PUT'
+								? 'PUT'
+								: 'POST',
+						payload:
+							String(row?.payload ?? 'chaldea')
+								.trim()
+								.toLowerCase() === 'empty'
+								? 'empty'
+								: 'chaldea',
+						timeout_seconds: row?.timeout_seconds == null ? 10 : Number(row.timeout_seconds)
+					};
+					if (name) out.original_name = name;
+					return out;
+				});
+		}
 		case 'enum':
 		case 'string':
 			return String(value ?? '');
@@ -202,7 +387,8 @@ export function buildSettingsChanges(
 	view: SettingsView,
 	draft: Record<string, DraftValue>,
 	tableDraft: TableDraft,
-	clearSecrets: ClearSecrets
+	clearSecrets: ClearSecrets,
+	gatewayHooksDraft?: GatewayHooksDraft
 ): SettingsFormState {
 	const changes: Record<string, unknown> = {};
 	const errors: Record<string, string> = {};
@@ -212,7 +398,12 @@ export function buildSettingsChanges(
 				changes[field.key] = null;
 				continue;
 			}
-			const result = parseFieldValue(field, draft[field.key], tableDraft[field.key]);
+			const result = parseFieldValue(
+				field,
+				draft[field.key],
+				tableDraft[field.key],
+				gatewayHooksDraft?.[field.key]
+			);
 			if (result.error) {
 				errors[field.key] = result.error;
 				continue;
@@ -347,6 +538,218 @@ function normalizeTableValue(field: SettingsFieldView, value: unknown): FieldPar
 	return { value: out, error: null };
 }
 
+const ALLOWED_GATEWAY_HOOK_KEYS = new Set([
+	'original_name',
+	'name',
+	'enabled',
+	'url',
+	'method',
+	'payload',
+	'timeout_seconds',
+	'token',
+	'clear_token'
+]);
+
+function isValidHttpUrl(value: string): boolean {
+	if (isInvalidSettingText(value) || /\s/.test(value)) return false;
+	if (!value.startsWith('http://') && !value.startsWith('https://')) return false;
+	try {
+		const parsed = new URL(value);
+		return Boolean(parsed.hostname);
+	} catch {
+		return false;
+	}
+}
+
+function normalizeGatewayHooksValue(
+	field: SettingsFieldView,
+	value: unknown,
+	extraReadonlyNames?: ReadonlySet<string>
+): FieldParseResult {
+	if (!Array.isArray(value)) {
+		return { error: `${field.label} must be an array of webhook hook objects` };
+	}
+	const maxItems = field.max_items ?? 32;
+	if (value.length > maxItems) {
+		return { error: `${field.label} may contain at most ${maxItems} entries` };
+	}
+	const usedNames = new Set<string>(extraReadonlyNames ?? []);
+	if (Array.isArray(field.value)) {
+		for (const existing of field.value as Partial<GatewayHookSettingRow>[]) {
+			const isCommand =
+				existing?.readonly === true ||
+				String(existing?.kind ?? '')
+					.trim()
+					.toLowerCase() === 'command';
+			if (isCommand) {
+				const existingName = String(existing?.name ?? '').trim();
+				if (existingName) usedNames.add(existingName);
+			}
+		}
+	}
+
+	const out: GatewayHookWriteRow[] = [];
+	const errors: string[] = [];
+	for (let index = 0; index < value.length; index++) {
+		const rawItem = value[index];
+		const prefix = `Hook ${index + 1}`;
+		if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+			errors.push(`${prefix}: must be an object`);
+			continue;
+		}
+		const item = rawItem as Record<string, unknown>;
+		for (const key of Object.keys(item)) {
+			if (!ALLOWED_GATEWAY_HOOK_KEYS.has(key)) {
+				errors.push(`${prefix}: unknown field "${key}"`);
+			}
+		}
+
+		let name = '';
+		if (typeof item.name !== 'string') {
+			errors.push(`${prefix}: Name must be a string`);
+		} else {
+			name = item.name.trim();
+			if (
+				!name ||
+				new TextEncoder().encode(name).length > 64 ||
+				[...name].some((ch) => /\p{Cc}/u.test(ch))
+			) {
+				errors.push(`${prefix}: Name must be 1–64 characters without control characters`);
+			} else if (name.includes('#')) {
+				errors.push(
+					`${prefix}: Gateway hook name must not contain '#' (reserved for duplicate disambiguation)`
+				);
+			} else if (usedNames.has(name)) {
+				errors.push(`${prefix}: name "${name}" is duplicated or conflicts with a command hook`);
+			} else {
+				usedNames.add(name);
+			}
+		}
+
+		let enabled = true;
+		if (item.enabled !== undefined) {
+			if (typeof item.enabled !== 'boolean') {
+				errors.push(`${prefix}: Enabled must be a boolean`);
+			} else {
+				enabled = item.enabled;
+			}
+		}
+
+		let url = '';
+		if (typeof item.url !== 'string') {
+			errors.push(`${prefix}: URL must be a string`);
+		} else {
+			url = item.url.trim();
+			if (!url || !isValidHttpUrl(url)) {
+				errors.push(`${prefix}: URL must be a valid http:// or https:// URL without whitespace`);
+			}
+		}
+
+		let method: 'POST' | 'PUT' = 'POST';
+		if (item.method !== undefined) {
+			if (typeof item.method !== 'string') {
+				errors.push(`${prefix}: Method must be POST or PUT`);
+			} else {
+				const upper = item.method.trim().toUpperCase();
+				if (upper !== 'POST' && upper !== 'PUT') {
+					errors.push(`${prefix}: Method must be POST or PUT`);
+				} else {
+					method = upper;
+				}
+			}
+		}
+
+		let payload: 'chaldea' | 'empty' = 'chaldea';
+		if (item.payload !== undefined) {
+			if (typeof item.payload !== 'string') {
+				errors.push(`${prefix}: Payload must be 'chaldea' or 'empty'`);
+			} else {
+				const lower = item.payload.trim().toLowerCase();
+				if (lower !== 'chaldea' && lower !== 'empty') {
+					errors.push(`${prefix}: Payload must be 'chaldea' or 'empty'`);
+				} else {
+					payload = lower;
+				}
+			}
+		}
+
+		let timeoutSeconds = 10;
+		if (item.timeout_seconds !== undefined) {
+			if (
+				typeof item.timeout_seconds !== 'number' ||
+				!Number.isInteger(item.timeout_seconds) ||
+				item.timeout_seconds < 1 ||
+				item.timeout_seconds > 60
+			) {
+				errors.push(`${prefix}: Timeout must be an integer between 1 and 60`);
+			} else {
+				timeoutSeconds = item.timeout_seconds;
+			}
+		}
+
+		let originalName: string | undefined;
+		if (item.original_name !== undefined && item.original_name !== null) {
+			if (typeof item.original_name !== 'string') {
+				errors.push(`${prefix}: original_name must be a string`);
+			} else {
+				const trimmedOrig = item.original_name.trim();
+				if (trimmedOrig) {
+					if (
+						new TextEncoder().encode(trimmedOrig).length > 72 ||
+						[...trimmedOrig].some((ch) => /\p{Cc}/u.test(ch))
+					) {
+						errors.push(`${prefix}: original_name is invalid`);
+					} else {
+						originalName = trimmedOrig;
+					}
+				}
+			}
+		}
+
+		let clearToken = false;
+		if (item.clear_token !== undefined) {
+			if (typeof item.clear_token !== 'boolean') {
+				errors.push(`${prefix}: clear_token must be a boolean`);
+			} else {
+				clearToken = item.clear_token;
+			}
+		}
+
+		let token: string | undefined;
+		if (item.token !== undefined && item.token !== null) {
+			if (typeof item.token !== 'string') {
+				errors.push(`${prefix}: Token must be a string`);
+			} else {
+				const trimmedToken = item.token.trim();
+				if (trimmedToken) {
+					if (isInvalidSettingText(trimmedToken)) {
+						errors.push(
+							`${prefix}: Token must be at most 512 characters without control characters`
+						);
+					} else if (!clearToken) {
+						token = trimmedToken;
+					}
+				}
+			}
+		}
+
+		const row: GatewayHookWriteRow = {
+			name,
+			enabled,
+			url,
+			method,
+			payload,
+			timeout_seconds: timeoutSeconds
+		};
+		if (originalName) row.original_name = originalName;
+		if (token !== undefined) row.token = token;
+		if (clearToken) row.clear_token = true;
+		out.push(row);
+	}
+	if (errors.length > 0) return { error: errors.join('; ') };
+	return { value: out, error: null };
+}
+
 /** Validate a JSON-shaped settings value in the same shape Uplink's POST /api/settings expects. */
 export function normalizeSettingValue(field: SettingsFieldView, value: unknown): FieldParseResult {
 	switch (field.kind) {
@@ -452,5 +855,7 @@ export function normalizeSettingValue(field: SettingsFieldView, value: unknown):
 		}
 		case 'table_list':
 			return normalizeTableValue(field, value);
+		case 'gateway_hooks':
+			return normalizeGatewayHooksValue(field, value);
 	}
 }

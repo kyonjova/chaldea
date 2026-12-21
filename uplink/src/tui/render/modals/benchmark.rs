@@ -100,12 +100,48 @@ pub(super) fn render_benchmark_modal(
         }
         if let Some(parsed) = &b.parsed {
             for hl in &parsed.headline {
+                if parsed.timings.is_some() && hl.starts_with("timings:") {
+                    continue;
+                }
                 body.push(format!(
                     "{}▸ {}{}",
                     fg(t.ok),
                     clip_plain(hl, inner.saturating_sub(2)),
                     RESET
                 ));
+            }
+            if let Some(tm) = &parsed.timings {
+                let mut parts = Vec::new();
+                if let Some(p50) = tm.prompt_ms_p50 {
+                    let s = match tm.prompt_ms_p95 {
+                        Some(p95) => format!("prefill p50 {p50:.0}ms / p95 {p95:.0}ms"),
+                        None => format!("prefill p50 {p50:.0}ms"),
+                    };
+                    parts.push(s);
+                }
+                if let Some(p50) = tm.predicted_ms_p50 {
+                    let s = match tm.predicted_ms_p95 {
+                        Some(p95) => format!("decode p50 {p50:.0}ms / p95 {p95:.0}ms"),
+                        None => format!("decode p50 {p50:.0}ms"),
+                    };
+                    parts.push(s);
+                }
+                if let Some(tps) = tm.predicted_per_second_mean {
+                    parts.push(format!("{tps:.1} tok/s"));
+                } else if parts.is_empty()
+                    && let Some(pps) = tm.prompt_per_second_mean
+                {
+                    parts.push(format!("prefill {pps:.1} tok/s"));
+                }
+                if !parts.is_empty() {
+                    let line = format!("timings ({} req): {}", tm.samples, parts.join(" · "));
+                    body.push(format!(
+                        "{}▸ {}{}",
+                        fg(t.aqua),
+                        clip_plain(&line, inner.saturating_sub(2)),
+                        RESET
+                    ));
+                }
             }
         }
         let lines_src: Vec<String> = if let Some(card) = &b.discord_card {

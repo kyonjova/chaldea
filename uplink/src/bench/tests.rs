@@ -428,3 +428,209 @@ fn validates_and_parses_v016_speed_bench_suites() {
         );
     }
 }
+
+#[test]
+fn parses_optional_per_request_timings_and_omits_when_absent() {
+    // Report without timings omits the field completely.
+    let without = json!({
+        "smoke": { "ok": true, "passed": 2, "total": 2 }
+    });
+    let parsed_without = parse_astrolabe_report(&without);
+    assert!(parsed_without.timings.is_none());
+    assert!(
+        !parsed_without
+            .headline
+            .iter()
+            .any(|h| h.starts_with("timings:"))
+    );
+    let serialized = serde_json::to_value(&parsed_without).unwrap();
+    assert!(serialized.get("timings").is_none());
+
+    // Report with per-request timings across multiple sections and alias keys.
+    let with_timings = json!({
+        "prefill": {
+            "points": [
+                {
+                    "ok": true,
+                    "prefill_tok_s": 2000.0,
+                    "timings": {
+                        "prompt_ms": 20.0,
+                        "predicted_ms": 100.0,
+                        "prompt_per_second": 2000.0,
+                        "predicted_per_second": 80.0
+                    }
+                },
+                {
+                    "ok": true,
+                    "prefill_tok_s": 1800.0,
+                    "timings": {
+                        "prefill_ms": 40.0,
+                        "decode_ms": 200.0,
+                        "prompt_per_second": 1800.0,
+                        "predicted_per_second": 70.0
+                    }
+                }
+            ]
+        },
+        "decode": {
+            "cells": [
+                {
+                    "concurrency": 1,
+                    "aggregate_tok_s": 75.0,
+                    "timings": {
+                        "prompt_ms": 60.0,
+                        "predicted_ms": 300.0,
+                        "predicted_per_second": 90.0
+                    }
+                }
+            ]
+        },
+        "mixed": {
+            "concurrency": 2,
+            "requests_ok": 1,
+            "requests_failed": 0,
+            "aggregate_tok_s": 120.0,
+            "requests": [
+                {
+                    "timings": {
+                        "prompt_ms": 80.0,
+                        "predicted_ms": 400.0
+                    }
+                }
+            ]
+        },
+        "tetris": {
+            "ok": true,
+            "wall_s": 12.0,
+            "completion_tokens": 1000,
+            "timings": {
+                "prompt_ms": 100.0,
+                "predicted_ms": 500.0
+            }
+        },
+        "evals": [
+            {
+                "profile_id": "hotel",
+                "completed_runs": 1,
+                "correct_count": 1,
+                "pass_rate_pct": 100.0,
+                "aggregate_tok_s": 60.0,
+                "runs": [
+                    {
+                        "timings": {
+                            "prefill_ms": 120.0,
+                            "decode_ms": 600.0
+                        }
+                    }
+                ]
+            }
+        ]
+    });
+
+    let parsed = parse_astrolabe_report(&with_timings);
+    let timings = parsed.timings.as_ref().expect("timings should be parsed");
+    assert_eq!(timings.samples, 6);
+    assert!((timings.prompt_ms_mean.unwrap() - 70.0).abs() < 1e-6);
+    assert_eq!(timings.prompt_ms_p50, Some(60.0));
+    assert_eq!(timings.prompt_ms_p95, Some(120.0));
+    assert!((timings.predicted_ms_mean.unwrap() - 350.0).abs() < 1e-6);
+    assert_eq!(timings.predicted_ms_p50, Some(300.0));
+    assert_eq!(timings.predicted_ms_p95, Some(600.0));
+    assert!((timings.prompt_per_second_mean.unwrap() - 1900.0).abs() < 1e-6);
+    assert!((timings.predicted_per_second_mean.unwrap() - 80.0).abs() < 1e-6);
+    assert!(
+        parsed
+            .headline
+            .iter()
+            .any(|h| h == "timings: prefill p50 60ms · decode p50 300ms (6 req)"),
+        "unexpected headlines: {:?}",
+        parsed.headline
+    );
+}
+
+#[test]
+fn prunes_oldest_benchmark_artifacts_and_validates_artifact_paths() {
+    let dir = std::env::temp_dir().join(format!("chaldea-bench-art-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let art_dir = dir.join("artifacts");
+    std::fs::create_dir_all(&art_dir).unwrap();
+
+    for i in 1..=4 {
+        std::fs::write(art_dir.join(format!("tetris-{i}.html")), "<html></html>").unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Non-artifact extension is untouched by artifact pruning.
+    std::fs::write(art_dir.join("keep.json"), "{}").unwrap();
+
+    prune_benchmark_artifacts(&art_dir, 2, 0);
+
+    let mut remaining: Vec<String> = std::fs::read_dir(&art_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    remaining.sort();
+    assert_eq!(
+        remaining,
+        vec!["keep.json", "tetris-3.html", "tetris-4.html"]
+    );
+
+    // Valid open returns an open regular file descriptor and exact byte count.
+    let (mut file, bytes) = open_artifact_file(&art_dir, "tetris-4.html").unwrap();
+    assert_eq!(bytes, 13);
+    let mut contents = String::new();
+    std::io::Read::read_to_string(&mut file, &mut contents).unwrap();
+    assert_eq!(contents, "<html></html>");
+
+    // Invalid names are rejected with InvalidName.
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../secret.txt",
+        "sub/file.html",
+        "sub\\file.html",
+        "bad\0name.html",
+        "foo..bar.html",
+        &"a".repeat(129),
+    ] {
+        assert!(
+            matches!(
+                open_artifact_file(&art_dir, bad),
+                Err(ArtifactError::InvalidName(_))
+            ),
+            "expected InvalidName for {bad:?}"
+        );
+    }
+
+    // Non-regular files (directories) are rejected with NotFound.
+    std::fs::create_dir(art_dir.join("subdir.html")).unwrap();
+    assert!(matches!(
+        open_artifact_file(&art_dir, "subdir.html"),
+        Err(ArtifactError::NotFound(_))
+    ));
+
+    // Symlink escape is atomically rejected via O_NOFOLLOW with NotFound.
+    let outside = dir.join("outside.txt");
+    std::fs::write(&outside, "secret").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, art_dir.join("escape.html")).unwrap();
+        assert!(matches!(
+            open_artifact_file(&art_dir, "escape.html"),
+            Err(ArtifactError::NotFound(_))
+        ));
+    }
+
+    // Oversized file (> 32 MiB) is rejected via fstat with TooLarge.
+    let big = art_dir.join("huge.html");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(MAX_ARTIFACT_BYTES + 1).unwrap();
+    drop(f);
+    assert!(matches!(
+        open_artifact_file(&art_dir, "huge.html"),
+        Err(ArtifactError::TooLarge { .. })
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

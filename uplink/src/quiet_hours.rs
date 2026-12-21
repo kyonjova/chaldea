@@ -812,11 +812,18 @@ enum ServiceUnloadFilter {
     All,
 }
 
+struct RunningWorkloadSnapshot {
+    saved_groups: Vec<String>,
+    services: Vec<String>,
+    has_running_groups: bool,
+    any_active: bool,
+}
+
 /// Snapshot running saved Flare groups and running controllable services right before unload.
 async fn snapshot_running_workloads(
     app: &Arc<App>,
     service_filter: ServiceUnloadFilter,
-) -> Result<(Vec<String>, Vec<String>, bool), String> {
+) -> Result<RunningWorkloadSnapshot, String> {
     let snap = crate::workload::snapshot_live(app, false).await?;
     if !snap.unmanageable_services.is_empty() {
         tracing::info!(
@@ -824,8 +831,8 @@ async fn snapshot_running_workloads(
             "skipping un-stoppable service(s) during unload snapshot"
         );
     }
-    let running_groups = snap.saved_group_names();
-    let running_services = match service_filter {
+    let saved_groups = snap.saved_group_names();
+    let services = match service_filter {
         ServiceUnloadFilter::None => Vec::new(),
         ServiceUnloadFilter::QuietHoursOnly => {
             let (stop_ids, exempt_ids) = snap.quiet_hours_stoppable_service_ids();
@@ -839,8 +846,14 @@ async fn snapshot_running_workloads(
         }
         ServiceUnloadFilter::All => snap.stoppable_service_ids(),
     };
-    let any_active = !snap.groups.is_empty() || !running_services.is_empty();
-    Ok((running_groups, running_services, any_active))
+    let has_running_groups = !snap.groups.is_empty();
+    let any_active = has_running_groups || !services.is_empty();
+    Ok(RunningWorkloadSnapshot {
+        saved_groups,
+        services,
+        has_running_groups,
+        any_active,
+    })
 }
 
 /// Execute a quiet-hours unload pass while holding `run_lock` (either scheduled or manual `run-now`).
@@ -868,18 +881,40 @@ async fn execute_unload_locked(
     } else {
         ServiceUnloadFilter::None
     };
-    let (running_saved_groups, running_services, any_active) =
-        match snapshot_running_workloads(&app, service_filter).await {
-            Ok(v) => v,
-            Err(err) => {
-                app.quiet_hours.mutate_and_persist(|s| {
-                    s.last_error = Some(err.clone());
-                    s.last_event = Some(format!("unload probe failed: {err}"));
-                });
-                tracing::warn!(error = %err, "quiet hours unload probe failed");
-                return;
-            }
-        };
+    let RunningWorkloadSnapshot {
+        saved_groups: running_saved_groups,
+        services: running_services,
+        has_running_groups,
+        any_active,
+    } = match snapshot_running_workloads(&app, service_filter).await {
+        Ok(v) => v,
+        Err(err) => {
+            app.quiet_hours.mutate_and_persist(|s| {
+                s.last_error = Some(err.clone());
+                s.last_event = Some(format!("unload probe failed: {err}"));
+            });
+            tracing::warn!(error = %err, "quiet hours unload probe failed");
+            return;
+        }
+    };
+
+    // Never make an unattended scheduled stop of a running Flare group when the live metrics
+    // stream is stale or offline and `force_after_drain` is disabled — active inference could be
+    // missed by a blind drain check.
+    if let Some(wid) = window_id.as_ref()
+        && has_running_groups
+        && !cfg.force_after_drain
+        && !app.store.alive()
+    {
+        app.quiet_hours
+            .record_pending_deferral(wid.clone(), window_end_unix_secs, &[], &[]);
+        app.quiet_hours
+            .mark_deferred("metrics stream stale or offline");
+        tracing::info!(
+            "quiet hours unload deferred: metrics stream stale or offline while Flare group running"
+        );
+        return;
+    }
 
     if !any_active {
         // Still record the window so `resume_mode = saved_groups` can wake cleanly at `end_time`,
@@ -1396,20 +1431,24 @@ pub(crate) async fn unload_for_ups(app: &Arc<App>) -> UpsUnloadResult {
         };
     };
 
-    let (running_saved_groups, running_services, any_active) =
-        match snapshot_running_workloads(app, ServiceUnloadFilter::All).await {
-            Ok(v) => v,
-            Err(err) => {
-                tracing::warn!(error = %err, "UPS outage unload probe failed");
-                return UpsUnloadResult {
-                    stopped_groups: Vec::new(),
-                    stopped_total_groups: 0,
-                    stopped_services: Vec::new(),
-                    had_active_workloads: false,
-                    had_errors: !app.ups.is_shutdown_executing(),
-                };
-            }
-        };
+    let RunningWorkloadSnapshot {
+        saved_groups: running_saved_groups,
+        services: running_services,
+        any_active,
+        ..
+    } = match snapshot_running_workloads(app, ServiceUnloadFilter::All).await {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(error = %err, "UPS outage unload probe failed");
+            return UpsUnloadResult {
+                stopped_groups: Vec::new(),
+                stopped_total_groups: 0,
+                stopped_services: Vec::new(),
+                had_active_workloads: false,
+                had_errors: !app.ups.is_shutdown_executing(),
+            };
+        }
+    };
     if !any_active || app.ups.is_shutdown_executing() {
         return UpsUnloadResult {
             stopped_groups: Vec::new(),
@@ -2712,6 +2751,435 @@ mod tests {
         );
 
         keep_daemon.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_matrix_window_evaluation_negative_cases() {
+        let same_day = QuietHoursConfig {
+            enabled: true,
+            days: vec![Weekday::Wed],
+            start_time: "02:00".into(),
+            end_time: "08:00".into(),
+            ..QuietHoursConfig::default()
+        };
+        let overnight = QuietHoursConfig {
+            enabled: true,
+            days: vec![Weekday::Thu],
+            start_time: "23:00".into(),
+            end_time: "07:00".into(),
+            ..QuietHoursConfig::default()
+        };
+        let year_wrap = QuietHoursConfig {
+            enabled: true,
+            days: vec![Weekday::Wed],
+            start_time: "23:00".into(),
+            end_time: "07:00".into(),
+            ..QuietHoursConfig::default()
+        };
+
+        // Sanity check positive boundary minutes for midnight wrap & year rollover.
+        let wrap_in = evaluate_window(
+            &overnight,
+            &clock(2026, 12, 10, Weekday::Thu, 23, 0, 10_000),
+        );
+        assert!(wrap_in.in_window);
+        assert_eq!(
+            wrap_in.active_window_id.as_deref(),
+            Some("2026-12-10@23:00-07:00")
+        );
+        let wrap_last = evaluate_window(
+            &overnight,
+            &clock(2026, 12, 11, Weekday::Fri, 6, 59, 10_000),
+        );
+        assert!(wrap_last.in_window);
+        assert_eq!(
+            wrap_last.active_window_id.as_deref(),
+            Some("2026-12-10@23:00-07:00")
+        );
+        let year_in = evaluate_window(&year_wrap, &clock(2026, 1, 1, Weekday::Thu, 6, 59, 10_000));
+        assert!(year_in.in_window);
+        assert_eq!(
+            year_in.active_window_id.as_deref(),
+            Some("2025-12-31@23:00-07:00")
+        );
+
+        // Negative matrix: every entry MUST return `in_window == false` and `active_window_id == None`.
+        let negative_cases: Vec<(&str, QuietHoursConfig, LocalClock)> = vec![
+            (
+                "disabled_inside_same_day_window",
+                QuietHoursConfig {
+                    enabled: false,
+                    ..same_day.clone()
+                },
+                clock(2026, 12, 9, Weekday::Wed, 3, 0, 10_000),
+            ),
+            (
+                "same_day_minute_before_start",
+                same_day.clone(),
+                clock(2026, 12, 9, Weekday::Wed, 1, 59, 10_000),
+            ),
+            (
+                "same_day_exact_end_boundary",
+                same_day.clone(),
+                clock(2026, 12, 9, Weekday::Wed, 8, 0, 10_000),
+            ),
+            (
+                "same_day_minute_after_end",
+                same_day.clone(),
+                clock(2026, 12, 9, Weekday::Wed, 8, 1, 10_000),
+            ),
+            (
+                "same_day_wrong_weekday",
+                same_day,
+                clock(2026, 12, 10, Weekday::Thu, 3, 0, 10_000),
+            ),
+            (
+                "midnight_wrap_22_59_boundary",
+                overnight.clone(),
+                clock(2026, 12, 10, Weekday::Thu, 22, 59, 10_000),
+            ),
+            (
+                "midnight_wrap_07_00_boundary",
+                overnight.clone(),
+                clock(2026, 12, 11, Weekday::Fri, 7, 0, 10_000),
+            ),
+            (
+                "midnight_wrap_07_01_boundary",
+                overnight.clone(),
+                clock(2026, 12, 11, Weekday::Fri, 7, 1, 10_000),
+            ),
+            (
+                "midnight_wrap_wrong_start_day_23_00",
+                overnight.clone(),
+                clock(2026, 12, 11, Weekday::Fri, 23, 0, 10_000),
+            ),
+            (
+                "midnight_wrap_after_non_scheduled_prev_day",
+                overnight.clone(),
+                clock(2026, 12, 12, Weekday::Sat, 1, 0, 10_000),
+            ),
+            (
+                "midnight_wrap_early_morning_of_scheduled_day_when_prev_day_excluded",
+                overnight,
+                clock(2026, 12, 10, Weekday::Thu, 0, 30, 10_000),
+            ),
+            (
+                "year_rollover_07_00_boundary",
+                year_wrap,
+                clock(2026, 1, 1, Weekday::Thu, 7, 0, 10_000),
+            ),
+            (
+                "empty_days_when_enabled",
+                QuietHoursConfig {
+                    enabled: true,
+                    days: vec![],
+                    start_time: "00:00".into(),
+                    end_time: "23:59".into(),
+                    ..QuietHoursConfig::default()
+                },
+                clock(2026, 12, 9, Weekday::Wed, 12, 0, 10_000),
+            ),
+        ];
+
+        for (label, cfg, now) in negative_cases {
+            let eval = evaluate_window(&cfg, &now);
+            assert!(
+                !eval.in_window && eval.active_window_id.is_none(),
+                "case '{label}' must not evaluate in_window: {eval:?}"
+            );
+        }
+
+        // Degenerate and malformed schedules: rejected by `normalize_and_validate()` AND never
+        // evaluate `in_window == true` even if constructed directly without validation.
+        let malformed_pairs = [
+            ("identical_0200", "02:00", "02:00"),
+            ("identical_midnight", "00:00", "00:00"),
+            ("identical_2359", "23:59", "23:59"),
+            ("hour_24_start", "24:00", "08:00"),
+            ("hour_24_end", "02:00", "24:00"),
+            ("hour_25_start", "25:00", "08:00"),
+            ("min_60_start", "02:60", "08:00"),
+            ("min_60_end", "02:00", "08:60"),
+            ("short_hour", "2:00", "08:00"),
+            ("short_minute", "02:5", "08:00"),
+            ("empty_start", "", "08:00"),
+            ("empty_end", "02:00", ""),
+            ("non_numeric", "ab:cd", "08:00"),
+            ("negative_hour", "-1:00", "08:00"),
+            ("seconds_suffix", "02:00:00", "08:00"),
+        ];
+        let test_now = clock(2026, 12, 9, Weekday::Wed, 3, 0, 10_000);
+        for (label, start, end) in malformed_pairs {
+            let cfg = QuietHoursConfig {
+                enabled: true,
+                days: Weekday::ALL.to_vec(),
+                start_time: start.to_owned(),
+                end_time: end.to_owned(),
+                ..QuietHoursConfig::default()
+            };
+            assert!(
+                cfg.clone().normalize_and_validate().is_err(),
+                "malformed schedule '{label}' ({start}->{end}) must fail validation"
+            );
+            let eval = evaluate_window(&cfg, &test_now);
+            assert!(
+                !eval.in_window && eval.active_window_id.is_none(),
+                "malformed schedule '{label}' ({start}->{end}) must never match in_window: {eval:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fault_matrix_supervise_tick_never_unloads_under_guards() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-qh-fault-matrix-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stop_marker = dir.join("flare-stop-invoked");
+        let fake_flare = dir.join("fake-flare");
+        let local_node = crate::sys::hostname_short();
+        let ls_json = serde_json::json!({
+            "cluster": "sparks",
+            "saved": [{
+                "name": "glm53f",
+                "state": "running",
+                "model": "GLM",
+                "url": format!("http://{local_node}:8000"),
+                "nodes": [local_node],
+            }],
+            "nodes": [{
+                "name": local_node,
+                "reachable": true,
+                "groups": [{"id": "g-live", "name": "glm53f", "running": true, "rank": 0}]
+            }]
+        });
+        std::fs::write(
+            &fake_flare,
+            format!(
+                "#!/bin/sh\nif [ \"$2\" = \"ls\" ]; then\n  cat <<'EOF'\n{ls_json}\nEOF\n  exit 0\nfi\nif [ \"$2\" = \"stop\" ]; then\n  touch '{}'\n  exit 0\nfi\nexit 0\n",
+                stop_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let make_app = |sub: &str, qh_cfg: QuietHoursConfig| -> Arc<App> {
+            let sub_dir = dir.join(sub);
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            let keys = crate::keys::Keys::open(&sub_dir).unwrap();
+            let mut cfg = crate::config::Config::default();
+            cfg.ups.enabled = true;
+            cfg.quiet_hours = qh_cfg;
+            Arc::new(App::new(
+                cfg,
+                crate::flare::Flare::cli(fake_flare.clone(), Some("sparks".into()), Vec::new()),
+                Arc::new(crate::metrics::Store::new()),
+                keys,
+                None,
+                sub_dir.join("state"),
+            ))
+        };
+
+        let ingest_live_sample = |app: &App| {
+            let sample: crate::flare::Sample = serde_json::from_value(serde_json::json!({
+                "cluster": "sparks",
+                "nodes": [{
+                    "name": "spark-0",
+                    "reachable": true,
+                    "memory_total": 137_438_953_472u64,
+                    "memory_free": 68_719_476_736u64,
+                    "groups": [{
+                        "id": "g-live",
+                        "name": "glm53f",
+                        "running": true,
+                        "rank": 0,
+                        "serving": true,
+                        "uptime_seconds": 120
+                    }]
+                }]
+            }))
+            .unwrap();
+            app.store.ingest(&sample);
+            assert!(app.store.alive());
+        };
+
+        let overnight_cfg = QuietHoursConfig {
+            enabled: true,
+            days: vec![Weekday::Thu],
+            start_time: "23:00".into(),
+            end_time: "07:00".into(),
+            stop_services: false,
+            drain_timeout_seconds: 5,
+            force_after_drain: false,
+            ..QuietHoursConfig::default()
+        };
+        let inside_thu_night = clock(2026, 12, 10, Weekday::Thu, 23, 15, 1_800_000_000);
+        let active_wid = "2026-12-10@23:00-07:00";
+
+        // 1. Disabled schedule never unloads even inside configured hours.
+        let app_disabled = make_app(
+            "disabled",
+            QuietHoursConfig {
+                enabled: false,
+                ..overnight_cfg.clone()
+            },
+        );
+        ingest_live_sample(&app_disabled);
+        supervise_tick(&app_disabled, &inside_thu_night).await;
+        assert!(
+            !stop_marker.exists(),
+            "disabled Quiet Hours must not unload"
+        );
+
+        // 2. Outside midnight-wrap window boundaries (`22:59`, `07:00`, `07:01`) never unload.
+        let app_bounds = make_app("bounds", overnight_cfg.clone());
+        ingest_live_sample(&app_bounds);
+        for (label, tick_now) in [
+            (
+                "22:59",
+                clock(2026, 12, 10, Weekday::Thu, 22, 59, 1_800_000_000),
+            ),
+            (
+                "07:00",
+                clock(2026, 12, 11, Weekday::Fri, 7, 0, 1_800_028_860),
+            ),
+            (
+                "07:01",
+                clock(2026, 12, 11, Weekday::Fri, 7, 1, 1_800_028_920),
+            ),
+        ] {
+            supervise_tick(&app_bounds, &tick_now).await;
+            assert!(
+                !stop_marker.exists(),
+                "outside-window boundary {label} must never unload"
+            );
+        }
+
+        // 3. Already unloaded in the current window never re-fires unload.
+        let app_done = make_app("already-done", overnight_cfg.clone());
+        ingest_live_sample(&app_done);
+        app_done.quiet_hours.mutate_and_persist(|s| {
+            s.last_unloaded_window_id = Some(active_wid.to_owned());
+        });
+        supervise_tick(&app_done, &inside_thu_night).await;
+        assert!(
+            !stop_marker.exists(),
+            "already-unloaded window must not re-unload"
+        );
+
+        // 4. Snoozed window never fires unload.
+        let app_snoozed = make_app("snoozed", overnight_cfg.clone());
+        ingest_live_sample(&app_snoozed);
+        app_snoozed
+            .quiet_hours
+            .set_snooze_at(true, &inside_thu_night)
+            .unwrap();
+        supervise_tick(&app_snoozed, &inside_thu_night).await;
+        assert!(!stop_marker.exists(), "snoozed window must not unload");
+
+        // 5. Malformed/degenerate schedule (bypassing validation directly into state) never fires.
+        for (label, start, end) in [
+            ("equal-times", "23:00", "23:00"),
+            ("bad-hhmm", "25:99", "07:00"),
+        ] {
+            let app_bad = make_app(label, overnight_cfg.clone());
+            ingest_live_sample(&app_bad);
+            app_bad.quiet_hours.mutate_and_persist(|s| {
+                s.config.start_time = start.to_owned();
+                s.config.end_time = end.to_owned();
+            });
+            supervise_tick(&app_bad, &inside_thu_night).await;
+            assert!(
+                !stop_marker.exists(),
+                "malformed schedule '{label}' must never unload"
+            );
+        }
+
+        // 6. Stale/offline metrics stream (`!app.store.alive()`) with `force_after_drain = false`
+        //    defers cleanly and NEVER stops a running Flare group.
+        let app_stale = make_app("stale-metrics", overnight_cfg.clone());
+        assert!(!app_stale.store.alive());
+        supervise_tick(&app_stale, &inside_thu_night).await;
+        assert!(
+            !stop_marker.exists(),
+            "stale/offline metrics stream must never unload running Flare group when force_after_drain=false"
+        );
+        let stale_st = app_stale.quiet_hours.current_state();
+        assert!(stale_st.last_unloaded_window_id.is_none());
+        assert!(
+            stale_st
+                .last_event
+                .as_deref()
+                .unwrap_or("")
+                .contains("metrics stream stale or offline"),
+            "expected stale-metrics deferral event, got: {:?}",
+            stale_st.last_event
+        );
+
+        // 7. FleetLease contention (maintenance / download / bench / control) defers cleanly.
+        for (owner, reason, non_preemptible) in [
+            ("maintenance", "apt upgrade", true),
+            ("download", "hf download", false),
+            ("bench", "astrolabe run", false),
+            ("control", "manual switch", false),
+        ] {
+            let app_lease = make_app(&format!("lease-{owner}"), overnight_cfg.clone());
+            ingest_live_sample(&app_lease);
+            let _guard = if non_preemptible {
+                app_lease
+                    .fleet_lease
+                    .try_acquire_non_preemptible(owner, reason)
+                    .unwrap()
+            } else {
+                app_lease.fleet_lease.try_acquire(owner, reason).unwrap()
+            };
+            supervise_tick(&app_lease, &inside_thu_night).await;
+            assert!(
+                !stop_marker.exists(),
+                "FleetLease held by '{owner}' must prevent scheduled Quiet Hours unload"
+            );
+            assert!(
+                app_lease
+                    .quiet_hours
+                    .current_state()
+                    .last_unloaded_window_id
+                    .is_none()
+            );
+            let err = trigger_unload_now(app_lease.clone(), "ops".into()).unwrap_err();
+            assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
+        }
+
+        // 8. Active inference without `force_after_drain` drains to timeout and refuses unload cleanly.
+        let app_busy = make_app("active-inference", overnight_cfg);
+        ingest_live_sample(&app_busy);
+        let _inflight = app_busy.openai.acquire_inflight("glm53f");
+        supervise_tick(&app_busy, &inside_thu_night).await;
+        assert!(
+            !stop_marker.exists(),
+            "active inference without force_after_drain must NEVER invoke flare orbit stop"
+        );
+        let busy_st = app_busy.quiet_hours.current_state();
+        assert!(
+            busy_st.last_unloaded_window_id.is_none(),
+            "deferred active-inference unload must not stamp last_unloaded_window_id"
+        );
+        assert!(
+            busy_st
+                .last_event
+                .as_deref()
+                .unwrap_or("")
+                .contains("active inference"),
+            "expected active-inference deferral event, got: {:?}",
+            busy_st.last_event
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

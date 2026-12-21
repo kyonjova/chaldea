@@ -2,6 +2,13 @@ use super::*;
 
 // ---- Structured `flare orbit run` builder, dynamic node launch, and `flare orbit rm` -----------
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CoreParameterSpec {
+    pub name: String,
+    pub value: f64,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OrbitRunSpec {
@@ -54,6 +61,9 @@ pub struct OrbitRunSpec {
     pub approve_publisher: Option<String>,
     /// Explicit operator opt-in SHA-256 key fingerprint (`--dangerously-approve-key`).
     pub approve_key_fingerprint: Option<String>,
+    /// Optional runtime core parameter overrides (`--core-parameter NAME=VALUE`).
+    #[serde(default)]
+    pub core_parameters: Vec<CoreParameterSpec>,
     /// Optional extra `flare orbit run` CLI flags (validated `--flag [value]` tokens; blocks
     /// shell metacharacters and security-sensitive overrides).
     #[serde(default)]
@@ -381,6 +391,54 @@ fn is_safe_sleep_duration(raw: &str) -> bool {
         .is_some_and(|seconds| seconds > 0)
 }
 
+fn is_valid_core_parameter_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_alphanumeric() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn validate_and_append_core_parameters(
+    params: &[CoreParameterSpec],
+    args: &mut Vec<String>,
+) -> Result<(), String> {
+    if params.len() > 64 {
+        return Err("too many core_parameters (max 64 entries)".into());
+    }
+    let mut deduped = std::collections::BTreeMap::<String, f32>::new();
+    for param in params {
+        let name = param.name.trim();
+        if !is_valid_core_parameter_name(name) {
+            return Err(format!(
+                "invalid core_parameter name '{name}' (expected 1..=64 ASCII chars matching [A-Za-z0-9_][A-Za-z0-9_.-]*)"
+            ));
+        }
+        if !param.value.is_finite() {
+            return Err(format!(
+                "invalid core_parameter '{name}' value (must be finite)"
+            ));
+        }
+        let mut narrowed = param.value as f32;
+        if !narrowed.is_finite() {
+            return Err(format!(
+                "core_parameter '{name}' value overflows finite f32 range"
+            ));
+        }
+        if narrowed == 0.0 {
+            narrowed = 0.0;
+        }
+        deduped.insert(name.to_owned(), narrowed);
+    }
+    for (name, val) in deduped {
+        args.push("--core-parameter".into());
+        args.push(format!("{name}={val}"));
+    }
+    Ok(())
+}
+
 /// Validate an [`OrbitRunSpec`] and assemble the exact allowlisted `flare orbit run` arguments,
 /// applying `[topology]` RoCE transport rules and shared-mount `<rank0>:` prefixing.
 pub fn build_orbit_run(
@@ -697,6 +755,7 @@ pub fn build_orbit_run(
         args.push(fp.to_owned());
     }
 
+    validate_and_append_core_parameters(&spec.core_parameters, &mut args)?;
     validate_and_append_extra_args(&spec.extra_args, &mut args)?;
 
     let command = format!("flare orbit run {}", args.join(" "));
@@ -726,6 +785,7 @@ fn validate_and_append_extra_args(extra: &[String], args: &mut Vec<String>) -> R
         "--publisher-keys",
         "--dangerously-accept-publisher",
         "--dangerously-approve-key",
+        "--core-parameter",
         "--orbit-file",
         "--key-file",
         "--config",

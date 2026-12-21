@@ -1114,15 +1114,18 @@ async fn serves_diffusion_and_omni_model_info_images_json_sse_and_multipart_edit
     let bare = RouteTarget {
         model: "FLUX.2-klein".into(),
         group: "a-replica".into(),
+        launch: "a-replica-1".into(),
         url: "http://127.0.0.1:7777".into(),
         max_model_len: None,
         model_meta: None,
         load: 0,
+        sleeping: false,
         source: "flare",
     };
     let rich = RouteTarget {
         model: "FLUX.2-klein".into(),
         group: "z-replica".into(),
+        launch: "z-replica-1".into(),
         url: "http://127.0.0.1:7778".into(),
         max_model_len: Some(512),
         model_meta: Some(ModelMetadata {
@@ -1133,6 +1136,7 @@ async fn serves_diffusion_and_omni_model_info_images_json_sse_and_multipart_edit
             ..ModelMetadata::default()
         }),
         load: 0,
+        sleeping: false,
         source: "flare",
     };
     let info_ab = build_model_info_object("FLUX.2-klein", &[&bare, &rich], false);
@@ -1701,6 +1705,7 @@ fn active_model_alias_prefers_text_llm_metadata_over_concurrent_media_model() {
         RouteTarget {
             model: "Diffusion-Image".into(),
             group: "img-grp".into(),
+            launch: "img-grp-1".into(),
             url: "http://127.0.0.1:7778".into(),
             max_model_len: Some(262_144),
             model_meta: Some(crate::prom::ModelMetadata {
@@ -1710,11 +1715,13 @@ fn active_model_alias_prefers_text_llm_metadata_over_concurrent_media_model() {
                 ..Default::default()
             }),
             load: 0,
+            sleeping: false,
             source: "flare",
         },
         RouteTarget {
             model: "Text-LLM-32B".into(),
             group: "llm-grp".into(),
+            launch: "llm-grp-1".into(),
             url: "http://127.0.0.1:7777".into(),
             max_model_len: Some(65_536),
             model_meta: Some(crate::prom::ModelMetadata {
@@ -1724,6 +1731,7 @@ fn active_model_alias_prefers_text_llm_metadata_over_concurrent_media_model() {
                 ..Default::default()
             }),
             load: 1,
+            sleeping: false,
             source: "flare",
         },
     ];

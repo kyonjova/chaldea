@@ -320,6 +320,70 @@ pub struct KvCodecDetail {
     pub verification_failures: u64,
 }
 
+/// Summary statistics for a Prometheus histogram scraped from HyperFlare `/metrics`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HistogramSummary {
+    pub count: u64,
+    pub sum: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p50: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p95: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p99: Option<f64>,
+}
+
+/// HyperFlare v0.7.7+ vLLM-parity request latency/size histograms and admission/cache pressure
+/// telemetry. Omitted when scraping older Flare servers that do not expose these series.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RequestMetricsDetail {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_seconds: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_seconds: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_seconds: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inference_seconds: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub e2e_seconds: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_seconds: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tpot_seconds: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub itl_seconds: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_computed_tokens: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generated_tokens: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preemptions: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choices: Option<HistogramSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_choice_generated_tokens: Option<HistogramSummary>,
+    pub output_limited_total: u64,
+    pub cache_lookup_tokens_total: u64,
+    pub cache_reused_tokens_total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix_cache_token_hit_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix_cache_live_token_hit_rate: Option<f64>,
+    pub parked_requests: u64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub admission_rejections: BTreeMap<String, u64>,
+    pub admission_rejections_total: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct FlareDetail {
     pub url: String,
@@ -388,9 +452,32 @@ pub struct FlareDetail {
     /// Populated automatically for pure-diffusion and multimodal omni cores (`#952`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diffusion: Option<DiffusionDetail>,
+    /// Populated automatically when HyperFlare v0.7.7+ exposes vLLM-parity request histograms
+    /// and pressure counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_metrics: Option<RequestMetricsDetail>,
 }
 
 pub type LabeledSeries = HashMap<String, Vec<(HashMap<String, String>, f64)>>;
+pub type HistogramBuckets = HashMap<String, Vec<(f64, u64)>>;
+
+const REQUEST_HISTOGRAMS: &[&str] = &[
+    "flare_request_queue_seconds",
+    "flare_request_prefill_seconds",
+    "flare_request_decode_seconds",
+    "flare_request_inference_seconds",
+    "flare_request_e2e_seconds",
+    "flare_time_to_first_token_seconds",
+    "flare_time_per_output_token_seconds",
+    "flare_inter_token_latency_seconds",
+    "flare_request_prompt_tokens",
+    "flare_request_prefill_computed_tokens",
+    "flare_request_generated_tokens",
+    "flare_request_max_tokens",
+    "flare_request_preemptions",
+    "flare_request_choices",
+    "flare_request_max_choice_generated_tokens",
+];
 
 fn is_valid_unbracketed_host(host: &str) -> bool {
     !host.is_empty()
@@ -763,9 +850,32 @@ fn find_label_close(s: &str) -> Option<usize> {
 }
 
 /// Parse Prometheus 0.0.4 exposition text into scalar gauges and labeled series.
+#[allow(dead_code)]
 pub fn parse_prometheus(text: &str) -> (HashMap<String, f64>, LabeledSeries) {
+    let (scalars, labeled, _) = parse_prometheus_with_histograms(text);
+    (scalars, labeled)
+}
+
+fn parse_le_bound(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("+inf") || trimmed.eq_ignore_ascii_case("inf") {
+        return Some(f64::INFINITY);
+    }
+    let val = trimmed.parse::<f64>().ok()?;
+    if val.is_nan() || val == f64::NEG_INFINITY {
+        return None;
+    }
+    Some(if val == 0.0 { 0.0 } else { val })
+}
+
+/// Parse Prometheus 0.0.4 exposition text into scalar gauges, labeled series, and sorted
+/// cumulative bucket vectors for allowlisted HyperFlare v0.7.7+ request histograms.
+pub fn parse_prometheus_with_histograms(
+    text: &str,
+) -> (HashMap<String, f64>, LabeledSeries, HistogramBuckets) {
     let mut scalars = HashMap::new();
     let mut labeled: LabeledSeries = HashMap::new();
+    let mut histograms: HistogramBuckets = HashMap::new();
 
     for line in text.lines() {
         let line = line.trim();
@@ -773,21 +883,39 @@ pub fn parse_prometheus(text: &str) -> (HashMap<String, f64>, LabeledSeries) {
             continue;
         }
 
-        let (name, labels, val_str) = if let Some(brace_start) = line.find('{') {
+        if let Some(brace_start) = line.find('{') {
             let Some(rel_end) = find_label_close(&line[brace_start + 1..]) else {
                 continue;
             };
             let brace_end = brace_start + 1 + rel_end;
             let name = &line[..brace_start];
-            if name.ends_with("_bucket") {
-                continue;
-            }
             let lbl_raw = &line[brace_start + 1..brace_end];
             let val_part = line[brace_end + 1..]
                 .split_whitespace()
                 .next()
                 .unwrap_or("");
-            (name, Some(parse_prom_labels(lbl_raw)), val_part)
+            let Ok(val) = val_part.parse::<f64>() else {
+                continue;
+            };
+            if !val.is_finite() {
+                continue;
+            }
+            if let Some(base) = name.strip_suffix("_bucket") {
+                if val >= 0.0 && REQUEST_HISTOGRAMS.contains(&base) {
+                    let lbls = parse_prom_labels(lbl_raw);
+                    if let Some(le) = lbls.get("le").and_then(|s| parse_le_bound(s)) {
+                        histograms
+                            .entry(base.to_owned())
+                            .or_default()
+                            .push((le, val.round() as u64));
+                    }
+                }
+                continue;
+            }
+            labeled
+                .entry(name.to_owned())
+                .or_default()
+                .push((parse_prom_labels(lbl_raw), val));
         } else {
             let mut it = line.split_whitespace();
             let Some(name) = it.next() else { continue };
@@ -795,27 +923,100 @@ pub fn parse_prometheus(text: &str) -> (HashMap<String, f64>, LabeledSeries) {
                 continue;
             }
             let Some(val_part) = it.next() else { continue };
-            (name, None, val_part)
-        };
-
-        let Ok(val) = val_str.parse::<f64>() else {
-            continue;
-        };
-        if !val.is_finite() {
-            continue;
-        }
-
-        if let Some(lbls) = labels {
-            labeled
-                .entry(name.to_owned())
-                .or_default()
-                .push((lbls, val));
-        } else {
+            let Ok(val) = val_part.parse::<f64>() else {
+                continue;
+            };
+            if !val.is_finite() {
+                continue;
+            }
             scalars.insert(name.to_owned(), val);
         }
     }
 
-    (scalars, labeled)
+    for buckets in histograms.values_mut() {
+        buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, u64)> = Vec::with_capacity(buckets.len());
+        for &(le, count) in buckets.iter() {
+            if let Some(last) = merged.last_mut()
+                && last.0.to_bits() == le.to_bits()
+            {
+                last.1 = last.1.saturating_add(count);
+            } else {
+                merged.push((le, count));
+            }
+        }
+        *buckets = merged;
+    }
+
+    (scalars, labeled, histograms)
+}
+
+/// Standard Prometheus linear-interpolation quantile estimator over cumulative histogram buckets.
+///
+/// Returns `None` for out-of-range quantiles, empty bucket lists, or zero total observations.
+/// When the target quantile falls in the `+Inf` bucket, clamps cleanly to the highest finite bound.
+pub fn histogram_quantile(buckets: &[(f64, u64)], q: f64) -> Option<f64> {
+    if !q.is_finite() || !(0.0..=1.0).contains(&q) || buckets.is_empty() {
+        return None;
+    }
+
+    // Copy, reject NaN / -Inf, normalize -0.0 -> 0.0, and ensure ascending `le` order and
+    // non-decreasing cumulative counts.
+    let mut sorted: Vec<(f64, u64)> = buckets
+        .iter()
+        .copied()
+        .filter(|(le, _)| le.is_finite() || *le == f64::INFINITY)
+        .map(|(le, count)| (if le == 0.0 { 0.0 } else { le }, count))
+        .collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut running_max = 0u64;
+    for (_, count) in &mut sorted {
+        if *count < running_max {
+            *count = running_max;
+        } else {
+            running_max = *count;
+        }
+    }
+
+    let total = sorted.last().map(|&(_, c)| c).unwrap_or(0);
+    if total == 0 {
+        return None;
+    }
+
+    let rank = q * total as f64;
+    let idx = sorted
+        .iter()
+        .position(|&(_, c)| c as f64 >= rank)
+        .unwrap_or(sorted.len() - 1);
+    let (upper, curr_count) = sorted[idx];
+
+    if upper.is_infinite() {
+        // Clamp to the highest finite upper bound preceding `+Inf`.
+        return sorted[..idx]
+            .iter()
+            .rev()
+            .find(|(le, _)| le.is_finite())
+            .map(|&(le, _)| le);
+    }
+
+    let (lower, prev_count) = if idx == 0 {
+        if upper <= 0.0 {
+            return Some(upper);
+        }
+        (0.0, 0.0)
+    } else {
+        (sorted[idx - 1].0, sorted[idx - 1].1 as f64)
+    };
+    let delta = curr_count as f64 - prev_count;
+    if delta <= 0.0 {
+        return Some(lower);
+    }
+    let fraction = ((rank - prev_count) / delta).clamp(0.0, 1.0);
+    let est = lower + (upper - lower) * fraction;
+    est.is_finite().then_some(est)
 }
 
 fn parse_prom_labels(raw: &str) -> HashMap<String, String> {
@@ -1017,6 +1218,163 @@ fn extract_kv_codec(lb: &LabeledSeries) -> Option<KvCodecDetail> {
     })
 }
 
+fn summarize_histogram(
+    base: &str,
+    sc: &HashMap<String, f64>,
+    lb: &LabeledSeries,
+    hist: &HistogramBuckets,
+) -> Option<HistogramSummary> {
+    let count_key = format!("{base}_count");
+    let sum_key = format!("{base}_sum");
+    let buckets = hist.get(base).map(Vec::as_slice);
+
+    let raw_count = sc
+        .get(&count_key)
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| {
+            lb.contains_key(&count_key)
+                .then(|| sum_labeled(lb, &count_key, &[]))
+                .filter(|v| v.is_finite() && *v >= 0.0)
+        });
+    let count = raw_count
+        .map(|v| v.round() as u64)
+        .or_else(|| buckets.and_then(|b| b.last().map(|&(_, c)| c)))
+        .unwrap_or(0);
+    if count == 0 {
+        return None;
+    }
+
+    let raw_sum = sc
+        .get(&sum_key)
+        .copied()
+        .filter(|v| v.is_finite())
+        .or_else(|| {
+            lb.contains_key(&sum_key)
+                .then(|| sum_labeled(lb, &sum_key, &[]))
+                .filter(|v| v.is_finite())
+        });
+    let sum = raw_sum.unwrap_or(0.0);
+    let mean = raw_sum.map(|s| s / count as f64);
+    let p50 = buckets.and_then(|b| histogram_quantile(b, 0.50));
+    let p95 = buckets.and_then(|b| histogram_quantile(b, 0.95));
+    let p99 = buckets.and_then(|b| histogram_quantile(b, 0.99));
+
+    Some(HistogramSummary {
+        count,
+        sum,
+        mean,
+        p50,
+        p95,
+        p99,
+    })
+}
+
+fn extract_request_metrics(
+    sc: &HashMap<String, f64>,
+    prev_sc: &HashMap<String, f64>,
+    lb: &LabeledSeries,
+    hist: &HistogramBuckets,
+) -> Option<RequestMetricsDetail> {
+    let has_histogram = !hist.is_empty()
+        || REQUEST_HISTOGRAMS.iter().any(|base| {
+            let ck = format!("{base}_count");
+            let sk = format!("{base}_sum");
+            sc.contains_key(&ck)
+                || sc.contains_key(&sk)
+                || lb.contains_key(&ck)
+                || lb.contains_key(&sk)
+        });
+    let has_counters = sc.contains_key("flare_requests_output_limited_total")
+        || sc.contains_key("flare_cache_lookup_tokens_total")
+        || sc.contains_key("flare_cache_reused_tokens_total")
+        || sc.contains_key("flare_parked_requests")
+        || lb.contains_key("flare_admission_rejections_total")
+        || sc.contains_key("flare_admission_rejections_total");
+    if !has_histogram && !has_counters {
+        return None;
+    }
+
+    let counter_u64 = |name: &str| {
+        sc.get(name)
+            .copied()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.round() as u64)
+            .unwrap_or(0)
+    };
+    let output_limited_total = counter_u64("flare_requests_output_limited_total");
+    let cache_lookup_tokens_total = counter_u64("flare_cache_lookup_tokens_total");
+    let cache_reused_tokens_total = counter_u64("flare_cache_reused_tokens_total");
+    let parked_requests = counter_u64("flare_parked_requests");
+
+    let prefix_cache_token_hit_rate = (cache_lookup_tokens_total > 0).then(|| {
+        (cache_reused_tokens_total as f64 / cache_lookup_tokens_total as f64).clamp(0.0, 1.0)
+    });
+    let prefix_cache_live_token_hit_rate = match (
+        sc.get("flare_cache_lookup_tokens_total").copied(),
+        prev_sc.get("flare_cache_lookup_tokens_total").copied(),
+        sc.get("flare_cache_reused_tokens_total").copied(),
+        prev_sc.get("flare_cache_reused_tokens_total").copied(),
+    ) {
+        (Some(cur_l), Some(prev_l), Some(cur_r), Some(prev_r)) => {
+            let d_l = cur_l - prev_l;
+            let d_r = cur_r - prev_r;
+            (d_l > 0.0 && d_r >= 0.0).then(|| (d_r / d_l).clamp(0.0, 1.0))
+        }
+        _ => None,
+    };
+
+    let mut admission_rejections = BTreeMap::new();
+    let mut admission_rejections_total = 0u64;
+    if let Some(series) = lb.get("flare_admission_rejections_total") {
+        for (lbls, val) in series {
+            if val.is_finite() && *val >= 0.0 {
+                let count = val.round() as u64;
+                admission_rejections_total = admission_rejections_total.saturating_add(count);
+                if count > 0
+                    && let Some(reason) = lbls.get("reason")
+                    && !reason.is_empty()
+                {
+                    *admission_rejections.entry(reason.clone()).or_insert(0) += count;
+                }
+            }
+        }
+    } else if let Some(val) = sc
+        .get("flare_admission_rejections_total")
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        admission_rejections_total = val.round() as u64;
+    }
+
+    let h = |name: &str| summarize_histogram(name, sc, lb, hist);
+    Some(RequestMetricsDetail {
+        queue_seconds: h("flare_request_queue_seconds"),
+        prefill_seconds: h("flare_request_prefill_seconds"),
+        decode_seconds: h("flare_request_decode_seconds"),
+        inference_seconds: h("flare_request_inference_seconds"),
+        e2e_seconds: h("flare_request_e2e_seconds"),
+        ttft_seconds: h("flare_time_to_first_token_seconds"),
+        tpot_seconds: h("flare_time_per_output_token_seconds"),
+        itl_seconds: h("flare_inter_token_latency_seconds"),
+        prompt_tokens: h("flare_request_prompt_tokens"),
+        prefill_computed_tokens: h("flare_request_prefill_computed_tokens"),
+        generated_tokens: h("flare_request_generated_tokens"),
+        max_tokens: h("flare_request_max_tokens"),
+        preemptions: h("flare_request_preemptions"),
+        choices: h("flare_request_choices"),
+        max_choice_generated_tokens: h("flare_request_max_choice_generated_tokens"),
+        output_limited_total,
+        cache_lookup_tokens_total,
+        cache_reused_tokens_total,
+        prefix_cache_token_hit_rate,
+        prefix_cache_live_token_hit_rate,
+        parked_requests,
+        admission_rejections,
+        admission_rejections_total,
+    })
+}
+
 impl Scraper {
     pub fn reset(&mut self, launch: &str, url: &str) {
         self.launch = launch.to_owned();
@@ -1053,7 +1411,7 @@ impl Scraper {
         if !prom_text.contains("flare_") {
             return None;
         }
-        let (sc, lb) = parse_prometheus(prom_text);
+        let (sc, lb, hist) = parse_prometheus_with_histograms(prom_text);
 
         let live_step_ms = if !self.prev_labeled.is_empty() {
             let d_ns = sum_labeled(&lb, "flare_scheduler_execution_nanoseconds_total", &[])
@@ -1159,6 +1517,7 @@ impl Scraper {
 
         let engram = extract_engram(&sc, &self.prev_scalars, dt_secs);
         let kv_codec = extract_kv_codec(&lb);
+        let request_metrics = extract_request_metrics(&sc, &self.prev_scalars, &lb, &hist);
         let images_generations_total = sum_labeled(
             &lb,
             "flare_http_requests_total",
@@ -1299,6 +1658,7 @@ impl Scraper {
             engram,
             kv_codec,
             diffusion,
+            request_metrics,
         };
 
         self.prev_scalars = sc;
@@ -1972,5 +2332,176 @@ flare_sampling_parameter_clamped_total{parameter="top_p"} 0
         assert_eq!(detail.process_cpu_seconds_total, Some(90.5));
         assert_eq!(detail.process_open_fds, Some(12));
         assert_eq!(detail.process_max_fds, Some(1024));
+        assert!(detail.request_metrics.is_none());
+    }
+
+    #[test]
+    fn histogram_quantile_handles_interpolation_first_bucket_inf_clamp_and_zero_count() {
+        // Linear interpolation across buckets.
+        let buckets = vec![(0.1, 2), (0.5, 8), (1.0, 10), (f64::INFINITY, 10)];
+        assert!((histogram_quantile(&buckets, 0.50).unwrap() - 0.3).abs() < 1e-9);
+        assert!((histogram_quantile(&buckets, 0.95).unwrap() - 0.875).abs() < 1e-9);
+        // First bucket interpolates from 0.0.
+        assert!((histogram_quantile(&buckets, 0.10).unwrap() - 0.05).abs() < 1e-9);
+
+        // Quantile landing in `+Inf` clamps cleanly to the highest finite bound.
+        let overflow = vec![(0.1, 2), (1.0, 8), (f64::INFINITY, 10)];
+        assert_eq!(histogram_quantile(&overflow, 0.95), Some(1.0));
+        assert_eq!(histogram_quantile(&overflow, 0.99), Some(1.0));
+
+        // Zero total count returns None.
+        let empty = vec![(0.1, 0), (1.0, 0), (f64::INFINITY, 0)];
+        assert_eq!(histogram_quantile(&empty, 0.50), None);
+        assert_eq!(histogram_quantile(&[], 0.50), None);
+        assert_eq!(histogram_quantile(&[(f64::INFINITY, 4)], 0.50), None);
+        assert_eq!(histogram_quantile(&buckets, -0.1), None);
+        assert_eq!(histogram_quantile(&buckets, 1.1), None);
+        assert_eq!(histogram_quantile(&buckets, f64::NAN), None);
+    }
+
+    #[test]
+    fn parses_v077_request_histograms_prefix_token_hit_rate_and_pressure_counters() {
+        let mut scraper = Scraper::default();
+        let meta = ModelMetadata {
+            id: "Qwen3.8-Flash".into(),
+            ..ModelMetadata::default()
+        };
+
+        let tick1 = "\
+flare_active_requests 2
+flare_time_to_first_token_seconds_bucket{le=\"0.1\"} 2
+flare_time_to_first_token_seconds_bucket{le=\"0.5\"} 8
+flare_time_to_first_token_seconds_bucket{le=\"1.0\"} 10
+flare_time_to_first_token_seconds_bucket{le=\"+Inf\"} 10
+flare_time_to_first_token_seconds_sum 3.5
+flare_time_to_first_token_seconds_count 10
+flare_time_per_output_token_seconds_bucket{le=\"0.01\"} 5
+flare_time_per_output_token_seconds_bucket{le=\"0.05\"} 8
+flare_time_per_output_token_seconds_bucket{le=\"+Inf\"} 10
+flare_time_per_output_token_seconds_sum 0.25
+flare_time_per_output_token_seconds_count 10
+flare_request_queue_seconds_bucket{le=\"0.05\"} 0
+flare_request_queue_seconds_bucket{le=\"+Inf\"} 0
+flare_request_queue_seconds_sum 0
+flare_request_queue_seconds_count 0
+flare_request_prompt_tokens_bucket{le=\"1024\"} 4
+flare_request_prompt_tokens_bucket{le=\"4096\"} 10
+flare_request_prompt_tokens_bucket{le=\"+Inf\"} 10
+flare_request_prompt_tokens_sum 20000
+flare_request_prompt_tokens_count 10
+flare_requests_output_limited_total 3
+flare_cache_lookup_tokens_total 10000
+flare_cache_reused_tokens_total 7500
+flare_parked_requests 2
+flare_admission_rejections_total{reason=\"http_slots\"} 4
+flare_admission_rejections_total{reason=\"request_queue\"} 1
+flare_admission_rejections_total{reason=\"generation_capacity\"} 0
+";
+        let d1 = scraper
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta.clone(), tick1, None)
+            .unwrap();
+        let rm1 = d1.request_metrics.as_ref().expect("v0.7.7 request_metrics");
+        let ttft = rm1.ttft_seconds.as_ref().expect("ttft summary");
+        assert_eq!(ttft.count, 10);
+        assert!((ttft.sum - 3.5).abs() < 1e-9);
+        assert!((ttft.mean.unwrap() - 0.35).abs() < 1e-9);
+        assert!((ttft.p50.unwrap() - 0.3).abs() < 1e-9);
+        assert!((ttft.p95.unwrap() - 0.875).abs() < 1e-9);
+
+        let tpot = rm1.tpot_seconds.as_ref().expect("tpot summary");
+        assert!((tpot.p50.unwrap() - 0.01).abs() < 1e-9);
+        // p95 lands in +Inf -> clamped to highest finite bucket (0.05).
+        assert_eq!(tpot.p95, Some(0.05));
+
+        // Zero-count histogram is omitted cleanly.
+        assert!(rm1.queue_seconds.is_none());
+
+        let prompt = rm1.prompt_tokens.as_ref().expect("prompt_tokens summary");
+        assert_eq!(prompt.count, 10);
+        assert!((prompt.mean.unwrap() - 2000.0).abs() < 1e-9);
+
+        assert_eq!(rm1.output_limited_total, 3);
+        assert_eq!(rm1.cache_lookup_tokens_total, 10_000);
+        assert_eq!(rm1.cache_reused_tokens_total, 7_500);
+        assert!((rm1.prefix_cache_token_hit_rate.unwrap() - 0.75).abs() < 1e-9);
+        assert!(rm1.prefix_cache_live_token_hit_rate.is_none());
+        assert_eq!(rm1.parked_requests, 2);
+        assert_eq!(rm1.admission_rejections_total, 5);
+        assert_eq!(rm1.admission_rejections.get("http_slots"), Some(&4));
+        assert_eq!(rm1.admission_rejections.get("request_queue"), Some(&1));
+        assert!(!rm1.admission_rejections.contains_key("generation_capacity"));
+
+        // Second tick: delta lookup = 2000, delta reused = 1800 -> 90% live token hit rate.
+        let tick2 = "\
+flare_active_requests 1
+flare_cache_lookup_tokens_total 12000
+flare_cache_reused_tokens_total 9300
+flare_parked_requests 0
+";
+        let d2 = scraper
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta.clone(), tick2, Some(1.0))
+            .unwrap();
+        let rm2 = d2.request_metrics.as_ref().expect("tick2 request_metrics");
+        assert!((rm2.prefix_cache_token_hit_rate.unwrap() - 0.775).abs() < 1e-9);
+        assert!((rm2.prefix_cache_live_token_hit_rate.unwrap() - 0.90).abs() < 1e-9);
+
+        // Counter reset yields None for live delta hit rate instead of negative/bogus values.
+        let tick3 = "\
+flare_active_requests 1
+flare_cache_lookup_tokens_total 100
+flare_cache_reused_tokens_total 50
+";
+        let d3 = scraper
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta, tick3, Some(1.0))
+            .unwrap();
+        let rm3 = d3.request_metrics.as_ref().expect("tick3 request_metrics");
+        assert!((rm3.prefix_cache_token_hit_rate.unwrap() - 0.5).abs() < 1e-9);
+        assert!(rm3.prefix_cache_live_token_hit_rate.is_none());
+    }
+
+    #[test]
+    fn histogram_rejects_neg_inf_normalizes_neg_zero_and_never_returns_non_finite() {
+        assert_eq!(parse_le_bound("-Inf"), None);
+        assert_eq!(parse_le_bound("-inf"), None);
+        assert_eq!(parse_le_bound("-infinity"), None);
+        assert_eq!(parse_le_bound("NaN"), None);
+        let zero = parse_le_bound("-0.0").expect("normalized -0.0");
+        assert_eq!(zero.to_bits(), 0.0_f64.to_bits());
+
+        let text = "\
+flare_time_to_first_token_seconds_bucket{le=\"-Inf\"} 1
+flare_time_to_first_token_seconds_bucket{le=\"-0.0\"} 2
+flare_time_to_first_token_seconds_bucket{le=\"0.0\"} 3
+flare_time_to_first_token_seconds_bucket{le=\"1.0\"} 10
+flare_time_to_first_token_seconds_bucket{le=\"+Inf\"} 10
+";
+        let (_, _, hist) = parse_prometheus_with_histograms(text);
+        let buckets = hist
+            .get("flare_time_to_first_token_seconds")
+            .expect("histogram buckets");
+        // `-Inf` is dropped; `-0.0` and `0.0` merge into a single `0.0` bucket with count 5.
+        assert_eq!(buckets.len(), 3);
+        assert_eq!(buckets[0].0.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(buckets[0].1, 5);
+        assert_eq!(buckets[1], (1.0, 10));
+        assert_eq!(buckets[2], (f64::INFINITY, 10));
+
+        // Direct `histogram_quantile` calls reject `-Inf`, normalize `-0.0`, and never emit NaN/Inf.
+        assert_eq!(histogram_quantile(&[(f64::NEG_INFINITY, 5)], 0.5), None);
+        let with_neg_inf = vec![
+            (f64::NEG_INFINITY, 2),
+            (-0.0, 2),
+            (1.0, 10),
+            (f64::INFINITY, 10),
+        ];
+        for q in [0.0, 0.1, 0.5, 0.95, 1.0] {
+            if let Some(v) = histogram_quantile(&with_neg_inf, q) {
+                assert!(v.is_finite(), "non-finite quantile {v} for q={q}");
+                assert!(!v.is_sign_negative() || v != 0.0);
+            }
+        }
+        // Extreme finite span whose subtraction overflows to Inf must return None, not Some(Inf/NaN).
+        let huge = vec![(-f64::MAX, 1), (f64::MAX, 2), (f64::INFINITY, 2)];
+        assert_eq!(histogram_quantile(&huge, 0.75), None);
     }
 }

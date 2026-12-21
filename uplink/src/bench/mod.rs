@@ -14,13 +14,17 @@ mod runner;
 mod tests;
 mod types;
 
-pub use self::runner::{Bench, start, version};
-pub use self::types::{BenchError, BenchmarkRequest, BenchmarkState, benchmark_event_to_json};
+pub use self::runner::{
+    ArtifactError, Bench, MAX_ARTIFACT_BYTES, open_artifact_file, start, version,
+};
+pub use self::types::{
+    BenchError, BenchmarkRequest, BenchmarkState, ParsedTimings, benchmark_event_to_json,
+};
 
 #[cfg(test)]
 use self::report::parse_astrolabe_report;
 #[cfg(test)]
-use self::runner::prune_benchmark_reports;
+use self::runner::{prune_benchmark_artifacts, prune_benchmark_reports};
 #[cfg(test)]
 use self::types::validate_request;
 

@@ -3,7 +3,7 @@ use serde_json::Value;
 use super::types::{
     ParsedBenchmarkResults, ParsedDecode, ParsedEvalProfile, ParsedMixed, ParsedPrefill,
     ParsedSmoke, ParsedSpeedBench, ParsedSpeedBenchCategory, ParsedSpeedBenchThroughputCell,
-    ParsedTetris, ParsedToolEval, ParsedToolEvalCapability, ParsedToolEvalCategory,
+    ParsedTetris, ParsedTimings, ParsedToolEval, ParsedToolEvalCapability, ParsedToolEvalCategory,
     ParsedToolEvalNotPassed,
 };
 
@@ -62,6 +62,7 @@ pub fn parse_astrolabe_report(report: &Value) -> ParsedBenchmarkResults {
             &mut out.headline,
         ));
     }
+    out.timings = parse_timings_section(report, &mut out.headline);
 
     out
 }
@@ -794,4 +795,166 @@ fn parse_speed_bench_section(
         headline.push(format!("speed-bench: {status}"));
     }
     psb
+}
+
+#[derive(Default)]
+struct TimingsAcc {
+    samples: usize,
+    prompt_ms: Vec<f64>,
+    predicted_ms: Vec<f64>,
+    prompt_per_second: Vec<f64>,
+    predicted_per_second: Vec<f64>,
+}
+
+impl TimingsAcc {
+    fn push_obj(&mut self, obj: &serde_json::Map<String, Value>) {
+        let finite = |k: &str| obj.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
+        let prompt_ms = finite("prompt_ms").or_else(|| finite("prefill_ms"));
+        let predicted_ms = finite("predicted_ms").or_else(|| finite("decode_ms"));
+        let prompt_tps = finite("prompt_per_second");
+        let predicted_tps = finite("predicted_per_second");
+        if prompt_ms.is_none()
+            && predicted_ms.is_none()
+            && prompt_tps.is_none()
+            && predicted_tps.is_none()
+        {
+            return;
+        }
+        self.samples += 1;
+        if let Some(v) = prompt_ms {
+            self.prompt_ms.push(v);
+        }
+        if let Some(v) = predicted_ms {
+            self.predicted_ms.push(v);
+        }
+        if let Some(v) = prompt_tps {
+            self.prompt_per_second.push(v);
+        }
+        if let Some(v) = predicted_tps {
+            self.predicted_per_second.push(v);
+        }
+    }
+
+    fn push_value(&mut self, val: &Value) {
+        if let Some(obj) = val.as_object() {
+            self.push_obj(obj);
+        } else if let Some(arr) = val.as_array() {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    self.push_obj(obj);
+                }
+            }
+        }
+    }
+
+    fn collect_from_item(&mut self, item: &Value) {
+        if let Some(timings) = item.get("timings") {
+            self.push_value(timings);
+        }
+    }
+}
+
+fn mean(vals: &[f64]) -> Option<f64> {
+    (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / vals.len() as f64)
+}
+
+fn percentile_nearest_rank(vals: &mut [f64], pct: f64) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f64::total_cmp);
+    let rank = ((pct / 100.0) * vals.len() as f64).ceil() as usize;
+    let idx = rank.saturating_sub(1).min(vals.len() - 1);
+    Some(vals[idx])
+}
+
+fn parse_timings_section(report: &Value, headline: &mut Vec<String>) -> Option<ParsedTimings> {
+    let mut acc = TimingsAcc::default();
+
+    if let Some(top) = report.get("timings") {
+        acc.push_value(top);
+    }
+    if let Some(points) = report.pointer("/prefill/points").and_then(Value::as_array) {
+        for pt in points {
+            acc.collect_from_item(pt);
+        }
+    }
+    if let Some(cells) = report.pointer("/decode/cells").and_then(Value::as_array) {
+        for cell in cells {
+            acc.collect_from_item(cell);
+            if let Some(reqs) = cell.get("requests").and_then(Value::as_array) {
+                for req in reqs {
+                    acc.collect_from_item(req);
+                }
+            }
+        }
+    }
+    if let Some(reqs) = report.pointer("/mixed/requests").and_then(Value::as_array) {
+        for req in reqs {
+            acc.collect_from_item(req);
+        }
+    }
+    if let Some(tetris) = report.get("tetris") {
+        acc.collect_from_item(tetris);
+    }
+    if let Some(evals) = report.get("evals").and_then(Value::as_array) {
+        for ev in evals {
+            acc.collect_from_item(ev);
+            if let Some(runs) = ev.get("runs").and_then(Value::as_array) {
+                for run in runs {
+                    acc.collect_from_item(run);
+                }
+            }
+        }
+    }
+
+    if acc.samples == 0 {
+        return None;
+    }
+
+    let prompt_ms_mean = mean(&acc.prompt_ms);
+    let prompt_ms_p50 = percentile_nearest_rank(&mut acc.prompt_ms, 50.0);
+    let prompt_ms_p95 = percentile_nearest_rank(&mut acc.prompt_ms, 95.0);
+    let predicted_ms_mean = mean(&acc.predicted_ms);
+    let predicted_ms_p50 = percentile_nearest_rank(&mut acc.predicted_ms, 50.0);
+    let predicted_ms_p95 = percentile_nearest_rank(&mut acc.predicted_ms, 95.0);
+    let prompt_per_second_mean = mean(&acc.prompt_per_second);
+    let predicted_per_second_mean = mean(&acc.predicted_per_second);
+
+    let out = ParsedTimings {
+        samples: acc.samples,
+        prompt_ms_mean,
+        prompt_ms_p50,
+        prompt_ms_p95,
+        predicted_ms_mean,
+        predicted_ms_p50,
+        predicted_ms_p95,
+        prompt_per_second_mean,
+        predicted_per_second_mean,
+    };
+
+    let mut parts = Vec::new();
+    if let Some(p50) = out.prompt_ms_p50 {
+        parts.push(format!("prefill p50 {p50:.0}ms"));
+    }
+    if let Some(p50) = out.predicted_ms_p50 {
+        parts.push(format!("decode p50 {p50:.0}ms"));
+    }
+    if parts.is_empty() {
+        if let Some(pps) = out.prompt_per_second_mean {
+            parts.push(format!("prefill {pps:.1} tok/s"));
+        }
+        if let Some(dps) = out.predicted_per_second_mean {
+            parts.push(format!("decode {dps:.1} tok/s"));
+        }
+    }
+    if !parts.is_empty() {
+        headline.push(format!(
+            "timings: {} ({} req)",
+            parts.join(" · "),
+            out.samples
+        ));
+    }
+
+    Some(out)
 }

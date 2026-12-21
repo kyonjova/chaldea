@@ -19,7 +19,7 @@ include_http_services = false            # set true to also route kind="http" au
 # connect_timeout_seconds = 10           # 1..=60s upstream rank-0 TCP connect budget
 ```
 
-Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). Listener `:7979` serves only `/health`, `/v1/models`, `/v1/model/info`, `/tokenize`, and `/v1/*` inference routes — including chat, embeddings, `/v1/images/*`, streaming `/v1/audio/speech` with `/v1/audio/voices` management, and async `/v1/videos` (`POST`, `GET`, `GET /{id}`, `GET /{id}/content` with HTTP `Range`, and `DELETE /{id}` with sticky rank-0 job routing) plus the un-versioned `/models`, `/models/{*id}`, and `/model/info` aliases — zero `/api/*` cluster-control endpoints exist on this port.
+Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). Listener `:7979` serves only `/health`, `/v1/models`, `/v1/model/info`, `/tokenize`, and `/v1/*` inference routes — including chat, embeddings, stateful `/v1/responses` (`POST` with `previous_response_id` replica pinning, model-less chaining, and buffered/SSE response-ID capture, plus `GET /{id}` and `DELETE /{id}`), `/v1/images/*`, streaming `/v1/audio/speech` with multi-model `/v1/audio/voices` selection (`?model=`, `X-Chaldea-Model`, or multipart `model` field), and async `/v1/videos` (`POST`, `GET`, `GET /{id}`, `GET /{id}/content` with HTTP `Range`, and `DELETE /{id}` with sticky rank-0 job routing) plus the un-versioned `/models`, `/models/{*id}`, and `/model/info` aliases — preserving `Cache-Control: no-store` upstream and exposing zero `/api/*` cluster-control endpoints on this port.
 
 ### Generating & Supplying the Inference API Key (`uplink.env`)
 
@@ -57,6 +57,9 @@ drain_timeout_seconds = 30       # 0 = refuse immediately when busy; >0 clamped 
 swap_timeout_seconds = 180       # client wait budget (10..=1800s); raise for >3m cold loads
 max_waiters = 16                 # coalesced callers queued behind the swap leader
 idle_unload_minutes = 30         # standalone per-group idle auto-unload (0 disables; works even if enabled = false)
+# idle_unload_action = "stop"    # "stop" (default) or "sleep"
+# idle_unload_sleep_level = "auto" # "auto" (L2 on GB10 unified memory), "1", or "2"
+# wake_sleeping_groups = false   # true = Uplink runs single-flight `flare orbit wake` before routing to a sleeping group
 max_loaded_groups = 0            # 0 = topology-overlap eviction only; >0 caps concurrent groups via LRU eviction
 # idle_return_group = "deepseek-v4"
 # idle_return_seconds = 600      # 0 disables automatic idle return
@@ -69,11 +72,11 @@ Uplink persists every observed `group → (model_id, ModelMetadata)` mapping ato
 
 `idle_unload_minutes` also works **standalone** (even when `[openai.hotswap].enabled = false` or `[openai].enabled = false`): any non-excluded serving Flare group with zero router and Flare traffic (verified against a live metrics stream, including sub-second direct requests) for `idle_unload_minutes` is gracefully drained and stopped while active sibling groups on disjoint Sparks stay hot. When both `idle_return_group` and `idle_unload_minutes` are set, `idle_return_group` stays warm (exempt from idle auto-unload) while other auxiliary groups still unload on idle; leave `idle_return_group` unset if you want all models to unload to zero. ComfyUI and auxiliary services are never stopped by idle auto-unload (use `[quiet_hours]` for scheduled full-stack unloads).
 
-Set `idle_unload_action = "sleep"` to put an idle group into Helios GPU sleep instead of stopping it. `idle_unload_sleep_level` defaults to `"auto"` (level 2 on GB10 unified memory, level 1 on discrete GPUs). Sleep-mode groups must be launched with `--wake-on-request` so Helios wakes on demand; without it, requests receive `503 server is sleeping`. Uplink does not wake sleeping groups before routing.
+Set `idle_unload_action = "sleep"` to put an idle group into Helios GPU sleep instead of stopping it. `idle_unload_sleep_level` defaults to `"auto"` (level 2 on GB10 unified memory, level 1 on discrete GPUs). Sleeping groups can wake in two ways: either launch the group with `--wake-on-request` so Helios wakes itself on demand, or set `wake_sleeping_groups = true` under `[openai.hotswap]` (also editable in Aurora **System → Settings**) so Uplink coordinates a single-flight `flare orbit wake` before forwarding inference requests while coalescing concurrent callers and enforcing Quiet Hours, UPS outage, `max_waiters`, and `FleetLease` guards (awake sibling replicas are still preferred first, and non-mutating `POST /tokenize` never wakes a sleeping group). When neither `--wake-on-request` nor `wake_sleeping_groups = true` is active, requests routed to a sleeping server receive `503 server is sleeping`. Wake counts (`wakes_succeeded`, `wakes_failed`, `wakes_coalesced`) appear in `GET /api/gateway` and `/api/self-metrics`.
 
 You can adjust `idle_unload_minutes` live from Aurora's **Models** gateway bar (quick presets plus a reset-to-config button) or with `POST /api/gateway/idle-unload` (`admin` scope): send `{"idle_unload_minutes": N}` (`0..=10080`, `0` disables) to set a runtime override, or `{"reset": true}` to remove it. The override is persisted atomically to `state_dir/openai-idle-unload.json` (mode `0600`) and takes effect on the next watchdog tick without editing `uplink.toml` or restarting Uplink; `[openai.hotswap].idle_unload_minutes` remains the fallback default.
 
-After restarting Uplink (`systemctl --user restart chaldea-uplink`), verify the listener:
+After restarting Uplink (`chaldea restart`, or **Save & Restart Uplink** in Aurora **System → Settings**), verify the listener:
 
 ```sh
 curl -s http://192.0.2.10:7979/health
@@ -119,6 +122,8 @@ timeout_seconds = 10
   - **Bifrost Enterprise (Scope-based API Keys):** Store the key as `BIFROST_SYNC_TOKEN=...` in `~/.config/chaldea/uplink.env` and set `token_env = "BIFROST_SYNC_TOKEN"` (sends `Authorization: Bearer <token>`).
   - Note that when `[openai.hotswap]` has `include_saved_groups = true`, `:7979/v1/models` already advertises every saved Orbit group whether loaded or dormant, so `[[gateway_hook]]` is completely optional and only needed when you add or delete a saved group.
 - Use `payload = "chaldea"` instead of `"empty"` for custom webhooks that consume Chaldea's JSON payload (`event`, `at`, `active_models`, `added`, `removed`, `active`, plus `openai_url`).
+
+You can also manage `kind = "webhook"` hooks (`name`, `enabled`, `url`, `method`, `payload`, `timeout_seconds`, and write-only `token`) directly in Aurora **System → Settings → Gateway Hooks** (`GET`/`POST /api/settings`). Command hooks (`kind = "command"`) and `token_env` / `headers` / `header_envs` remain config-file-only and are preserved untouched when saving through Settings.
 
 You can inspect delivery health and trigger a manual sync from Aurora (`/models` → **Sync Gateways**) or the API:
 

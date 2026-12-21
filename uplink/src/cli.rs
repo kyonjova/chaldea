@@ -65,17 +65,7 @@ pub(crate) enum Command {
         command: Option<ConfigCommand>,
     },
     /// Check cluster, Orbit, TLS, SSH, RDMA, storage, helper scripts, and companion tool readiness.
-    Doctor {
-        /// Output machine-readable JSON report.
-        #[arg(long)]
-        json: bool,
-        /// Sync updated helper scripts & sudoers (`chaldea-drop-caches`, `chaldea-spark-update`, `comfy`) locally and across peers.
-        #[arg(long, alias = "sync-helpers")]
-        fix: bool,
-        /// Run read-only Orbit fabric discovery/check (default `ring`; optionally `chain`, with `proxy` and/or `switch-only`).
-        #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "ring")]
-        fabric: Option<String>,
-    },
+    Doctor(DoctorArgs),
     /// Stop Uplink, remove its systemd user unit and runtime state (prompts to purge config).
     Uninstall {
         /// Also remove `<config-dir>` (`uplink.toml`, `keys.toml`, `tls/`) without prompting (for `--yes` scripts).
@@ -91,6 +81,22 @@ pub(crate) enum Command {
     Backup(BackupArgs),
     /// Validate and restore a Chaldea backup archive (with automatic .bak snapshot on overwrite).
     Restore(RestoreArgs),
+}
+
+#[derive(Args)]
+pub(crate) struct DoctorArgs {
+    /// Output machine-readable JSON report.
+    #[arg(long)]
+    pub(crate) json: bool,
+    /// Sync updated helper scripts & sudoers (`chaldea-drop-caches`, `chaldea-spark-update`, `comfy`) locally and across peers.
+    #[arg(long, alias = "sync-helpers")]
+    pub(crate) fix: bool,
+    /// Run read-only Orbit fabric discovery/check (default `ring`; optionally `chain`, with `proxy` and/or `switch-only`).
+    #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "ring")]
+    pub(crate) fabric: Option<String>,
+    /// Send a test ntfy notification using [notify] in uplink.toml and report PASS/FAIL.
+    #[arg(long)]
+    pub(crate) test_notify: bool,
 }
 
 #[derive(Args)]
@@ -331,7 +337,7 @@ pub(crate) struct Top {
     pub(crate) rows: Option<usize>,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 #[command(args_conflicts_with_subcommands = true)]
 pub(crate) struct Uplink {
     #[command(subcommand)]
@@ -392,7 +398,7 @@ pub(crate) enum OpenaiCommand {
     },
 }
 
-#[derive(Subcommand)]
+#[derive(Subcommand, Clone)]
 pub(crate) enum UplinkCommand {
     /// Stop the running server.
     Stop,
@@ -541,8 +547,56 @@ pub(crate) fn parse_uplink_env_file(path: &Path) -> ParsedEnvFile {
     parsed
 }
 
+static LOADED_UPLINK_ENV_KEYS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+fn loaded_uplink_env_keys_store() -> &'static std::sync::Mutex<Vec<String>> {
+    LOADED_UPLINK_ENV_KEYS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Return the list of environment variable keys that `load_uplink_env_into_process` populated
+/// from `<config-dir>/uplink.env` in this process.
+pub(crate) fn loaded_uplink_env_keys() -> Vec<String> {
+    loaded_uplink_env_keys_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Strip environment variables previously populated from `uplink.env` from a replacement daemon
+/// `Command` so rotated or deleted entries in `uplink.env` reload cleanly across detached restarts.
+pub(crate) fn strip_loaded_uplink_env(command: &mut std::process::Command, keys: &[String]) {
+    for key in keys {
+        command.env_remove(key);
+    }
+}
+
+/// Resolve an environment variable preferring a non-empty value from `<config-dir>/uplink.env`
+/// over the current process environment (so edits to `uplink.env` take effect before restart).
+pub(crate) fn lookup_env_file_first(
+    env_file_map: &std::collections::BTreeMap<String, String>,
+    var: &str,
+) -> Option<String> {
+    lookup_env_file_first_with(env_file_map, var, |k| std::env::var(k).ok())
+}
+
+fn lookup_env_file_first_with<F>(
+    env_file_map: &std::collections::BTreeMap<String, String>,
+    var: &str,
+    process_env: F,
+) -> Option<String>
+where
+    F: FnOnce(&str) -> Option<String>,
+{
+    env_file_map
+        .get(var)
+        .filter(|v| !v.trim().is_empty())
+        .cloned()
+        .or_else(|| process_env(var).filter(|v| !v.trim().is_empty()))
+}
+
 /// Populate process environment variables from `<config-dir>/uplink.env` for keys not already
-/// set in the environment.
+/// set in the environment, recording populated keys so detached restarts strip them before reload.
 ///
 /// MUST ONLY be called while the process is strictly single-threaded (before spawning the Tokio
 /// runtime or any worker threads).
@@ -552,12 +606,29 @@ pub(crate) fn load_uplink_env_into_process(config_dir: &Path) {
         return;
     }
     let parsed = parse_uplink_env_file(&env_path);
+    // Deduplicate with last-value-wins semantics so duplicate lines in `uplink.env` match dotenv.
+    let mut resolved = std::collections::BTreeMap::new();
     for (key, value) in parsed.entries {
+        resolved.insert(key, value);
+    }
+    let mut loaded = Vec::new();
+    for (key, value) in resolved {
         if std::env::var_os(&key).is_none_or(|cur| cur.is_empty()) {
             // SAFETY: called exclusively in `main` before the Tokio runtime or any background
             // threads are spawned.
             unsafe {
                 std::env::set_var(&key, &value);
+            }
+            loaded.push(key);
+        }
+    }
+    if !loaded.is_empty() {
+        let mut store = loaded_uplink_env_keys_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for key in loaded {
+            if !store.contains(&key) {
+                store.push(key);
             }
         }
     }
@@ -1325,48 +1396,62 @@ mod tests {
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--json"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Doctor {
+            Command::Doctor(DoctorArgs {
                 json: true,
                 fix: false,
-                fabric: None
-            }
+                fabric: None,
+                test_notify: false,
+            })
         ));
 
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--fix"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Doctor {
+            Command::Doctor(DoctorArgs {
                 json: false,
                 fix: true,
-                fabric: None
-            }
+                fabric: None,
+                test_notify: false,
+            })
         ));
 
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--sync-helpers"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Doctor {
+            Command::Doctor(DoctorArgs {
                 json: false,
                 fix: true,
-                fabric: None
-            }
+                fabric: None,
+                test_notify: false,
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["chaldea", "doctor", "--test-notify"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Doctor(DoctorArgs {
+                json: false,
+                fix: false,
+                fabric: None,
+                test_notify: true,
+            })
         ));
 
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--fabric"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Doctor {
+            Command::Doctor(DoctorArgs {
                 fabric: Some(ref mode),
                 ..
-            } if mode == "ring"
+            }) if mode == "ring"
         ));
         let cli = Cli::try_parse_from(["chaldea", "doctor", "--fabric", "chain,proxy"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Doctor {
+            Command::Doctor(DoctorArgs {
                 fabric: Some(ref mode),
                 ..
-            } if mode == "chain,proxy"
+            }) if mode == "chain,proxy"
         ));
 
         let cli = Cli::try_parse_from(["chaldea", "config"]).unwrap();
@@ -1515,5 +1600,70 @@ mod tests {
         assert!(upsert_env_file(&env_path, "OK_VAR", "line1\nline2", false).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_env_file_first_prefers_non_empty_file_entry_over_process_env() {
+        let mut file_map = std::collections::BTreeMap::new();
+        file_map.insert(
+            "CHALDEA_NTFY_TOKEN".to_owned(),
+            "fresh-file-token".to_owned(),
+        );
+        file_map.insert("WHITESPACE_ONLY".to_owned(), "   ".to_owned());
+
+        // Non-empty uplink.env entry wins over stale process environment value.
+        assert_eq!(
+            lookup_env_file_first_with(&file_map, "CHALDEA_NTFY_TOKEN", |_| {
+                Some("stale-process-token".to_owned())
+            })
+            .as_deref(),
+            Some("fresh-file-token")
+        );
+
+        // Whitespace-only or absent uplink.env entry falls back to process environment.
+        assert_eq!(
+            lookup_env_file_first_with(&file_map, "WHITESPACE_ONLY", |_| {
+                Some("from-process".to_owned())
+            })
+            .as_deref(),
+            Some("from-process")
+        );
+        assert_eq!(
+            lookup_env_file_first_with(&file_map, "ONLY_IN_PROCESS", |_| {
+                Some("proc-only".to_owned())
+            })
+            .as_deref(),
+            Some("proc-only")
+        );
+        assert_eq!(
+            lookup_env_file_first_with(&file_map, "ABSENT", |_| Some("  ".to_owned())),
+            None
+        );
+    }
+
+    #[test]
+    fn strip_loaded_uplink_env_removes_loaded_keys_for_detached_restart_reload() {
+        // Simulate a detached child inheriting keys that were previously loaded from `uplink.env`
+        // alongside an externally provided key. Stripping the loaded keys clears rotated/deleted
+        // values so the replacement process reloads the updated `uplink.env`, while preserving
+        // external environment variables.
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '%s|%s|%s' \"${ROTATED_KEY:-UNSET}\" \"${DELETED_KEY:-UNSET}\" \"${EXTERNAL_KEY:-UNSET}\"",
+        ])
+        .env("ROTATED_KEY", "old-secret")
+        .env("DELETED_KEY", "removed-secret")
+        .env("EXTERNAL_KEY", "keep-external");
+
+        let loaded_keys = vec!["ROTATED_KEY".to_owned(), "DELETED_KEY".to_owned()];
+        strip_loaded_uplink_env(&mut cmd, &loaded_keys);
+
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "UNSET|UNSET|keep-external"
+        );
     }
 }

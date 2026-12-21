@@ -617,7 +617,80 @@ fn configure_notify(
         toml::Value::Integer(low_memory as i64),
     );
     table.insert("notify".into(), toml::Value::Table(notify));
+
+    let preview_cfg = NotifyConfig {
+        ntfy_url: Some(url.to_owned()),
+        token_env: Some(NTFY_TOKEN_ENV.to_owned()),
+        ..NotifyConfig::default()
+    };
+    offer_notify_test(config_dir, &preview_cfg)?;
     Ok(true)
+}
+
+/// Synchronously run `notify::send_test` while resolving `token_env` from `<config_dir>/uplink.env`
+/// first and falling back to the current process environment.
+pub(super) fn send_notify_test_sync(
+    config_dir: &Path,
+    notify_cfg: &NotifyConfig,
+) -> Result<crate::notify::NotifyTestOutcome, String> {
+    let env_map: BTreeMap<String, String> =
+        crate::cli::parse_uplink_env_file(&config_dir.join("uplink.env"))
+            .entries
+            .into_iter()
+            .collect();
+    let run = || async {
+        crate::notify::send_test_with_env_lookup(notify_cfg, None, None, |var| {
+            crate::cli::lookup_env_file_first(&env_map, var)
+        })
+        .await
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(run()))
+        }
+        Ok(_) => std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|err| format!("cannot start notify test runtime: {err}"))?;
+                    runtime.block_on(run())
+                })
+                .join()
+                .map_err(|_| "notify test thread panicked".to_owned())?
+        }),
+        Err(_) => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| format!("cannot start notify test runtime: {err}"))?;
+            runtime.block_on(run())
+        }
+    }
+}
+
+/// Interactively offer to send a test `ntfy` push immediately after configuring `[notify]`.
+pub(super) fn offer_notify_test(
+    config_dir: &Path,
+    notify_cfg: &NotifyConfig,
+) -> Result<(), Failure> {
+    if prompt_yes_no("  Send a test ntfy notification now?", true)? {
+        match send_notify_test_sync(config_dir, notify_cfg) {
+            Ok(outcome) => {
+                println!(
+                    "  Test notification sent to {} ({} ms).",
+                    outcome.ntfy_url_redacted, outcome.latency_ms
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "  Warning: test notification failed ({err}); you can retry later with `chaldea doctor --test-notify`."
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn recommended_quiet_hours() -> crate::quiet_hours::QuietHoursConfig {
@@ -1125,6 +1198,141 @@ mod tests {
             Some("https://ntfy.sh/chaldea-init-test")
         );
         assert!(dir.join("uplink.env").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_notify_test_sync_safe_on_current_thread_runtime_and_prefers_env_file() {
+        use axum::Router;
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+        use std::sync::{Arc, Mutex};
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap = captured.clone();
+        let app = Router::new().route(
+            "/topic",
+            post(move |headers: HeaderMap| {
+                let cap = cap.clone();
+                async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    cap.lock().unwrap().push(auth);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-notify-sync-ct-{}-{}",
+            std::process::id(),
+            crate::util::now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let var_name = "CHALDEA_TEST_SYNC_NOTIFY_ENV_PRECEDENCE";
+        struct EnvReset(&'static str);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                // SAFETY: unique test-only environment variable name.
+                unsafe { std::env::remove_var(self.0) };
+            }
+        }
+        // SAFETY: unique test-only environment variable name.
+        unsafe { std::env::set_var(var_name, "stale-process-token") };
+        let _reset = EnvReset(var_name);
+
+        std::fs::write(
+            dir.join("uplink.env"),
+            format!("{var_name}=fresh-file-token\n"),
+        )
+        .unwrap();
+        let cfg = NotifyConfig {
+            ntfy_url: Some(format!("http://{addr}/topic")),
+            token_env: Some(var_name.to_owned()),
+            ..NotifyConfig::default()
+        };
+
+        // Must run cleanly on a CurrentThread Tokio runtime without panicking in block_in_place.
+        let dir_for_call = dir.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            // Also verify direct invocation from a CurrentThread runtime (below).
+            send_notify_test_sync(&dir_for_call, &cfg)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            outcome.ntfy_url_redacted,
+            format!("http://{addr}/<redacted>")
+        );
+
+        // Direct call right on the #[tokio::test] CurrentThread worker thread must also succeed
+        // (via the scoped thread fallback) without panicking!
+        let cfg2 = NotifyConfig {
+            ntfy_url: Some(format!("http://{addr}/topic")),
+            token_env: Some(var_name.to_owned()),
+            ..NotifyConfig::default()
+        };
+        // Drive mock server on a background thread so blocking the current_thread worker won't
+        // starve the server task in this single-threaded test runtime.
+        srv.abort();
+        let captured2 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap2 = captured2.clone();
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let bg_srv = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let app = Router::new().route(
+                    "/topic",
+                    post(move |headers: HeaderMap| {
+                        let cap2 = cap2.clone();
+                        async move {
+                            let auth = headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            cap2.lock().unwrap().push(auth);
+                            axum::http::StatusCode::OK
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = tokio::task::spawn_blocking(move || stop_rx.recv()).await;
+                    })
+                    .await;
+            });
+        });
+        let bg_addr = addr_rx.recv().unwrap();
+        let cfg2 = NotifyConfig {
+            ntfy_url: Some(format!("http://{bg_addr}/topic")),
+            ..cfg2
+        };
+        let outcome2 = send_notify_test_sync(&dir, &cfg2).unwrap();
+        assert_eq!(
+            outcome2.ntfy_url_redacted,
+            format!("http://{bg_addr}/<redacted>")
+        );
+        let _ = stop_tx.send(());
+        let _ = bg_srv.join();
+
+        assert_eq!(*captured.lock().unwrap(), vec!["Bearer fresh-file-token"]);
+        assert_eq!(*captured2.lock().unwrap(), vec!["Bearer fresh-file-token"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

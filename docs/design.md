@@ -50,20 +50,29 @@ on `spark-0` by the operator.
    ownership to Flare); the optional native wire backend reads `orbit.toml` and
    `controller.key` strictly in-memory for read-only status/metrics queries.
 4. **Command structure follows `flare` and `flare orbit`.** The binary is
-   `chaldea`, with `uplink` (foreground, `--detach`, `stop`, `status`), `top`,
+   `chaldea`, with `uplink` (foreground, `--detach`, `stop`, `status`,
+   `restart`, `logs`), top-level `restart`, `logs`, `openai` (`keygen`), `top`,
    `init`, `config`, `doctor`, `tls`, `key`, `service`, `backup`, `restore`,
-   `update`, and `uninstall`. `uplink/examples/systemd/chaldea-uplink.service` provides an
-   optional systemd user unit. The default port is 7575, bound to loopback
-   unless configured otherwise.
+   `update`, and `uninstall`. `uplink/examples/systemd/chaldea-uplink.service`
+   provides an optional systemd user unit. The default port is 7575, bound to
+   loopback unless configured otherwise.
 5. **Authentication is a scoped API key.** `chaldea key new NAME [--scope read|control|admin] [--expires-in DUR]`
    prints the secret once and stores its SHA-256 digest, scope (`read < control < admin`),
    and optional expiry in `~/.config/chaldea/keys.toml`; `key reset`, `key scope`,
    `key expire`, and `key revoke` take effect in a running server without restart.
-   Uplink refuses to start without a key. No username or password on Uplink. Hand-edited
-   settings live beside it in `uplink.toml`.
-6. **A "model" is an Orbit group.** Uplink starts and stops saved definitions
-   by name, and `POST /api/groups/launch` also builds allowlisted `flare orbit
-   run` commands (with structured fields, strict token/flag validation, banned
+   Uplink refuses to start without a key. No username or password on Uplink.
+   Configuration lives beside it in `uplink.toml`: operators can edit it directly
+   (or via `chaldea init` / `chaldea config`), and Admin-scoped
+   `GET`/`POST /api/settings` exposes a validated whitelist of non-executable
+   keys (including webhook `[[gateway_hook]]` entries and `[astrolabe]`
+   `output_dir`/`timeout_seconds`) with comment-preserving atomic `0600` writes
+   and safe `POST /api/system/restart` apply/reconnect while keeping executable
+   paths, `kind = "command"` hooks, and env-var selectors config-file-only.
+6. **A "model" is an Orbit group.** Uplink starts, stops, sleeps, and wakes saved
+   definitions by name, and `POST /api/groups/launch` also builds allowlisted
+   `flare orbit run` commands (with structured fields including repeatable
+   `core_parameters` -> `--core-parameter NAME=VALUE`, Helios sleep/wake flags,
+   and `--audio-voices-dir`, strict token/flag validation, banned
    `--dangerously-*` flags, `--` option termination, and `--persistent` so
    Flare itself owns `orbit.toml`).
 7. **Starting never stops anything implicitly.** `start` refuses when another
@@ -85,12 +94,18 @@ on `spark-0` by the operator.
      nodes, such as dropping the file cache; clients cannot set or change it.
 8. **Metrics history is one hour at one sample per second, in memory.** Lost
    on restart; no database. Beside it Uplink keeps the highest prefill and
-   generation rates of the running launch since it first saw that launch.
+   generation rates of the running launch since it first saw that launch, plus
+   live Prometheus `/metrics` enrichment from rank zero (step latency, per-depth
+   MTP, CUDA graphs, prefix cache, Engram/KV-codec, v0.7.5 KV-page and
+   `process_*` gauges, and v0.7.7 request latency histograms, token sizes,
+   prefix-cache token hit rates, parked requests, and admission rejections).
 9. **Memory is reported per node from the GPU readings.** A GB10 shares
    memory between CPU and GPU, and Orbit reports the host's total and
    available memory as the GPU's, so those two numbers are the node's RAM
-   usage. KV cache use comes from the group's page counters (`total_pages`,
-   `free_pages`, `cached_pages`, `page_tokens`).
+   usage (`memory_kind` is `unified`, `device`, or `unknown` until a GPU sample
+   establishes it; Helios sleep guards fail closed on explicit level 1 when
+   `unified` or `unknown`). KV cache use comes from the group's page counters
+   (`total_pages`, `free_pages`, `cached_pages`, `page_tokens`).
 10. **The served URL is overridable.** Orbit reports the URL with the node's
     name as recorded in the orbit file (`http://spark-0:7777`). Uplink
     takes an optional public host to show instead.
@@ -106,13 +121,17 @@ on `spark-0` by the operator.
 
 All routes require the API key as a bearer token except `GET /api/health` and
 `GET /api/ready`. The table below captures the original core v1 routes; for the
-complete route specification (cores, catalog, services, maintenance, benchmarks,
-gateway hooks, OpenAI router, audit, doctor, config), see [docs/api.md](api.md).
+complete route specification (settings, safe restart, sleep/wake, cores,
+catalog, Ignition, services, maintenance, Quiet Hours, UPS, benchmarks &
+artifacts, gateway hooks, and the dedicated `:7979` OpenAI router with stateful
+`/v1/responses`, multi-model TTS voices, `/v1/videos`, hotswap, and optional
+`wake_sleeping_groups`), see [docs/api.md](api.md) and
+[docs/gateways.md](gateways.md).
 
 | Method and path | Purpose | State |
 |---|---|---|
-| `GET /api/health` | Uplink's version, `flare` version, and honest `ok` / `degraded` status | done |
-| `GET /api/ready` | Readiness probe (`200 OK` when healthy, `503` when degraded) | done |
+| `GET /api/health` | Uplink's version, `instance_id`, `flare` version, and honest `ok` / `degraded` status | done |
+| `GET /api/ready` | Readiness probe (`200 OK` when healthy, `503` when degraded; includes `instance_id`) | done |
 | `GET /api/cluster` | Nodes: reachable, memory total and free, disk free, GPUs, the group holding each GPU | done |
 | `GET /api/groups` | Saved groups: state, served model name, URL, running launch; retained runs with exit status | done |
 | `GET /api/metrics` | Live view and up to an hour of history for groups and nodes | done |
@@ -175,16 +194,21 @@ roughly SIZE minus 96 GiB being smaller than free memory minus 102 GiB.
 3. **Starting a model while another runs asks first.** The start button opens
    a confirmation along the lines of "Stop the current model to run this
    one?" and then calls Uplink's switch.
-4. **Views:** Overview (`/`: running model rates/requests/KV/MTP/Engram, UPS
-   wall power, per-node GPU/RDMA telemetry, and 1-hour uPlot history), Models
-   (`/models`: saved groups, unified `:7979` OpenAI router & hotswap status,
-   structured command builder, start/stop/switch, live logs), Services
-   (`/services`: multi-node ComfyUI & auxiliary GPU containers), Benchmarks
-   (`/benchmarks`: Astrolabe suite runner & history), Catalog (`/catalog`:
+4. **Views:** Overview (`/`: running model rates/requests/KV/MTP/Engram,
+   Request Latency & Pressure histograms/counters, UPS wall power, per-node
+   GPU/RDMA telemetry, and 1-hour uPlot history), Models (`/models`: saved
+   groups, unified `:7979` OpenAI router & hotswap/wake status, structured
+   command builder including `--core-parameter`, start/stop/sleep/wake/switch,
+   auto-clearing/dismissible `last_crash`, and live logs), Services (`/services`:
+   multi-node ComfyUI & auxiliary GPU containers), Benchmarks (`/benchmarks`:
+   Astrolabe suite runner, history, per-request `timings` digest, and sandboxed
+   artifact downloads from `[astrolabe].output_dir`), Catalog (`/catalog`:
    Ignition recipes, FLARE core inspector, storage inventory, downloads &
    relocations), and System (`/system`: Down Fleet, OS/firmware & HyperFlare
-   fleet updaters, UPS power controls, Quiet Hours, Doctor, Tools, Audit &
-   redacted Config).
+   fleet updaters, UPS power controls, Quiet Hours, Doctor, Tools, Audit,
+   redacted Config, and validated Settings with webhook `[[gateway_hook]]`
+   editing, draft/saved `ntfy` test, and Save & Restart Uplink). Inline error
+   and notice banners use a shared dismissible/auto-expiring alert pattern.
 5. **Stack:** Implemented with SvelteKit (`@sveltejs/adapter-node`), Tailwind
    CSS v4, and uPlot under `aurora/`, with `Dockerfile` and `docker-compose.yml`.
 
@@ -205,9 +229,9 @@ roughly SIZE minus 96 GiB being smaller than free memory minus 102 GiB.
   `key.pem`) encrypts traffic end-to-end without needing a separate reverse
   proxy on the Sparks; Caddy and Tailscale proxy examples are also provided
   under `uplink/examples/deploy/`.
-- **Memory footprint:** Uplink uses a 2-worker Tokio pool (~13–17 MiB `VmRSS`
-  on a 2-node fixture; ~**20–28 MiB steady-state RSS** on a 4-node DGX Spark
-  ring with a full hour of metrics history — see [README.md](../README.md)),
+- **Memory footprint:** Uplink uses a 2-worker Tokio pool (~10.9–11.7 MiB `VmRSS`
+  on a 2-node fixture; ~**20–28 MiB steady-state RSS** estimated on a 4-node DGX
+  Spark ring with a full hour of metrics history — see [README.md](../README.md)),
   keeping negligible pressure on unified memory and KV cache.
 - Node public keys, fingerprints and file contents are not served by the API.
 

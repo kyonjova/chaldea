@@ -1095,6 +1095,28 @@ pub fn estimate_tp_placements(
     (estimates, recommended, fit_verdict)
 }
 
+async fn probe_hf_model_metadata_for_app(
+    app: &App,
+    repo: &str,
+    rev: Option<&str>,
+) -> HfProbeSummary {
+    #[cfg(test)]
+    {
+        let hook = app
+            .catalog
+            .hf_probe_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            return hook(repo, rev);
+        }
+    }
+    #[cfg(not(test))]
+    let _ = app;
+    probe_hf_model_metadata(repo, rev).await
+}
+
 async fn probe_hf_model_metadata(repo: &str, rev: Option<&str>) -> HfProbeSummary {
     let rev_seg = rev
         .filter(|r| is_valid_revision(r))
@@ -1366,7 +1388,9 @@ pub async fn validate_ignition_model(
         _ => false,
     };
     let hf_probe = if needs_hf_probe && let Some(ref repo) = effective_repo {
-        Some(probe_hf_model_metadata(repo, matched.requested_revision.as_deref()).await)
+        Some(
+            probe_hf_model_metadata_for_app(app, repo, matched.requested_revision.as_deref()).await,
+        )
     } else {
         None
     };

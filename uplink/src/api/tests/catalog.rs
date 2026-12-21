@@ -2637,3 +2637,120 @@ RECIPE = Recipe(
     .await;
     ta.cleanup();
 }
+
+#[tokio::test]
+async fn ignition_validate_endpoint_reports_architecture_match_and_ambiguous_architecture() {
+    use crate::catalog::HfProbeSummary;
+
+    let dir = temp_test_dir("ign-arch-validate");
+    let models_dir = dir.join("models");
+    let recipes_repo = dir.join("recipes");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(recipes_repo.join("hyperflare_recipes/recipes/z_image")).unwrap();
+    std::fs::write(
+        recipes_repo.join("hyperflare_recipes/recipes/z_image/recipe.py"),
+        r#"
+RECIPE = Recipe(
+    name="z-image",
+    served_model_name="Z-Image-Turbo",
+    page_tokens=0,
+    checkpoints=(
+        Checkpoint(
+            alias="z-image-turbo",
+            repository="Tongyi-MAI/Z-Image-Turbo",
+            revision="1112223334",
+            architecture="ZImagePipeline",
+            stored_bytes=14 << 30,
+            device_bytes=16 << 30,
+        ),
+    ),
+    ranks={1: _c()},
+)
+"#,
+    )
+    .unwrap();
+
+    let ta = TestApp::builder("ign-arch-validate")
+        .dir(dir.clone())
+        .state_dir(dir.join("state"))
+        .recorded_metrics()
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.catalog.recipes = vec![crate::config::RecipeSourceConfig {
+                name: "diffusion".into(),
+                repo: None,
+                branch: "main".into(),
+                local_path: Some(recipes_repo.clone()),
+                baseline: Some(true),
+            }];
+        })
+        .build();
+
+    ta.app
+        .catalog
+        .set_hf_probe_for_test(|repo, _rev| HfProbeSummary {
+            repository: repo.to_owned(),
+            resolved_sha: Some("abcdef1234".into()),
+            model_type: None,
+            architectures: Vec::new(),
+            pipeline_class: Some("ZImagePipeline".into()),
+            weight_bytes: Some(16 << 30),
+            error: None,
+        });
+
+    // 1. Single matching Diffusers pipeline class -> 200 OK, status == "architecture_match", ignitable == false.
+    let (status, single) = post_json(
+        &ta.router,
+        "/api/catalog/ignition/validate",
+        &ta.key,
+        r#"{"model":"Example-Org/Custom-Z-Image","refresh":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{single}");
+    assert_eq!(single["status"], "architecture_match", "{single}");
+    assert_eq!(single["ignitable"], false, "{single}");
+    assert!(single["primary_match"].is_null(), "{single}");
+    assert_eq!(single["matches"].as_array().unwrap().len(), 1, "{single}");
+    assert_eq!(single["matches"][0]["alias"], "z-image-turbo", "{single}");
+    assert_eq!(single["hf_probe"]["pipeline_class"], "ZImagePipeline");
+
+    // 2. Multiple matching Diffusers pipeline classes -> 200 OK, status == "ambiguous_architecture", ignitable == false.
+    std::fs::create_dir_all(recipes_repo.join("hyperflare_recipes/recipes/z_image_alt")).unwrap();
+    std::fs::write(
+        recipes_repo.join("hyperflare_recipes/recipes/z_image_alt/recipe.py"),
+        r#"
+RECIPE = Recipe(
+    name="z-image-alt",
+    served_model_name="Z-Image-Alt",
+    page_tokens=0,
+    checkpoints=(
+        Checkpoint(
+            alias="z-image-alt",
+            repository="Example-Org/Z-Image-Alt",
+            revision="5556667778",
+            architecture="ZImagePipeline",
+            stored_bytes=14 << 30,
+            device_bytes=16 << 30,
+        ),
+    ),
+    ranks={1: _c()},
+)
+"#,
+    )
+    .unwrap();
+
+    let (status, ambig) = post_json(
+        &ta.router,
+        "/api/catalog/ignition/validate",
+        &ta.key,
+        r#"{"model":"Example-Org/Custom-Z-Image","refresh":true}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ambig}");
+    assert_eq!(ambig["status"], "ambiguous_architecture", "{ambig}");
+    assert_eq!(ambig["ignitable"], false, "{ambig}");
+    assert!(ambig["primary_match"].is_null(), "{ambig}");
+    assert_eq!(ambig["matches"].as_array().unwrap().len(), 2, "{ambig}");
+
+    ta.cleanup();
+}

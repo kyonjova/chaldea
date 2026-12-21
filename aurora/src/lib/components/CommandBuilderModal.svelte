@@ -8,19 +8,23 @@
 		HardDrive,
 		Info,
 		Play,
+		Plus,
 		Search,
 		ShieldAlert,
 		SlidersHorizontal,
 		Terminal,
+		Trash2,
 		X
 	} from '@lucide/svelte';
 	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import ModalShell from '$lib/components/ModalShell.svelte';
 	import { fmtBytes } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		BuiltOrbitRun,
 		CoreInspectResponse,
+		CoreParameterSpec,
 		CoreTrustInfo,
 		OrbitRunSpec,
 		PlacementsResponse,
@@ -70,6 +74,15 @@
 	let sleepOnIdle = $state<string>('');
 	let sleepOnIdleLevel = $state<'auto' | '1' | '2'>('auto');
 	let wakeOnRequest = $state(false);
+
+	interface CoreParamRow {
+		id: number;
+		name: string;
+		value: string | number | null;
+	}
+
+	let coreParams = $state<CoreParamRow[]>([]);
+	let nextCoreParamId = 1;
 
 	// "Other / Custom --flags" blank input box (validated by Uplink extra_args)
 	let showCustomFlags = $state(false);
@@ -146,6 +159,7 @@
 			sleepOnIdle = '';
 			sleepOnIdleLevel = 'auto';
 			wakeOnRequest = false;
+			coreParams = [];
 			showCustomFlags = false;
 			customFlagsText = '';
 			error = null;
@@ -313,7 +327,52 @@
 		}
 	}
 
-	function buildSpec(dryRun: boolean): OrbitRunSpec {
+	function addCoreParam() {
+		if (coreParams.length >= 64) return;
+		coreParams = [...coreParams, { id: nextCoreParamId++, name: '', value: '' }];
+	}
+
+	function removeCoreParam(id: number) {
+		coreParams = coreParams.filter((row) => row.id !== id);
+	}
+
+	function collectCoreParameters(): { params: CoreParameterSpec[]; error: string | null } {
+		const params: CoreParameterSpec[] = [];
+		for (const row of coreParams) {
+			const trimmedName = row.name.trim();
+			const rawValue = String(row.value ?? '').trim();
+			if (!trimmedName && !rawValue) continue;
+			if (!trimmedName) {
+				return { params: [], error: 'Each core parameter requires a parameter name' };
+			}
+			if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(trimmedName)) {
+				return {
+					params: [],
+					error: `Invalid core parameter name '${trimmedName}' (use 1–64 ASCII chars matching [A-Za-z0-9_][A-Za-z0-9_.-]*)`
+				};
+			}
+			if (!rawValue) {
+				return {
+					params: [],
+					error: `Core parameter '${trimmedName}' requires a finite FP32 number`
+				};
+			}
+			const parsed = Number(rawValue);
+			if (!Number.isFinite(parsed) || !Number.isFinite(Math.fround(parsed))) {
+				return {
+					params: [],
+					error: `Core parameter '${trimmedName}' must be a finite FP32 number`
+				};
+			}
+			params.push({ name: trimmedName, value: parsed });
+		}
+		if (params.length > 64) {
+			return { params: [], error: 'Too many core parameters (max 64 entries)' };
+		}
+		return { params, error: null };
+	}
+
+	function buildSpec(dryRun: boolean, coreParameters: CoreParameterSpec[]): OrbitRunSpec {
 		const extraArgs = showCustomFlags
 			? customFlagsText
 					.trim()
@@ -344,6 +403,7 @@
 				activeTrust?.needs_approval && approveThirdParty ? (activeTrust.namespace ?? null) : null,
 			approve_key_fingerprint:
 				activeTrust?.needs_approval && approveThirdParty ? (activeTrust.fingerprint ?? null) : null,
+			...(coreParameters.length > 0 ? { core_parameters: coreParameters } : {}),
 			extra_args: extraArgs
 		};
 	}
@@ -355,11 +415,21 @@
 			error = 'Select a downloaded core or enter a valid path / HF repo';
 			return;
 		}
+		const collected = collectCoreParameters();
+		if (collected.error) {
+			error = collected.error;
+			preview = null;
+			return;
+		}
 		busy = true;
 		try {
-			const res = await apiPost<BuiltOrbitRun>('/api/groups/build-command', buildSpec(false), {
-				fallbackError: 'Validation failed'
-			});
+			const res = await apiPost<BuiltOrbitRun>(
+				'/api/groups/build-command',
+				buildSpec(false, collected.params),
+				{
+					fallbackError: 'Validation failed'
+				}
+			);
 			if (!res.ok) {
 				error = res.error;
 				preview = null;
@@ -382,11 +452,16 @@
 			error = 'Group name is required when --persistent is checked';
 			return;
 		}
+		const collected = collectCoreParameters();
+		if (collected.error) {
+			error = collected.error;
+			return;
+		}
 		busy = true;
 		try {
 			const res = await apiPost<{ output?: string; command?: string }>(
 				'/api/groups/launch',
-				buildSpec(dryRun),
+				buildSpec(dryRun, collected.params),
 				{ fallbackError: 'Launch failed' }
 			);
 			if (!res.ok) {
@@ -810,6 +885,66 @@
 					{/if}
 				</div>
 
+				<!-- Core Parameters (--core-parameter) -->
+				<div class="space-y-2 rounded-xl p-3" style="background: var(--c-bg)">
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<div>
+							<span class="font-semibold" style="color: var(--c-subtext)">
+								Core Parameters <span class="font-mono text-[10px]">(--core-parameter)</span>
+							</span>
+							<p class="text-[11px]" style="color: var(--c-muted)">
+								Optional runtime FP32 overrides (emitted as <code class="font-mono">--core-parameter NAME=VALUE</code>).
+							</p>
+						</div>
+						<button
+							type="button"
+							disabled={coreParams.length >= 64}
+							class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-semibold transition hover:bg-white/10 disabled:opacity-45"
+							style="border-color: var(--c-border); color: var(--c-cyan)"
+							onclick={addCoreParam}
+						>
+							<Plus class="h-3.5 w-3.5" />
+							Add Parameter
+						</button>
+					</div>
+
+					{#if coreParams.length > 0}
+						<div class="space-y-1.5">
+							{#each coreParams as row, idx (row.id)}
+								<div class="flex items-center gap-2">
+									<input
+										id={`cb-core-param-name-${row.id}`}
+										bind:value={row.name}
+										aria-label={`Core parameter ${idx + 1} name`}
+										placeholder="guidance_scale"
+										class="min-h-9 min-w-0 flex-1 rounded-lg border px-2.5 font-mono text-xs outline-none"
+										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+									/>
+									<input
+										id={`cb-core-param-val-${row.id}`}
+										type="number"
+										step="any"
+										bind:value={row.value}
+										aria-label={`Core parameter ${idx + 1} value`}
+										placeholder="3.5"
+										class="min-h-9 w-32 shrink-0 rounded-lg border px-2.5 font-mono text-xs outline-none"
+										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+									/>
+									<button
+										type="button"
+										class="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded-lg border transition hover:bg-white/10"
+										style="border-color: var(--c-border); color: var(--c-muted)"
+										aria-label="Remove parameter"
+										onclick={() => removeCoreParam(row.id)}
+									>
+										<Trash2 class="h-3.5 w-3.5" />
+									</button>
+								</div>
+							{/each}
+						</div>
+					{/if}
+				</div>
+
 				<!-- Standard Toggles + "Other / More Flags" Checkbox -->
 				<div class="flex flex-wrap gap-x-5 gap-y-2 pt-1" style="color: var(--c-subtext)">
 					<label class="flex cursor-pointer items-center gap-2 select-none">
@@ -886,9 +1021,7 @@
 				{/if}
 
 				{#if error}
-					<div class="rounded-xl border p-3 text-xs font-medium" style="background: color-mix(in srgb, var(--c-crimson) 12%, var(--c-bg)); border-color: var(--c-crimson); color: var(--c-crimson)">
-						{error}
-					</div>
+					<AlertBanner tone="error" message={error} ondismiss={() => (error = null)} />
 				{/if}
 			</div>
 

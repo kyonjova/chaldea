@@ -167,29 +167,34 @@ impl UpsReading {
             format!("On Mains · Charging ({raw_status})")
         } else if on_line {
             format!("On Mains ({raw_status})")
-        } else if raw_status.is_empty() {
+        } else if raw_status.trim().is_empty() {
             "Unknown".to_owned()
         } else {
             raw_status.clone()
         };
 
+        // Reject non-finite or out-of-range NUT telemetry rather than saturating to 0% or 100%,
+        // so corrupted readings like "-5", "NaN", or "-inf" can never trigger false low-battery
+        // shutdowns.
         let battery_charge = vars
             .get("battery.charge")
-            .and_then(|v| v.parse::<f64>().ok())
-            .map(|n| n.round().clamp(0.0, 100.0) as u8);
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
+            .map(|n| n.round() as u8);
         let battery_runtime_secs = vars
             .get("battery.runtime")
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|n| *n >= 0.0)
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.0 && *n <= u64::MAX as f64)
             .map(|n| n.round() as u64);
         let load_pct = vars
             .get("ups.load")
-            .and_then(|v| v.parse::<f64>().ok())
-            .map(|n| n.round().clamp(0.0, 100.0) as u8);
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite() && (0.0..=f64::from(u8::MAX)).contains(n))
+            .map(|n| n.round() as u8);
         let realpower_nominal_w = vars
             .get("ups.realpower.nominal")
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|n| *n > 0.0)
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n > 0.0 && *n <= f64::from(u32::MAX))
             .map(|n| n.round() as u32);
         let estimated_load_w = match (load_pct, realpower_nominal_w) {
             (Some(pct), Some(nom)) => Some(((u64::from(pct) * u64::from(nom)) / 100) as u32),
@@ -197,10 +202,12 @@ impl UpsReading {
         };
         let input_voltage = vars
             .get("input.voltage")
-            .and_then(|v| v.parse::<f64>().ok());
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.0);
         let output_voltage = vars
             .get("output.voltage")
-            .and_then(|v| v.parse::<f64>().ok());
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.0);
         let model = vars
             .get("ups.model")
             .or_else(|| vars.get("device.model"))
@@ -395,8 +402,12 @@ pub fn process_poll(
     now: Instant,
     now_ms: u64,
 ) -> Vec<UpsAction> {
-    st.last_poll_at = Some(now_ms);
     let mut actions = Vec::new();
+    if !cfg.enabled {
+        st.connection_state = "disabled".to_owned();
+        return actions;
+    }
+    st.last_poll_at = Some(now_ms);
 
     match outcome {
         NutPollOutcome::Stale => {
@@ -1980,5 +1991,648 @@ mod tests {
             mgr.snapshot()["unloaded_groups"],
             serde_json::json!(["ds41f"])
         );
+    }
+
+    fn has_unload_or_shutdown(actions: &[UpsAction]) -> bool {
+        actions.iter().any(|a| {
+            matches!(
+                a,
+                UpsAction::UnloadAndNotify { .. } | UpsAction::ShutdownAndNotify { .. }
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn fault_matrix_never_unloads_or_shuts_down_on_stale_or_disconnected_polls() {
+        let base_cfg = UpsConfig {
+            enabled: true,
+            debounce_seconds: 10,
+            shutdown_after_seconds: 300,
+            low_battery_pct: 20,
+            ..UpsConfig::default()
+        };
+        let t0 = Instant::now();
+
+        struct StaleCase {
+            label: &'static str,
+            cfg: UpsConfig,
+            timeline: Vec<(u64, NutPollOutcome)>,
+            expected_conn: &'static str,
+        }
+
+        let cases = [
+            StaleCase {
+                label: "ol_then_prolonged_data_stale_past_shutdown",
+                cfg: base_cfg.clone(),
+                timeline: vec![
+                    (0, NutPollOutcome::Ok(reading_with("OL", 100))),
+                    (5, NutPollOutcome::Stale),
+                    (15, NutPollOutcome::Stale),
+                    (120, NutPollOutcome::Stale),
+                    (360, NutPollOutcome::Stale),
+                ],
+                expected_conn: "stale",
+            },
+            StaleCase {
+                label: "ol_then_prolonged_unreachable_past_shutdown",
+                cfg: base_cfg.clone(),
+                timeline: vec![
+                    (0, NutPollOutcome::Ok(reading_with("OL", 100))),
+                    (5, NutPollOutcome::Unreachable("connection refused".into())),
+                    (20, NutPollOutcome::Unreachable("read timed out".into())),
+                    (360, NutPollOutcome::Unreachable("eof".into())),
+                ],
+                expected_conn: "unreachable",
+            },
+            StaleCase {
+                label: "brief_ob_followed_by_stale_and_unreachable_past_all_thresholds",
+                cfg: base_cfg.clone(),
+                timeline: vec![
+                    (0, NutPollOutcome::Ok(reading_with("OB DISCHRG", 95))),
+                    (5, NutPollOutcome::Stale),
+                    (15, NutPollOutcome::Stale),
+                    (310, NutPollOutcome::Stale),
+                    (350, NutPollOutcome::Unreachable("timeout".into())),
+                    (400, NutPollOutcome::Stale),
+                ],
+                expected_conn: "stale",
+            },
+            StaleCase {
+                label: "cold_start_stale_and_unreachable_only",
+                cfg: base_cfg.clone(),
+                timeline: vec![
+                    (0, NutPollOutcome::Stale),
+                    (20, NutPollOutcome::Unreachable("connect refused".into())),
+                    (350, NutPollOutcome::Stale),
+                ],
+                expected_conn: "stale",
+            },
+            StaleCase {
+                label: "disabled_config_ignores_ob_lb_fsd",
+                cfg: UpsConfig {
+                    enabled: false,
+                    debounce_seconds: 0,
+                    shutdown_after_seconds: 1,
+                    low_battery_pct: 99,
+                    ..UpsConfig::default()
+                },
+                timeline: vec![
+                    (0, NutPollOutcome::Ok(reading_with("OB LB FSD", 5))),
+                    (10, NutPollOutcome::Ok(reading_with("OB LB FSD", 1))),
+                ],
+                expected_conn: "disabled",
+            },
+        ];
+
+        for StaleCase {
+            label,
+            cfg,
+            timeline,
+            expected_conn,
+        } in cases
+        {
+            let mut st = UpsRuntimeState::default();
+            for (secs, outcome) in timeline {
+                let acts = process_poll(
+                    &mut st,
+                    &cfg,
+                    outcome,
+                    t0 + Duration::from_secs(secs),
+                    1_000 + secs * 1_000,
+                );
+                assert!(
+                    !has_unload_or_shutdown(&acts),
+                    "case '{label}' at t+{secs}s unexpectedly fired power action: {acts:?}"
+                );
+            }
+            assert_eq!(st.connection_state, expected_conn, "case '{label}'");
+            assert!(!st.unloaded_for_outage, "case '{label}'");
+            assert!(!st.shutdown_triggered, "case '{label}'");
+        }
+
+        // End-to-end TCP protocol faults against a mock upsd server also map to Stale/Unreachable
+        // and never emit power actions when fed into `process_poll`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let responses: &[&[u8]] = &[
+                b"ERR DATA-STALE\n",
+                b"ERR UNKNOWN-UPS\n",
+                // Truncated response: EOF right after BEGIN without any VAR lines or END.
+                b"BEGIN LIST VAR cyberpower\n",
+                // Immediate disconnect with zero bytes.
+                b"",
+            ];
+            for resp in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = String::new();
+                let mut reader = BufReader::new(&mut sock);
+                let _ = reader.read_line(&mut req).await;
+                if !resp.is_empty() {
+                    let _ = reader.get_mut().write_all(resp).await;
+                }
+            }
+        });
+
+        let mut st = UpsRuntimeState::default();
+        let _ = process_poll(
+            &mut st,
+            &base_cfg,
+            NutPollOutcome::Ok(reading_with("OB DISCHRG", 90)),
+            t0,
+            1_000,
+        );
+        for (idx, secs) in [15u64, 60, 320, 400].into_iter().enumerate() {
+            let outcome = poll_nut_vars("127.0.0.1", port, "cyberpower").await;
+            if idx == 0 {
+                assert_eq!(outcome, NutPollOutcome::Stale);
+            } else {
+                assert!(
+                    matches!(outcome, NutPollOutcome::Unreachable(_)),
+                    "expected Unreachable for fault #{idx}, got {outcome:?}"
+                );
+            }
+            let acts = process_poll(
+                &mut st,
+                &base_cfg,
+                outcome,
+                t0 + Duration::from_secs(secs),
+                1_000 + secs * 1_000,
+            );
+            assert!(
+                !has_unload_or_shutdown(&acts),
+                "TCP fault #{idx} at t+{secs}s must never trigger power action: {acts:?}"
+            );
+        }
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn fault_matrix_flickers_reset_debounce_and_never_accumulate_across_ol_gaps() {
+        let cfg = UpsConfig {
+            enabled: true,
+            debounce_seconds: 10,
+            shutdown_after_seconds: 300,
+            low_battery_pct: 20,
+            on_restore: UpsRestoreMode::ResumeLast,
+            restore_settle_seconds: 30,
+            ..UpsConfig::default()
+        };
+        let t0 = Instant::now();
+
+        // 1. Single flicker shorter than debounce (9s OB then OL) -> zero actions at all.
+        let mut st = UpsRuntimeState::default();
+        for (secs, status) in [
+            (0, "OL"),
+            (10, "OB DISCHRG"),
+            (19, "OB DISCHRG"),
+            (20, "OL"),
+        ] {
+            let acts = process_poll(
+                &mut st,
+                &cfg,
+                NutPollOutcome::Ok(reading_with(status, 95)),
+                t0 + Duration::from_secs(secs),
+                1_000 + secs * 1_000,
+            );
+            assert!(
+                acts.is_empty(),
+                "brief flicker at t+{secs}s ({status}) must emit no actions: {acts:?}"
+            );
+        }
+        assert!(st.on_battery_since.is_none());
+
+        // 2. 40 repeated 9-second OB flickers separated by 1-second OL gaps:
+        //    cumulative OB duration is 360s (> debounce_seconds AND > shutdown_after_seconds!),
+        //    yet every OL resets `on_battery_since` so neither unload nor shutdown ever fires.
+        let mut st_rep = UpsRuntimeState::default();
+        for cycle in 0..40u64 {
+            let base = cycle * 10;
+            for (offset, status) in [(0, "OB DISCHRG"), (5, "OB DISCHRG"), (9, "OB DISCHRG")] {
+                let secs = base + offset;
+                let acts = process_poll(
+                    &mut st_rep,
+                    &cfg,
+                    NutPollOutcome::Ok(reading_with(status, 90)),
+                    t0 + Duration::from_secs(secs),
+                    1_000 + secs * 1_000,
+                );
+                assert!(
+                    acts.is_empty(),
+                    "cycle {cycle} t+{secs}s must stay debounced: {acts:?}"
+                );
+            }
+            let ol_secs = base + 9;
+            // Return to OL at +9.5s (strictly below the 10s debounce threshold) before the next cycle.
+            let ol_inst = t0 + Duration::from_secs(ol_secs) + Duration::from_millis(500);
+            let acts = process_poll(
+                &mut st_rep,
+                &cfg,
+                NutPollOutcome::Ok(reading_with("OL", 92)),
+                ol_inst,
+                1_000 + ol_secs * 1_000 + 500,
+            );
+            assert!(
+                acts.is_empty(),
+                "OL reset after un-unloaded flicker cycle {cycle} must emit no actions: {acts:?}"
+            );
+            assert!(
+                st_rep.on_battery_since.is_none(),
+                "OL must clear on_battery_since on cycle {cycle}"
+            );
+        }
+        assert!(!st_rep.unloaded_for_outage);
+        assert!(!st_rep.shutdown_triggered);
+
+        // 3. OB flicker + DATA-STALE blip + OL recovery + fresh OB shorter than debounce:
+        //    timer resets on OL so the second OB starts a brand-new debounce window.
+        let mut st_mix = UpsRuntimeState::default();
+        let seq = [
+            (0, NutPollOutcome::Ok(reading_with("OB DISCHRG", 95))),
+            (5, NutPollOutcome::Stale),
+            (8, NutPollOutcome::Ok(reading_with("OL", 95))),
+            (9, NutPollOutcome::Ok(reading_with("OB DISCHRG", 94))),
+            (18, NutPollOutcome::Ok(reading_with("OB DISCHRG", 93))),
+            (19, NutPollOutcome::Ok(reading_with("OL", 94))),
+        ];
+        for (secs, outcome) in seq {
+            let acts = process_poll(
+                &mut st_mix,
+                &cfg,
+                outcome,
+                t0 + Duration::from_secs(secs),
+                1_000 + secs * 1_000,
+            );
+            assert!(
+                !has_unload_or_shutdown(&acts),
+                "mixed flicker+stale sequence at t+{secs}s must not fire power action: {acts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fault_matrix_malformed_and_adversarial_nut_variables_never_trigger_power_actions() {
+        let cfg = UpsConfig {
+            enabled: true,
+            debounce_seconds: 10,
+            shutdown_after_seconds: 300,
+            low_battery_pct: 20,
+            ..UpsConfig::default()
+        };
+        let t0 = Instant::now();
+
+        let make_vars = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+
+        struct NonOutageCase {
+            label: &'static str,
+            vars: BTreeMap<String, String>,
+            expected_charge: Option<u8>,
+            expected_status_label: Option<&'static str>,
+        }
+
+        // Matrix A: Non-OB / malformed `ups.status` payloads — must NEVER fire unload or shutdown
+        // even when repeated for 400s (> debounce and > shutdown_after_seconds).
+        let non_outage_cases = [
+            NonOutageCase {
+                label: "missing_ups_status",
+                vars: make_vars(&[]),
+                expected_charge: None,
+                expected_status_label: Some("Unknown"),
+            },
+            NonOutageCase {
+                label: "empty_ups_status",
+                vars: make_vars(&[("ups.status", ""), ("battery.charge", "10")]),
+                expected_charge: Some(10),
+                expected_status_label: Some("Unknown"),
+            },
+            NonOutageCase {
+                label: "whitespace_only_ups_status",
+                vars: make_vars(&[("ups.status", "   \t  "), ("battery.charge", "5")]),
+                expected_charge: Some(5),
+                expected_status_label: Some("Unknown"),
+            },
+            NonOutageCase {
+                label: "garbage_ups_status",
+                vars: make_vars(&[("ups.status", "GARBAGE ??? ; rm -rf /")]),
+                expected_charge: None,
+                expected_status_label: None,
+            },
+            NonOutageCase {
+                label: "calibration_and_trim_only",
+                vars: make_vars(&[("ups.status", "CALIB TRIM BOOST BYPASS")]),
+                expected_charge: None,
+                expected_status_label: None,
+            },
+            NonOutageCase {
+                label: "lb_alone_without_ob_or_fsd",
+                vars: make_vars(&[("ups.status", "LB"), ("battery.charge", "5")]),
+                expected_charge: Some(5),
+                expected_status_label: None,
+            },
+            NonOutageCase {
+                label: "ol_with_unknown_tokens",
+                vars: make_vars(&[
+                    ("ups.status", "OL TRIM UNKNOWN_FLAG ???"),
+                    ("battery.charge", "100"),
+                ]),
+                expected_charge: Some(100),
+                expected_status_label: None,
+            },
+            NonOutageCase {
+                label: "ol_with_zero_charge_and_lb",
+                vars: make_vars(&[("ups.status", "OL LB CHRG"), ("battery.charge", "0")]),
+                expected_charge: Some(0),
+                expected_status_label: None,
+            },
+            NonOutageCase {
+                label: "ol_with_adversarial_numeric_vars",
+                vars: make_vars(&[
+                    ("ups.status", "OL"),
+                    ("battery.charge", "NaN"),
+                    ("battery.runtime", "inf"),
+                    ("ups.load", "-50"),
+                    ("ups.realpower.nominal", "NaN"),
+                    ("input.voltage", "-inf"),
+                    ("output.voltage", "not-a-voltage"),
+                ]),
+                expected_charge: None,
+                expected_status_label: None,
+            },
+        ];
+
+        for NonOutageCase {
+            label,
+            vars,
+            expected_charge,
+            expected_status_label,
+        } in non_outage_cases
+        {
+            let reading = UpsReading::from_vars(&vars);
+            assert_eq!(
+                reading.battery_charge, expected_charge,
+                "case '{label}' battery_charge"
+            );
+            if let Some(lbl) = expected_status_label {
+                assert_eq!(reading.status_label, lbl, "case '{label}' status_label");
+            }
+            if label == "ol_with_adversarial_numeric_vars" {
+                assert!(reading.battery_runtime_secs.is_none());
+                assert!(reading.load_pct.is_none());
+                assert!(reading.realpower_nominal_w.is_none());
+                assert!(reading.estimated_load_w.is_none());
+                assert!(reading.input_voltage.is_none());
+                assert!(reading.output_voltage.is_none());
+            }
+
+            let mut st = UpsRuntimeState::default();
+            for secs in [0u64, 5, 15, 120, 400] {
+                let acts = process_poll(
+                    &mut st,
+                    &cfg,
+                    NutPollOutcome::Ok(reading.clone()),
+                    t0 + Duration::from_secs(secs),
+                    1_000 + secs * 1_000,
+                );
+                assert!(
+                    !has_unload_or_shutdown(&acts),
+                    "case '{label}' at t+{secs}s must never fire power action: {acts:?}"
+                );
+            }
+        }
+
+        // Matrix B: Malformed / missing / out-of-range `battery.charge` on a brief `OB` pulse
+        // (within `debounce_seconds`, with `low_battery_pct = 20`) MUST parse as `None` and
+        // NEVER trigger a false immediate low-battery shutdown or unload.
+        let bad_charge_cases: &[(&str, Option<&str>)] = &[
+            ("missing_charge", None),
+            ("empty_charge", Some("")),
+            ("whitespace_charge", Some("   ")),
+            ("alpha_charge", Some("abc")),
+            ("percent_suffix_charge", Some("15%")),
+            ("na_charge", Some("N/A")),
+            ("nan_charge", Some("NaN")),
+            ("pos_inf_charge", Some("inf")),
+            ("neg_inf_charge", Some("-inf")),
+            ("negative_one_charge", Some("-1")),
+            ("negative_small_charge", Some("-0.1")),
+            ("negative_large_charge", Some("-100")),
+            ("over_100_decimal_charge", Some("100.1")),
+            ("over_100_int_charge", Some("150")),
+            ("huge_charge", Some("999999")),
+        ];
+
+        for &(label, charge_val) in bad_charge_cases {
+            let mut vars = make_vars(&[("ups.status", "OB DISCHRG")]);
+            if let Some(v) = charge_val {
+                vars.insert("battery.charge".to_owned(), v.to_owned());
+            }
+            let reading = UpsReading::from_vars(&vars);
+            assert_eq!(
+                reading.battery_charge, None,
+                "case '{label}' ({charge_val:?}) must reject malformed battery.charge as None"
+            );
+
+            let mut st = UpsRuntimeState::default();
+            for secs in [0u64, 5, 9] {
+                let acts = process_poll(
+                    &mut st,
+                    &cfg,
+                    NutPollOutcome::Ok(reading.clone()),
+                    t0 + Duration::from_secs(secs),
+                    1_000 + secs * 1_000,
+                );
+                assert!(
+                    !has_unload_or_shutdown(&acts),
+                    "case '{label}' at t+{secs}s (< debounce) must never fire unload or false low-battery shutdown: {acts:?}"
+                );
+            }
+            assert!(
+                !st.shutdown_triggered,
+                "case '{label}' must not latch shutdown_triggered"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fault_matrix_lease_contention_and_active_workload_guards() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-ups-fault-guards-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stop_marker = dir.join("flare-stop-invoked");
+        let shutdown_marker = dir.join("shutdown-cmd-invoked");
+        let fake_flare = dir.join("fake-flare");
+        let local_node = crate::sys::hostname_short();
+        let ls_json = serde_json::json!({
+            "cluster": "sparks",
+            "saved": [{
+                "name": "glm53f",
+                "state": "running",
+                "model": "GLM",
+                "url": format!("http://{local_node}:8000"),
+                "nodes": [local_node],
+            }],
+            "nodes": [{
+                "name": local_node,
+                "reachable": true,
+                "groups": [{"id": "g-live", "name": "glm53f", "running": true, "rank": 0}]
+            }]
+        });
+        std::fs::write(
+            &fake_flare,
+            format!(
+                "#!/bin/sh\nif [ \"$2\" = \"ls\" ]; then\n  cat <<'EOF'\n{ls_json}\nEOF\n  exit 0\nfi\nif [ \"$2\" = \"stop\" ]; then\n  touch '{}'\n  exit 0\nfi\nexit 0\n",
+                stop_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_shutdown = dir.join("fake-shutdown");
+        std::fs::write(
+            &fake_shutdown,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", shutdown_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_shutdown, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let keys = crate::keys::Keys::open(&dir).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.ups.enabled = true;
+        cfg.ups.unload_on_battery = true;
+        cfg.ups.debounce_seconds = 0;
+        cfg.maintenance.shutdown_cmd = vec![fake_shutdown.display().to_string()];
+        cfg.maintenance.nodes = vec![local_node];
+        let app = Arc::new(crate::api::App::new(
+            cfg,
+            crate::flare::Flare::cli(fake_flare.clone(), Some("sparks".into()), Vec::new()),
+            Arc::new(crate::metrics::Store::new()),
+            keys,
+            None,
+            dir.join("state"),
+        ));
+
+        // 1. Non-preemptible `"maintenance"` lease (e.g. in-flight apt/firmware upgrade):
+        //    BOTH UPS unload AND UPS emergency shutdown must refuse without preempting the lease
+        //    or invoking `flare orbit stop` / `shutdown_cmd`, and both must arm retry cooldowns.
+        let maint_lease = app
+            .fleet_lease
+            .try_acquire_non_preemptible("maintenance", "apt upgrade in progress")
+            .expect("acquire non-preemptible maintenance lease");
+        let inflight_guard = app.openai.acquire_inflight("glm53f");
+
+        dispatch_and_wait(
+            &app,
+            UpsAction::UnloadAndNotify {
+                announce: false,
+                battery_charge: Some(75),
+                runtime_secs: Some(600),
+                load_pct: Some(40),
+            },
+        )
+        .await;
+        assert!(
+            !stop_marker.exists(),
+            "UPS unload must NEVER stop running groups while maintenance holds FleetLease"
+        );
+        assert_eq!(
+            app.fleet_lease.current().map(|h| h.owner),
+            Some("maintenance")
+        );
+        let snap_u = app.ups.snapshot();
+        assert_eq!(snap_u["unloaded_for_outage"], false);
+        assert!(
+            snap_u["last_event"]
+                .as_str()
+                .unwrap_or("")
+                .contains("retrying"),
+            "expected unload retry event under maintenance lease: {snap_u}"
+        );
+
+        dispatch_and_wait(
+            &app,
+            UpsAction::ShutdownAndNotify {
+                announce: false,
+                reason: "low battery".to_owned(),
+                battery_charge: Some(15),
+                runtime_secs: Some(90),
+            },
+        )
+        .await;
+        assert!(
+            !shutdown_marker.exists(),
+            "UPS emergency shutdown must NEVER preempt a non-preemptible maintenance upgrade lease"
+        );
+        assert_eq!(
+            app.fleet_lease.current().map(|h| h.owner),
+            Some("maintenance")
+        );
+        let snap_sd = app.ups.snapshot();
+        assert_eq!(snap_sd["shutdown_triggered"], false);
+        assert!(
+            snap_sd["shutdown_retry_in_seconds"].is_u64(),
+            "failed shutdown under non-preemptible lease must arm retry cooldown: {snap_sd}"
+        );
+
+        drop(inflight_guard);
+        drop(maint_lease);
+
+        // 2. While a shutdown is actively executing (`shutdown_in_flight`), `try_begin_unload`
+        //    refuses and `unload_for_ups` returns without calling `flare orbit stop`.
+        let sd_guard = app
+            .ups
+            .try_begin_shutdown()
+            .expect("acquire shutdown_in_flight");
+        assert!(app.ups.is_shutdown_executing());
+        assert!(app.ups.try_begin_unload().is_none());
+        let res = quiet_hours::unload_for_ups(&app).await;
+        assert!(!res.had_active_workloads);
+        assert!(!res.had_errors);
+        assert!(
+            !stop_marker.exists(),
+            "unload_for_ups must bail out while emergency shutdown is executing"
+        );
+        drop(sd_guard);
+
+        // 3. When `unload_on_battery = false`, dispatching `UnloadAndNotify` never stops groups.
+        let keys2 = crate::keys::Keys::open(&dir.join("k2")).unwrap();
+        let mut cfg_no_unload = crate::config::Config::default();
+        cfg_no_unload.ups.enabled = true;
+        cfg_no_unload.ups.unload_on_battery = false;
+        let app_no_unload = Arc::new(crate::api::App::new(
+            cfg_no_unload,
+            crate::flare::Flare::cli(fake_flare, Some("sparks".into()), Vec::new()),
+            Arc::new(crate::metrics::Store::new()),
+            keys2,
+            None,
+            dir.join("state2"),
+        ));
+        dispatch_and_wait(
+            &app_no_unload,
+            UpsAction::UnloadAndNotify {
+                announce: false,
+                battery_charge: Some(70),
+                runtime_secs: Some(500),
+                load_pct: Some(30),
+            },
+        )
+        .await;
+        assert!(
+            !stop_marker.exists(),
+            "unload_on_battery=false must never stop running groups"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

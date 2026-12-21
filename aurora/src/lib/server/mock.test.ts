@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { RequestEvent } from '@sveltejs/kit';
-import { handleMockApi, resetMockForTests } from './mock.ts';
+import { handleMockApi, resetMockForTests, setMockCrashForTests } from './mock.ts';
+import { applyGatewayHooksUpdate } from './mock-settings.ts';
 import auroraPackage from '../../../package.json' with { type: 'json' };
 
 test.beforeEach(() => resetMockForTests());
@@ -541,4 +542,593 @@ test('mock doctor includes read-only fabric checks when fabric mode is requested
 	);
 	const empty = (await emptyRes.json()) as { checks: { name: string; status: string }[] };
 	assert.ok(empty.checks.some((check) => check.name === 'fabric' && check.status === 'warn'));
+});
+
+test('mock health and ready expose instance_id and POST /api/system/restart gates busy work and rotates instance_id', async () => {
+	const healthBefore = (await (
+		await handleMockApi(fakeEvent('GET', 'health'), 'health')
+	).json()) as { healthy: boolean; instance_id?: string };
+	const readyBefore = (await (await handleMockApi(fakeEvent('GET', 'ready'), 'ready')).json()) as {
+		healthy: boolean;
+		instance_id?: string;
+	};
+	assert.equal(healthBefore.healthy, true);
+	assert.ok(healthBefore.instance_id);
+	assert.equal(readyBefore.instance_id, healthBefore.instance_id);
+
+	// Unknown field rejected with 400.
+	const badReq = await handleMockApi(
+		fakeEvent('POST', 'system/restart', { bogus: true }),
+		'system/restart'
+	);
+	assert.equal(badReq.status, 400);
+
+	// Busy benchmark blocks non-forced restart with 409 + busy payload.
+	const benchStart = await handleMockApi(
+		fakeEvent('POST', 'benchmark', { suites: ['smoke'] }),
+		'benchmark'
+	);
+	assert.equal(benchStart.status, 202);
+	const busyRestart = await handleMockApi(
+		fakeEvent('POST', 'system/restart', { force: false }),
+		'system/restart'
+	);
+	assert.equal(busyRestart.status, 409);
+	const busyBody = (await busyRestart.json()) as {
+		error: string;
+		busy: {
+			lease: { owner: string; reason: string } | null;
+			active_streams: number;
+			active_video_jobs: number;
+			hotswap_active: boolean;
+		};
+	};
+	assert.equal(busyBody.busy.lease?.owner, 'benchmark');
+	assert.equal(busyBody.busy.active_video_jobs, 0);
+	assert.equal(busyBody.busy.hotswap_active, false);
+
+	// Forced restart succeeds with 202 and rotates instance_id.
+	const forced = await handleMockApi(
+		fakeEvent('POST', 'system/restart', { force: true }),
+		'system/restart'
+	);
+	assert.equal(forced.status, 202);
+	const forcedBody = (await forced.json()) as {
+		ok: boolean;
+		mode: string;
+		previous_instance_id: string;
+	};
+	assert.equal(forcedBody.ok, true);
+	assert.equal(forcedBody.previous_instance_id, healthBefore.instance_id);
+
+	const healthAfter = (await (
+		await handleMockApi(fakeEvent('GET', 'health'), 'health')
+	).json()) as { instance_id?: string };
+	assert.ok(healthAfter.instance_id);
+	assert.notEqual(healthAfter.instance_id, healthBefore.instance_id);
+
+	// Cancel background mock benchmark so no timer lingers.
+	await handleMockApi(fakeEvent('POST', 'benchmark/cancel', {}), 'benchmark/cancel');
+});
+
+test('mock POST /api/settings/notify/test supports draft, saved, and runtime sources and validates URLs', async () => {
+	// Saved source succeeds using seeded DEMO_SETTINGS URL (redacted).
+	const savedRes = await handleMockApi(
+		fakeEvent('POST', 'settings/notify/test', { source: 'saved' }),
+		'settings/notify/test'
+	);
+	assert.equal(savedRes.status, 200);
+	const savedBody = (await savedRes.json()) as {
+		ok: boolean;
+		source: string;
+		ntfy_url: string;
+		latency_ms: number;
+	};
+	assert.equal(savedBody.ok, true);
+	assert.equal(savedBody.source, 'saved');
+	assert.equal(savedBody.ntfy_url, 'http://192.0.2.10:8080/<redacted>');
+	assert.ok(savedBody.latency_ms > 0);
+
+	// Draft source overrides URL without mutating saved settings.
+	const draftRes = await handleMockApi(
+		fakeEvent('POST', 'settings/notify/test', {
+			source: 'draft',
+			ntfy_url: 'https://198.51.100.50/secret-topic',
+			token: 'tk_draft'
+		}),
+		'settings/notify/test'
+	);
+	assert.equal(draftRes.status, 200);
+	const draftBody = (await draftRes.json()) as { source: string; ntfy_url: string };
+	assert.equal(draftBody.source, 'draft');
+	assert.equal(draftBody.ntfy_url, 'https://198.51.100.50/<redacted>');
+
+	// Invalid draft URL rejected with 400.
+	const badUrl = await handleMockApi(
+		fakeEvent('POST', 'settings/notify/test', {
+			source: 'draft',
+			ntfy_url: 'ftp://198.51.100.50/topic'
+		}),
+		'settings/notify/test'
+	);
+	assert.equal(badUrl.status, 400);
+
+	// Clearing URL in draft returns 404.
+	const clearedDraft = await handleMockApi(
+		fakeEvent('POST', 'settings/notify/test', { source: 'draft', ntfy_url: '' }),
+		'settings/notify/test'
+	);
+	assert.equal(clearedDraft.status, 404);
+
+	// Saving a new URL updates 'saved' immediately, while 'runtime' reflects it only after restart.
+	const saveNew = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: { 'notify.ntfy_url': 'https://203.0.113.5/new-topic' }
+		}),
+		'settings'
+	);
+	assert.equal(saveNew.status, 200);
+	const runtimeBeforeRestart = (await (
+		await handleMockApi(
+			fakeEvent('POST', 'settings/notify/test', { source: 'runtime' }),
+			'settings/notify/test'
+		)
+	).json()) as { ntfy_url: string };
+	assert.equal(runtimeBeforeRestart.ntfy_url, 'http://192.0.2.10:8080/<redacted>');
+
+	await handleMockApi(fakeEvent('POST', 'system/restart', { force: true }), 'system/restart');
+	const runtimeAfterRestart = (await (
+		await handleMockApi(
+			fakeEvent('POST', 'settings/notify/test', { source: 'runtime' }),
+			'settings/notify/test'
+		)
+	).json()) as { ntfy_url: string };
+	assert.equal(runtimeAfterRestart.ntfy_url, 'https://203.0.113.5/<redacted>');
+});
+
+test('mock settings gateway_hooks preserves readonly command hooks and env headers, and supports astrolabe fields', async () => {
+	const initialRes = await handleMockApi(fakeEvent('GET', 'settings'), 'settings');
+	assert.equal(initialRes.status, 200);
+	const initial = (await initialRes.json()) as {
+		groups: {
+			name: string;
+			fields: { key: string; kind: string; value: unknown }[];
+		}[];
+	};
+	const hooksGroup = initial.groups.find((g) => g.name === 'Gateway Hooks');
+	const hooksField = hooksGroup?.fields.find((f) => f.key === 'gateway_hooks');
+	assert.equal(hooksField?.kind, 'gateway_hooks');
+	const initialHooks = hooksField?.value as {
+		name: string;
+		kind: string;
+		readonly: boolean;
+		header_envs: string[];
+		token_env: string | null;
+	}[];
+	assert.ok(
+		initialHooks.some(
+			(h) => h.name === 'bifrost-refresh' && h.header_envs.includes('Authorization')
+		)
+	);
+	assert.ok(
+		initialHooks.some((h) => h.name === 'local-sync' && h.kind === 'command' && h.readonly)
+	);
+
+	// Rejects forbidden command/env fields on HTTP POST /api/settings.
+	const badHook = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				gateway_hooks: [{ name: 'evil', url: 'http://192.0.2.10:8080/x', command: ['/bin/sh'] }]
+			}
+		}),
+		'settings'
+	);
+	assert.equal(badHook.status, 400);
+
+	// Rejects name collision with preserved readonly command hook.
+	const collideCmd = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				gateway_hooks: [{ name: 'local-sync', url: 'http://192.0.2.10:8080/x' }]
+			}
+		}),
+		'settings'
+	);
+	assert.equal(collideCmd.status, 400);
+
+	// Rejects '#' in gateway hook names (reserved for duplicate disambiguation).
+	const hashNameRes = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				gateway_hooks: [{ name: 'bifrost#2', url: 'http://192.0.2.10:8080/x' }]
+			}
+		}),
+		'settings'
+	);
+	assert.equal(hashNameRes.status, 400);
+	const hashNameBody = (await hashNameRes.json()) as { error: string };
+	assert.ok(hashNameBody.error.includes("Gateway hook name must not contain '#'"));
+
+	// Accepts '#' and up to 72 bytes in original_name, while rejecting >72 bytes.
+	const tooLongOrigRes = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				gateway_hooks: [
+					{
+						original_name: `${'a'.repeat(71)}#2`,
+						name: 'bifrost-clean',
+						url: 'http://192.0.2.10:8080/x'
+					}
+				]
+			}
+		}),
+		'settings'
+	);
+	assert.equal(tooLongOrigRes.status, 400);
+
+	const disambiguatedOrig = `${'a'.repeat(64)}#2`;
+	const renameDisambiguated = applyGatewayHooksUpdate(
+		[
+			{
+				name: disambiguatedOrig,
+				enabled: true,
+				kind: 'webhook',
+				readonly: false,
+				url: 'http://192.0.2.23:8080/old',
+				method: 'POST',
+				payload: 'empty',
+				timeout_seconds: 10,
+				has_token: true,
+				token_env: null,
+				header_envs: ['Authorization'],
+				inline_headers: [],
+				command_summary: null
+			}
+		],
+		[
+			{
+				original_name: disambiguatedOrig,
+				name: 'bifrost-disambiguated-renamed',
+				enabled: true,
+				url: 'http://192.0.2.23:8080/new',
+				method: 'POST',
+				payload: 'empty',
+				timeout_seconds: 10
+			}
+		]
+	);
+	assert.equal(renameDisambiguated.rows.length, 1);
+	assert.equal(renameDisambiguated.rows[0].name, 'bifrost-disambiguated-renamed');
+	assert.equal(renameDisambiguated.rows[0].has_token, true);
+	assert.deepEqual(renameDisambiguated.rows[0].header_envs, ['Authorization']);
+
+	// Valid webhook update + rename preserves header_envs, sets has_token, and keeps readonly command hook.
+	const updateRes = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				gateway_hooks: [
+					{
+						original_name: 'bifrost-refresh',
+						name: 'bifrost-v2',
+						enabled: true,
+						url: 'http://192.0.2.23:8080/v2/refresh',
+						method: 'PUT',
+						payload: 'empty',
+						timeout_seconds: 20,
+						token: 'inline-secret'
+					}
+				],
+				'astrolabe.output_dir': '/var/lib/chaldea/artifacts',
+				'astrolabe.timeout_seconds': 2400
+			}
+		}),
+		'settings'
+	);
+	assert.equal(updateRes.status, 200);
+	const updated = (await updateRes.json()) as {
+		changed_keys: string[];
+		settings: {
+			groups: { name: string; fields: { key: string; value: unknown }[] }[];
+		};
+	};
+	assert.deepEqual(updated.changed_keys, [
+		'astrolabe.output_dir',
+		'astrolabe.timeout_seconds',
+		'gateway_hooks'
+	]);
+	const afterHooks = updated.settings.groups
+		.find((g) => g.name === 'Gateway Hooks')
+		?.fields.find((f) => f.key === 'gateway_hooks')?.value as {
+		name: string;
+		kind: string;
+		readonly: boolean;
+		has_token: boolean;
+		header_envs: string[];
+	}[];
+	const bifrost = afterHooks.find((h) => h.name === 'bifrost-v2');
+	assert.ok(bifrost);
+	assert.equal(bifrost.has_token, true);
+	assert.deepEqual(bifrost.header_envs, ['Authorization']);
+	assert.ok(afterHooks.some((h) => h.name === 'local-sync' && h.kind === 'command' && h.readonly));
+
+	const astrolabeFields = updated.settings.groups.find(
+		(g) => g.name === 'Astrolabe Benchmarks'
+	)?.fields;
+	assert.equal(
+		astrolabeFields?.find((f) => f.key === 'astrolabe.output_dir')?.value,
+		'/var/lib/chaldea/artifacts'
+	);
+	assert.equal(astrolabeFields?.find((f) => f.key === 'astrolabe.timeout_seconds')?.value, 2400);
+
+	// HTTP POST /api/settings accepts '#' and up to 72 bytes in original_name.
+	const acceptedOrigRes = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: {
+				gateway_hooks: [
+					{
+						original_name: disambiguatedOrig,
+						name: 'bifrost-v3',
+						enabled: true,
+						url: 'http://192.0.2.23:8080/v3/refresh',
+						method: 'POST',
+						payload: 'empty',
+						timeout_seconds: 15
+					}
+				]
+			}
+		}),
+		'settings'
+	);
+	assert.equal(acceptedOrigRes.status, 200);
+});
+
+test('mock benchmark artifacts download serves sandbox headers, rejects traversal, and history includes timings', async () => {
+	const benchRes = await handleMockApi(fakeEvent('GET', 'benchmark'), 'benchmark');
+	assert.equal(benchRes.status, 200);
+	const bench = (await benchRes.json()) as {
+		history: {
+			artifacts?: { name: string; kind: string; bytes: number }[];
+			parsed?: { timings?: { samples: number; prompt_ms_p50?: number } | null } | null;
+		}[];
+	};
+	assert.ok(bench.history[0].artifacts && bench.history[0].artifacts.length > 0);
+	assert.equal(bench.history[0].artifacts[0].name, 'tetris-ds41f.html');
+	assert.ok((bench.history[0].parsed?.timings?.samples ?? 0) > 0);
+
+	const artRes = await handleMockApi(
+		fakeEvent('GET', 'benchmark/artifacts/tetris-ds41f.html'),
+		'benchmark/artifacts/tetris-ds41f.html'
+	);
+	assert.equal(artRes.status, 200);
+	assert.equal(artRes.headers.get('content-type'), 'application/octet-stream');
+	assert.equal(
+		artRes.headers.get('content-disposition'),
+		'attachment; filename="tetris-ds41f.html"'
+	);
+	assert.equal(artRes.headers.get('x-content-type-options'), 'nosniff');
+	assert.equal(artRes.headers.get('content-security-policy'), 'sandbox');
+	const html = await artRes.text();
+	assert.match(html, /<!doctype html>/i);
+
+	for (const bad of ['../etc/passwd', '..%2Fetc%2Fpasswd', 'sub/file.html', '..']) {
+		const res = await handleMockApi(
+			fakeEvent('GET', `benchmark/artifacts/${bad}`),
+			`benchmark/artifacts/${bad}`
+		);
+		assert.equal(res.status, 400, `traversal ${bad} should return 400`);
+	}
+	const missing = await handleMockApi(
+		fakeEvent('GET', 'benchmark/artifacts/missing.html'),
+		'benchmark/artifacts/missing.html'
+	);
+	assert.equal(missing.status, 404);
+});
+
+test('mock POST /api/groups/crash/dismiss clears last_crash and is idempotent', async () => {
+	setMockCrashForTests({
+		group: 'ds41f',
+		launch: 'ds41f-crash-1',
+		model: 'DeepSeek-V4.1-Flash-1017',
+		exit: 137,
+		likely_oom: true,
+		reason: 'killed (SIGKILL / OOM)',
+		at: Date.now()
+	});
+
+	const before = (await (await handleMockApi(fakeEvent('GET', 'groups'), 'groups')).json()) as {
+		last_crash: { group: string } | null;
+	};
+	assert.equal(before.last_crash?.group, 'ds41f');
+
+	const dismiss1 = await handleMockApi(
+		fakeEvent('POST', 'groups/crash/dismiss', {}),
+		'groups/crash/dismiss'
+	);
+	assert.equal(dismiss1.status, 200);
+	assert.deepEqual(await dismiss1.json(), { cleared: true });
+
+	const after = (await (await handleMockApi(fakeEvent('GET', 'groups'), 'groups')).json()) as {
+		last_crash: unknown;
+	};
+	assert.equal(after.last_crash, null);
+
+	const dismiss2 = await handleMockApi(
+		fakeEvent('POST', 'groups/crash/dismiss', {}),
+		'groups/crash/dismiss'
+	);
+	assert.equal(dismiss2.status, 200);
+	assert.deepEqual(await dismiss2.json(), { cleared: false });
+});
+
+test('mock command builder validates and emits --core-parameter entries and blocks them in extra_args', async () => {
+	const baseSpec = {
+		core: '/home/operator/hyperflare/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
+		nodes: ['spark-0'],
+		name: 'param-test',
+		persistent: true,
+		dry_run: true
+	};
+
+	// Valid entries: sorted by name with last-wins deduplication and FP32 formatting.
+	const okRes = await handleMockApi(
+		fakeEvent('POST', 'groups/build-command', {
+			...baseSpec,
+			core_parameters: [
+				{ name: 'z_scale', value: 1.5 },
+				{ name: 'alpha.weight-1', value: 0.25 },
+				{ name: 'z_scale', value: 3.5 },
+				{ name: '_neg_zero', value: -0.0 }
+			]
+		}),
+		'groups/build-command'
+	);
+	assert.equal(okRes.status, 200);
+	const okBody = (await okRes.json()) as { args: string[]; command: string };
+	const emitted: string[] = [];
+	for (let i = 0; i < okBody.args.length; i += 1) {
+		if (okBody.args[i] === '--core-parameter') {
+			emitted.push(okBody.args[i + 1]);
+		}
+	}
+	assert.deepEqual(emitted, ['_neg_zero=0', 'alpha.weight-1=0.25', 'z_scale=3.5']);
+
+	// Invalid names rejected.
+	for (const badName of ['', '   ', '-leading-dash', 'bad=name', 'has space', 'a'.repeat(65)]) {
+		const res = await handleMockApi(
+			fakeEvent('POST', 'groups/build-command', {
+				...baseSpec,
+				core_parameters: [{ name: badName, value: 1.0 }]
+			}),
+			'groups/build-command'
+		);
+		assert.equal(res.status, 400, `expected invalid name '${badName}' to fail`);
+	}
+
+	// Non-finite / FP32 overflow / non-number values rejected.
+	for (const badVal of [1e40, -1e40, null, '3.5']) {
+		const res = await handleMockApi(
+			fakeEvent('POST', 'groups/build-command', {
+				...baseSpec,
+				core_parameters: [{ name: 'guidance_scale', value: badVal }]
+			}),
+			'groups/build-command'
+		);
+		assert.equal(res.status, 400, `expected invalid value '${String(badVal)}' to fail`);
+	}
+
+	// >64 entries rejected.
+	const tooMany = Array.from({ length: 65 }, (_, i) => ({ name: `p${i}`, value: i }));
+	const tooManyRes = await handleMockApi(
+		fakeEvent('POST', 'groups/build-command', {
+			...baseSpec,
+			core_parameters: tooMany
+		}),
+		'groups/build-command'
+	);
+	assert.equal(tooManyRes.status, 400);
+
+	// --core-parameter blocked in extra_args (both split and inline forms).
+	for (const extra of [
+		['--core-parameter', 'guidance_scale=3.5'],
+		['--core-parameter=guidance_scale=3.5']
+	]) {
+		const res = await handleMockApi(
+			fakeEvent('POST', 'groups/build-command', {
+				...baseSpec,
+				extra_args: extra
+			}),
+			'groups/build-command'
+		);
+		assert.equal(res.status, 400, `expected extra_args ${JSON.stringify(extra)} to fail`);
+	}
+});
+
+test('mock metrics include v0.7.7 request_metrics on serving groups', async () => {
+	const res = await handleMockApi(fakeEvent('GET', 'metrics'), 'metrics');
+	assert.equal(res.status, 200);
+	const body = (await res.json()) as {
+		groups: Record<
+			string,
+			{
+				detail?: {
+					request_metrics?: {
+						ttft_seconds?: { count: number; p50?: number; p95?: number } | null;
+						tpot_seconds?: { p50?: number } | null;
+						e2e_seconds?: { p50?: number } | null;
+						prefix_cache_token_hit_rate?: number | null;
+						cache_lookup_tokens_total: number;
+						cache_reused_tokens_total: number;
+						parked_requests: number;
+						admission_rejections_total: number;
+						output_limited_total: number;
+					} | null;
+				} | null;
+			}
+		>;
+	};
+	const rm = body.groups.ds41f?.detail?.request_metrics;
+	assert.ok(rm, 'serving mock group ds41f should expose detail.request_metrics');
+	assert.ok((rm.ttft_seconds?.count ?? 0) > 0);
+	assert.ok((rm.ttft_seconds?.p50 ?? 0) > 0);
+	assert.ok((rm.ttft_seconds?.p95 ?? 0) >= (rm.ttft_seconds?.p50 ?? 0));
+	assert.ok((rm.tpot_seconds?.p50 ?? 0) > 0);
+	assert.ok((rm.e2e_seconds?.p50 ?? 0) > 0);
+	assert.ok((rm.prefix_cache_token_hit_rate ?? 0) > 0);
+	assert.ok(rm.cache_lookup_tokens_total > 0);
+	assert.ok(rm.cache_reused_tokens_total > 0);
+	assert.equal(rm.parked_requests, 0);
+	assert.equal(rm.admission_rejections_total, 0);
+	assert.equal(rm.output_limited_total, 1);
+});
+
+test('mock gateway and settings expose wake_sleeping_groups and wake counters', async () => {
+	const gwBeforeRes = await handleMockApi(fakeEvent('GET', 'gateway'), 'gateway');
+	assert.equal(gwBeforeRes.status, 200);
+	const gwBefore = (await gwBeforeRes.json()) as {
+		openai: {
+			hotswap: {
+				wake_sleeping_groups: boolean;
+				counters: {
+					wakes_succeeded: number;
+					wakes_failed: number;
+					wakes_coalesced: number;
+				};
+			};
+		};
+	};
+	assert.equal(gwBefore.openai.hotswap.wake_sleeping_groups, false);
+	assert.equal(gwBefore.openai.hotswap.counters.wakes_succeeded, 0);
+	assert.equal(gwBefore.openai.hotswap.counters.wakes_failed, 0);
+	assert.equal(gwBefore.openai.hotswap.counters.wakes_coalesced, 0);
+
+	const settingsRes = await handleMockApi(fakeEvent('GET', 'settings'), 'settings');
+	assert.equal(settingsRes.status, 200);
+	const settings = (await settingsRes.json()) as {
+		groups: { name: string; fields: { key: string; kind: string; value: unknown }[] }[];
+	};
+	const hotswapGroup = settings.groups.find((g) => g.name === 'Hotswap & Idle');
+	const wakeField = hotswapGroup?.fields.find(
+		(f) => f.key === 'openai.hotswap.wake_sleeping_groups'
+	);
+	assert.equal(wakeField?.kind, 'bool');
+	assert.equal(wakeField?.value, false);
+
+	const saveRes = await handleMockApi(
+		fakeEvent('POST', 'settings', {
+			changes: { 'openai.hotswap.wake_sleeping_groups': true }
+		}),
+		'settings'
+	);
+	assert.equal(saveRes.status, 200);
+
+	const restartRes = await handleMockApi(
+		fakeEvent('POST', 'system/restart', { force: true }),
+		'system/restart'
+	);
+	assert.equal(restartRes.status, 202);
+
+	const gwAfterRes = await handleMockApi(fakeEvent('GET', 'gateway'), 'gateway');
+	assert.equal(gwAfterRes.status, 200);
+	const gwAfter = (await gwAfterRes.json()) as typeof gwBefore;
+	assert.equal(gwAfter.openai.hotswap.wake_sleeping_groups, true);
 });

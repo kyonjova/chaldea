@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink usage:
-[uplink/README.md](uplink/README.md). Updated 2026-12-18.
+[uplink/README.md](uplink/README.md). Updated 2026-12-21.
 
 ## State
 
@@ -10,24 +10,36 @@ Chaldea is a single-operator Orbit control plane for Spark clusters: Uplink
 Ignition, maintenance, and diagnostics; Aurora (`aurora/`, SvelteKit) is the
 browser cockpit; `chaldea top` is the terminal cockpit.
 
-- **Uplink:** health/ready, cluster/group control, start/stop/switch/fleet-down,
-  telemetry (Flare Prometheus, host/NVML, SSH peers, NUT UPS, native Orbit v7/v6
-  wire), OpenAI `:7979` router (LLM, images, videos, TTS/voices, tokenize,
-  active-alias, hotswap, idle unload, gateway hooks), ComfyUI/auxiliary services,
-  Quiet Hours, benchmarks, catalogs/downloads, single- and multi-node Ignition,
-  fleet maintenance, scoped API keys, self-metrics, TLS, and doctor/init/config.
-- **Aurora:** server-side `/api` and SSE proxy, single-admin auth (plus
-  `AURORA_DISABLE_AUTH`), all 9 Corona themes, Overview/Models/Services/Bench/
-  Catalog/System pages, mobile view, Settings UI, mock mode, and Docker Compose.
-- **Verification:** 315 Rust tests and 66 Aurora Node tests pass; svelte-check,
-  Vite build, Prettier, release-metadata checks, and the Playwright smoke test
-  pass. Round 4 review approved the v1.2.0 fix set.
+- **Uplink:** health/ready (with process-unique `instance_id`), cluster/group
+  control, start/stop/sleep/wake/switch/fleet-down, telemetry (Flare v0.7.5/v0.7.7
+  Prometheus histograms & pressure counters, host/NVML, SSH peers, NUT UPS,
+  native Orbit v7/v6 wire), OpenAI `:7979` router (LLM, stateful `/v1/responses`
+  chaining/`GET`/`DELETE`, `Cache-Control: no-store`, images, videos,
+  multi-model TTS/voices, tokenize, active-alias, hotswap, opt-in
+  wake-before-routing, idle unload, gateway hooks), ComfyUI/auxiliary services,
+  Quiet Hours, Astrolabe benchmarks (`output_dir`, sandboxed artifact downloads,
+  per-request `timings`), catalogs/downloads, single- and multi-node Ignition,
+  fleet maintenance, scoped API keys, validated Settings + webhook hooks +
+  draft/saved `ntfy` testing + safe `POST /api/system/restart`, `last_crash`
+  TTL/dismiss, self-metrics, TLS, and doctor/init/config with pre-existing
+  config visibility.
+- **Aurora:** server-side `/api` and SSE proxy (with attachment/security header
+  forwarding), single-admin auth (plus `AURORA_DISABLE_AUTH`), all 9 Corona
+  themes, Overview (including Request Latency & Pressure), Models (`--core-parameter`
+  Command Builder, wake-before-routing visibility), Services, Benchmarks
+  (`timings` view & artifact downloads), Catalog, System (Settings with webhook
+  `[[gateway_hook]]` editor, draft/saved `ntfy` test, and Save & Restart Uplink),
+  dismissible/auto-expiring alert banners & `last_crash` dismissal, mobile view,
+  mock mode, and Docker Compose.
+- **Verification:** **364 Rust tests** and **92 Aurora Node tests** pass
+  (`cargo fmt`, `cargo clippy -D warnings`, `svelte-check`, Vite build,
+  Prettier, release-metadata checks, and the Playwright smoke test).
 - **Hardware status:** core Uplink control/telemetry/TLS/cache/benchmark paths
-  are verified on a 4-Spark GB10 cluster. The v1.2 additions still awaiting a
-  physical Spark pass are listed in [Testing](#testing).
-- **Release status:** v1.2.0 is release-ready except for the hardware
-  qualification pass tracked under Testing. Aurora has a single-admin trust
-  model; see [Security](#security).
+  are verified on a 4-Spark GB10 cluster. The v1.2/v1.3 hardware paths still
+  awaiting a physical Spark pass are listed in [Testing](#testing).
+- **Release status:** v1.3.0 is prepared for release, with physical-Spark
+  hardware qualification items tracked under [Testing](#testing). Aurora has a
+  single-admin trust model; see [Security](#security).
 
 ## Complete Milestones
 
@@ -60,7 +72,17 @@ browser cockpit; `chaldea top` is the terminal cockpit.
 - [x] **v1.2.0 implementation:** TTS/voice routes, `/tokenize`, Helios sleep/
   wake, Orbit fabric checks, native Diffusers Ignition matching, Admin Settings
   UI/API, comment/row-order-preserving writes, core status verification, log
-  sequencing/reconnect handling, and the review-hardening fixes.
+  sequencing/reconnect handling, and hardening fixes.
+- [x] **v1.3.0 implementation:** HyperFlare v0.7.7 request histograms and
+  pressure counters, stateful HTTP `/v1/responses` chaining/`GET`/`DELETE` and
+  `Cache-Control: no-store` pass-through, `--core-parameter` Command Builder,
+  multi-model TTS `/v1/audio/voices` routing, opt-in Uplink-managed
+  wake-before-routing, webhook `[[gateway_hook]]` Settings editing, draft/saved
+  `ntfy` testing, safe Save & Restart Uplink, configurable
+  `[astrolabe].output_dir` + sandboxed artifact downloads & `timings` parsing,
+  dismissible/auto-expiring banners & `last_crash` lifecycle, pre-existing
+  config visibility in `init`/`doctor --fix`, power-path fault-injection
+  matrices, and Aurora mock contract-shape tests.
 - [x] **4-Spark hardware validation:** Uplink control/SSE, TP4 launch and MTP/
   Engram metrics, TLS, cache purge, benchmarks, native Orbit wire, ComfyUI +
   full-stack control, hotswap/idle unload, Bifrost gateway sync, `orca-server`
@@ -70,13 +92,13 @@ browser cockpit; `chaldea top` is the terminal cockpit.
 
 ### Automated Coverage
 
-- [ ] **Fault-injection and negative-assertion matrix for power paths**
+- [x] **Fault-injection and negative-assertion matrix for power paths**
       (`ups.rs`, `quiet_hours.rs`, `services.rs`): inject a clock/state matrix
       proving shutdown/unload never fires on stale NUT data, flickers, active
       inference, lease contention, or malformed NUT variables; exhaustively
       cover `services::lifecycle_words` across all drivers and local/remote
       nodes.
-- [ ] **Mock contract-shape assertions:** assert sturdy shape/value parity
+- [x] **Mock contract-shape assertions:** assert sturdy shape/value parity
       between `aurora/src/lib/server/mock.ts`, `aurora/src/lib/types.ts`, and
       Uplink wire payloads.
 
@@ -103,6 +125,11 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       `process_*` gauges; validate a Diffusers repository by pipeline class; and
       build a multi-host unified `--tp` export with `--ranks`/`--rendezvous`
       plus per-request `timings` pass-through.
+- [ ] **RoCE ring/chain symmetry and link-local routing (Flare v0.7.7 / `#1152`):**
+      on multi-host ConnectX-7 hardware verify both ends agree on device pairing
+      and rail order in ring/open-chain modes, `ring` + `ring_open` is rejected,
+      missing-link errors name global ranks, and IPv4 link-local ports are used
+      only for LLDP-adjacent pairs. The upstream PR was not hardware-tested.
 - [ ] **`ntfy` alerts:** trigger a live `POST /api/notify/test` once
       `[notify].ntfy_url` is configured.
 
@@ -129,48 +156,109 @@ browser cockpit; `chaldea top` is the terminal cockpit.
 
 ### v1.3.0
 
-- [ ] **HyperFlare vLLM-parity latency histograms and pressure counters**
-      (upstream `NVIDIA/hyperflare-inference#548`): expose p50/p95 TTFT, TPOT,
-      ITL, queue latency, token-level prefix-cache hit rate, parked requests,
-      and admission rejections in Aurora, `chaldea top`, and
-      `/api/metrics/prometheus`.
-- [ ] **Multi-model TTS voice routing** (`openai/audio.rs`): add explicit model
+Release notes: [docs/release-notes/v1.3.0.md](docs/release-notes/v1.3.0.md).
+
+- [x] **HyperFlare v0.7.7 vLLM-parity request histograms and pressure counters**
+      (upstream `NVIDIA/hyperflare-inference#548`, merged): parse and expose
+      queue/prefill/decode/inference/e2e latency, TTFT/TPOT/ITL, prompt and
+      generated-token sizes, preemptions, `flare_cache_lookup_tokens_total` and
+      reused-token counters for prefix-cache hit rate, `flare_parked_requests`,
+      and `flare_admission_rejections_total{reason}` in Aurora, `chaldea top`,
+      and `/api/metrics/prometheus`.
+- [x] **Stateful HTTP Responses support (Flare v0.7.7 / `#1245`):** pass through
+      authenticated `GET`/`DELETE /v1/responses/{id}` and add response-ID
+      affinity so responses created on one active replica are chained via
+      `previous_response_id`, retrieved, and deleted on the same target (store
+      is bounded and process-local). Capture IDs from buffered and SSE
+      responses, handle eviction/expiration/restart, verify whether model-less
+      chaining is expected, and update API/mock/docs/tests; keep WebSocket
+      `GET /v1/responses` out of scope unless separately scheduled.
+- [x] **`--core-parameter` Command Builder support (Flare v0.7.7 / `#1244`):**
+      add a structured repeatable `NAME=VALUE` field to `OrbitRunSpec` /
+      `POST /api/groups/build-command` and Aurora's Command Builder, validate
+      safe names and finite FP32 values, emit `--core-parameter NAME=VALUE`, and
+      cover docs/mock/tests. The current custom-flags path rejects `=` in values.
+- [x] **HyperFlare v0.7.8 & `main` parity audit:** verify `:7979` OpenAI router
+      forwards request `Cache-Control: no-store` (`#1198`), check per-host GPU
+      filter selection (`#1255`), `/v1/audio/speech` token-budget behavior
+      (`#1282`), stalled-response write timeouts (`#1285`), and any new metrics,
+      flags, or endpoints merged on `NVIDIA/hyperflare-inference` `main` since
+      `v0.7.7` / `v0.7.8`.
+- [x] **Multi-model TTS voice routing** (`openai/audio.rs`): add explicit model
       selection or routing when several audio-speech endpoints are active.
-- [ ] **Uplink-managed wake-before-routing for sleep-on-idle:** optionally wake
+- [x] **Uplink-managed wake-before-routing for sleep-on-idle:** optionally wake
       a sleeping target before forwarding a `:7979` request so
       `--wake-on-request` is not mandatory.
-- [ ] **`POST /detokenize` passthrough:** add once upstream HyperFlare provides
-      the endpoint.
-- [ ] **Orbit `prepare`/`apply` integration:** keep in the CLI until an operator
-      workflow needs Chaldea to drive it; doctor remains read-only.
-- [ ] **Benchmark parsing of per-request `timings`:** optionally parse
+- [x] **Benchmark parsing of per-request `timings`:** optionally parse
       prefill/decode timings into benchmark reports and telemetry.
-- [ ] **Ignition architecture-status endpoint assertions:** assert
+- [x] **Ignition architecture-status endpoint assertions:** assert
       `architecture_match` and `ambiguous_architecture` with `ignitable: false`
       using an injectable HF probe or pure status helper.
-- [ ] **Same-name launch sleep-selection fixture:** add a two-launch fixture so
+- [x] **Same-name launch sleep-selection fixture:** add a two-launch fixture so
       `GET /api/groups` proves sleep fields come from the selected launch id.
-- [ ] **Remove `update_settings` pre-render validation duplication:** make
+- [x] **Remove `update_settings` pre-render validation duplication:** make
       `save_with_comments` distinguish validation errors from I/O failures (or
       return the parsed config) so the API validates only the rendered document
       while keeping `400` for bad config and `500` for write failures.
-- [ ] **Commit-series hygiene (if merged without squashing):** fold the
-      post-review formatting/test commits into their feature commits and correct
-      the Chromium fallback commit message so every commit passes the CI
-      formatting gate.
+- [x] **Show already-configured settings during `chaldea init` and `chaldea doctor --fix`:**
+      before prompting to reconfigure or writing `uplink.toml`, detect and
+      clearly surface every existing non-default setting (`listen`/
+      `public_host`, `[tls]`, `[ups]`, `[[gateway_hook]]`, `[notify]`,
+      `[comfy]`, custom `[[service]]`/`[[tools]]`, path overrides, and other
+      configured options) so operators rerunning onboarding or helper sync see
+      what is already configured and can keep or explicitly overwrite it
+      instead of silently losing customized values; cover interactive,
+      `--yes`, `--force`, upgrade, and `doctor --fix` flows with tests.
+- [x] **End-to-end `ntfy` configuration test:** extend the existing
+      `POST /api/notify/test` / Aurora "Send Test" path so it can test newly
+      entered or just-saved `[notify]` settings (not only the active
+      pre-restart runtime config) and expose a test-push action from
+      `chaldea init`, `chaldea config`, and `chaldea doctor`, with clear
+      success/failure diagnostics and audit logging.
+- [x] **Apply saved settings from Aurora:** Aurora's Settings save currently
+      only writes `uplink.toml` and returns `restart_required: true` (the panel
+      tells the operator to run `chaldea restart`); add a safe restart/reload
+      path from that save flow—prompt or automatically restart/reload Uplink
+      after saving, reconnect the UI, confirm the new settings are live, and
+      verify newly saved `[notify]` settings with the test push.
+- [x] **Webhook `[[gateway_hook]]` configuration in Aurora Settings:** while
+      `[openai]` and `[openai.hotswap]` fields shown in the Models router bar
+      are already editable in `System -> Settings`, `[[gateway_hook]]` entries
+      are config-file-only. Add validated webhook hook editing (`kind =
+      "webhook"`, `name`, `enabled`, `url`, `method`, `payload`,
+      `timeout_seconds`, and write-only `token`/headers) to
+      `uplink/src/settings.rs` and Aurora's Settings UI while keeping
+      `kind = "command"`, `command`, `token_env`, and `header_envs`
+      config-file-only and preserving config-file-only hooks on save.
+- [x] **Dismissible and auto-expiring Aurora error banners:** add a consistent
+      dismiss button and auto-hide timeout (where appropriate) for sticky
+      inline error/notice banners across Aurora (`SettingsPanel`,
+      `DoctorToolsPanel`, `FlareUpdatePanel`, Catalog/Ignition cards,
+      `CommandBuilderModal`, `Services`, and failed gateway hook summaries),
+      and make `last_crash` dismissible and auto-cleared when the crashed group
+      restarts (or expires) so old unexpected-exit/OOM banners do not persist on
+      Models and Benchmarks until an Uplink restart.
+- [x] **Configurable Astrolabe benchmark artifact directory:** add
+      `[astrolabe].output_dir` (defaulting under `<state_dir>/benchmarks/`
+      instead of inheriting Uplink's `$HOME` working directory from
+      `chaldea-uplink.service`) and set `Command::current_dir` (and any native
+      Astrolabe output-dir flag) in `uplink/src/bench/runner.rs` so suites such
+      as `tetris` write generated files into the configured folder rather than
+      `$HOME`; expose non-executable `[astrolabe]` settings (`output_dir`,
+      `timeout_seconds`, keeping `program` config-file-only) in Aurora Settings
+      and cover artifact migration/retention, docs, mock, and tests.
 
 ### v1.2.0
 
-Shipped and approved after four review rounds. Release notes and upgrade
-instructions: [docs/release-notes/v1.2.0.md](docs/release-notes/v1.2.0.md).
+Shipped. Release notes and upgrade instructions:
+[docs/release-notes/v1.2.0.md](docs/release-notes/v1.2.0.md).
 
 - Delivery includes TTS/voice routes, `/tokenize`, Helios sleep/wake, Orbit
   fabric diagnostics, native Diffusers Ignition matching, the Admin Settings
   API/UI, comment-preserving config writes, catalog verification state, and
   log clear/reconnect handling.
-- Open release gate: complete the physical-Spark qualification items in
-  [Testing](#testing); these features are intentionally documented as not yet
-  hardware-qualified.
+- Outstanding qualification: complete the physical-Spark items in
+  [Testing](#testing); v1.2.0 shipped with those hardware caveats documented.
 - Trust boundary: single-admin Aurora; see [Security](#security).
 
 ### v1.1.1
@@ -208,6 +296,7 @@ control, OpenAI router, and initial 4-Spark hardware validation.
       writes) rather than exposing Admin scope to lower-privileged sessions;
       config-file-only executable paths and env selectors stay unavailable
       regardless of role.
-- [ ] **Post-review cleanup:** make `OpenAiHotswapStatus.hotswap` non-optional
-      in Aurora types, merge the mock's parallel log subscriber/closer maps, and
-      parse each mock request body once instead of cloning and re-parsing it.
+- [ ] **`POST /detokenize` passthrough:** add once upstream HyperFlare provides
+      the endpoint.
+- [ ] **Orbit `prepare`/`apply` integration:** keep in the CLI until an operator
+      workflow needs Chaldea to drive it; doctor remains read-only.

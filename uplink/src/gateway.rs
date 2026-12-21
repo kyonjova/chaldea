@@ -143,14 +143,21 @@ fn raw_hook_name(hook: &GatewayHookConfig, idx: usize) -> String {
     }
 }
 
-/// Compute deterministic, guaranteed collision-free names for configured `[[gateway_hook]]` entries.
-pub fn effective_hook_names(hooks: &[GatewayHookConfig]) -> Vec<String> {
+/// Disambiguate a sequence of raw (possibly empty or duplicate) `[[gateway_hook]]` names using
+/// the canonical `hook-<1-based-index>` fallback and `#2`, `#3`, ... collision suffixes.
+pub fn disambiguate_hook_names<'a>(
+    raw_names: impl IntoIterator<Item = Option<&'a str>>,
+) -> Vec<String> {
     let mut used: BTreeSet<String> = BTreeSet::new();
-    hooks
-        .iter()
+    raw_names
+        .into_iter()
         .enumerate()
-        .map(|(idx, hook)| {
-            let base = raw_hook_name(hook, idx);
+        .map(|(idx, raw)| {
+            let base = raw
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("hook-{}", idx + 1));
             let mut candidate = base.clone();
             let mut suffix = 1usize;
             while !used.insert(candidate.clone()) {
@@ -160,6 +167,11 @@ pub fn effective_hook_names(hooks: &[GatewayHookConfig]) -> Vec<String> {
             candidate
         })
         .collect()
+}
+
+/// Compute deterministic, guaranteed collision-free names for configured `[[gateway_hook]]` entries.
+pub fn effective_hook_names(hooks: &[GatewayHookConfig]) -> Vec<String> {
+    disambiguate_hook_names(hooks.iter().map(|h| Some(h.name.as_str())))
 }
 
 /// Validate `[[gateway_hook]]` entries at startup and return human-readable warnings for any
@@ -943,6 +955,7 @@ mod tests {
             model_meta: None,
             active_requests: 0,
             pending_requests: 0,
+            sleeping: false,
         }
     }
 

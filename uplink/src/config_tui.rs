@@ -344,6 +344,12 @@ pub fn set_config_key(table: &mut toml::Table, key: &str, raw_value: &str) -> Re
                 .insert("timeout_seconds".into(), toml::Value::Integer(n as i64));
             Ok(())
         }
+        "astrolabe.output_dir" => {
+            if !is_clear_sentinel(trimmed) && !Path::new(trimmed).is_absolute() {
+                return Err("astrolabe.output_dir must be an absolute path (or 'none' to clear)".into());
+            }
+            set_optional_string(table, Some("astrolabe"), "output_dir", trimmed)
+        }
 
         // [openai] & [openai.hotswap]
         "openai.enabled" | "openai.require_auth" | "openai.include_http_services" => {
@@ -1230,7 +1236,7 @@ fn edit_notify_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
             ),
             (
                 "Alert triggers (checkboxes)".to_owned(),
-                format!("{triggers_on}/7 enabled"),
+                format!("{triggers_on}/9 enabled"),
             ),
             (
                 "node_unreachable_after_seconds".to_owned(),
@@ -1394,20 +1400,29 @@ fn edit_notify_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                     continue;
                 }
                 println!("\nSending test notification...");
+                let env_map: std::collections::BTreeMap<String, String> = doc
+                    .path
+                    .parent()
+                    .map(|dir| {
+                        crate::cli::parse_uplink_env_file(&dir.join("uplink.env"))
+                            .entries
+                            .into_iter()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                let res = rt.block_on(crate::notify::send(
+                let res = rt.block_on(crate::notify::send_test_with_env_lookup(
                     n,
-                    "Chaldea test notification",
-                    "default",
-                    "white_check_mark",
-                    "Test alert sent from `chaldea config`.",
+                    Some("Chaldea test notification"),
+                    Some("Test alert sent from `chaldea config`."),
+                    |var| crate::cli::lookup_env_file_first(&env_map, var),
                 ));
                 match res {
-                    Ok(()) => pause_message(&format!(
-                        "{GREEN}Test alert delivered to {}. Remember to Save & Exit!{RESET}",
-                        n.ntfy_url.as_deref().unwrap_or("")
+                    Ok(outcome) => pause_message(&format!(
+                        "{GREEN}Test alert delivered to {} ({} ms). Remember to Save & Exit!{RESET}",
+                        outcome.ntfy_url_redacted, outcome.latency_ms
                     )),
                     Err(err) => pause_message(&format!("{RED}Delivery failed: {err}{RESET}")),
                 }

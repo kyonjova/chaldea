@@ -9,6 +9,134 @@ Release-specific upgrade notices and short highlights live under
 matching `docs/release-notes/<tag>.md` file into the GitHub Release body when a
 tag is published.
 
+## [1.3.0] - 2026-12-21
+
+### Added
+
+- **End-to-end `ntfy` configuration testing:** Admin-scoped
+  `POST /api/settings/notify/test` tests `draft`, `saved` (`uplink.toml` +
+  `uplink.env`), or `runtime` notification settings without restarting Uplink,
+  reporting redacted target URLs, tested source, and latency with audit
+  logging. Aurora's Settings **Send Test** button automatically tests unsaved
+  form drafts or saved settings; `chaldea init`, `chaldea config`, and
+  `chaldea doctor --test-notify` expose the same test-push workflow.
+- **Safe Uplink restart and reconnect from Aurora Settings:** `GET /api/health`
+  and `GET /api/ready` expose a process-unique `instance_id`; Admin-scoped
+  `POST /api/system/restart` gates on active `FleetLease` holders, `:7979`
+  streams, video jobs, and hotswaps (`409` with `busy` details unless
+  `force: true`) and restarts supervised systemd or detached daemons (`202`).
+  Aurora Settings adds **Save & Restart Uplink**, **Restart Uplink Now**,
+  busy-workload force confirmation, automatic `/api/health` reconnection
+  polling, and a post-restart one-click **Send Test Notification** action when
+  notification keys changed.
+- **Webhook `[[gateway_hook]]` editing in Settings:** `GET`/`POST /api/settings`
+  and Aurora **System → Settings** expose a dedicated **Gateway Hooks** editor
+  for `kind = "webhook"` hooks (`name`, `enabled`, `url`, `method`, `payload`,
+  `timeout_seconds`, write-only `token`/clear) while keeping `kind = "command"`
+  hooks, `token_env`, `headers`, and `header_envs` config-file-only, displaying
+  read-only badges, and preserving them automatically on save.
+- **Pre-existing config visibility in `chaldea init` and `chaldea doctor --fix`:**
+  rerunning `chaldea init` (upgrade, `--yes`, `--force`) or `chaldea doctor --fix`
+  prints a secret-redacted summary of existing non-default `uplink.toml`
+  settings before prompting or writing, and interactive `chaldea init --force`
+  requires explicit overwrite confirmation.
+- **Configurable Astrolabe artifact directory and safe downloads:**
+  `[astrolabe].output_dir` (exposed alongside `astrolabe.timeout_seconds` in
+  Settings; `astrolabe.program` remains config-file-only) defaults to
+  `<state_dir>/benchmarks/artifacts` and isolates `astrolabe` execution via
+  `Command::current_dir`. Generated artifacts are recorded on benchmark runs,
+  pruned under `retention.benchmark_*` for the default directory, downloadable
+  as sandboxed attachments via `GET /api/benchmark/artifacts/{name}` (with
+  Aurora proxy attachment/security header forwarding and compact download
+  buttons in Aurora Benchmarks), and detectable/movable from `$HOME` via
+  `chaldea doctor` / `doctor --fix`.
+- **Optional per-request benchmark `timings`:** Astrolabe reports carrying
+  per-request `timings` objects populate `parsed.timings` (sample count plus
+  prefill/decode mean, p50, p95 ms and tok/s) across `/api/benchmark`, Aurora's
+  benchmark report view, and `chaldea top`.
+- **Dismissible and auto-expiring Aurora banners & `last_crash` lifecycle:**
+  shared `AlertBanner` component with hover/focus-paused auto-hide, manual
+  dismiss across Aurora panels/toasts, signature-keyed dismissal for
+  backend-state errors, 24-hour TTL and auto-clear on group restart for
+  `last_crash`, and Control-scoped `POST /api/groups/crash/dismiss`.
+- **HyperFlare v0.7.7 vLLM-parity request histograms & pressure telemetry:**
+  parse and summarize queue/prefill/decode/inference/E2E latency, TTFT/TPOT/ITL,
+  prompt/computed/generated/`max_tokens`/choice sizes, preemptions, output-limited
+  completions, prefix-cache token lookup/reuse hit rates (cumulative and live
+  delta), parked requests, and per-reason admission rejections on
+  `GET /api/metrics` (`detail.request_metrics`), `GET /api/metrics/prometheus`
+  (`chaldea_flare_request_*`, `chaldea_flare_parked_requests`,
+  `chaldea_flare_admission_rejections_total`,
+  `chaldea_flare_prefix_cache_token_hit_rate`), Aurora's `FlareHeroCard`
+  (**Request Latency & Pressure**), and `chaldea top`.
+- **Stateful HTTP `/v1/responses` affinity & `Cache-Control: no-store` pass-through:**
+  bounded process-local response-ID affinity registry (`1024` entries, `3600`s
+  idle TTL) capturing IDs from both buffered JSON and zero-delay SSE streams on
+  `POST /v1/responses`, pinning `previous_response_id` chains (including
+  model-less chaining and `active_model_alias` rewriting) plus authenticated
+  `GET`/`DELETE /v1/responses/{id}` to the owning rank-0 replica, with
+  verbatim `Cache-Control: no-store` forwarding across `:7979` inference routes.
+- **Structured `--core-parameter` Command Builder support:** validated
+  `core_parameters` (`[{ name, value }]`, max 64 entries, safe ASCII names,
+  finite FP32 values, last-wins sorted deduplication) on `OrbitRunSpec`,
+  `POST /api/groups/build-command`, `POST /api/groups/launch`, Aurora's
+  Command Builder modal, and the mock backend (while blocking
+  `--core-parameter` in `extra_args`).
+- **Multi-model TTS `/v1/audio/voices` routing:** select the target TTS
+  endpoint via `?model=<model-or-group>` (stripped upstream),
+  `X-Chaldea-Model` header (stripped upstream), or multipart `model` form field
+  on `POST /v1/audio/voices`, preserving single-endpoint omitted-model fallback
+  and clear `404`/`400` diagnostics across multiple replicas.
+- **Opt-in Uplink-managed wake-before-routing (`[openai.hotswap].wake_sleeping_groups`):**
+  prefers awake replicas first and coordinates single-flight per-group
+  `flare orbit wake` with caller coalescing and Quiet Hours/UPS/`max_waiters`/
+  `FleetLease` guards before forwarding `:7979` inference requests (excluding
+  non-mutating `/tokenize`), exposed in Settings, `GET /api/gateway`, and
+  `/api/self-metrics` (`wakes_succeeded`, `wakes_failed`, `wakes_coalesced`).
+- **Expanded endpoint & fault-injection test coverage:** injectable Hugging Face
+  probe tests verifying `POST /api/catalog/ignition/validate` returns
+  `architecture_match` and `ambiguous_architecture` with `ignitable: false`; a
+  dual same-name launch `fake-flare` fixture verifying `GET /api/groups` reads
+  `sleeping` and `sleep_level` strictly from the selected launch ID;
+  deterministic power-path fault-injection and negative-assertion matrices
+  across `ups.rs`, `quiet_hours.rs`, and `services.rs` (stale NUT data, power
+  flickers, malformed/non-finite NUT variables, active inference, lease
+  contention, and exhaustive `lifecycle_words` / local-and-remote node wrapping
+  across all drivers); and Aurora mock contract-shape tests verifying payload
+  parity across `aurora/src/lib/server/mock.ts`, `aurora/src/lib/types.ts`, and
+  Uplink wire schemas.
+
+### Changed
+
+- **Single-pass settings validation:** `save_with_comments` distinguishes
+  configuration validation errors (`400`) from I/O write failures (`500`) and
+  returns the parsed config report directly, eliminating duplicate pre-render
+  serialization and parsing in `POST /api/settings`.
+- **Aurora mock & type tightening:** made `OpenAiRouterStatus.hotswap`
+  non-optional in `aurora/src/lib/types.ts`, unified the Aurora mock's parallel
+  log subscriber/closer maps, and parsed each mock HTTP request body once
+  instead of cloning and re-parsing.
+- **`orca-update-server` release links:** `uplink/examples/orca-mgmt/orca-update-server`
+  now prints the GitHub release-notes URL when `orca-server` is already up to
+  date and includes both the release-notes URL and a GitHub tag-compare URL
+  (`v<current>...<latest>`) in the upgrade summary before prompting to install.
+
+### Fixed
+
+- **Power-path safety hardening:** `ups.rs` rejects non-finite or out-of-range
+  NUT numeric variables (`battery.charge`, `ups.load`, `battery.runtime`,
+  `ups.realpower.nominal`, voltages) instead of saturating to `0`/`100`,
+  preventing false low-battery triggers on corrupted telemetry;
+  `quiet_hours.rs` defers unattended scheduled unloads of running Flare groups
+  when `force_after_drain = false` and the live metrics stream is stale or
+  offline so active inference is not interrupted blindly; `services.rs` rejects
+  blank `argv[0]` values in `command` service validation, `lifecycle_words`,
+  and local/remote command and log wrappers.
+- **Aurora mock wire-contract parity:** aligned mock `/api/health`,
+  `/api/groups`, `/api/metrics`, and `/api/gateway` payloads with Uplink's live
+  wire schema (including `saved`, `retained`, `unreachable`, `uptime_seconds`,
+  `comfy`/`services` metrics fields, and strict health fields).
+
 ## [1.2.0] - 2026-12-18
 
 ### Added

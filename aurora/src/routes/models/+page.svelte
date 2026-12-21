@@ -2,7 +2,6 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { page } from '$app/state';
 	import {
-		AlertTriangle,
 		ArrowRightLeft,
 		CheckCircle2,
 		Copy,
@@ -25,10 +24,12 @@
 		X,
 		XCircle
 	} from '@lucide/svelte';
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import CommandBuilderModal from '$lib/components/CommandBuilderModal.svelte';
 	import PaginationBar from '$lib/components/PaginationBar.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { apiDelete, apiPost, fetchJsonOrNull } from '$lib/api';
+	import { errorSignature, isSignatureDismissed } from '$lib/banners';
 	import { fmtTps } from '$lib/format';
 	import { idleUnloadLabel, idleUnloadOptions } from '$lib/idleUnload';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -42,6 +43,7 @@
 	let pingingGroup = $state<string | null>(null);
 	let gateway = $state<GatewayStatusResponse | null>(null);
 	let syncingGateways = $state(false);
+	let dismissedHookSigs = $state<Record<string, string>>({});
 	let sleepLevels = $state<Record<string, 'auto' | '1' | '2'>>({});
 	let idleUnloadSaving = $state(false);
 	let idleUnloadSelectKey = $state(0);
@@ -107,10 +109,8 @@
 
 	let hotswapAllowedSet = $derived(
 		new Set(
-			gateway?.openai?.enabled && gateway.openai.hotswap?.enabled
-				? (gateway.openai.hotswap.effective_allowed_groups ??
-					gateway.openai.hotswap.allowed_groups ??
-					[])
+			gateway?.openai?.enabled && gateway.openai.hotswap.enabled
+				? (gateway.openai.hotswap.effective_allowed_groups ?? gateway.openai.hotswap.allowed_groups)
 				: []
 		)
 	);
@@ -194,7 +194,7 @@
 	});
 
 	let gatewayPollNeeded = $derived(
-		Boolean(gateway?.openai?.enabled || (gateway?.openai?.hotswap?.idle_unload_minutes ?? 0) > 0)
+		Boolean(gateway?.openai?.enabled || (gateway?.openai?.hotswap.idle_unload_minutes ?? 0) > 0)
 	);
 
 	$effect(() => {
@@ -513,19 +513,26 @@
 	</div>
 
 	<!-- Unified OpenAI Router, Standalone Idle Unload & Gateway Sync Bar -->
-	{#if gateway && (gateway.openai?.enabled || (gateway.openai?.hotswap?.idle_unload_minutes_config ?? gateway.openai?.hotswap?.idle_unload_minutes ?? 0) > 0 || (gateway.openai?.hotswap?.idle_unload_minutes_override ?? null) !== null || gateway.hooks.length > 0)}
+	{#if gateway && (gateway.openai?.enabled || (gateway.openai?.hotswap.idle_unload_minutes_config ?? gateway.openai?.hotswap.idle_unload_minutes ?? 0) > 0 || (gateway.openai?.hotswap.idle_unload_minutes_override ?? null) !== null || gateway.hooks.length > 0)}
 		{@const oa = gateway.openai}
 		{@const endpointUrl = resolveOpenAiEndpoint(oa)}
 		{@const maxReplicas = Math.max(0, ...(oa?.routes.map((r) => r.replicas) ?? [0]))}
-		{@const idleUnloadMinutes = oa?.hotswap?.idle_unload_minutes ?? 0}
-		{@const idleUnloadConfig = oa?.hotswap?.idle_unload_minutes_config ?? idleUnloadMinutes}
-		{@const idleUnloadOverride = oa?.hotswap?.idle_unload_minutes_override ?? null}
+		{@const idleUnloadMinutes = oa?.hotswap.idle_unload_minutes ?? 0}
+		{@const idleUnloadConfig = oa?.hotswap.idle_unload_minutes_config ?? idleUnloadMinutes}
+		{@const idleUnloadOverride = oa?.hotswap.idle_unload_minutes_override ?? null}
 		{@const idleUnloadChoices = idleUnloadOptions(idleUnloadMinutes)}
-		{@const idleUnloadAction = oa?.hotswap?.idle_unload_action ?? 'stop'}
+		{@const idleUnloadAction = oa?.hotswap.idle_unload_action ?? 'stop'}
 		{@const idleReturnGroup =
-			oa?.enabled && oa.hotswap?.enabled ? oa.hotswap.idle_return_group : null}
+			oa?.enabled && oa.hotswap.enabled ? oa.hotswap.idle_return_group : null}
 		{@const failedHooks = gateway.hooks.filter(
 			(h) => h.enabled && h.last_ok === false && h.last_error
+		)}
+		{@const visibleFailedHooks = failedHooks.filter(
+			(fh) =>
+				!isSignatureDismissed(
+					dismissedHookSigs[fh.name] ?? null,
+					errorSignature(fh.name, fh.last_run_at, fh.last_error)
+				)
 		)}
 		<div
 			class="cockpit-card flex flex-col gap-2.5 p-3.5 text-xs sm:flex-row sm:items-center sm:justify-between"
@@ -574,7 +581,7 @@
 								{maxReplicas}× load-balanced
 							</span>
 						{/if}
-						{#if oa.hotswap?.enabled}
+						{#if oa.hotswap.enabled}
 							{@const effGroups = oa.hotswap.effective_allowed_groups ?? oa.hotswap.allowed_groups}
 							{@const allowedCount = effGroups.length}
 							{@const persistedCount = oa.hotswap.persisted_models_count ?? 0}
@@ -630,7 +637,7 @@
 							Idle Auto-Unload
 						</span>
 					{/if}
-					{#if oa?.hotswap}
+					{#if oa}
 						{@const idleEntries = Object.entries(oa.hotswap.group_idle_seconds ?? {})}
 						{@const idleTipParts = [
 							idleReturnGroup
@@ -755,13 +762,23 @@
 					</div>
 				{/if}
 
-				{#if failedHooks.length > 0}
-					<div class="space-y-0.5 font-mono text-[11px]" style="color: var(--c-crimson)">
-						{#each failedHooks as fh, idx (`err:${idx}:${fh.name}`)}
-							<p class="truncate">
-								<span class="font-semibold">{fh.name}:</span>
-								{fh.last_error}
-							</p>
+				{#if visibleFailedHooks.length > 0}
+					<div class="space-y-1.5">
+						{#each visibleFailedHooks as fh, idx (`err:${idx}:${fh.name}`)}
+							{@const sig = errorSignature(fh.name, fh.last_run_at, fh.last_error)}
+							<AlertBanner
+								tone="error"
+								autoHideMs={0}
+								class="py-1.5"
+								ondismiss={() => {
+									dismissedHookSigs = { ...dismissedHookSigs, [fh.name]: sig };
+								}}
+							>
+								<p class="truncate font-mono text-[11px]" style="color: var(--c-crimson)">
+									<span class="font-semibold">{fh.name}:</span>
+									{fh.last_error}
+								</p>
+							</AlertBanner>
 						{/each}
 					</div>
 				{/if}
@@ -834,26 +851,20 @@
 	<!-- Last Crash Notice -->
 	{#if cluster.lastCrash}
 		{@const cr = cluster.lastCrash}
-		<div
-			class="cockpit-card flex items-start gap-3 p-3.5 text-xs"
-			style="border-color: var(--c-crimson); background: color-mix(in srgb, var(--c-crimson) 10%, var(--c-surface))"
-		>
-			<AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" style="color: var(--c-crimson)" />
-			<div>
-				<div class="font-semibold" style="color: var(--c-text)">
-					Unexpected exit: {cr.group}
-					{#if cr.likely_oom}
-						<span
-							class="ml-1.5 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase"
-							style="background: var(--c-crimson); color: var(--c-bg)"
-						>
-							LIKELY OOM
-						</span>
-					{/if}
-				</div>
-				<p class="mt-0.5" style="color: var(--c-subtext)">{cr.reason}</p>
+		<AlertBanner tone="error" autoHideMs={0} ondismiss={() => void cluster.dismissCrash()}>
+			<div class="font-semibold" style="color: var(--c-text)">
+				Unexpected exit: {cr.group}
+				{#if cr.likely_oom}
+					<span
+						class="ml-1.5 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase"
+						style="background: var(--c-crimson); color: var(--c-bg)"
+					>
+						LIKELY OOM
+					</span>
+				{/if}
 			</div>
-		</div>
+			<p class="mt-0.5" style="color: var(--c-subtext)">{cr.reason}</p>
+		</AlertBanner>
 	{/if}
 
 	<!-- Filter, Sort & Search Toolbar -->
@@ -1015,7 +1026,7 @@
 													? 'Loading'
 													: 'Stopped'}
 									</StatusBadge>
-									{#if !isRunning && gateway?.openai?.enabled && gateway.openai.hotswap?.enabled && (gateway.openai.hotswap.effective_allowed_groups ?? gateway.openai.hotswap.allowed_groups).includes(g.name)}
+									{#if !isRunning && gateway?.openai?.enabled && gateway.openai.hotswap.enabled && (gateway.openai.hotswap.effective_allowed_groups ?? gateway.openai.hotswap.allowed_groups).includes(g.name)}
 										<StatusBadge
 											tone="violet"
 											title="Listed as dormant on /v1/models and auto-loaded on demand"

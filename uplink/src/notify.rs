@@ -4,7 +4,7 @@
 //! for both `http://` and `https://` topics so Bearer tokens stay strictly in memory and never
 //! touch disk.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 
@@ -13,6 +13,15 @@ use crate::http::{ensure_http_url, format_reqwest_error, no_redirect_client, rea
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ERROR_BYTES: usize = 4 * 1024;
+
+pub const DEFAULT_TEST_TITLE: &str = "Chaldea: test notification";
+pub const DEFAULT_TEST_MESSAGE: &str = "Test alert from Chaldea Uplink. Notifications are working.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotifyTestOutcome {
+    pub ntfy_url_redacted: String,
+    pub latency_ms: u64,
+}
 
 fn sanitize_header(s: &str) -> String {
     s.chars().filter(|&c| c != '\r' && c != '\n').collect()
@@ -45,6 +54,53 @@ pub async fn send(
         tracing::warn!(error = %err, "notification delivery failed");
     }
     result
+}
+
+/// Send an explicit test `ntfy` notification, measuring latency and returning the redacted URL.
+pub async fn send_test(
+    config: &NotifyConfig,
+    title: Option<&str>,
+    message: Option<&str>,
+) -> Result<NotifyTestOutcome, String> {
+    send_test_with_env_lookup(config, title, message, |name| std::env::var(name).ok()).await
+}
+
+/// Like [`send_test`], with a custom environment lookup (e.g. process env + `uplink.env` fallback).
+pub async fn send_test_with_env_lookup<F>(
+    config: &NotifyConfig,
+    title: Option<&str>,
+    message: Option<&str>,
+    env_lookup: F,
+) -> Result<NotifyTestOutcome, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw_url) = config
+        .ntfy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("notifications are not configured ([notify].ntfy_url is absent)".to_owned());
+    };
+    let url = ensure_http_url(raw_url, "ntfy_url")?;
+    let title = sanitize_header(
+        title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TEST_TITLE),
+    );
+    let body = message
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TEST_MESSAGE);
+    let token = config.effective_token_with(env_lookup);
+    let started = Instant::now();
+    send_request(url, token.as_deref(), &title, "default", "bell", body).await?;
+    Ok(NotifyTestOutcome {
+        ntfy_url_redacted: crate::gateway::redact_secret_url(url),
+        latency_ms: started.elapsed().as_millis() as u64,
+    })
 }
 
 async fn send_request(
@@ -198,5 +254,61 @@ mod tests {
             direct.effective_token_with(lookup).as_deref(),
             Some("direct-token")
         );
+    }
+
+    #[tokio::test]
+    async fn send_test_delivers_and_returns_redacted_url_and_latency() {
+        let captured = Arc::new(Mutex::new(None::<(String, String, String)>));
+        let cap = captured.clone();
+        let app = axum::Router::new().route(
+            "/secret-topic-42",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
+                let cap = cap.clone();
+                async move {
+                    let title = headers
+                        .get("title")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned();
+                    *cap.lock().unwrap() = Some((title, auth, body));
+                    "ok"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = NotifyConfig {
+            ntfy_url: Some(format!("http://{addr}/secret-topic-42")),
+            token_env: Some("TEST_TOKEN_VAR".into()),
+            ..NotifyConfig::default()
+        };
+        let outcome = send_test_with_env_lookup(&cfg, Some("Ping"), None, |var| {
+            (var == "TEST_TOKEN_VAR").then(|| "env-secret-99".to_owned())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.ntfy_url_redacted,
+            format!("http://{addr}/<redacted>")
+        );
+        assert!(!outcome.ntfy_url_redacted.contains("secret-topic-42"));
+        let got = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(got.0, "Ping");
+        assert_eq!(got.1, "Bearer env-secret-99");
+        assert_eq!(got.2, DEFAULT_TEST_MESSAGE);
+
+        let missing = send_test(&NotifyConfig::default(), None, None).await;
+        assert!(missing.is_err());
+
+        server.abort();
     }
 }

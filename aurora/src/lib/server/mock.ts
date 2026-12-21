@@ -8,6 +8,8 @@ import type {
 	FlareParityReport,
 	FlareUpdateJob,
 	FlareUpdateSettings,
+	GatewayHookSettingRow,
+	GroupCrash,
 	GroupMetricsLive,
 	GroupPoint,
 	IgnitionJob,
@@ -28,10 +30,12 @@ import {
 	BENCH_CATALOG,
 	GIB,
 	GROUP_DEFS,
+	MOCK_TETRIS_HTML,
 	NODE_NAMES,
 	buildMockCatalogCores,
 	buildMockCatalogInventory,
 	buildMockCatalogRecipes,
+	buildMockRequestMetrics,
 	createInitialMockFlareUpdateConfig,
 	createInitialMockQuietHours,
 	createInitialMockBenchHistory,
@@ -39,16 +43,18 @@ import {
 	type MockGroupDef
 } from './mock-fixtures.ts';
 import {
+	applyGatewayHooksUpdate,
 	buildSettingsView,
 	createInitialSettingsValues,
 	getSettingsField,
-	initialConfiguredSettingKeys
+	initialConfiguredSettingKeys,
+	redactSecretUrl
 } from './mock-settings.ts';
-import { normalizeSettingValue } from '../settingsForm.ts';
+import { normalizeSettingValue, type GatewayHookWriteRow } from '../settingsForm.ts';
 import auroraPackage from '../../../package.json' with { type: 'json' };
 import { buildCommandPreview } from './mock-command.ts';
 import { simulateMockJob, sleepCancelable } from './mock-simulation.ts';
-import { jsonRes, safeJson, sseRes } from './mock-http.ts';
+import { jsonRes, sseRes } from './mock-http.ts';
 import { buildMockIgnitionNodes, buildMockIgnitionPlacements } from './mock-ignition.ts';
 import { buildQuietHoursStatus } from './mock-quiet-hours.ts';
 
@@ -147,7 +153,10 @@ interface RunningLaunch {
 class MockCluster {
 	private tick = 0;
 	private startedAt = Date.now();
+	private instanceSeq = 1;
+	private instanceId = 'mock-uplink-1';
 	private running = new Map<string, RunningLaunch>();
+	private lastCrash: GroupCrash | null = null;
 	private historyNode = new Map<
 		string,
 		{ at: number[]; memory_free: number[]; utilization: number[]; temperature: number[] }
@@ -165,11 +174,22 @@ class MockCluster {
 	private opCancelRequested = false;
 	private opSubscribers = new Set<(ev: { event: 'state' | 'line'; data: unknown }) => void>();
 	private sampleSubscribers = new Set<(sample: LiveSample) => void>();
-	private logSubscribers = new Map<string, Set<(line: string) => void>>();
-	private logClosers = new Map<string, Set<() => void>>();
+	private logSubscribers = new Map<
+		string,
+		Set<{ push: (line: string) => void; close: () => void }>
+	>();
 	private quietHours: QuietHoursConfig = createInitialMockQuietHours();
 	private settingsValues: Record<string, unknown> = createInitialSettingsValues();
 	private configuredSettings = initialConfiguredSettingKeys();
+	private runtimeNotifyUrl: string | null =
+		typeof this.settingsValues['notify.ntfy_url'] === 'string'
+			? this.settingsValues['notify.ntfy_url']
+			: null;
+	private runtimeNotifyToken: string | null =
+		typeof this.settingsValues['notify.token'] === 'string'
+			? this.settingsValues['notify.token']
+			: null;
+	private mockArtifacts = new Map<string, string>([['tetris-ds41f.html', MOCK_TETRIS_HTML]]);
 	private quietHoursSnoozedWindow: string | null = null;
 	private quietHoursLastUnloadedAt: number | null = null;
 	private quietHoursLastUnloadedGroups: string[] = [];
@@ -187,6 +207,7 @@ class MockCluster {
 	>();
 	private idleUnloadConfig = 30;
 	private idleUnloadOverride: number | null = null;
+	private wakeSleepingGroups = false;
 	private services: ServiceStatus[] = createInitialMockServices();
 	private serviceLogs = new Map<string, string[]>();
 	private benchSeq = 2;
@@ -294,6 +315,13 @@ class MockCluster {
 			}
 		}, 1000);
 		this.timer.unref?.();
+	}
+
+	dispose() {
+		if (this.timer) {
+			clearInterval(this.timer);
+			this.timer = null;
+		}
 	}
 
 	private isBurst(step: number): boolean {
@@ -520,7 +548,8 @@ class MockCluster {
 										stored_bytes: Math.round(6.3 * GIB),
 										compression_ratio: 2.35
 									}
-								: null
+								: null,
+							request_metrics: buildMockRequestMetrics(launch.completed, active)
 						}
 					: null
 			};
@@ -706,6 +735,8 @@ class MockCluster {
 			window_seconds: windowSec,
 			groups,
 			nodes,
+			comfy: live.comfy,
+			services: live.services,
 			ups: {
 				live: live.ups?.live ?? null,
 				series: {
@@ -720,26 +751,33 @@ class MockCluster {
 	}
 
 	getGroupsPayload() {
+		const now = Date.now();
 		const groups: SavedGroup[] = this.customGroups.map((def) => {
 			const launch = this.running.get(def.name);
 			const latest = this.historyGroup.get(def.name)?.at(-1);
+			const active = launch ? (latest?.active ?? 0) : 0;
+			const pending = launch ? (latest?.pending ?? 0) : 0;
 			return {
 				name: def.name,
+				saved: true,
 				state: launch ? 'running' : 'stopped',
 				model: def.model,
 				core: def.core,
 				url: `http://192.0.2.10:${def.port}`,
 				nodes: def.nodes,
 				command: `flare orbit run ${def.core} --nodes ${def.nodes.join(',')} --name ${def.name} --persistent --port ${def.port}`,
-				active: launch ? (latest?.active ?? 0) : 0,
-				pending: launch ? (latest?.pending ?? 0) : 0,
+				active,
+				pending,
 				launch: launch
 					? {
 							id: launch.id,
 							running: true,
+							uptime_seconds: Math.max(1, Math.floor((now - launch.startedAt) / 1000)),
 							serving: launch.serving,
 							sleeping: launch.sleeping,
 							sleep_level: launch.sleepLevel,
+							active,
+							pending,
 							ranks: def.nodes.map((node, rank) => ({ rank, node }))
 						}
 					: null
@@ -749,8 +787,36 @@ class MockCluster {
 		return {
 			cluster: 'sparks-demo',
 			groups,
+			retained: [],
+			unreachable: [],
 			operation: this.currentOp,
-			last_crash: null
+			last_crash: this.lastCrash
+		};
+	}
+
+	setLastCrash(crash: GroupCrash | null) {
+		this.lastCrash = crash;
+	}
+
+	private buildHealthDocument() {
+		return {
+			status: 'ok',
+			healthy: true,
+			degraded_reasons: [],
+			version: auroraPackage.version,
+			instance_id: this.instanceId,
+			tls: false,
+			flare: {
+				version: '0.0.0-mock',
+				orbit_backend: 'wire',
+				orbit_wire_available: true
+			},
+			metrics_stream: {
+				alive: true,
+				last_sample_at: Date.now(),
+				samples: this.tick,
+				restarts: 0
+			}
 		};
 	}
 
@@ -768,7 +834,7 @@ class MockCluster {
 			if (launch) launch.logLines.push(line);
 			const subs = this.logSubscribers.get(this.currentOp.group);
 			if (subs) {
-				for (const s of subs) s(line);
+				for (const s of [...subs]) s.push(line);
 			}
 		}
 	}
@@ -867,32 +933,26 @@ class MockCluster {
 		return jsonRes({ operation: op, ...extraPayload }, 202);
 	}
 
-	async handle(event: RequestEvent, subpath: string): Promise<Response> {
+	async handle(
+		event: RequestEvent,
+		subpath: string,
+		rawReqBody: Record<string, unknown> | null = null
+	): Promise<Response> {
+		const reqBody = rawReqBody ?? {};
 		const method = event.request.method;
 
 		if (subpath === 'health' && method === 'GET') {
-			return jsonRes({
-				status: 'ok',
-				version: auroraPackage.version,
-				tls: false,
-				flare: {
-					program: 'flare',
-					version: '0.0.0-mock',
-					orbit_backend: 'wire',
-					orbit_wire_available: true
-				},
-				metrics_stream: {
-					alive: true,
-					last_sample_at: Date.now(),
-					samples: this.tick,
-					restarts: 0,
-					last_error: null
-				}
-			});
+			return jsonRes(this.buildHealthDocument());
 		}
 
 		if (subpath === 'groups' && method === 'GET') {
 			return jsonRes(this.getGroupsPayload());
+		}
+
+		if (subpath === 'groups/crash/dismiss' && method === 'POST') {
+			const cleared = this.lastCrash !== null;
+			this.lastCrash = null;
+			return jsonRes({ cleared });
 		}
 
 		if (subpath === 'cluster' && method === 'GET') {
@@ -992,7 +1052,7 @@ class MockCluster {
 		// Demo helper endpoint (mock mode only): pin an active request on the running group so
 		// operators can test the 409 busy -> Drain / Force flow on demand
 		if (subpath === 'mock/busy' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { group?: string; count?: number };
+			const body = reqBody as { group?: string; count?: number };
 			const target = body.group ? this.running.get(body.group) : [...this.running.values()][0];
 			if (target) {
 				target.forcedBusy = Math.max(0, Number(body.count ?? 0));
@@ -1003,15 +1063,14 @@ class MockCluster {
 		// Demo helper endpoint (mock mode only): close active group-log SSE streams so a reconnect
 		// exercises retained-output replay without restarting the mock server.
 		if (subpath === 'mock/logs/disconnect' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { group?: string };
+			const body = reqBody as { group?: string };
 			let disconnected = 0;
-			for (const [group, closers] of this.logClosers) {
+			for (const [group, subscribers] of [...this.logSubscribers.entries()]) {
 				if (body.group && body.group !== group) continue;
-				for (const close of closers) {
-					close();
+				for (const subscriber of [...subscribers]) {
+					subscriber.close();
 					disconnected += 1;
 				}
-				closers.clear();
 			}
 			return jsonRes({ disconnected });
 		}
@@ -1019,21 +1078,21 @@ class MockCluster {
 		// Demo helper endpoint (mock mode only): append a fresh group-log line so the browser
 		// smoke test can prove live output becomes visible after a reconnect replay.
 		if (subpath === 'mock/logs/append' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { group?: string; line?: string };
+			const body = reqBody as { group?: string; line?: string };
 			if (typeof body.group !== 'string' || typeof body.line !== 'string') {
 				return jsonRes({ error: 'group and line are required' }, 400);
 			}
 			const launch = this.running.get(body.group);
 			if (!launch) return jsonRes({ error: `group '${body.group}' is not running` }, 404);
 			launch.logLines.push(body.line);
-			for (const subscriber of this.logSubscribers.get(body.group) ?? []) {
-				subscriber(body.line);
+			for (const subscriber of [...(this.logSubscribers.get(body.group) ?? [])]) {
+				subscriber.push(body.line);
 			}
 			return jsonRes({ ok: true, lines: launch.logLines.length });
 		}
 
 		if (subpath === 'switch' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				to?: string;
 				force?: boolean;
 				drain?: boolean;
@@ -1113,7 +1172,7 @@ class MockCluster {
 				if (!this.running.has(groupName)) {
 					return jsonRes({ error: `group '${groupName}' is not running` }, 409);
 				}
-				const body = (await safeJson(event.request)) as { force?: boolean; drain?: boolean };
+				const body = reqBody as { force?: boolean; drain?: boolean };
 				const refused = this.checkBusy(groupName, Boolean(body.force), Boolean(body.drain));
 				if (refused) return refused;
 
@@ -1143,7 +1202,7 @@ class MockCluster {
 				if (launch.sleeping) {
 					return jsonRes({ error: `group '${groupName}' is already sleeping` }, 409);
 				}
-				const body = (await safeJson(event.request)) as {
+				const body = reqBody as {
 					level?: string | number | null;
 					timeout_seconds?: number;
 				};
@@ -1240,15 +1299,26 @@ class MockCluster {
 
 			if (action === 'logs' && method === 'GET') {
 				const encoder = new TextEncoder();
-				let cb: ((line: string) => void) | null = null;
-				let closeStream: (() => void) | null = null;
+				let closed = false;
+				let subscriber: { push: (line: string) => void; close: () => void } | null = null;
+				const unregister = () => {
+					closed = true;
+					if (!subscriber) return;
+					const set = this.logSubscribers.get(groupName);
+					if (set) {
+						set.delete(subscriber);
+						if (set.size === 0) this.logSubscribers.delete(groupName);
+					}
+					subscriber = null;
+				};
 				const stream = new ReadableStream({
 					start: (controller) => {
 						const push = (line: string) => {
+							if (closed) return;
 							try {
 								controller.enqueue(encoder.encode(`event: line\ndata: ${line}\n\n`));
 							} catch {
-								if (cb) this.logSubscribers.get(groupName)?.delete(cb);
+								unregister();
 							}
 						};
 						const launch = this.running.get(groupName);
@@ -1257,12 +1327,16 @@ class MockCluster {
 						)) {
 							push(line);
 						}
-						cb = push;
-						closeStream = () => {
-							try {
-								controller.close();
-							} catch {
-								// Already closed.
+						if (closed) return;
+						subscriber = {
+							push,
+							close: () => {
+								unregister();
+								try {
+									controller.close();
+								} catch {
+									// Already closed.
+								}
 							}
 						};
 						let set = this.logSubscribers.get(groupName);
@@ -1270,17 +1344,10 @@ class MockCluster {
 							set = new Set();
 							this.logSubscribers.set(groupName, set);
 						}
-						set.add(push);
-						let closers = this.logClosers.get(groupName);
-						if (!closers) {
-							closers = new Set();
-							this.logClosers.set(groupName, closers);
-						}
-						closers.add(closeStream);
+						set.add(subscriber);
 					},
 					cancel: () => {
-						if (cb) this.logSubscribers.get(groupName)?.delete(cb);
-						if (closeStream) this.logClosers.get(groupName)?.delete(closeStream);
+						unregister();
 					}
 				});
 				return sseRes(stream);
@@ -1292,7 +1359,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'services' && method === 'POST') {
-			const body = (await safeJson(event.request)) as Record<string, unknown>;
+			const body = reqBody;
 			const id = String(body.id ?? '').trim();
 			const name = String(body.name ?? '').trim();
 			const driver = String(body.driver ?? '').trim();
@@ -1484,18 +1551,18 @@ class MockCluster {
 		}
 
 		if (subpath === 'comfy/start' && method === 'POST') {
-			return this.handle(event, 'services/comfy/start');
+			return this.handle(event, 'services/comfy/start', reqBody);
 		}
 		if (subpath === 'comfy/stop' && method === 'POST') {
-			return this.handle(event, 'services/comfy/stop');
+			return this.handle(event, 'services/comfy/stop', reqBody);
 		}
 		if (subpath === 'comfy/logs' && method === 'GET') {
-			return this.handle(event, 'services/comfy/logs');
+			return this.handle(event, 'services/comfy/logs', reqBody);
 		}
 
 		if (subpath.startsWith('full/') && method === 'POST') {
 			const act = subpath.slice('full/'.length);
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				group?: string;
 				force?: boolean;
 				drain?: boolean;
@@ -1579,7 +1646,7 @@ class MockCluster {
 			if (this.currentBench?.state === 'running') {
 				return jsonRes({ error: 'a benchmark is already running' }, 409);
 			}
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				group?: string;
 				profile?: string;
 				suites?: string[];
@@ -1624,6 +1691,41 @@ class MockCluster {
 			this.benchCancelRequested = true;
 			this.appendBenchLog('[astrolabe] cancellation requested…');
 			return jsonRes({ benchmark: this.currentBench }, 202);
+		}
+
+		if (subpath.startsWith('benchmark/artifacts/') && method === 'GET') {
+			const rawTail = subpath.slice('benchmark/artifacts/'.length);
+			if (!rawTail || rawTail.includes('/') || rawTail.includes('\\')) {
+				return jsonRes({ error: 'invalid artifact filename' }, 400);
+			}
+			let name: string;
+			try {
+				name = decodeURIComponent(rawTail);
+			} catch {
+				return jsonRes({ error: 'invalid artifact filename encoding' }, 400);
+			}
+			if (
+				!name ||
+				name.length > 128 ||
+				name === '.' ||
+				name === '..' ||
+				!/^[A-Za-z0-9._-]+$/.test(name)
+			) {
+				return jsonRes({ error: `invalid artifact filename '${name}'` }, 400);
+			}
+			const content = this.mockArtifacts.get(name);
+			if (content === undefined) {
+				return jsonRes({ error: `artifact '${name}' not found` }, 404);
+			}
+			return new Response(content, {
+				status: 200,
+				headers: {
+					'Content-Type': 'application/octet-stream',
+					'Content-Disposition': `attachment; filename="${name}"`,
+					'X-Content-Type-Options': 'nosniff',
+					'Content-Security-Policy': 'sandbox'
+				}
+			});
 		}
 
 		if (subpath === 'benchmark/stream' && method === 'GET') {
@@ -1687,7 +1789,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'doctor/fabric' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { mode?: unknown };
+			const body = reqBody as { mode?: unknown };
 			if (body.mode !== undefined && typeof body.mode !== 'string') {
 				return jsonRes({ error: 'mode must be a string' }, 400);
 			}
@@ -1857,6 +1959,8 @@ class MockCluster {
 				on_line: true,
 				on_battery: false,
 				low_battery: false,
+				charging: false,
+				discharging: false,
 				battery_charge: 100,
 				battery_runtime_secs: 11425,
 				load_pct: this.running.size > 0 ? 42 : 7,
@@ -1868,7 +1972,9 @@ class MockCluster {
 				on_battery_since: null,
 				on_battery_seconds: null,
 				shutdown_in_seconds: null,
+				shutdown_retry_in_seconds: null,
 				restore_in_seconds: null,
+				unload_in_flight: false,
 				unloaded_for_outage: false,
 				shutdown_triggered: false,
 				unloaded_groups: [],
@@ -1904,7 +2010,10 @@ class MockCluster {
 		}
 
 		if (subpath === 'quiet-hours' && method === 'POST') {
-			const body = (await safeJson(event.request)) as Partial<QuietHoursConfig>;
+			if (!rawReqBody) {
+				return jsonRes({ error: 'request body is required' }, 400);
+			}
+			const body = reqBody as Partial<QuietHoursConfig>;
 			const startTime = String(body.start_time ?? this.quietHours.start_time);
 			const endTime = String(body.end_time ?? this.quietHours.end_time);
 			const hhmmRe = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -1983,7 +2092,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'quiet-hours/snooze' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { action?: string };
+			const body = reqBody as { action?: string };
 			const action = body.action ?? 'skip_next';
 			if (action === 'clear') {
 				this.quietHoursSnoozedWindow = null;
@@ -2120,7 +2229,11 @@ class MockCluster {
 					cores_dir: '/home/operator/hyperflare/flare-cores',
 					cache_ttl_seconds: 900
 				},
-				notify: { enabled: false, has_token: false },
+				notify: {
+					enabled: Boolean(this.runtimeNotifyUrl),
+					ntfy_url: this.runtimeNotifyUrl ? redactSecretUrl(this.runtimeNotifyUrl) : null,
+					has_token: Boolean(this.runtimeNotifyToken)
+				},
 				openai: {
 					enabled: true,
 					listen: '0.0.0.0:7979',
@@ -2172,7 +2285,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'settings' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { changes?: Record<string, unknown> };
+			const body = reqBody as { changes?: Record<string, unknown> };
 			if (!body.changes || typeof body.changes !== 'object' || Array.isArray(body.changes)) {
 				return jsonRes({ error: 'changes must be an object of setting key to value' }, 400);
 			}
@@ -2184,7 +2297,8 @@ class MockCluster {
 				if (!field) {
 					return jsonRes({ error: `setting '${key}' is not editable through this API` }, 400);
 				}
-				const normalized = normalizeSettingValue(field, changes[key]);
+				const liveField = { ...field, value: this.settingsValues[key] };
+				const normalized = normalizeSettingValue(liveField, changes[key]);
 				if (normalized.error) {
 					return jsonRes({ error: normalized.error }, 400);
 				}
@@ -2193,9 +2307,26 @@ class MockCluster {
 			const changedKeys: string[] = [];
 			for (const key of keys) {
 				const next = changes[key];
+				if (key === 'gateway_hooks') {
+					const existingRows = Array.isArray(this.settingsValues.gateway_hooks)
+						? (this.settingsValues.gateway_hooks as GatewayHookSettingRow[])
+						: [];
+					const { rows, secretChanged } = applyGatewayHooksUpdate(
+						existingRows,
+						next as GatewayHookWriteRow[]
+					);
+					if (secretChanged || JSON.stringify(rows) !== JSON.stringify(existingRows)) {
+						this.settingsValues.gateway_hooks = rows;
+						if (rows.length > 0) this.configuredSettings.add('gateway_hooks');
+						else this.configuredSettings.delete('gateway_hooks');
+						changedKeys.push(key);
+					}
+					continue;
+				}
 				if (JSON.stringify(next) !== JSON.stringify(this.settingsValues[key])) {
 					this.settingsValues[key] = next;
-					this.configuredSettings.add(key);
+					if (next === null) this.configuredSettings.delete(key);
+					else this.configuredSettings.add(key);
 					changedKeys.push(key);
 				}
 			}
@@ -2218,6 +2349,211 @@ class MockCluster {
 				settings: buildSettingsView(this.settingsValues, this.configuredSettings),
 				restart_required: true
 			});
+		}
+
+		if (subpath === 'settings/notify/test' && method === 'POST') {
+			const rawBody = reqBody;
+			const allowedKeys = new Set([
+				'source',
+				'ntfy_url',
+				'token',
+				'clear_token',
+				'title',
+				'message'
+			]);
+			for (const key of Object.keys(rawBody)) {
+				if (!allowedKeys.has(key)) {
+					return jsonRes({ error: `unknown field '${key}'` }, 400);
+				}
+			}
+			const rawSource = rawBody.source;
+			let source: 'draft' | 'saved' | 'runtime';
+			if (rawSource === undefined || rawSource === null) {
+				source =
+					rawBody.ntfy_url !== undefined ||
+					rawBody.token !== undefined ||
+					rawBody.clear_token === true
+						? 'draft'
+						: 'saved';
+			} else if (typeof rawSource === 'string') {
+				const norm = rawSource.trim().toLowerCase();
+				if (norm === 'draft' || norm === 'saved' || norm === 'runtime') {
+					source = norm;
+				} else {
+					return jsonRes(
+						{ error: `invalid source '${rawSource}' (expected 'draft', 'saved', or 'runtime')` },
+						400
+					);
+				}
+			} else {
+				return jsonRes({ error: 'source must be a string' }, 400);
+			}
+
+			if (rawBody.clear_token !== undefined && typeof rawBody.clear_token !== 'boolean') {
+				return jsonRes({ error: 'clear_token must be a boolean' }, 400);
+			}
+
+			let targetUrl: string | null =
+				source === 'runtime'
+					? this.runtimeNotifyUrl
+					: typeof this.settingsValues['notify.ntfy_url'] === 'string'
+						? this.settingsValues['notify.ntfy_url']
+						: null;
+
+			if (source === 'draft') {
+				if (rawBody.ntfy_url !== undefined && rawBody.ntfy_url !== null) {
+					if (typeof rawBody.ntfy_url !== 'string') {
+						return jsonRes({ error: 'ntfy_url must be a string' }, 400);
+					}
+					const trimmed = rawBody.ntfy_url.trim();
+					targetUrl = trimmed ? trimmed : null;
+				}
+				if (rawBody.token !== undefined && rawBody.token !== null) {
+					if (typeof rawBody.token !== 'string') {
+						return jsonRes({ error: 'token must be a string' }, 400);
+					}
+				}
+			}
+
+			if (!targetUrl || !targetUrl.trim()) {
+				return jsonRes(
+					{ error: 'notifications are not configured ([notify].ntfy_url is absent)' },
+					404
+				);
+			}
+			const trimmedUrl = targetUrl.trim();
+			let validUrl = false;
+			if (
+				(trimmedUrl.startsWith('http://') || trimmedUrl.startsWith('https://')) &&
+				!/\s/.test(trimmedUrl) &&
+				trimmedUrl.length <= 512
+			) {
+				try {
+					validUrl = Boolean(new URL(trimmedUrl).hostname);
+				} catch {
+					validUrl = false;
+				}
+			}
+			if (!validUrl) {
+				return jsonRes(
+					{ error: 'ntfy_url must be an http:// or https:// URL without whitespace' },
+					400
+				);
+			}
+
+			const title =
+				typeof rawBody.title === 'string' && rawBody.title.trim()
+					? rawBody.title.trim()
+					: 'Chaldea: test notification';
+			const redacted = redactSecretUrl(trimmedUrl);
+			const latencyMs = source === 'draft' ? 24 : source === 'saved' ? 19 : 16;
+			this.pushAudit({
+				category: 'notify',
+				event: 'notify_test_sent',
+				key: 'admin',
+				source,
+				ntfy_url: redacted,
+				ok: true,
+				latency_ms: latencyMs
+			});
+			return jsonRes({
+				ok: true,
+				source,
+				ntfy_url: redacted,
+				title,
+				latency_ms: latencyMs
+			});
+		}
+
+		if (subpath === 'system/restart' && method === 'POST') {
+			const rawBody = reqBody;
+			for (const key of Object.keys(rawBody)) {
+				if (key !== 'force') {
+					return jsonRes({ error: `unknown field '${key}'` }, 400);
+				}
+			}
+			if (rawBody.force !== undefined && typeof rawBody.force !== 'boolean') {
+				return jsonRes({ error: 'force must be a boolean' }, 400);
+			}
+			const force = rawBody.force === true;
+			if (!force) {
+				let lease: { owner: string; reason: string } | null = null;
+				if (this.currentOp?.state === 'running') {
+					lease = {
+						owner: 'control',
+						reason: `${this.currentOp.kind} ${this.currentOp.group ?? ''}`.trim()
+					};
+				} else if (this.currentBench?.state === 'running') {
+					lease = { owner: 'benchmark', reason: `benchmark #${this.currentBench.id}` };
+				} else if (
+					this.currentMaint &&
+					!['succeeded', 'completed_no_reboot', 'failed', 'cancelled', 'awaiting_reboot'].includes(
+						this.currentMaint.state
+					)
+				) {
+					lease = { owner: 'maintenance', reason: `maintenance #${this.currentMaint.id}` };
+				} else if (
+					this.currentFlareUpdate &&
+					['resolving', 'building', 'installing', 'verifying'].includes(
+						this.currentFlareUpdate.state
+					)
+				) {
+					lease = { owner: 'flare-update', reason: `flare update #${this.currentFlareUpdate.id}` };
+				}
+				let activeStreams = 0;
+				for (const run of this.running.values()) {
+					activeStreams += run.forcedBusy;
+				}
+				if (lease || activeStreams > 0) {
+					const reasons: string[] = [];
+					if (lease) reasons.push(`fleet lease held by ${lease.owner} (${lease.reason})`);
+					if (activeStreams > 0) reasons.push(`${activeStreams} active OpenAI stream(s)`);
+					return jsonRes(
+						{
+							error: `cannot restart Uplink while work is active: ${reasons.join('; ')}; repeat with force to restart anyway`,
+							busy: {
+								lease,
+								active_streams: activeStreams,
+								active_video_jobs: 0,
+								hotswap_active: false
+							}
+						},
+						409
+					);
+				}
+			}
+
+			const previousInstanceId = this.instanceId;
+			this.instanceId = `mock-uplink-${++this.instanceSeq}`;
+			this.runtimeNotifyUrl =
+				typeof this.settingsValues['notify.ntfy_url'] === 'string'
+					? this.settingsValues['notify.ntfy_url']
+					: null;
+			this.runtimeNotifyToken =
+				typeof this.settingsValues['notify.token'] === 'string'
+					? this.settingsValues['notify.token']
+					: null;
+			if (typeof this.settingsValues['openai.hotswap.idle_unload_minutes'] === 'number') {
+				this.idleUnloadConfig = this.settingsValues['openai.hotswap.idle_unload_minutes'];
+			}
+			if (typeof this.settingsValues['openai.hotswap.wake_sleeping_groups'] === 'boolean') {
+				this.wakeSleepingGroups = this.settingsValues['openai.hotswap.wake_sleeping_groups'];
+			}
+			this.pushAudit({
+				category: 'system',
+				event: 'system_restart_requested',
+				key: 'admin',
+				mode: 'systemd',
+				force
+			});
+			return jsonRes(
+				{
+					ok: true,
+					mode: 'systemd',
+					previous_instance_id: previousInstanceId
+				},
+				202
+			);
 		}
 
 		if (subpath === 'gateway' && method === 'GET') {
@@ -2266,6 +2602,7 @@ class MockCluster {
 						method: 'POST',
 						payload: 'chaldea',
 						has_token: true,
+						header_envs: {},
 						timeout_seconds: 10,
 						last_event: 'models_changed',
 						last_run_at: Date.now() - 45_000,
@@ -2333,6 +2670,7 @@ class MockCluster {
 						idle_unload_minutes_override: this.idleUnloadOverride,
 						idle_unload_action: 'stop',
 						idle_unload_sleep_level: 'auto',
+						wake_sleeping_groups: this.wakeSleepingGroups,
 						max_loaded_groups: 0,
 						group_idle_seconds: Object.fromEntries(
 							[...this.running.entries()]
@@ -2355,7 +2693,10 @@ class MockCluster {
 							late_succeeded: 0,
 							idle_returns: 0,
 							idle_unloads: 1,
-							lru_evictions: 0
+							lru_evictions: 0,
+							wakes_succeeded: 0,
+							wakes_failed: 0,
+							wakes_coalesced: 0
 						}
 					}
 				}
@@ -2363,7 +2704,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'gateway/idle-unload' && method === 'POST') {
-			const body = (await safeJson(event.request)) as Record<string, unknown>;
+			const body = reqBody;
 			const allowedKeys = new Set(['idle_unload_minutes', 'reset']);
 			if (Object.keys(body).some((key) => !allowedKeys.has(key))) {
 				return jsonRes({ error: 'unknown field' }, 400);
@@ -2482,14 +2823,14 @@ class MockCluster {
 		}
 
 		if (subpath === 'groups/build-command' && method === 'POST') {
-			const spec = (await safeJson(event.request)) as unknown as OrbitRunSpec;
+			const spec = reqBody as unknown as OrbitRunSpec;
 			const built = buildCommandPreview(spec);
 			if ('error' in built) return jsonRes(built, 400);
 			return jsonRes(built);
 		}
 
 		if (subpath === 'groups/launch' && method === 'POST') {
-			const spec = (await safeJson(event.request)) as unknown as OrbitRunSpec;
+			const spec = reqBody as unknown as OrbitRunSpec;
 			const built = buildCommandPreview(spec);
 			if ('error' in built) return jsonRes(built, 400);
 			if (spec.dry_run) {
@@ -2545,7 +2886,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'cores/relocate' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				dir_name?: string;
 				destination?: string;
 				target_node?: string;
@@ -2670,7 +3011,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'catalog/ignition/validate' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { model?: string; revision?: string };
+			const body = reqBody as { model?: string; revision?: string };
 			const query = (body.model ?? '').trim();
 			if (!query) return jsonRes({ error: 'model is required' }, 400);
 			const catalog = buildMockCatalogRecipes();
@@ -2826,7 +3167,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'catalog/ignition/build' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				node?: string;
 				nodes?: string[];
 				tp_size?: number;
@@ -3039,7 +3380,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'catalog/ignition/cancel' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { job_id?: number };
+			const body = reqBody as { job_id?: number };
 			if (body.job_id != null) {
 				const target = this.activeIgns.get(body.job_id);
 				if (!target || target.state !== 'running') {
@@ -3174,7 +3515,7 @@ class MockCluster {
 			if (this.currentDl?.state === 'running') {
 				return jsonRes({ error: 'a download is already in progress' }, 409);
 			}
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				repository?: string;
 				revision?: string;
 				mode?: string;
@@ -3240,7 +3581,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'models/delete' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				dir_name?: string;
 				target?: string;
 				confirm?: boolean;
@@ -3314,7 +3655,7 @@ class MockCluster {
 					409
 				);
 			}
-			const body = (await safeJson(event.request)) as { force?: boolean };
+			const body = reqBody as { force?: boolean };
 			if (this.running.size > 0 && !body.force) {
 				return jsonRes(
 					{ error: 'stop serving Flare models before upgrading, or pass force=true' },
@@ -3412,7 +3753,7 @@ class MockCluster {
 					409
 				);
 			}
-			const body = (await safeJson(event.request)) as { nodes?: string[]; force?: boolean };
+			const body = reqBody as { nodes?: string[]; force?: boolean };
 			if (this.running.size > 0 && !body.force) {
 				return jsonRes(
 					{ error: `stop serving Flare models before ${action}, or pass force=true` },
@@ -3608,7 +3949,10 @@ class MockCluster {
 		}
 
 		if (subpath === 'flare-update/config' && method === 'POST') {
-			const body = (await safeJson(event.request)) as Partial<FlareUpdateSettings>;
+			if (!rawReqBody) {
+				return jsonRes({ error: 'request body is required' }, 400);
+			}
+			const body = reqBody as Partial<FlareUpdateSettings>;
 			const next: FlareUpdateSettings = {
 				enabled: Boolean(body.enabled ?? this.flareUpdateConfig.enabled),
 				core_dir: String(body.core_dir ?? this.flareUpdateConfig.core_dir).trim(),
@@ -3661,7 +4005,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'flare-update/verify' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				check_remote?: boolean;
 				core_repo_url?: string;
 				core_branch?: string;
@@ -3738,7 +4082,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'flare-update/start' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				core_repo_url?: string;
 				core_branch?: string;
 				recipes_branch?: string;
@@ -3901,24 +4245,7 @@ class MockCluster {
 		}
 
 		if (subpath === 'ready' && method === 'GET') {
-			return jsonRes({
-				status: 'ok',
-				version: auroraPackage.version,
-				tls: false,
-				flare: {
-					program: 'flare',
-					version: '0.0.0-mock',
-					orbit_backend: 'wire',
-					orbit_wire_available: true
-				},
-				metrics_stream: {
-					alive: true,
-					last_sample_at: Date.now(),
-					samples: this.tick,
-					restarts: 0,
-					last_error: null
-				}
-			});
+			return jsonRes(this.buildHealthDocument());
 		}
 
 		const svcGetMatch = subpath.match(/^services\/([^/]+)$/);
@@ -3985,8 +4312,14 @@ class MockCluster {
 			});
 		}
 		if (subpath === 'cores/push' && method === 'POST') {
-			const body = (await safeJson(event.request)) as { core?: string; nodes?: string[] };
-			const targetCore = String(body.core ?? '').trim() || 'custom-core';
+			if (!rawReqBody) {
+				return jsonRes({ error: 'request body is required' }, 400);
+			}
+			const body = reqBody as { core?: string; nodes?: string[] };
+			const targetCore = String(body.core ?? '').trim();
+			if (!targetCore) {
+				return jsonRes({ error: 'core is required' }, 400);
+			}
 			const targetNodes =
 				Array.isArray(body.nodes) && body.nodes.length > 0 ? body.nodes : ['spark-0'];
 			const job: DownloadJob = {
@@ -4007,29 +4340,36 @@ class MockCluster {
 			return jsonRes({ job }, 202);
 		}
 		if (subpath === 'cores/remove' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			if (!rawReqBody) {
+				return jsonRes({ error: 'request body is required' }, 400);
+			}
+			const body = reqBody as {
 				spec?: string;
 				nodes?: string[];
 				dry_run?: boolean;
 				confirm?: boolean;
 			};
+			const spec = String(body.spec ?? '').trim();
+			if (!spec) {
+				return jsonRes({ error: 'spec is required' }, 400);
+			}
 			const targets = Array.isArray(body.nodes) && body.nodes.length > 0 ? body.nodes : ['spark-0'];
 			if (body.dry_run) {
 				return jsonRes({
 					dry_run: true,
 					action: 'cores_remove',
-					spec: body.spec ?? '',
+					spec,
 					targets,
 					would_free_bytes: Math.round(12 * GIB),
-					commands: [`flare models rm ${body.spec ?? ''}`.trim()],
+					commands: [`flare models rm ${spec}`],
 					warnings: []
 				});
 			}
 			if (!body.confirm) return jsonRes({ error: 'pass confirm=true to remove cached core' }, 400);
-			return jsonRes({ ok: true, removed: body.spec ?? '', targets });
+			return jsonRes({ ok: true, removed: spec, targets });
 		}
 		if (subpath === 'cores/gc' && method === 'POST') {
-			const body = (await safeJson(event.request)) as {
+			const body = reqBody as {
 				nodes?: string[];
 				prune?: boolean;
 				downloads?: boolean;
@@ -4258,6 +4598,30 @@ class MockCluster {
 		}
 		if (headline.length === 0) {
 			headline.push(`${run.suites.join(', ')}: completed`);
+		}
+
+		parsed.timings = {
+			samples: 8,
+			prompt_ms_mean: 42.5,
+			prompt_ms_p50: 40.0,
+			prompt_ms_p95: 58.0,
+			predicted_ms_mean: 312.0,
+			predicted_ms_p50: 305.0,
+			predicted_ms_p95: 368.0,
+			prompt_per_second_mean: Number(def.basePrefillTps.toFixed(1)),
+			predicted_per_second_mean: Number(def.baseGenTps.toFixed(1))
+		};
+		headline.push('timings: prefill p50 40ms · decode p50 305ms (8 req)');
+		if (run.suites.includes('tetris')) {
+			const artName = `tetris-${run.group}-${run.id}.html`;
+			this.mockArtifacts.set(artName, MOCK_TETRIS_HTML);
+			run.artifacts = [
+				{
+					name: artName,
+					kind: 'html',
+					bytes: Buffer.byteLength(MOCK_TETRIS_HTML, 'utf8')
+				}
+			];
 		}
 
 		run.parsed = parsed;
@@ -4577,19 +4941,31 @@ function getMock(): MockCluster {
 
 /** Test helper: isolate mock-state mutations between test cases. */
 export function resetMockForTests() {
+	singleton?.dispose();
 	singleton = null;
 }
 
+/** Test helper: seed or clear `last_crash` on the active mock cluster. */
+export function setMockCrashForTests(crash: GroupCrash | null) {
+	getMock().setLastCrash(crash);
+}
+
 export async function handleMockApi(event: RequestEvent, subpath: string): Promise<Response> {
+	let parsedBody: Record<string, unknown> | null = null;
 	if (event.request.method !== 'GET' && event.request.method !== 'HEAD') {
-		const text = await event.request.clone().text();
+		const text = await event.request.text();
 		if (text.trim()) {
 			try {
-				JSON.parse(text);
+				const parsed: unknown = JSON.parse(text);
+				if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+					parsedBody = parsed as Record<string, unknown>;
+				} else {
+					return jsonRes({ error: 'invalid JSON request body' }, 400);
+				}
 			} catch {
 				return jsonRes({ error: 'invalid JSON request body' }, 400);
 			}
 		}
 	}
-	return getMock().handle(event, subpath);
+	return getMock().handle(event, subpath, parsedBody);
 }

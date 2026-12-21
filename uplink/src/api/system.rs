@@ -22,7 +22,7 @@ use crate::observability::LiveSelfMetrics;
 use crate::tools;
 
 use super::groups::resolve_group_display_url;
-use super::{ApiError, App, Json, KeyName, body, query_flag, required_body};
+use super::{ApiError, App, Json, KeyName, RestartMode, body, query_flag, required_body};
 
 /// Seconds of history `GET /api/metrics` returns when the request names no window.
 const DEFAULT_WINDOW: u64 = 600;
@@ -49,6 +49,7 @@ async fn build_health_document(app: &App) -> (bool, Value) {
         "healthy": healthy,
         "degraded_reasons": degraded_reasons,
         "version": env!("CARGO_PKG_VERSION"),
+        "instance_id": app.instance_id,
         "tls": app.config.tls.is_some(),
         "flare": {
             "version": flare_version,
@@ -526,6 +527,7 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
         "astrolabe": {
             "program": cfg.astrolabe.program,
             "timeout_seconds": cfg.astrolabe.timeout_seconds,
+            "output_dir": cfg.astrolabe.configured_output_dir(),
         },
         "comfy": cfg.comfy.as_ref().map(|c| json!({
             "url": gateway::redact_url_credentials(&c.url),
@@ -999,6 +1001,442 @@ pub(super) async fn test_notify(
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SettingsNotifyTestRequest {
+    source: Option<String>,
+    ntfy_url: Option<String>,
+    token: Option<String>,
+    clear_token: bool,
+    title: Option<String>,
+    message: Option<String>,
+}
+
+fn validate_ntfy_url_input(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "ntfy_url must be an http:// or https:// URL without whitespace".into(),
+        ));
+    }
+    crate::http::ensure_http_url(trimmed, "ntfy_url")
+        .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid ntfy_url: {}", gateway::redact_secret_url(trimmed)),
+        )
+    })?;
+    if parsed.host_str().is_none() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid ntfy_url: {}", gateway::redact_secret_url(trimmed)),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Test `[notify]` delivery against `draft`, `saved`, or `runtime` settings (`Admin` scope).
+pub(super) async fn test_settings_notify(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: SettingsNotifyTestRequest = body(&bytes)?;
+    let source: &'static str = match req.source.as_deref().map(str::trim) {
+        Some(raw) if raw.eq_ignore_ascii_case("draft") => "draft",
+        Some(raw) if raw.eq_ignore_ascii_case("saved") => "saved",
+        Some(raw) if raw.eq_ignore_ascii_case("runtime") => "runtime",
+        Some(other) => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("invalid source '{other}' (expected 'draft', 'saved', or 'runtime')"),
+            ));
+        }
+        None => {
+            if req.ntfy_url.is_some() || req.token.is_some() || req.clear_token {
+                "draft"
+            } else {
+                "saved"
+            }
+        }
+    };
+
+    let (mut notify_cfg, env_file_map) = if source == "runtime" {
+        (app.config.notify.clone(), std::collections::BTreeMap::new())
+    } else {
+        let config_dir = config_directory(&app);
+        tokio::task::spawn_blocking(move || {
+            let report = crate::config::Config::load_with_report(&config_dir).map_err(|error| {
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("cannot load uplink.toml: {error}"),
+                )
+            })?;
+            let env_entries: std::collections::BTreeMap<String, String> =
+                crate::cli::parse_uplink_env_file(&config_dir.join("uplink.env"))
+                    .entries
+                    .into_iter()
+                    .collect();
+            Ok::<_, ApiError>((report.config.notify, env_entries))
+        })
+        .await
+        .map_err(|error| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("notify settings task failed: {error}"),
+            )
+        })??
+    };
+
+    if source == "draft" {
+        if let Some(raw_url) = req.ntfy_url.as_deref() {
+            let trimmed = raw_url.trim();
+            if trimmed.is_empty() {
+                notify_cfg.ntfy_url = None;
+            } else {
+                notify_cfg.ntfy_url = Some(validate_ntfy_url_input(trimmed)?);
+            }
+        }
+        if req.clear_token {
+            notify_cfg.token = None;
+        } else if let Some(raw_token) = req.token.as_deref() {
+            let trimmed = raw_token.trim();
+            if !trimmed.is_empty() {
+                if trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "notify token must be at most 512 characters without control characters"
+                            .into(),
+                    ));
+                }
+                notify_cfg.token = Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    let Some(raw_url) = notify_cfg
+        .ntfy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "notifications are not configured ([notify].ntfy_url is absent)".into(),
+        ));
+    };
+    let validated_url = validate_ntfy_url_input(raw_url)?;
+    notify_cfg.ntfy_url = Some(validated_url.clone());
+
+    let resolved_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::notify::DEFAULT_TEST_TITLE);
+
+    let send_res = if source == "runtime" {
+        crate::notify::send_test(&notify_cfg, req.title.as_deref(), req.message.as_deref()).await
+    } else {
+        let env_lookup = |var: &str| crate::cli::lookup_env_file_first(&env_file_map, var);
+        crate::notify::send_test_with_env_lookup(
+            &notify_cfg,
+            req.title.as_deref(),
+            req.message.as_deref(),
+            env_lookup,
+        )
+        .await
+    };
+    match send_res {
+        Ok(outcome) => {
+            app.record_audit(
+                "notify",
+                json!({
+                    "event": "notify_test_sent",
+                    "key": key,
+                    "source": source,
+                    "ntfy_url": outcome.ntfy_url_redacted,
+                    "ok": true,
+                    "latency_ms": outcome.latency_ms,
+                }),
+            )
+            .await;
+            Ok(Json(json!({
+                "ok": true,
+                "source": source,
+                "ntfy_url": outcome.ntfy_url_redacted,
+                "title": resolved_title,
+                "latency_ms": outcome.latency_ms,
+            })))
+        }
+        Err(err) => {
+            app.record_audit(
+                "notify",
+                json!({
+                    "event": "notify_test_sent",
+                    "key": key,
+                    "source": source,
+                    "ntfy_url": gateway::redact_secret_url(&validated_url),
+                    "ok": false,
+                }),
+            )
+            .await;
+            Err(ApiError(
+                StatusCode::BAD_GATEWAY,
+                format!("ntfy test failed: {err}"),
+            ))
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SystemRestartRequest {
+    force: bool,
+}
+
+fn is_current_process_systemd_unit(
+    my_pid: u32,
+    main_pid: Option<u32>,
+    env_invocation: Option<&str>,
+    unit_invocation: Option<&str>,
+) -> bool {
+    if let Some(pid) = main_pid.filter(|&pid| pid > 0) {
+        return pid == my_pid;
+    }
+    let Some(env_id) = env_invocation.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(unit_id) = unit_invocation.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    env_id == unit_id
+}
+
+fn systemctl_user_show_property(property: &str) -> Option<String> {
+    let output = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "-p",
+            property,
+            "--value",
+            "chaldea-uplink.service",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+fn detect_systemd_unit_for_current_process() -> bool {
+    let my_pid = std::process::id();
+    let main_pid = systemctl_user_show_property("MainPID").and_then(|s| s.parse::<u32>().ok());
+    if main_pid.is_some_and(|pid| pid > 0) {
+        return is_current_process_systemd_unit(my_pid, main_pid, None, None);
+    }
+    let env_invocation = std::env::var("INVOCATION_ID").ok();
+    let unit_invocation = if env_invocation
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        systemctl_user_show_property("InvocationID")
+    } else {
+        None
+    };
+    is_current_process_systemd_unit(
+        my_pid,
+        main_pid,
+        env_invocation.as_deref(),
+        unit_invocation.as_deref(),
+    )
+}
+
+async fn detect_restart_mode(app: &App) -> RestartMode {
+    #[cfg(test)]
+    if let Some(mode) = app.restart_mode_override {
+        return mode;
+    }
+    let is_systemd = tokio::task::spawn_blocking(detect_systemd_unit_for_current_process)
+        .await
+        .unwrap_or(false);
+    if is_systemd {
+        return RestartMode::Systemd;
+    }
+    if app.has_detached_restart() {
+        let state_dir = app.state_directory.clone();
+        let is_detached = tokio::task::spawn_blocking(move || {
+            crate::daemon::running_pid(&state_dir) == Some(std::process::id() as i32)
+        })
+        .await
+        .unwrap_or(false);
+        if is_detached {
+            return RestartMode::Detached;
+        }
+    }
+    RestartMode::Foreground
+}
+
+/// Safely restart the Uplink process to apply saved `uplink.toml` settings (`Admin` scope).
+pub(super) async fn restart_uplink(
+    State(app): State<Arc<App>>,
+    Extension(KeyName(key)): Extension<KeyName>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let req: SystemRestartRequest = match body(&bytes) {
+        Ok(req) => req,
+        Err(err) => return err.into_response(),
+    };
+
+    if !req.force {
+        let lease = app.fleet_lease.current();
+        let (active_streams, _, _) = app.openai.counters();
+        let active_video_jobs = app.openai.active_video_jobs_total();
+        let (_, swap_active) = app.openai.in_flight_activity();
+        if lease.is_some() || active_streams > 0 || active_video_jobs > 0 || swap_active {
+            let mut reasons = Vec::new();
+            if let Some(ref holder) = lease {
+                reasons.push(format!(
+                    "fleet lease held by {} ({})",
+                    holder.owner, holder.reason
+                ));
+            }
+            if active_streams > 0 {
+                reasons.push(format!("{active_streams} active OpenAI stream(s)"));
+            }
+            if active_video_jobs > 0 {
+                reasons.push(format!("{active_video_jobs} active video job(s)"));
+            }
+            if swap_active {
+                reasons.push("on-demand hotswap in flight".to_owned());
+            }
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!(
+                        "cannot restart Uplink while work is active: {}; repeat with force to restart anyway",
+                        reasons.join("; ")
+                    ),
+                    "busy": {
+                        "lease": lease.map(|l| json!({
+                            "owner": l.owner,
+                            "reason": l.reason,
+                        })),
+                        "active_streams": active_streams,
+                        "active_video_jobs": active_video_jobs,
+                        "hotswap_active": swap_active,
+                    },
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let mode = detect_restart_mode(&app).await;
+    if mode == RestartMode::Foreground {
+        return ApiError(
+            StatusCode::CONFLICT,
+            "Uplink is running in foreground mode; restart it manually (e.g. chaldea restart or Ctrl-C)."
+                .into(),
+        )
+        .into_response();
+    }
+
+    #[cfg(test)]
+    let test_dispatcher = app.restart_dispatcher.clone();
+    #[cfg(not(test))]
+    let test_dispatcher: Option<()> = None;
+
+    let detached_tx = if mode == RestartMode::Detached && test_dispatcher.is_none() {
+        let tx = app
+            .detached_restart_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(tx) = tx else {
+            return ApiError(
+                StatusCode::CONFLICT,
+                "Uplink restart is already in progress.".into(),
+            )
+            .into_response();
+        };
+        Some(tx)
+    } else {
+        None
+    };
+
+    app.record_audit(
+        "system",
+        json!({
+            "event": "system_restart_requested",
+            "key": key,
+            "mode": mode.as_str(),
+            "force": req.force,
+        }),
+    )
+    .await;
+
+    #[cfg(test)]
+    if let Some(dispatcher) = test_dispatcher {
+        dispatcher(mode);
+        return (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "ok": true,
+                "mode": mode.as_str(),
+                "previous_instance_id": app.instance_id,
+            })),
+        )
+            .into_response();
+    }
+
+    match mode {
+        RestartMode::Systemd => {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let _ = tokio::process::Command::new("systemctl")
+                    .args(["--user", "restart", "--no-block", "chaldea-uplink.service"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await;
+            });
+        }
+        RestartMode::Detached => {
+            if let Some(tx) = detached_tx {
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let _ = tx.send(());
+                });
+            }
+        }
+        RestartMode::Foreground => unreachable!("handled above"),
+    }
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "mode": mode.as_str(),
+            "previous_instance_id": app.instance_id,
+        })),
+    )
+        .into_response()
+}
+
 /// Inspect the current fleet-wide exclusion lease holder, if any (`read` scope, H-1).
 pub(super) async fn get_fleet_lease(State(app): State<Arc<App>>) -> Json {
     Json(json!({
@@ -1036,4 +1474,84 @@ pub(super) async fn break_fleet_lease(
         "broken": previous.is_some(),
         "previous": previous,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_current_process_systemd_unit;
+
+    #[test]
+    fn systemd_unit_detection_treats_nonzero_main_pid_as_authoritative_and_requires_exact_invocation_id()
+     {
+        // Authoritative MainPID match -> true even without InvocationID.
+        assert!(is_current_process_systemd_unit(
+            1234,
+            Some(1234),
+            None,
+            None
+        ));
+
+        // Orca / unrelated systemd terminal case: another unit sets INVOCATION_ID while
+        // chaldea-uplink.service has a different MainPID -> MUST return false.
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            Some(9999),
+            Some("orca-terminal-invocation-id"),
+            Some("chaldea-unit-invocation-id"),
+        ));
+
+        // Non-zero MainPID mismatch is authoritative even if InvocationID happened to match.
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            Some(9999),
+            Some("same-id"),
+            Some("same-id"),
+        ));
+
+        // MainPID == 0 or unavailable -> falls back to exact non-empty InvocationID match.
+        assert!(is_current_process_systemd_unit(
+            1234,
+            Some(0),
+            Some("inv-abc-123"),
+            Some("inv-abc-123"),
+        ));
+        assert!(is_current_process_systemd_unit(
+            1234,
+            None,
+            Some(" inv-abc-123 "),
+            Some("inv-abc-123"),
+        ));
+
+        // Mismatched, missing, or empty InvocationID -> false.
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            Some(0),
+            Some("orca-inv-1"),
+            Some("unit-inv-2"),
+        ));
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            None,
+            Some("orca-inv-1"),
+            None,
+        ));
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            None,
+            None,
+            Some("unit-inv-2"),
+        ));
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            Some(0),
+            Some(""),
+            Some(""),
+        ));
+        assert!(!is_current_process_systemd_unit(
+            1234,
+            None,
+            Some("   "),
+            Some("   "),
+        ));
+    }
 }

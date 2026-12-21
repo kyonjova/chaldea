@@ -4,9 +4,11 @@ fn order_by_load<'a>(matches: Vec<&'a RouteTarget>, rr: &AtomicUsize) -> Vec<&'a
     if matches.len() <= 1 {
         return matches;
     }
-    let mut by_load: BTreeMap<u64, Vec<&RouteTarget>> = BTreeMap::new();
+    // Prefer awake (`sleeping == false`) replicas strictly ahead of sleeping replicas so an awake
+    // peer serves immediately without triggering an unnecessary wake.
+    let mut by_load: BTreeMap<(bool, u64), Vec<&RouteTarget>> = BTreeMap::new();
     for t in matches {
-        by_load.entry(t.load).or_default().push(t);
+        by_load.entry((t.sleeping, t.load)).or_default().push(t);
     }
     let tick = rr.fetch_add(1, Ordering::Relaxed);
     let mut ordered = Vec::new();
@@ -51,7 +53,7 @@ pub(super) fn rank_targets<'a>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RouteKind {
+pub(super) enum RouteKind {
     Chat,
     Image,
     VideoCreate,
@@ -104,9 +106,41 @@ impl RouteKind {
     }
 }
 
+/// Re-rank targets after waking `wake_group` without advancing `app.openai.rr_counter`, pinning
+/// any live target belonging to `wake_group` first so an unwoken sleeping sibling replica is
+/// never rotated ahead of the freshly woken replica.
+pub(super) fn rank_post_wake_targets<'a>(
+    targets: &'a [RouteTarget],
+    requested_model: &str,
+    mapped_group: Option<&str>,
+    is_active_alias: bool,
+    route_kind: RouteKind,
+    wake_group: &str,
+) -> Vec<&'a RouteTarget> {
+    let no_rr = AtomicUsize::new(0);
+    let mut ranked = rank_targets(targets, requested_model, mapped_group, &no_rr);
+    if ranked.is_empty() && is_active_alias {
+        ranked = rank_active_alias_targets(targets, route_kind, &no_rr);
+    }
+    if ranked.iter().any(|t| t.group == wake_group) {
+        let mut pinned = Vec::with_capacity(ranked.len());
+        let mut rest = Vec::with_capacity(ranked.len());
+        for t in ranked {
+            if t.group == wake_group {
+                pinned.push(t);
+            } else {
+                rest.push(t);
+            }
+        }
+        pinned.extend(rest);
+        ranked = pinned;
+    }
+    ranked
+}
+
 /// Rank currently serving targets for `active_model_alias`, preferring targets matching the
 /// requested endpoint modality (image/video/text) when mixed models are loaded simultaneously.
-fn rank_active_alias_targets<'a>(
+pub(super) fn rank_active_alias_targets<'a>(
     targets: &'a [RouteTarget],
     route_kind: RouteKind,
     rr: &AtomicUsize,
@@ -177,6 +211,7 @@ fn is_hop_by_hop_or_stripped(name: &str) -> bool {
             | "expect"
             | "authorization"
             | "x-api-key"
+            | "x-chaldea-model"
     )
 }
 
@@ -566,62 +601,50 @@ pub(super) async fn proxy_v1_post(
         );
     }
 
-    let connect_timeout =
-        Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
-    let mut connected: Option<(&RouteTarget, TcpStream, String, u16, String, InflightGuard)> = None;
-    let mut last_connect_err: Option<(StatusCode, &'static str, String)> = None;
-
-    for candidate in &ranked {
-        let (raw_host, port, base_path) = match parse_upstream_http_url(&candidate.url) {
-            Ok(parts) => parts,
-            Err(msg) => {
-                last_connect_err = Some((StatusCode::BAD_GATEWAY, "bad_upstream_url", msg));
-                continue;
-            }
-        };
-        let host = app.openai.resolve_orbit_host(&app, &raw_host).await;
-        let inflight_guard = app.openai.acquire_inflight(&candidate.group);
-        match tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await
-        {
-            Ok(Ok(s)) => {
-                connected = Some((*candidate, s, host, port, base_path, inflight_guard));
+    if !is_tokenize && app.config.openai.hotswap.wake_sleeping_groups && ranked[0].sleeping {
+        let caller = extract_hotswap_caller(&extensions, &headers, &uri);
+        let max_wakes = ranked.len();
+        for _ in 0..max_wakes {
+            if !ranked[0].sleeping {
                 break;
             }
-            Ok(Err(err)) => {
-                last_connect_err = Some((
-                    StatusCode::BAD_GATEWAY,
-                    "upstream_unreachable",
-                    format!(
-                        "Cannot connect to upstream {} ({host}:{port}): {err}",
-                        candidate.group
-                    ),
-                ));
+            let wake_group = ranked[0].group.clone();
+            if let Err(err_resp) = ensure_group_awake(&app, &wake_group, caller.clone()).await {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                return *err_resp;
             }
-            Err(_) => {
-                last_connect_err = Some((
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "upstream_timeout",
-                    format!(
-                        "Timed out connecting to upstream {} ({host}:{port})",
-                        candidate.group
-                    ),
-                ));
+            targets = collect_targets(&app);
+            ranked = rank_post_wake_targets(
+                &targets,
+                &requested_model,
+                mapped_group.as_deref(),
+                is_active_alias,
+                route_kind,
+                &wake_group,
+            );
+            if ranked.is_empty() {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                return openai_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "model_not_loaded",
+                    format!("Group '{wake_group}' is no longer serving after wake; retry shortly"),
+                );
+            }
+            if ranked[0].group == wake_group {
+                break;
             }
         }
     }
 
-    let Some((target, stream, host, port, base_path, inflight_guard)) = connected else {
-        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-        let (status, code, msg) = last_connect_err.unwrap_or_else(|| {
-            (
-                StatusCode::BAD_GATEWAY,
-                "upstream_unreachable",
-                "No reachable upstream replica".to_owned(),
-            )
-        });
-        return openai_error(status, "server_error", code, msg);
-    };
-    let _ = stream.set_nodelay(true);
+    let (target, stream, host, port, base_path, inflight_guard) =
+        match connect_first_target(&app, &ranked).await {
+            Ok(conn) => conn,
+            Err(err_resp) => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                return *err_resp;
+            }
+        };
     app.store.touch_group_activity(&target.group);
 
     // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*`,
@@ -809,8 +832,75 @@ pub(super) async fn send_upstream_http(
     Ok((upstream, inflight_guard))
 }
 
+pub(super) async fn connect_first_target<'a>(
+    app: &App,
+    ranked: &[&'a RouteTarget],
+) -> Result<
+    (
+        &'a RouteTarget,
+        TcpStream,
+        String,
+        u16,
+        String,
+        InflightGuard,
+    ),
+    Box<Response>,
+> {
+    let connect_timeout =
+        Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
+    let mut last_connect_err: Option<(StatusCode, &'static str, String)> = None;
+
+    for candidate in ranked {
+        let (raw_host, port, base_path) = match parse_upstream_http_url(&candidate.url) {
+            Ok(parts) => parts,
+            Err(msg) => {
+                last_connect_err = Some((StatusCode::BAD_GATEWAY, "bad_upstream_url", msg));
+                continue;
+            }
+        };
+        let host = app.openai.resolve_orbit_host(app, &raw_host).await;
+        let inflight_guard = app.openai.acquire_inflight(&candidate.group);
+        match tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await
+        {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok((*candidate, stream, host, port, base_path, inflight_guard));
+            }
+            Ok(Err(err)) => {
+                last_connect_err = Some((
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_unreachable",
+                    format!(
+                        "Cannot connect to upstream {} ({host}:{port}): {err}",
+                        candidate.group
+                    ),
+                ));
+            }
+            Err(_) => {
+                last_connect_err = Some((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream_timeout",
+                    format!(
+                        "Timed out connecting to upstream {} ({host}:{port})",
+                        candidate.group
+                    ),
+                ));
+            }
+        }
+    }
+
+    let (status, code, msg) = last_connect_err.unwrap_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "upstream_unreachable",
+            "No reachable upstream replica".to_owned(),
+        )
+    });
+    Err(Box::new(openai_error(status, "server_error", code, msg)))
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn write_and_read_upstream_head(
+pub(super) async fn write_and_read_upstream_head(
     mut stream: TcpStream,
     host: &str,
     port: u16,
@@ -989,6 +1079,45 @@ pub(super) fn stream_upstream_response(
     upstream: UpstreamHttpResponse,
     inflight_guard: InflightGuard,
 ) -> Response {
+    stream_upstream_response_inner(app, group, Vec::new(), upstream, inflight_guard, |_| {})
+}
+
+pub(super) fn stream_upstream_response_with_prefix(
+    app: &App,
+    group: String,
+    prefix: Vec<u8>,
+    upstream: UpstreamHttpResponse,
+    inflight_guard: InflightGuard,
+) -> Response {
+    stream_upstream_response_inner(app, group, prefix, upstream, inflight_guard, |_| {})
+}
+
+pub(super) fn stream_upstream_response_with_tap<F>(
+    app: &App,
+    group: String,
+    upstream: UpstreamHttpResponse,
+    inflight_guard: InflightGuard,
+    tap: F,
+) -> Response
+where
+    F: FnMut(&Bytes) + Send + 'static,
+{
+    stream_upstream_response_inner(app, group, Vec::new(), upstream, inflight_guard, tap)
+}
+
+fn stream_upstream_response_inner<F>(
+    app: &App,
+    group: String,
+    prefix: Vec<u8>,
+    upstream: UpstreamHttpResponse,
+    inflight_guard: InflightGuard,
+    mut tap: F,
+) -> Response
+where
+    F: FnMut(&Bytes) + Send + 'static,
+{
+    use futures_util::StreamExt;
+
     let mut resp_builder = Response::builder().status(upstream.status);
     for (hn, hv) in upstream.headers {
         resp_builder = resp_builder.header(hn, hv);
@@ -1032,22 +1161,43 @@ pub(super) fn stream_upstream_response(
         group_inflight: inflight_guard,
     };
     let errors_total = app.openai.errors_total.clone();
+    let prefix_stream = stream::iter(
+        (!prefix.is_empty()).then(|| Ok::<Bytes, std::io::Error>(Bytes::from(prefix))),
+    );
 
     let body_stream: Body = if upstream.is_chunked {
-        Body::from_stream(chunked_body_stream(
-            upstream.stream,
-            upstream.leftover,
-            guard,
-            errors_total,
-        ))
+        Body::from_stream(
+            prefix_stream
+                .chain(chunked_body_stream(
+                    upstream.stream,
+                    upstream.leftover,
+                    guard,
+                    errors_total,
+                ))
+                .map(move |item| {
+                    if let Ok(ref bytes) = item {
+                        tap(bytes);
+                    }
+                    item
+                }),
+        )
     } else {
-        Body::from_stream(raw_body_stream(
-            upstream.stream,
-            upstream.leftover,
-            upstream.content_length,
-            guard,
-            errors_total,
-        ))
+        Body::from_stream(
+            prefix_stream
+                .chain(raw_body_stream(
+                    upstream.stream,
+                    upstream.leftover,
+                    upstream.content_length,
+                    guard,
+                    errors_total,
+                ))
+                .map(move |item| {
+                    if let Ok(ref bytes) = item {
+                        tap(bytes);
+                    }
+                    item
+                }),
+        )
     };
 
     resp_builder.body(body_stream).unwrap_or_else(|_| {
@@ -1058,6 +1208,166 @@ pub(super) fn stream_upstream_response(
             "Failed to build streaming response",
         )
     })
+}
+
+/// Outcome of `try_buffer_upstream_body`: either the entire body fit within `max_bytes`, or
+/// buffering stopped non-destructively before exceeding `max_bytes` so the caller can stream
+/// `prefix` followed by the remaining `upstream` body intact.
+pub(super) enum BufferedOrSpilled {
+    Buffered(Vec<u8>),
+    Spilled {
+        prefix: Vec<u8>,
+        upstream: UpstreamHttpResponse,
+    },
+}
+
+/// Non-destructively attempt to buffer an upstream response body up to `max_bytes` within
+/// `timeout`. If the body exceeds `max_bytes` (including chunked or close-delimited responses),
+/// stops before allocating beyond `max_bytes` and returns `BufferedOrSpilled::Spilled` with all
+/// unread framing intact in `upstream.leftover` so callers can stream without losing bytes.
+pub(super) async fn try_buffer_upstream_body(
+    upstream: UpstreamHttpResponse,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<BufferedOrSpilled, String> {
+    tokio::time::timeout(timeout, try_buffer_upstream_body_inner(upstream, max_bytes))
+        .await
+        .map_err(|_| {
+            format!(
+                "timed out reading upstream response body after {}s",
+                timeout.as_secs().max(1)
+            )
+        })?
+}
+
+async fn try_buffer_upstream_body_inner(
+    mut upstream: UpstreamHttpResponse,
+    max_bytes: usize,
+) -> Result<BufferedOrSpilled, String> {
+    if matches!(
+        upstream.status,
+        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+    ) {
+        return Ok(BufferedOrSpilled::Buffered(Vec::new()));
+    }
+    if upstream.is_chunked {
+        let mut buf = std::mem::take(&mut upstream.leftover);
+        let mut out = Vec::new();
+        let mut scratch = [0u8; 4096];
+        loop {
+            let line_end = loop {
+                if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                    break pos;
+                }
+                if buf.len() > MAX_CHUNK_LINE_BYTES {
+                    return Err("upstream chunk size line exceeded 4 KiB".into());
+                }
+                let n = upstream
+                    .stream
+                    .read(&mut scratch)
+                    .await
+                    .map_err(|e| format!("upstream read error: {e}"))?;
+                if n == 0 {
+                    return Err("upstream closed before chunked body completed".into());
+                }
+                buf.extend_from_slice(&scratch[..n]);
+            };
+            let hex = String::from_utf8_lossy(&buf[..line_end])
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let size = usize::from_str_radix(&hex, 16)
+                .map_err(|_| "malformed upstream chunk size".to_owned())?;
+            if size == 0 {
+                return Ok(BufferedOrSpilled::Buffered(out));
+            }
+            if out.len().saturating_add(size) > max_bytes {
+                // Keep the chunk size line intact in `upstream.leftover` so `chunked_body_stream`
+                // resumes cleanly at `Phase::SizeLine` with zero dropped bytes.
+                upstream.leftover = buf;
+                return Ok(BufferedOrSpilled::Spilled {
+                    prefix: out,
+                    upstream,
+                });
+            }
+            buf.drain(..line_end + 2);
+            while buf.len() < size + 2 {
+                let n = upstream
+                    .stream
+                    .read(&mut scratch)
+                    .await
+                    .map_err(|e| format!("upstream read error: {e}"))?;
+                if n == 0 {
+                    return Err("upstream closed mid-chunk".into());
+                }
+                buf.extend_from_slice(&scratch[..n]);
+            }
+            if &buf[size..size + 2] != b"\r\n" {
+                return Err("malformed chunk terminator".into());
+            }
+            out.extend_from_slice(&buf[..size]);
+            buf.drain(..size + 2);
+        }
+    }
+
+    if let Some(expected) = upstream.content_length {
+        if expected > max_bytes as u64 {
+            return Ok(BufferedOrSpilled::Spilled {
+                prefix: Vec::new(),
+                upstream,
+            });
+        }
+        let target = expected as usize;
+        let mut out = std::mem::take(&mut upstream.leftover);
+        if out.len() > target {
+            out.truncate(target);
+            return Ok(BufferedOrSpilled::Buffered(out));
+        }
+        let mut scratch = [0u8; 4096];
+        while out.len() < target {
+            let need = (target - out.len()).min(scratch.len());
+            let n = upstream
+                .stream
+                .read(&mut scratch[..need])
+                .await
+                .map_err(|e| format!("upstream read error: {e}"))?;
+            if n == 0 {
+                return Err("upstream closed before Content-Length completed".into());
+            }
+            out.extend_from_slice(&scratch[..n]);
+        }
+        return Ok(BufferedOrSpilled::Buffered(out));
+    }
+
+    let mut out = std::mem::take(&mut upstream.leftover);
+    if out.len() > max_bytes {
+        upstream.leftover = out.split_off(max_bytes);
+        return Ok(BufferedOrSpilled::Spilled {
+            prefix: out,
+            upstream,
+        });
+    }
+    let mut scratch = [0u8; 4096];
+    loop {
+        let n = upstream
+            .stream
+            .read(&mut scratch)
+            .await
+            .map_err(|e| format!("upstream read error: {e}"))?;
+        if n == 0 {
+            return Ok(BufferedOrSpilled::Buffered(out));
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            upstream.leftover = scratch[..n].to_vec();
+            return Ok(BufferedOrSpilled::Spilled {
+                prefix: out,
+                upstream,
+            });
+        }
+        out.extend_from_slice(&scratch[..n]);
+    }
 }
 
 /// Read a bounded upstream JSON body (supporting `Content-Length`, `Transfer-Encoding: chunked`,

@@ -689,3 +689,360 @@ async fn audio_speech_dormant_hotswap_is_listed_and_blocked_by_quiet_hours() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn audio_voices_multi_model_routing_selectors_stripping_and_disambiguation() {
+    use tokio::net::TcpListener;
+
+    #[derive(Clone, Debug)]
+    struct VoiceHit {
+        backend: &'static str,
+        method: &'static str,
+        pq: String,
+        has_chaldea_model_header: bool,
+        body: String,
+    }
+
+    async fn spawn_tts_backend(
+        backend: &'static str,
+        hits: Arc<Mutex<Vec<VoiceHit>>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let h_get = hits.clone();
+        let h_post = hits.clone();
+        let h_del = hits.clone();
+        let mock = Router::new()
+            .route(
+                "/v1/audio/voices",
+                get(move |uri: axum::http::Uri, headers: HeaderMap| {
+                    let hits = h_get.clone();
+                    async move {
+                        hits.lock().unwrap().push(VoiceHit {
+                            backend,
+                            method: "GET",
+                            pq: uri
+                                .path_and_query()
+                                .map(|p| p.as_str())
+                                .unwrap_or("")
+                                .into(),
+                            has_chaldea_model_header: headers.contains_key("x-chaldea-model"),
+                            body: String::new(),
+                        });
+                        json_response(json!({ "backend": backend, "voices": [] }))
+                    }
+                })
+                .post(
+                    move |uri: axum::http::Uri, headers: HeaderMap, body: Bytes| {
+                        let hits = h_post.clone();
+                        async move {
+                            hits.lock().unwrap().push(VoiceHit {
+                                backend,
+                                method: "POST",
+                                pq: uri
+                                    .path_and_query()
+                                    .map(|p| p.as_str())
+                                    .unwrap_or("")
+                                    .into(),
+                                has_chaldea_model_header: headers.contains_key("x-chaldea-model"),
+                                body: String::from_utf8_lossy(&body).into_owned(),
+                            });
+                            json_response(json!({ "backend": backend, "id": "v_new" }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v1/audio/voices/{id}",
+                delete(
+                    move |uri: axum::http::Uri,
+                          AxumPath(id): AxumPath<String>,
+                          headers: HeaderMap| {
+                        let hits = h_del.clone();
+                        async move {
+                            hits.lock().unwrap().push(VoiceHit {
+                                backend,
+                                method: "DELETE",
+                                pq: uri
+                                    .path_and_query()
+                                    .map(|p| p.as_str())
+                                    .unwrap_or("")
+                                    .into(),
+                                has_chaldea_model_header: headers.contains_key("x-chaldea-model"),
+                                body: id.clone(),
+                            });
+                            json_response(json!({ "backend": backend, "id": id, "deleted": true }))
+                        }
+                    },
+                ),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        (format!("http://{addr}"), srv)
+    }
+
+    fn tts_meta(id: &str) -> ModelMetadata {
+        ModelMetadata {
+            id: id.into(),
+            modality: Some("text->audio".into()),
+            input_modalities: vec!["text".into()],
+            output_modalities: vec!["audio".into()],
+            ..ModelMetadata::default()
+        }
+    }
+
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let (url_a, srv_a) = spawn_tts_backend("tts-a", hits.clone()).await;
+    let (url_b, srv_b) = spawn_tts_backend("tts-b", hits.clone()).await;
+
+    let mut model_map = BTreeMap::new();
+    model_map.insert("fast-tts".into(), "tts-b".into());
+    let (app, dir) = make_test_app(
+        "audio-multi-voices",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                allowed_groups: vec!["tts-a".into(), "tts-b".into()],
+                model_map,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_100_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![
+                make_sample_group("tts-a", "la-1", "Qwen3-TTS", 0, 0),
+                make_sample_group("tts-b", "lb-1", "Orpheus-TTS", 0, 0),
+            ],
+        }],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "tts-a",
+        "la-1",
+        FlareDetail {
+            url: url_a.clone(),
+            model: tts_meta("Qwen3-TTS"),
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "tts-b",
+        "lb-1",
+        FlareDetail {
+            url: url_b.clone(),
+            model: tts_meta("Orpheus-TTS"),
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+
+    // 1. Omitted selector with 2 active TTS endpoints still fails closed with actionable hint.
+    let amb = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/audio/voices")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(amb.status(), StatusCode::BAD_REQUEST);
+    let amb_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(amb.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(amb_json["error"]["code"], "ambiguous_model");
+    let amb_msg = amb_json["error"]["message"].as_str().unwrap();
+    assert!(amb_msg.contains("?model="), "{amb_msg}");
+    assert!(amb_msg.contains("X-Chaldea-Model"), "{amb_msg}");
+
+    // 2. `?model=Orpheus-TTS` routes GET to tts-b and strips `model` while keeping other params.
+    let q_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/audio/voices?lang=en&model=Orpheus-TTS&limit=5")
+                .header("x-chaldea-model", "Qwen3-TTS") // query param takes precedence over header
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(q_resp.status(), StatusCode::OK);
+    assert_eq!(q_resp.headers().get("x-chaldea-group").unwrap(), "tts-b");
+    let last = hits.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.backend, "tts-b");
+    assert_eq!(last.pq, "/v1/audio/voices?lang=en&limit=5");
+    assert!(
+        !last.has_chaldea_model_header,
+        "X-Chaldea-Model must be stripped upstream"
+    );
+
+    // 3. `X-Chaldea-Model` routes DELETE to tts-a and strips header upstream.
+    let h_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/v1/audio/voices/narrator")
+                .header("x-chaldea-model", "Qwen3-TTS")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h_resp.status(), StatusCode::OK);
+    assert_eq!(h_resp.headers().get("x-chaldea-group").unwrap(), "tts-a");
+    let last = hits.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.backend, "tts-a");
+    assert_eq!(last.method, "DELETE");
+    assert_eq!(last.pq, "/v1/audio/voices/narrator");
+    assert!(!last.has_chaldea_model_header);
+
+    // 4. Multipart `model` form field routes POST /v1/audio/voices without mutating body.
+    let mp = "--BND\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nOrpheus-TTS\r\n--BND\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nhero\r\n--BND\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"ref.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFbytes\r\n--BND--\r\n";
+    let mp_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/audio/voices")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=BND")
+                .body(Body::from(mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mp_resp.status(), StatusCode::OK);
+    assert_eq!(mp_resp.headers().get("x-chaldea-group").unwrap(), "tts-b");
+    let last = hits.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.backend, "tts-b");
+    assert_eq!(last.method, "POST");
+    assert_eq!(last.body, mp, "multipart body must be forwarded unmutated");
+
+    // 5. `hotswap.model_map` alias routes cleanly.
+    let map_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/audio/voices?model=fast-tts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(map_resp.status(), StatusCode::OK);
+    assert_eq!(map_resp.headers().get("x-chaldea-group").unwrap(), "tts-b");
+
+    // 6. Unknown selector returns 404 model_not_found listing active endpoints.
+    let unk = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/audio/voices?model=DoesNotExist")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unk.status(), StatusCode::NOT_FOUND);
+    let unk_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(unk.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unk_json["error"]["code"], "model_not_found");
+    let unk_msg = unk_json["error"]["message"].as_str().unwrap();
+    assert!(unk_msg.contains("Qwen3-TTS"), "{unk_msg}");
+    assert!(unk_msg.contains("Orpheus-TTS"), "{unk_msg}");
+
+    // 7. Two replicas serving the SAME TTS model return 400 ambiguous_model naming both groups,
+    //    and `?model=<group>` disambiguates to the exact replica.
+    let dup_sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_200_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![
+                make_sample_group("tts-a", "la-1", "Qwen3-TTS", 0, 0),
+                make_sample_group("tts-b", "lb-1", "Qwen3-TTS", 0, 0),
+            ],
+        }],
+    };
+    app.store.ingest(&dup_sample);
+    app.store.set_group_detail(
+        "tts-b",
+        "lb-1",
+        FlareDetail {
+            url: url_b.clone(),
+            model: tts_meta("Qwen3-TTS"),
+            ..FlareDetail::default()
+        },
+    );
+
+    let dup_amb = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/audio/voices?model=Qwen3-TTS")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_amb.status(), StatusCode::BAD_REQUEST);
+    let dup_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(dup_amb.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dup_json["error"]["code"], "ambiguous_model");
+    let dup_msg = dup_json["error"]["message"].as_str().unwrap();
+    assert!(
+        dup_msg.contains("tts-a") && dup_msg.contains("tts-b"),
+        "{dup_msg}"
+    );
+
+    let disambig = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/audio/voices?model=tts-b")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disambig.status(), StatusCode::OK);
+    assert_eq!(disambig.headers().get("x-chaldea-group").unwrap(), "tts-b");
+
+    srv_a.abort();
+    srv_b.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

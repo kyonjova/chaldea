@@ -320,7 +320,30 @@ impl Drop for StreamSlotGuard {
 type Cached<T> = tokio::sync::Mutex<Option<(Instant, Arc<T>)>>;
 type ForbiddenDedupeKey = (String, String);
 
+/// Supervision mode detected when handling `POST /api/system/restart`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartMode {
+    Systemd,
+    Detached,
+    Foreground,
+}
+
+impl RestartMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Systemd => "systemd",
+            Self::Detached => "detached",
+            Self::Foreground => "foreground",
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) type RestartDispatcher = Arc<dyn Fn(RestartMode) + Send + Sync>;
+
 pub struct App {
+    /// Process-unique startup identifier exposed in `GET /api/health` and `GET /api/ready`.
+    pub instance_id: String,
     pub config: Config,
     pub flare: Flare,
     pub store: Arc<Store>,
@@ -354,6 +377,11 @@ pub struct App {
     pub config_warnings: Vec<String>,
     /// Where the audit log is written.
     pub state_directory: PathBuf,
+    pub(crate) detached_restart_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
+    pub(crate) restart_mode_override: Option<RestartMode>,
+    #[cfg(test)]
+    pub(crate) restart_dispatcher: Option<RestartDispatcher>,
     ls: Cached<Ls>,
     status: Cached<Status>,
     cores: Cached<Cores>,
@@ -382,6 +410,7 @@ impl App {
         let idle_unload = crate::openai::IdleUnloadOverride::open(&state_directory);
         store.attach_model_registry(&state_directory);
         Self {
+            instance_id: format!("{}-{}", std::process::id(), crate::util::now_millis()),
             config,
             flare,
             store,
@@ -421,10 +450,41 @@ impl App {
             self_metrics: Arc::new(SelfMetrics::default()),
             config_warnings: Vec::new(),
             state_directory,
+            detached_restart_tx: Mutex::new(None),
+            #[cfg(test)]
+            restart_mode_override: None,
+            #[cfg(test)]
+            restart_dispatcher: None,
             ls: Cached::default(),
             status: Cached::default(),
             cores: Cached::default(),
         }
+    }
+
+    pub fn with_detached_restart(self, tx: tokio::sync::oneshot::Sender<()>) -> Self {
+        *self
+            .detached_restart_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        self
+    }
+
+    pub(crate) fn has_detached_restart(&self) -> bool {
+        self.detached_restart_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_restart_hook(
+        mut self,
+        mode: RestartMode,
+        dispatcher: RestartDispatcher,
+    ) -> Self {
+        self.restart_mode_override = Some(mode);
+        self.restart_dispatcher = Some(dispatcher);
+        self
     }
 
     pub fn with_self_metrics(mut self, self_metrics: Arc<SelfMetrics>) -> Self {
@@ -800,6 +860,7 @@ define_protected_routes! {
     "/api/gateway/sync" => { POST: system::sync_gateway => Control },
     "/api/gateway/idle-unload" => { POST: system::set_idle_unload => Admin },
     "/api/groups" => { GET: groups::groups => Read },
+    "/api/groups/crash/dismiss" => { POST: groups::dismiss_crash => Control },
     // Pure dry-run preview builder (zero side effects).
     "/api/groups/build-command" => { POST: groups::build_group_command => Read },
     "/api/groups/launch" => { POST: groups::launch_group => Admin },
@@ -814,6 +875,8 @@ define_protected_routes! {
     "/api/audit/stream" => { GET: system::stream_audit => Read },
     "/api/config" => { GET: system::get_config => Read },
     "/api/settings" => { GET: system::get_settings => Admin, POST: system::update_settings => Admin },
+    "/api/settings/notify/test" => { POST: system::test_settings_notify => Admin },
+    "/api/system/restart" => { POST: system::restart_uplink => Admin },
     "/api/doctor" => { GET: system::get_doctor => Read },
     "/api/doctor/fabric" => { POST: system::probe_fabric => Control },
     "/api/fleet/lease" => { GET: system::get_fleet_lease => Read },
@@ -829,6 +892,7 @@ define_protected_routes! {
     },
     "/api/benchmark/stream" => { GET: jobs::stream_benchmark => Read },
     "/api/benchmark/cancel" => { POST: jobs::cancel_benchmark => Control },
+    "/api/benchmark/artifacts/{name}" => { GET: jobs::download_benchmark_artifact => Read },
     "/api/tools" => { GET: system::get_tools => Read },
     "/api/tools/orca-server/upgrade" => { POST: system::upgrade_orca_server => Admin },
     "/api/tools/hf/upgrade" => { POST: system::upgrade_hf => Admin },

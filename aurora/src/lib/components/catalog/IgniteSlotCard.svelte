@@ -75,6 +75,8 @@
 	} from '@lucide/svelte';
 	import { apiGet } from '$lib/api';
 	import { autoScroll } from '$lib/actions/autoScroll';
+	import { errorSignature, isSignatureDismissed } from '$lib/banners';
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { fmtBytes } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -123,6 +125,7 @@
 	let helpLoading = $state(false);
 	let helpData = $state<IgnitionHelpResponse | null>(null);
 	let helpError = $state<string | null>(null);
+	let dismissedJobErrorSig = $state<string | null>(null);
 	let helpSeq = 0;
 	let helpAbort: AbortController | null = null;
 
@@ -133,6 +136,9 @@
 
 	let isLocked = $derived(liveJob != null);
 	let isRunning = $derived(liveJob?.state === 'running');
+	let liveJobErrorSig = $derived(
+		liveJob?.error ? errorSignature(liveJob.id, liveJob.error) : null
+	);
 	let rank0Name = $derived(slot.selectedNodes[0] ?? availableNodes[0]?.name ?? '');
 	let rank0Info = $derived(nodes.find((n) => n.name === rank0Name) ?? null);
 	let localSourceAccessible = $derived(
@@ -711,7 +717,7 @@
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 				{#if helpError}
-					<p class="text-[11px]" style="color: var(--c-crimson)">{helpError}</p>
+					<AlertBanner tone="error" message={helpError} ondismiss={() => (helpError = null)} />
 				{/if}
 				{#if helpData}
 					<div class="rounded-xl border p-2.5" style="border-color: var(--c-border); background: var(--c-bg)">
@@ -772,12 +778,11 @@
 	</div>
 
 	{#if slot.submitError}
-		<div
-			class="rounded-xl border px-3 py-2 text-xs"
-			style="border-color: color-mix(in srgb, var(--c-crimson) 45%, transparent); color: var(--c-crimson)"
-		>
-			{slot.submitError}
-		</div>
+		<AlertBanner
+			tone="error"
+			message={slot.submitError}
+			ondismiss={() => (slot.submitError = null)}
+		/>
 	{/if}
 
 	<!-- Launch / Cancel Action Row -->
@@ -827,8 +832,13 @@
 	<!-- Live Job Output Log -->
 	{#if liveJob}
 		<div class="space-y-1.5">
-			{#if liveJob.error}
-				<p class="text-[11px]" style="color: var(--c-crimson)">{liveJob.error}</p>
+			{#if liveJob.error && !isSignatureDismissed(dismissedJobErrorSig, liveJobErrorSig)}
+				<AlertBanner
+					tone="error"
+					message={liveJob.error}
+					autoHideMs={0}
+					ondismiss={() => (dismissedJobErrorSig = liveJobErrorSig)}
+				/>
 			{/if}
 			<pre
 				use:autoScroll={{ watch: liveJob.log?.length ?? 0 }}

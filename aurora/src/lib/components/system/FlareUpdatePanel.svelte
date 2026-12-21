@@ -2,6 +2,8 @@
 	import { onMount, untrack } from 'svelte';
 	import { autoScroll } from '$lib/actions/autoScroll';
 	import { apiGet, apiPost } from '$lib/api';
+	import { errorSignature, isSignatureDismissed } from '$lib/banners';
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { stableJson } from '$lib/format';
 	import { finishedLogsAutoHideRemaining } from '$lib/flareUpdateLogs';
@@ -27,6 +29,7 @@
 	const UPSTREAM_FLARE_REPO_URL = 'https://github.com/NVIDIA/hyperflare-inference.git';
 	let flareUpdateHelperInstalled = $state(true);
 	let flareUpdateError = $state<string | null>(null);
+	let dismissedJobErrorSig = $state<string | null>(null);
 	let flareUpdateDraft = $state<FlareUpdateSettings>({
 		enabled: false,
 		core_dir: '~/hyperflare/repos/hyperflare-inference',
@@ -159,6 +162,9 @@
 	);
 	let currentLogsKey = $derived(
 		flareUpdateJob ? `${flareUpdateJob.id}:${flareUpdateJob.state}` : ''
+	);
+	let jobErrorSig = $derived(
+		flareUpdateJob?.error ? errorSignature(flareUpdateJob.id, flareUpdateJob.error) : null
 	);
 	let flareLogsExpanded = $derived(
 		flareUpdateActive ||
@@ -861,27 +867,25 @@
 
 	<!-- Active/Recent Job Banner & Error Summary -->
 	{#if flareUpdateError}
-		<div
-			class="rounded-lg border p-2.5 text-xs"
-			style="border-color: var(--c-crimson); color: var(--c-crimson)"
-		>
-			{flareUpdateError}
-		</div>
+		<AlertBanner
+			tone="error"
+			message={flareUpdateError}
+			ondismiss={() => (flareUpdateError = null)}
+		/>
 	{/if}
-	{#if flareUpdateJob?.error}
-		<div
-			class="rounded-xl border p-3 text-xs"
-			style="background: color-mix(in srgb, var(--c-crimson) 12%, var(--c-bg)); border-color: var(--c-crimson); color: var(--c-text)"
+	{#if flareUpdateJob?.error && !isSignatureDismissed(dismissedJobErrorSig, jobErrorSig)}
+		<AlertBanner
+			tone="error"
+			title={flareUpdateJob.agents_untouched
+				? 'Build failed — flare-agent services were NOT touched (fleet still consistent)'
+				: 'Fleet HyperFlare update reported errors'}
+			autoHideMs={0}
+			ondismiss={() => (dismissedJobErrorSig = jobErrorSig)}
 		>
-			<div class="font-bold">
-				{flareUpdateJob.agents_untouched
-					? 'Build failed — flare-agent services were NOT touched (fleet still consistent)'
-					: 'Fleet HyperFlare update reported errors'}
-			</div>
-			<div class="mt-1 font-mono text-[11px]" style="color: var(--c-subtext)">
+			<div class="font-mono text-[11px] break-words" style="color: var(--c-subtext)">
 				{flareUpdateJob.error}
 			</div>
-		</div>
+		</AlertBanner>
 	{/if}
 
 	<!-- Fleet Parity Summary Table -->

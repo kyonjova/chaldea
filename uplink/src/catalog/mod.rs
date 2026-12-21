@@ -47,7 +47,7 @@ pub use self::downloads::{
     delete_local_model, download_event_to_json, start_core_push, start_download,
 };
 #[cfg(test)]
-pub use self::ignition::IgnitionCommandSpec;
+pub use self::ignition::{HfProbeSummary, IgnitionCommandSpec};
 pub use self::ignition::{
     IgnitionValidateRequest, collect_node_candidates, compute_ignition_placements,
     validate_ignition_model,

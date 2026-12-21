@@ -50,6 +50,8 @@ pub(crate) use self::ops::{
     switch_with_extra_stops,
 };
 pub use self::state::Control;
+#[cfg(test)]
+use self::topology::CoreParameterSpec;
 pub use self::topology::{
     OrbitRunSpec, build_orbit_run, compute_placements, ordered_topology_nodes, suggest_serving_port,
 };

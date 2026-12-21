@@ -4,9 +4,12 @@ import type { SettingsFieldView, SettingsView } from './types.ts';
 import {
 	buildSettingsChanges,
 	fieldDraft,
+	gatewayHooksFromValue,
+	newGatewayHookRow,
 	normalizeSettingValue,
 	parseFieldValue,
-	tableRowsFromValue
+	tableRowsFromValue,
+	type GatewayHookDraft
 } from './settingsForm.ts';
 
 function field(
@@ -406,4 +409,296 @@ test('form applies column defaults and matches Uplink byte and control-character
 	const optional = field({ key: 'cluster', kind: 'optional_string' });
 	assert.ok(parseFieldValue(optional, 'a\u0085b').error);
 	assert.ok(parseFieldValue(optional, 'é'.repeat(300)).error);
+});
+
+test('gateway_hooks hydration, dirty diffing, readonly command omission, and token handling', () => {
+	const hookField = field({
+		key: 'gateway_hooks',
+		kind: 'gateway_hooks',
+		label: 'Webhook gateway hooks',
+		max_items: 32,
+		value: [
+			{
+				name: 'bifrost-refresh',
+				enabled: true,
+				kind: 'webhook',
+				readonly: false,
+				url: 'http://192.0.2.23:8080/refresh',
+				method: 'POST',
+				payload: 'empty',
+				timeout_seconds: 10,
+				has_token: true,
+				token_env: null,
+				header_envs: ['Authorization'],
+				inline_headers: ['X-Custom'],
+				command_summary: null
+			},
+			{
+				name: 'local-cmd',
+				enabled: true,
+				kind: 'command',
+				readonly: true,
+				url: null,
+				method: null,
+				payload: null,
+				timeout_seconds: 15,
+				has_token: false,
+				token_env: null,
+				header_envs: [],
+				inline_headers: [],
+				command_summary: '/usr/local/bin/sync (1 args)'
+			}
+		]
+	});
+
+	const rows = gatewayHooksFromValue(hookField);
+	assert.equal(rows.length, 2);
+	assert.equal(rows[0].original_name, 'bifrost-refresh');
+	assert.equal(rows[0].readonly, false);
+	assert.deepEqual(rows[0].header_envs, ['Authorization']);
+	assert.equal(rows[1].readonly, true);
+	assert.equal(rows[1].kind, 'command');
+	assert.equal(rows[1].command_summary, '/usr/local/bin/sync (1 args)');
+
+	const view: SettingsView = {
+		settings_path: '/tmp/uplink.toml',
+		restart_required: true,
+		groups: [{ name: 'Gateway Hooks', fields: [hookField] }]
+	};
+
+	// Unchanged draft yields zero changes even with readonly command hook present.
+	const unchanged = buildSettingsChanges(view, {}, {}, {}, { gateway_hooks: rows });
+	assert.deepEqual(unchanged.changes, {});
+	assert.deepEqual(unchanged.errors, {});
+	assert.equal(unchanged.changedCount, 0);
+
+	// Renaming webhook preserves original_name and omits readonly command hook from write payload.
+	const renamedRows: GatewayHookDraft[] = [
+		{ ...rows[0], name: 'bifrost-v2', method: 'PUT', timeout_seconds: '20' },
+		rows[1]
+	];
+	const renamed = buildSettingsChanges(view, {}, {}, {}, { gateway_hooks: renamedRows });
+	assert.equal(renamed.changedCount, 1);
+	assert.deepEqual(renamed.changes.gateway_hooks, [
+		{
+			original_name: 'bifrost-refresh',
+			name: 'bifrost-v2',
+			enabled: true,
+			url: 'http://192.0.2.23:8080/refresh',
+			method: 'PUT',
+			payload: 'empty',
+			timeout_seconds: 20
+		}
+	]);
+
+	// Setting a new token marks dirty and emits token; clear_token marks dirty and emits clear_token: true.
+	const withToken = buildSettingsChanges(
+		view,
+		{},
+		{},
+		{},
+		{ gateway_hooks: [{ ...rows[0], token: 'new-secret-token' }, rows[1]] }
+	);
+	assert.equal(withToken.changedCount, 1);
+	assert.equal(
+		(withToken.changes.gateway_hooks as Record<string, unknown>[])[0].token,
+		'new-secret-token'
+	);
+
+	const clearedToken = buildSettingsChanges(
+		view,
+		{},
+		{},
+		{},
+		{ gateway_hooks: [{ ...rows[0], clear_token: true }, rows[1]] }
+	);
+	assert.equal(clearedToken.changedCount, 1);
+	assert.equal(
+		(clearedToken.changes.gateway_hooks as Record<string, unknown>[])[0].clear_token,
+		true
+	);
+	assert.equal(
+		(clearedToken.changes.gateway_hooks as Record<string, unknown>[])[0].token,
+		undefined
+	);
+
+	// Adding a brand new webhook omits original_name.
+	const added = newGatewayHookRow();
+	added.name = 'new-hook';
+	added.url = 'https://198.51.100.10/hook';
+	const withAdded = buildSettingsChanges(view, {}, {}, {}, { gateway_hooks: [...rows, added] });
+	assert.equal(withAdded.changedCount, 1);
+	const writtenAdded = (withAdded.changes.gateway_hooks as Record<string, unknown>[])[1];
+	assert.equal(writtenAdded.name, 'new-hook');
+	assert.equal('original_name' in writtenAdded, false);
+});
+
+test('gateway_hooks validation rejects conflicts, bad URLs/methods/payloads/timeouts, and forbidden fields', () => {
+	const hookField = field({
+		key: 'gateway_hooks',
+		kind: 'gateway_hooks',
+		label: 'Webhook gateway hooks',
+		max_items: 2,
+		value: [
+			{
+				name: 'cmd-hook',
+				enabled: true,
+				kind: 'command',
+				readonly: true,
+				timeout_seconds: 10,
+				has_token: false,
+				header_envs: [],
+				inline_headers: [],
+				command_summary: '/bin/true (0 args)'
+			}
+		]
+	});
+
+	// Name colliding with readonly command hook fails both form and JSON validation.
+	const cmdConflict = normalizeSettingValue(hookField, [
+		{ name: 'cmd-hook', url: 'http://192.0.2.10:8080/hook' }
+	]);
+	assert.ok(cmdConflict.error?.includes('duplicated or conflicts'));
+
+	// Duplicate webhook names fail.
+	const dup = normalizeSettingValue(hookField, [
+		{ name: 'h1', url: 'http://192.0.2.10:8080/a' },
+		{ name: 'h1', url: 'http://192.0.2.10:8080/b' }
+	]);
+	assert.ok(dup.error?.includes('duplicated'));
+
+	// Max items cap enforced.
+	const tooMany = normalizeSettingValue(hookField, [
+		{ name: 'h1', url: 'http://192.0.2.10:8080/a' },
+		{ name: 'h2', url: 'http://192.0.2.10:8080/b' },
+		{ name: 'h3', url: 'http://192.0.2.10:8080/c' }
+	]);
+	assert.ok(tooMany.error?.includes('at most 2'));
+
+	// Unknown / config-file-only fields rejected.
+	for (const forbidden of [
+		{ name: 'h1', url: 'http://192.0.2.10:8080/a', kind: 'command' },
+		{ name: 'h1', url: 'http://192.0.2.10:8080/a', command: ['/bin/sh'] },
+		{ name: 'h1', url: 'http://192.0.2.10:8080/a', token_env: 'SECRET' },
+		{ name: 'h1', url: 'http://192.0.2.10:8080/a', header_envs: { Authorization: 'X' } },
+		{ name: 'h1', url: 'http://192.0.2.10:8080/a', headers: { Authorization: 'Bearer x' } }
+	]) {
+		const res = normalizeSettingValue(hookField, [forbidden]);
+		assert.ok(res.error?.includes('unknown field'), JSON.stringify(forbidden));
+	}
+
+	// Bad URL, method, payload, timeout rejected.
+	assert.ok(
+		normalizeSettingValue(hookField, [{ name: 'h1', url: 'ftp://192.0.2.10/a' }]).error?.includes(
+			'URL'
+		)
+	);
+	assert.ok(
+		normalizeSettingValue(hookField, [
+			{ name: 'h1', url: 'http://192.0.2.10:8080/a', method: 'DELETE' }
+		]).error?.includes('POST or PUT')
+	);
+	assert.ok(
+		normalizeSettingValue(hookField, [
+			{ name: 'h1', url: 'http://192.0.2.10:8080/a', payload: 'custom' }
+		]).error?.includes('chaldea')
+	);
+	assert.ok(
+		normalizeSettingValue(hookField, [
+			{ name: 'h1', url: 'http://192.0.2.10:8080/a', timeout_seconds: 0 }
+		]).error?.includes('between 1 and 60')
+	);
+	assert.ok(
+		normalizeSettingValue(hookField, [
+			{ name: 'h1', url: 'http://192.0.2.10:8080/a', timeout_seconds: 61 }
+		]).error?.includes('between 1 and 60')
+	);
+
+	// Draft non-integer timeout rejected cleanly.
+	const badDraftRow = newGatewayHookRow();
+	badDraftRow.name = 'h1';
+	badDraftRow.url = 'http://192.0.2.10:8080/a';
+	badDraftRow.timeout_seconds = 'abc';
+	assert.ok(parseFieldValue(hookField, '', undefined, [badDraftRow]).error?.includes('Timeout'));
+
+	// '#' is rejected in new hook names (reserved for duplicate disambiguation).
+	const hashName = normalizeSettingValue(hookField, [
+		{ name: 'hook#2', url: 'http://192.0.2.10:8080/a' }
+	]);
+	assert.ok(
+		hashName.error?.includes(
+			"Gateway hook name must not contain '#' (reserved for duplicate disambiguation)"
+		)
+	);
+	const hashDraftRow = newGatewayHookRow();
+	hashDraftRow.name = 'hook#2';
+	hashDraftRow.url = 'http://192.0.2.10:8080/a';
+	assert.ok(
+		parseFieldValue(hookField, '', undefined, [hashDraftRow]).error?.includes(
+			"Gateway hook name must not contain '#'"
+		)
+	);
+
+	// original_name allows '#' and up to 72 bytes so pre-existing disambiguated hooks can be renamed.
+	const longDisambiguated = `${'a'.repeat(64)}#2`;
+	assert.equal(longDisambiguated.length, 66);
+	const renameDisambiguated = normalizeSettingValue(hookField, [
+		{
+			original_name: longDisambiguated,
+			name: 'renamed-hook',
+			url: 'http://192.0.2.10:8080/a'
+		}
+	]);
+	assert.equal(renameDisambiguated.error, null);
+	assert.equal(
+		(renameDisambiguated.value as Record<string, unknown>[])[0].original_name,
+		longDisambiguated
+	);
+
+	// original_name at exactly 72 bytes succeeds; 73 bytes is rejected.
+	const maxOrig = `${'a'.repeat(70)}#2`;
+	assert.equal(maxOrig.length, 72);
+	assert.equal(
+		normalizeSettingValue(hookField, [
+			{ original_name: maxOrig, name: 'renamed-hook', url: 'http://192.0.2.10:8080/a' }
+		]).error,
+		null
+	);
+	assert.ok(
+		normalizeSettingValue(hookField, [
+			{
+				original_name: `${'a'.repeat(71)}#2`,
+				name: 'renamed-hook',
+				url: 'http://192.0.2.10:8080/a'
+			}
+		]).error?.includes('original_name is invalid')
+	);
+});
+
+test('astrolabe.output_dir and astrolabe.timeout_seconds validate cleanly', () => {
+	const outputDir = field({
+		key: 'astrolabe.output_dir',
+		kind: 'optional_string',
+		format: 'absolute_path',
+		label: 'Artifact output directory'
+	});
+	assert.equal(parseFieldValue(outputDir, '').value, null);
+	assert.equal(
+		parseFieldValue(outputDir, '/var/lib/chaldea/artifacts').value,
+		'/var/lib/chaldea/artifacts'
+	);
+	assert.ok(parseFieldValue(outputDir, 'relative/artifacts').error);
+	assert.ok(parseFieldValue(outputDir, '/var/lib/../etc').error);
+
+	const timeout = field({
+		key: 'astrolabe.timeout_seconds',
+		kind: 'int',
+		min: 10,
+		max: 86400,
+		label: 'Benchmark timeout (s)'
+	});
+	assert.equal(parseFieldValue(timeout, '10').value, 10);
+	assert.equal(parseFieldValue(timeout, '86400').value, 86400);
+	assert.ok(parseFieldValue(timeout, '9').error);
+	assert.ok(parseFieldValue(timeout, '86401').error);
 });

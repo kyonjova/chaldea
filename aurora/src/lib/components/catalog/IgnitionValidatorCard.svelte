@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { AlertTriangle, CheckCircle2, Flame, Loader2, Search, XCircle } from '@lucide/svelte';
 	import { apiPost } from '$lib/api';
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { fmtBytes } from '$lib/format';
 	import type { IgnitionValidateResponse } from '$lib/types';
@@ -119,12 +120,7 @@
 	</form>
 
 	{#if error}
-		<div
-			class="rounded-xl border px-3 py-2 text-xs"
-			style="border-color: color-mix(in srgb, var(--c-crimson) 45%, transparent); color: var(--c-crimson)"
-		>
-			{error}
-		</div>
+		<AlertBanner tone="error" message={error} ondismiss={() => (error = null)} />
 	{/if}
 
 	{#if result}

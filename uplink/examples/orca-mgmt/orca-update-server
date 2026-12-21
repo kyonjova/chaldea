@@ -52,10 +52,13 @@ fi
 RELEASE_JSON=$(curl -fsSL https://api.github.com/repos/stablyai/orca/releases/latest)
 if command -v jq >/dev/null 2>&1; then
   LATEST_TAG=$(printf "%s\n" "$RELEASE_JSON" | jq -r '.tag_name // empty')
+  RELEASE_URL=$(printf "%s\n" "$RELEASE_JSON" | jq -r '.html_url // empty')
 else
   LATEST_TAG=$(printf "%s\n" "$RELEASE_JSON" | awk -F'"' '/"tag_name":/ && !seen {print $4; seen=1}')
+  RELEASE_URL=$(printf "%s\n" "$RELEASE_JSON" | awk -F'"' '/"html_url":/ && /\/releases\/tag\// && !seen {print $4; seen=1}')
 fi
 LATEST_VER="${LATEST_TAG#v}"
+[[ -n "$RELEASE_URL" ]] || RELEASE_URL="https://github.com/stablyai/orca/releases/tag/${LATEST_TAG}"
 
 if [[ -z "$LATEST_VER" ]]; then
   echo "Failed to fetch latest Orca release from GitHub." >&2
@@ -91,7 +94,13 @@ fi
 
 if [[ "$CURRENT_VER" == "$LATEST_VER" ]]; then
   echo "${BLUE}::${RESET} ${BOLD}orca-server ($CURRENT_VER) is already up to date — nothing to do.${RESET}"
+  echo "   Release notes: ${RELEASE_URL}"
   exit 0
+fi
+
+COMPARE_URL=""
+if [[ "$CURRENT_VER" != "none" ]]; then
+  COMPARE_URL="https://github.com/stablyai/orca/compare/v${CURRENT_VER}...${LATEST_TAG}"
 fi
 
 # 3. Stage download & extract on same filesystem as INSTALL_BASE for atomic mv
@@ -138,6 +147,10 @@ printf "%-16s %-14s %-14s %s\n" "orca-server" "$CURRENT_VER" "$LATEST_VER" "$NET
 echo ""
 printf "${BOLD}%-24s${RESET} %s\n" "Total Download Size:" "$DL_MIB"
 printf "${BOLD}%-24s${RESET} %s\n" "Total Installed Size:" "$NEW_MIB"
+printf "${BOLD}%-24s${RESET} %s\n" "Release Notes:" "$RELEASE_URL"
+if [[ -n "$COMPARE_URL" ]]; then
+  printf "${BOLD}%-24s${RESET} %s\n" "Compare Changes:" "$COMPARE_URL"
+fi
 echo ""
 
 # 5. Prompt before touching system or asking for sudo (skipped with -y/--yes)
