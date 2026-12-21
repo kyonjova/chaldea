@@ -392,6 +392,9 @@ pub fn validate_service_config(
             if cfg.start.first().is_none_or(|p| p.trim().is_empty()) {
                 return Err("driver 'command' requires a non-empty start command".into());
             }
+            if !cfg.stop.is_empty() && cfg.stop.first().is_some_and(|p| p.trim().is_empty()) {
+                return Err("driver 'command' stop command cannot have an empty program".into());
+            }
         }
         ServiceDriver::Monitor => {}
     }

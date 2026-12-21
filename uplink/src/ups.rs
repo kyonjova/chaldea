@@ -189,7 +189,7 @@ impl UpsReading {
         let load_pct = vars
             .get("ups.load")
             .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
+            .filter(|n| n.is_finite() && (0.0..=f64::from(u8::MAX)).contains(n))
             .map(|n| n.round() as u8);
         let realpower_nominal_w = vars
             .get("ups.realpower.nominal")

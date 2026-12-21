@@ -317,6 +317,13 @@ class MockCluster {
 		this.timer.unref?.();
 	}
 
+	dispose() {
+		if (this.timer) {
+			clearInterval(this.timer);
+			this.timer = null;
+		}
+	}
+
 	private isBurst(step: number): boolean {
 		const mod = step % 28;
 		return mod >= 4 && mod <= 17;
@@ -929,8 +936,9 @@ class MockCluster {
 	async handle(
 		event: RequestEvent,
 		subpath: string,
-		reqBody: Record<string, unknown> = {}
+		rawReqBody: Record<string, unknown> | null = null
 	): Promise<Response> {
+		const reqBody = rawReqBody ?? {};
 		const method = event.request.method;
 
 		if (subpath === 'health' && method === 'GET') {
@@ -2002,6 +2010,9 @@ class MockCluster {
 		}
 
 		if (subpath === 'quiet-hours' && method === 'POST') {
+			if (!rawReqBody) {
+				return jsonRes({ error: 'request body is required' }, 400);
+			}
 			const body = reqBody as Partial<QuietHoursConfig>;
 			const startTime = String(body.start_time ?? this.quietHours.start_time);
 			const endTime = String(body.end_time ?? this.quietHours.end_time);
@@ -3938,6 +3949,9 @@ class MockCluster {
 		}
 
 		if (subpath === 'flare-update/config' && method === 'POST') {
+			if (!rawReqBody) {
+				return jsonRes({ error: 'request body is required' }, 400);
+			}
 			const body = reqBody as Partial<FlareUpdateSettings>;
 			const next: FlareUpdateSettings = {
 				enabled: Boolean(body.enabled ?? this.flareUpdateConfig.enabled),
@@ -4298,8 +4312,14 @@ class MockCluster {
 			});
 		}
 		if (subpath === 'cores/push' && method === 'POST') {
+			if (!rawReqBody) {
+				return jsonRes({ error: 'request body is required' }, 400);
+			}
 			const body = reqBody as { core?: string; nodes?: string[] };
-			const targetCore = String(body.core ?? '').trim() || 'custom-core';
+			const targetCore = String(body.core ?? '').trim();
+			if (!targetCore) {
+				return jsonRes({ error: 'core is required' }, 400);
+			}
 			const targetNodes =
 				Array.isArray(body.nodes) && body.nodes.length > 0 ? body.nodes : ['spark-0'];
 			const job: DownloadJob = {
@@ -4320,26 +4340,33 @@ class MockCluster {
 			return jsonRes({ job }, 202);
 		}
 		if (subpath === 'cores/remove' && method === 'POST') {
+			if (!rawReqBody) {
+				return jsonRes({ error: 'request body is required' }, 400);
+			}
 			const body = reqBody as {
 				spec?: string;
 				nodes?: string[];
 				dry_run?: boolean;
 				confirm?: boolean;
 			};
+			const spec = String(body.spec ?? '').trim();
+			if (!spec) {
+				return jsonRes({ error: 'spec is required' }, 400);
+			}
 			const targets = Array.isArray(body.nodes) && body.nodes.length > 0 ? body.nodes : ['spark-0'];
 			if (body.dry_run) {
 				return jsonRes({
 					dry_run: true,
 					action: 'cores_remove',
-					spec: body.spec ?? '',
+					spec,
 					targets,
 					would_free_bytes: Math.round(12 * GIB),
-					commands: [`flare models rm ${body.spec ?? ''}`.trim()],
+					commands: [`flare models rm ${spec}`],
 					warnings: []
 				});
 			}
 			if (!body.confirm) return jsonRes({ error: 'pass confirm=true to remove cached core' }, 400);
-			return jsonRes({ ok: true, removed: body.spec ?? '', targets });
+			return jsonRes({ ok: true, removed: spec, targets });
 		}
 		if (subpath === 'cores/gc' && method === 'POST') {
 			const body = reqBody as {
@@ -4914,6 +4941,7 @@ function getMock(): MockCluster {
 
 /** Test helper: isolate mock-state mutations between test cases. */
 export function resetMockForTests() {
+	singleton?.dispose();
 	singleton = null;
 }
 
@@ -4923,7 +4951,7 @@ export function setMockCrashForTests(crash: GroupCrash | null) {
 }
 
 export async function handleMockApi(event: RequestEvent, subpath: string): Promise<Response> {
-	let parsedBody: Record<string, unknown> = {};
+	let parsedBody: Record<string, unknown> | null = null;
 	if (event.request.method !== 'GET' && event.request.method !== 'HEAD') {
 		const text = await event.request.text();
 		if (text.trim()) {

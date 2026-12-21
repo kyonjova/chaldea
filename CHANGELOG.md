@@ -112,7 +112,7 @@ tag is published.
   configuration validation errors (`400`) from I/O write failures (`500`) and
   returns the parsed config report directly, eliminating duplicate pre-render
   serialization and parsing in `POST /api/settings`.
-- **Aurora mock & type tightening:** made `OpenAiHotswapStatus.hotswap`
+- **Aurora mock & type tightening:** made `OpenAiRouterStatus.hotswap`
   non-optional in `aurora/src/lib/types.ts`, unified the Aurora mock's parallel
   log subscriber/closer maps, and parsed each mock HTTP request body once
   instead of cloning and re-parsing.

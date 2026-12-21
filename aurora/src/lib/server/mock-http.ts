@@ -17,12 +17,3 @@ export function sseRes(stream: ReadableStream): Response {
 	});
 }
 
-export async function safeJson(req: Request): Promise<Record<string, unknown>> {
-	try {
-		const text = await req.text();
-		return text.trim() ? (JSON.parse(text) as Record<string, unknown>) : {};
-	} catch {
-		return {};
-	}
-}
-
