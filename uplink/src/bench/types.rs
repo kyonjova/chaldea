@@ -413,6 +413,34 @@ pub struct ParsedSpeedBench {
     pub throughput: Vec<ParsedSpeedBenchThroughputCell>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BenchmarkArtifact {
+    pub name: String,
+    pub kind: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ParsedTimings {
+    pub samples: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_ms_mean: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_ms_p50: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_ms_p95: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicted_ms_mean: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicted_ms_p50: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicted_ms_p95: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_per_second_mean: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicted_per_second_mean: Option<f64>,
+}
+
 /// Structured, UI-ready digest parsed from an Astrolabe JSON report (v0.1.0–v0.1.6+).
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ParsedBenchmarkResults {
@@ -437,6 +465,8 @@ pub struct ParsedBenchmarkResults {
     pub tool_eval: Option<ParsedToolEval>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed_bench: Option<ParsedSpeedBench>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<ParsedTimings>,
     /// Compact 1-line human-readable summary bullets per completed suite.
     pub headline: Vec<String>,
 }
@@ -491,6 +521,8 @@ pub struct BenchmarkRun {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parsed: Option<ParsedBenchmarkResults>,
     pub discord_card: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<BenchmarkArtifact>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -507,6 +539,8 @@ pub struct BenchmarkSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parsed: Option<ParsedBenchmarkResults>,
     pub discord_card: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<BenchmarkArtifact>,
 }
 
 impl From<&BenchmarkRun> for BenchmarkSummary {
@@ -523,6 +557,7 @@ impl From<&BenchmarkRun> for BenchmarkSummary {
             error: run.error.clone(),
             parsed: run.parsed.clone(),
             discord_card: run.discord_card.clone(),
+            artifacts: run.artifacts.clone(),
         }
     }
 }

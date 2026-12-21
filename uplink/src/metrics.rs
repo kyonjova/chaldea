@@ -32,6 +32,8 @@ pub const HISTORY_POINTS: usize = 3600;
 const RATE_WINDOW_MS: u64 = 2000;
 /// A sample older than this means the watch child has stalled.
 const STALE: Duration = Duration::from_secs(10);
+/// Maximum age for `Store::last_crash` before it automatically expires (24 hours).
+pub const LAST_CRASH_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// What one group was doing at one sample of rank zero's serving metrics.
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -708,6 +710,7 @@ impl Inner {
         }
         let complete = sample.nodes.iter().all(|node| node.reachable);
         let mut observed_models: Vec<(String, String)> = Vec::new();
+        let mut became_serving: Vec<String> = Vec::new();
         for (name, (any, mut ranks, rank_zero)) in running {
             let history = self
                 .groups
@@ -744,6 +747,7 @@ impl Inner {
                 history.serving = rz.metrics.is_some();
                 if history.serving && !was_serving {
                     history.note_activity(now_inst);
+                    became_serving.push(name.to_owned());
                 }
                 if let (Some(at), Some(counters)) = (rz.metrics_at, rz.metrics) {
                     // Track both live in-flight queue depth and monotonic counter progress so
@@ -785,6 +789,11 @@ impl Inner {
             if self.record_persisted_model(&group_name, &model_id, None, now_ms) {
                 registry_changed = true;
             }
+        }
+        if let Some(ref crash) = self.last_crash
+            && became_serving.iter().any(|g| g == &crash.group)
+        {
+            self.last_crash = None;
         }
 
         let mut launches: BTreeMap<String, Launch> = BTreeMap::new();
@@ -1254,12 +1263,40 @@ impl Store {
             .last_crash = Some(event);
     }
 
-    pub fn last_crash(&self) -> Option<GroupExit> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    /// Clear `last_crash` unconditionally (`None`) or when it matches `group_filter` (`Some(group)`).
+    /// Returns `true` if a non-expired crash record was cleared.
+    pub fn clear_crash(&self, group_filter: Option<&str>) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let now_ms = now_millis();
+        if inner
             .last_crash
-            .clone()
+            .as_ref()
+            .is_some_and(|ev| now_ms.saturating_sub(ev.at) > LAST_CRASH_TTL_MS)
+        {
+            inner.last_crash = None;
+            return false;
+        }
+        let matches = match (inner.last_crash.as_ref(), group_filter) {
+            (Some(_), None) => true,
+            (Some(ev), Some(group)) => ev.group == group,
+            (None, _) => false,
+        };
+        if matches {
+            inner.last_crash = None;
+        }
+        matches
+    }
+
+    pub fn last_crash(&self) -> Option<GroupExit> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .last_crash
+            .as_ref()
+            .is_some_and(|ev| now_millis().saturating_sub(ev.at) > LAST_CRASH_TTL_MS)
+        {
+            inner.last_crash = None;
+        }
+        inner.last_crash.clone()
     }
 
     pub fn set_comfy(&self, state: ComfyState) {
@@ -2473,5 +2510,79 @@ pub(crate) mod tests {
         let known = store.known_group_models_for(&allowed);
         assert_eq!(known.get("grp").map(|(m, _)| m.as_str()), Some("Model-B"));
         assert!(known.get("grp").and_then(|(_, m)| m.as_ref()).is_none());
+    }
+
+    #[test]
+    fn last_crash_respects_24h_ttl_filter_and_auto_clears_when_serving() {
+        let store = Store::new();
+        let fresh_at = now_millis();
+        let make_exit = |group: &str, at: u64| GroupExit {
+            group: group.to_owned(),
+            launch: format!("{group}-l1"),
+            model: Some("Test-Model".to_owned()),
+            exit: Some(137),
+            likely_oom: true,
+            reason: Some("SIGKILL (exit 137)".to_owned()),
+            node_memory_free: BTreeMap::new(),
+            at,
+        };
+
+        // Expired crash (> 24h) is automatically hidden and clear_crash returns false.
+        store.record_crash(make_exit(
+            "glm53f",
+            fresh_at.saturating_sub(LAST_CRASH_TTL_MS + 1000),
+        ));
+        assert!(store.last_crash().is_none());
+        assert!(!store.clear_crash(None));
+
+        // Fresh crash is visible; mismatched group filter keeps it; matching filter clears it.
+        store.record_crash(make_exit("glm53f", fresh_at));
+        assert_eq!(
+            store.last_crash().as_ref().map(|c| c.group.as_str()),
+            Some("glm53f")
+        );
+        assert!(!store.clear_crash(Some("mimo26f")));
+        assert!(store.last_crash().is_some());
+        assert!(store.clear_crash(Some("glm53f")));
+        assert!(store.last_crash().is_none());
+        assert!(!store.clear_crash(None));
+
+        // Ingesting another group serving does NOT clear glm53f's crash, while glm53f transitioning
+        // to serving auto-clears it.
+        store.record_crash(make_exit("glm53f", fresh_at));
+        let serving_sample = |group: &str, launch: &str, at: u64| Sample {
+            cluster: "sparks".into(),
+            at,
+            nodes: vec![crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: Vec::new(),
+                groups: vec![SampleGroup {
+                    id: launch.into(),
+                    name: group.into(),
+                    rank: 0,
+                    running: true,
+                    sleeping: false,
+                    sleep_level: None,
+                    exit: None,
+                    uptime_seconds: 5,
+                    metrics_at: Some(at),
+                    metrics: Some(Counters::default()),
+                    model: Some("Test-Model".into()),
+                }],
+            }],
+        };
+        store.ingest(&serving_sample("mimo26f", "mimo26f-l2", fresh_at + 1000));
+        assert_eq!(
+            store.last_crash().as_ref().map(|c| c.group.as_str()),
+            Some("glm53f")
+        );
+
+        store.ingest(&serving_sample("glm53f", "glm53f-l2", fresh_at + 2000));
+        assert!(
+            store.last_crash().is_none(),
+            "glm53f returning to serving must auto-clear last_crash"
+        );
     }
 }

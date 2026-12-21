@@ -526,6 +526,7 @@ pub(super) async fn get_config(State(app): State<Arc<App>>) -> Json {
         "astrolabe": {
             "program": cfg.astrolabe.program,
             "timeout_seconds": cfg.astrolabe.timeout_seconds,
+            "output_dir": cfg.astrolabe.configured_output_dir(),
         },
         "comfy": cfg.comfy.as_ref().map(|c| json!({
             "url": gateway::redact_url_credentials(&c.url),

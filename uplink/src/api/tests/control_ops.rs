@@ -351,7 +351,7 @@ async fn unexpected_exit_records_last_crash_and_notifies() {
             .unwrap(),
     )
     .unwrap();
-    crashed["at"] = json!(crashed["at"].as_u64().unwrap() + 1000);
+    crashed["at"] = json!(crate::util::now_millis());
     for node in crashed["nodes"].as_array_mut().unwrap() {
         node["groups"][0]["running"] = json!(false);
         node["groups"][0]["exit"] = json!(137);
@@ -1158,4 +1158,226 @@ esac
     assert_eq!(op["state"], "succeeded", "{op}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn benchmark_writes_artifacts_to_output_dir_and_serves_sandboxed_downloads() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("bench-artifacts");
+    let custom_out = dir.join("custom-astrolabe-artifacts");
+    std::fs::create_dir_all(&custom_out).unwrap();
+    // Pre-existing artifact in custom user output_dir must NOT be auto-pruned even with keep_files = 1.
+    std::fs::write(custom_out.join("preexisting-old.html"), "<html>old</html>").unwrap();
+
+    let fake_astrolabe = dir.join("fake-astrolabe-tetris");
+    std::fs::write(
+        &fake_astrolabe,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then echo 'astrolabe 0.1.7'; exit 0; fi\n\
+         if [ \"$1\" = \"discord\" ]; then echo 'Tetris PASS'; exit 0; fi\n\
+         if [ \"$1\" = \"run\" ]; then\n\
+           out=''\n\
+           while [ $# -gt 0 ]; do\n\
+             if [ \"$1\" = \"--json\" ]; then shift; out=\"$1\"; fi\n\
+             shift\n\
+           done\n\
+           printf '<!doctype html><html><body>Tetris</body></html>' > tetris.html\n\
+           printf '<svg></svg>' > chart.svg\n\
+           cat <<'JSON' > \"$out\"\n\
+{\"provenance\":{\"astrolabe_version\":\"0.1.7\",\"model\":{\"id\":\"test-model\"}},\"tetris\":{\"ok\":true,\"wall_s\":10.0,\"completion_tokens\":512,\"has_html_doc\":true,\"has_canvas_or_svg\":true,\"has_web_audio\":false,\"has_game_loop\":true,\"html_bytes\":46,\"saved_html_path\":\"tetris.html\",\"hygiene_clean\":true,\"timings\":{\"prompt_ms\":42.0,\"predicted_ms\":310.0,\"prompt_per_second\":1200.0,\"predicted_per_second\":75.0}}}\n\
+JSON\n\
+           exit 0\n\
+         fi\n\
+         exit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_astrolabe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let process_cwd = std::env::current_dir().unwrap();
+    let cwd_tetris_before = process_cwd.join("tetris.html").exists();
+
+    let ta = TestApp::builder("bench-artifacts")
+        .dir(dir.clone())
+        .with_config(|c| {
+            c.astrolabe.program = fake_astrolabe;
+            c.astrolabe.output_dir = Some(custom_out.clone());
+            c.retention.benchmark_keep_files = 1;
+        })
+        .recorded_metrics()
+        .with_rbac_keys()
+        .build();
+    let read_key = ta.key("read").to_owned();
+    let ctrl_key = ta.key("control").to_owned();
+
+    let (status, body) = post_json(
+        &ta.router,
+        "/api/benchmark",
+        &ctrl_key,
+        r#"{"profile":"quick","suites":["tetris"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let done = wait_for_json(&ta.router, "/api/benchmark", Some(&read_key), |b| {
+        b["current"]["state"] != "running"
+    })
+    .await;
+    assert_eq!(done["current"]["state"], "succeeded", "{done}");
+
+    // Relative tetris.html was written inside output_dir, NOT the process CWD.
+    assert!(custom_out.join("tetris.html").is_file());
+    assert!(custom_out.join("chart.svg").is_file());
+    assert_eq!(process_cwd.join("tetris.html").exists(), cwd_tetris_before);
+    // Custom output_dir is never auto-pruned.
+    assert!(custom_out.join("preexisting-old.html").is_file());
+
+    // Artifacts and parsed timings appear on both current and history.
+    let artifacts = done["current"]["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 2, "{done}");
+    assert_eq!(artifacts[0]["name"], "tetris.html");
+    assert_eq!(artifacts[0]["kind"], "html");
+    assert_eq!(artifacts[0]["bytes"], 47);
+    assert_eq!(artifacts[1]["name"], "chart.svg");
+    assert_eq!(
+        done["history"][0]["artifacts"][0]["name"],
+        json!("tetris.html")
+    );
+    assert_eq!(done["current"]["parsed"]["timings"]["samples"], 1);
+    assert_eq!(done["current"]["parsed"]["timings"]["prompt_ms_p50"], 42.0);
+    assert_eq!(
+        done["current"]["parsed"]["timings"]["predicted_ms_p50"],
+        310.0
+    );
+
+    // Read-scoped download returns sandboxed attachment headers and exact file contents.
+    let dl_req = axum::http::Request::builder()
+        .uri("/api/benchmark/artifacts/tetris.html")
+        .header("authorization", format!("Bearer {read_key}"))
+        .body(Body::empty())
+        .unwrap();
+    let dl_resp = ta.router.clone().oneshot(dl_req).await.unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    assert_eq!(
+        dl_resp.headers()[axum::http::header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert_eq!(
+        dl_resp.headers()[axum::http::header::CONTENT_DISPOSITION],
+        "attachment; filename=\"tetris.html\""
+    );
+    assert_eq!(
+        dl_resp.headers()[axum::http::header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    assert_eq!(
+        dl_resp.headers()[axum::http::header::CONTENT_SECURITY_POLICY],
+        "sandbox"
+    );
+    let dl_bytes = dl_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        &dl_bytes[..],
+        b"<!doctype html><html><body>Tetris</body></html>"
+    );
+
+    // Invalid names / traversal return 400.
+    for uri in [
+        "/api/benchmark/artifacts/..",
+        "/api/benchmark/artifacts/..%2Fetc%2Fpasswd",
+        "/api/benchmark/artifacts/bad..name.html",
+    ] {
+        let (st, _) = get_json(&ta.router, uri, Some(&read_key)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {uri}");
+    }
+
+    // Missing artifact and symlink escape return 404.
+    let (st, _) = get_json(
+        &ta.router,
+        "/api/benchmark/artifacts/missing.html",
+        Some(&read_key),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let secret_outside = dir.join("outside-secret.txt");
+    std::fs::write(&secret_outside, "top-secret").unwrap();
+    std::os::unix::fs::symlink(&secret_outside, custom_out.join("escape.html")).unwrap();
+    let (st, _) = get_json(
+        &ta.router,
+        "/api/benchmark/artifacts/escape.html",
+        Some(&read_key),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Oversized artifact (> 32 MiB) returns 413.
+    let big_file = custom_out.join("too-big.html");
+    let f = std::fs::File::create(&big_file).unwrap();
+    f.set_len(crate::bench::MAX_ARTIFACT_BYTES + 1).unwrap();
+    drop(f);
+    let (st, _) = get_json(
+        &ta.router,
+        "/api/benchmark/artifacts/too-big.html",
+        Some(&read_key),
+    )
+    .await;
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE);
+
+    ta.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn last_crash_dismiss_enforces_scope_and_auto_clears_on_group_start() {
+    let ta = TestApp::builder("crash-lifecycle")
+        .supervised_cluster(&[])
+        .with_rbac_keys()
+        .build();
+    let read_key = ta.key("read").to_owned();
+    let ctrl_key = ta.key("control").to_owned();
+
+    let make_crash = || crate::metrics::GroupExit {
+        group: "glm53f".into(),
+        launch: "glm53f-old".into(),
+        model: Some("GLM-5.3-Flash".into()),
+        exit: Some(137),
+        likely_oom: true,
+        reason: Some("SIGKILL (exit 137) — likely unified-memory OOM killer".into()),
+        node_memory_free: std::collections::BTreeMap::new(),
+        at: crate::util::now_millis(),
+    };
+
+    // Seed crash -> visible in GET /api/groups.
+    ta.app.store.record_crash(make_crash());
+    let (st, body) = get_json(&ta.router, "/api/groups", Some(&read_key)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["last_crash"]["group"], "glm53f");
+
+    // Read key cannot dismiss crash (Control scope required).
+    let (st, _) = post_json(&ta.router, "/api/groups/crash/dismiss", &read_key, "").await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Control key dismisses crash and returns cleared=true, then cleared=false.
+    let (st, body) = post_json(&ta.router, "/api/groups/crash/dismiss", &ctrl_key, "").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["cleared"], true);
+    let (st, body) = post_json(&ta.router, "/api/groups/crash/dismiss", &ctrl_key, "").await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["cleared"], false);
+    let (_, groups) = get_json(&ta.router, "/api/groups", Some(&read_key)).await;
+    assert!(groups["last_crash"].is_null(), "{groups}");
+
+    // Seed crash again and start glm53f -> auto-cleared once the group starts/serves.
+    ta.app.store.record_crash(make_crash());
+    let (st, _) = post_json(&ta.router, "/api/groups/glm53f/start", &ctrl_key, "").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let op = finished(&ta.router, &ctrl_key).await;
+    assert_eq!(op["state"], "succeeded", "{op}");
+
+    let (_, groups) = get_json(&ta.router, "/api/groups", Some(&read_key)).await;
+    assert!(
+        groups["last_crash"].is_null(),
+        "successful start of crashed group must auto-clear last_crash: {groups}"
+    );
+
+    ta.cleanup();
 }

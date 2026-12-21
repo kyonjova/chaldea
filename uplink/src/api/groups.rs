@@ -365,6 +365,12 @@ pub(super) async fn groups(State(app): State<Arc<App>>) -> Result<Json, ApiError
     })))
 }
 
+/// Dismiss any recorded `last_crash` banner across clients.
+pub(super) async fn dismiss_crash(State(app): State<Arc<App>>) -> Json {
+    let cleared = app.store.clear_crash(None);
+    Json(json!({ "cleared": cleared }))
+}
+
 /// The operation in progress, or the last one; null before the first.
 pub(super) async fn operation(State(app): State<Arc<App>>) -> Json {
     Json(json!({"operation": app.control.snapshot()}))

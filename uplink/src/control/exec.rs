@@ -1015,6 +1015,16 @@ pub(super) async fn carry(app: Arc<App>, operation: Operation, plan: Plan, mut c
             .saturating_sub(finished.started_at);
         match finished.state {
             OperationState::Succeeded => {
+                if matches!(
+                    finished.kind,
+                    OperationKind::Start
+                        | OperationKind::Switch
+                        | OperationKind::Launch
+                        | OperationKind::FullStart
+                        | OperationKind::FullRestart
+                ) {
+                    app.store.clear_crash(Some(&finished.group));
+                }
                 tracing::info!(
                     op_id = finished.id,
                     kind = %finished.kind,

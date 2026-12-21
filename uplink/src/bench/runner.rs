@@ -1,9 +1,9 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use tokio::process::Command;
@@ -15,10 +15,94 @@ use crate::util::now_millis;
 
 use super::report::parse_astrolabe_report;
 use super::types::{
-    BenchError, BenchmarkEvent, BenchmarkRequest, BenchmarkRun, BenchmarkState, BenchmarkSummary,
-    ParsedBenchmarkResults, ValidatedRequest, validate_request,
+    BenchError, BenchmarkArtifact, BenchmarkEvent, BenchmarkRequest, BenchmarkRun, BenchmarkState,
+    BenchmarkSummary, ParsedBenchmarkResults, ValidatedRequest, validate_request,
 };
 use super::{HISTORY_LIMIT, LOG_LINES};
+
+/// Maximum single artifact size served by `GET /api/benchmark/artifacts/{name}` (32 MiB).
+pub const MAX_ARTIFACT_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum number of artifacts recorded per benchmark run.
+const MAX_ARTIFACTS_PER_RUN: usize = 32;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ArtifactError {
+    InvalidName(String),
+    NotFound(String),
+    TooLarge { bytes: u64, max: u64 },
+}
+
+pub(crate) fn is_valid_artifact_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn artifact_kind_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "html" => Some("html"),
+        "svg" => Some("svg"),
+        "png" => Some("png"),
+        "txt" => Some("txt"),
+        "md" => Some("md"),
+        _ => None,
+    }
+}
+
+/// Safely resolve a downloadable benchmark artifact by basename inside `artifact_dir`.
+///
+/// Enforces strict basename validation (`[A-Za-z0-9._-]`, 1..=128 chars, rejecting `..`, `/`, `\`,
+/// NUL), refuses symlinks and canonical escapes outside `artifact_dir`, requires a regular file,
+/// and enforces the 32 MiB download cap.
+pub fn resolve_artifact_path(
+    artifact_dir: &Path,
+    name: &str,
+) -> Result<(PathBuf, u64), ArtifactError> {
+    if !is_valid_artifact_name(name) {
+        return Err(ArtifactError::InvalidName(
+            "artifact name must be 1..=128 characters matching [A-Za-z0-9._-] without '..'".into(),
+        ));
+    }
+    let canonical_dir = std::fs::canonicalize(artifact_dir)
+        .map_err(|_| ArtifactError::NotFound(format!("artifact '{name}' not found")))?;
+    let candidate = canonical_dir.join(name);
+    let sym_meta = std::fs::symlink_metadata(&candidate)
+        .map_err(|_| ArtifactError::NotFound(format!("artifact '{name}' not found")))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err(ArtifactError::NotFound(format!(
+            "artifact '{name}' not found"
+        )));
+    }
+    let canonical_target = std::fs::canonicalize(&candidate)
+        .map_err(|_| ArtifactError::NotFound(format!("artifact '{name}' not found")))?;
+    if !canonical_target.starts_with(&canonical_dir)
+        || canonical_target == canonical_dir
+        || canonical_target.parent() != Some(canonical_dir.as_path())
+    {
+        return Err(ArtifactError::NotFound(format!(
+            "artifact '{name}' not found"
+        )));
+    }
+    let meta = std::fs::metadata(&canonical_target)
+        .map_err(|_| ArtifactError::NotFound(format!("artifact '{name}' not found")))?;
+    if !meta.is_file() {
+        return Err(ArtifactError::NotFound(format!(
+            "artifact '{name}' not found"
+        )));
+    }
+    if meta.len() > MAX_ARTIFACT_BYTES {
+        return Err(ArtifactError::TooLarge {
+            bytes: meta.len(),
+            max: MAX_ARTIFACT_BYTES,
+        });
+    }
+    Ok((canonical_target, meta.len()))
+}
 
 #[derive(Default)]
 struct BenchState {
@@ -118,6 +202,7 @@ impl Bench {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
         id: u64,
@@ -126,6 +211,7 @@ impl Bench {
         report: Option<Value>,
         parsed: Option<ParsedBenchmarkResults>,
         discord_card: Option<String>,
+        artifacts: Vec<BenchmarkArtifact>,
     ) -> Option<BenchmarkRun> {
         let finished = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -143,6 +229,7 @@ impl Bench {
                 run.report = report;
                 run.parsed = parsed;
                 run.discord_card = discord_card;
+                run.artifacts = artifacts;
                 run.clone()
             };
             if state.history.len() == HISTORY_LIMIT {
@@ -358,6 +445,7 @@ pub async fn start(
             report: None,
             parsed: None,
             discord_card: None,
+            artifacts: Vec::new(),
         };
         let (tx, rx) = watch::channel(None);
         state.current = Some(run.clone());
@@ -379,15 +467,60 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
     audit_bench(&app, &run, "benchmark_requested").await;
 
     let report_dir = app.state_directory.join("benchmarks");
-    let _ = tokio::fs::create_dir_all(&report_dir).await;
+    let report_dir_for_prep = report_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::config::ensure_private_dir_0700(&report_dir_for_prep)
+    })
+    .await;
+    let artifact_dir = app
+        .config
+        .astrolabe
+        .effective_output_dir(&app.state_directory);
+    let using_default_artifact_dir = app.config.astrolabe.configured_output_dir().is_none();
+    let prep_artifact_res = if artifact_dir.starts_with(&app.state_directory) {
+        let dir_clone = artifact_dir.clone();
+        tokio::task::spawn_blocking(move || crate::config::ensure_private_dir_0700(&dir_clone))
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))
+            .and_then(|res| res)
+    } else {
+        tokio::fs::create_dir_all(&artifact_dir).await
+    };
+    if let Err(err) = prep_artifact_res {
+        if let Some(done) = app.bench.finish(
+            id,
+            BenchmarkState::Failed,
+            Some(format!(
+                "cannot prepare astrolabe output directory {}: {err}",
+                artifact_dir.display()
+            )),
+            None,
+            None,
+            None,
+            Vec::new(),
+        ) {
+            audit_bench(&app, &done, "benchmark_finished").await;
+        }
+        return;
+    }
+
     let report_path: PathBuf = report_dir.join(format!("bench-{}-{id}.json", run.started_at));
     let prune_dir = report_dir.clone();
+    let prune_artifacts_dir = using_default_artifact_dir.then(|| artifact_dir.clone());
     let keep_files = app.config.retention.benchmark_keep_files;
     let retention_days = app.config.retention.benchmark_retention_days;
     let _ = tokio::task::spawn_blocking(move || {
         prune_benchmark_reports(&prune_dir, keep_files, retention_days);
+        if let Some(ref art_dir) = prune_artifacts_dir {
+            prune_benchmark_artifacts(art_dir, keep_files, retention_days);
+        }
     })
     .await;
+
+    let snap_dir = artifact_dir.clone();
+    let before_artifacts = tokio::task::spawn_blocking(move || snapshot_artifact_dir(&snap_dir))
+        .await
+        .unwrap_or_default();
 
     let mut args = vec![
         "run".to_owned(),
@@ -484,7 +617,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
     );
 
     let mut cmd = Command::new(&app.config.astrolabe.program);
-    cmd.args(&args);
+    cmd.args(&args).current_dir(&artifact_dir);
     let timeout = Duration::from_secs(app.config.astrolabe.timeout_seconds.max(10));
     let app_log = app.clone();
     match run_streaming(cmd, timeout, Some(&mut cancel), move |line| {
@@ -500,6 +633,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 None,
                 None,
                 None,
+                Vec::new(),
             ) {
                 audit_bench(&app, &done, "benchmark_cancelled").await;
             }
@@ -515,6 +649,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 None,
                 None,
                 None,
+                Vec::new(),
             ) {
                 audit_bench(&app, &done, "benchmark_finished").await;
             }
@@ -525,8 +660,19 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 .ok()
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok());
             let parsed = report.as_ref().map(parse_astrolabe_report);
+            let saved_html_path = parsed
+                .as_ref()
+                .and_then(|p| p.tetris.as_ref())
+                .and_then(|t| t.saved_html_path.clone());
+            let art_dir = artifact_dir.clone();
+            let artifacts = tokio::task::spawn_blocking(move || {
+                collect_artifacts(&art_dir, saved_html_path.as_deref(), &before_artifacts)
+            })
+            .await
+            .unwrap_or_default();
             let discord_card =
-                render_discord_card(&app.config.astrolabe.program, &report_path).await;
+                render_discord_card(&app.config.astrolabe.program, &report_path, &artifact_dir)
+                    .await;
             if let Some(done) = app.bench.finish(
                 id,
                 BenchmarkState::Succeeded,
@@ -534,6 +680,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 report,
                 parsed,
                 discord_card,
+                artifacts,
             ) {
                 audit_bench(&app, &done, "benchmark_finished").await;
             }
@@ -546,6 +693,16 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 .ok()
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok());
             let parsed = report.as_ref().map(parse_astrolabe_report);
+            let saved_html_path = parsed
+                .as_ref()
+                .and_then(|p| p.tetris.as_ref())
+                .and_then(|t| t.saved_html_path.clone());
+            let art_dir = artifact_dir.clone();
+            let artifacts = tokio::task::spawn_blocking(move || {
+                collect_artifacts(&art_dir, saved_html_path.as_deref(), &before_artifacts)
+            })
+            .await
+            .unwrap_or_default();
             if let Some(done) = app.bench.finish(
                 id,
                 BenchmarkState::Failed,
@@ -553,6 +710,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 report,
                 parsed,
                 None,
+                artifacts,
             ) {
                 audit_bench(&app, &done, "benchmark_finished").await;
             }
@@ -565,6 +723,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 None,
                 None,
                 None,
+                Vec::new(),
             ) {
                 audit_bench(&app, &done, "benchmark_finished").await;
             }
@@ -577,6 +736,7 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
                 None,
                 None,
                 None,
+                Vec::new(),
             ) {
                 audit_bench(&app, &done, "benchmark_finished").await;
             }
@@ -584,12 +744,17 @@ async fn execute(app: Arc<App>, run: BenchmarkRun, mut cancel: watch::Receiver<O
     }
 }
 
-async fn render_discord_card(program: &Path, report_path: &Path) -> Option<String> {
+async fn render_discord_card(
+    program: &Path,
+    report_path: &Path,
+    artifact_dir: &Path,
+) -> Option<String> {
     if !report_path.is_file() {
         return None;
     }
     let mut cmd = Command::new(program);
     cmd.args(["discord", &report_path.display().to_string()])
+        .current_dir(artifact_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -602,6 +767,175 @@ async fn render_discord_card(program: &Path, report_path: &Path) -> Option<Strin
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+fn snapshot_artifact_dir(artifact_dir: &Path) -> HashMap<String, (u64, Option<SystemTime>)> {
+    let mut out = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(artifact_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        out.insert(name, (meta.len(), meta.modified().ok()));
+    }
+    out
+}
+
+fn collect_artifacts(
+    artifact_dir: &Path,
+    saved_html_path: Option<&str>,
+    before: &HashMap<String, (u64, Option<SystemTime>)>,
+) -> Vec<BenchmarkArtifact> {
+    let Ok(canonical_dir) = std::fs::canonicalize(artifact_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(raw_saved) = saved_html_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = {
+            let p = Path::new(raw_saved);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                artifact_dir.join(p)
+            }
+        };
+        if let Ok(sym_meta) = std::fs::symlink_metadata(&candidate)
+            && !sym_meta.file_type().is_symlink()
+            && sym_meta.is_file()
+            && let Ok(canonical) = std::fs::canonicalize(&candidate)
+            && canonical.starts_with(&canonical_dir)
+            && canonical.parent() == Some(canonical_dir.as_path())
+            && let Some(name) = canonical.file_name().and_then(|n| n.to_str())
+            && is_valid_artifact_name(name)
+            && let Ok(meta) = std::fs::metadata(&canonical)
+            && meta.is_file()
+            && meta.len() <= MAX_ARTIFACT_BYTES
+        {
+            let kind = artifact_kind_for_path(&canonical).unwrap_or("html");
+            seen.insert(name.to_owned());
+            out.push(BenchmarkArtifact {
+                name: name.to_owned(),
+                kind: kind.to_owned(),
+                bytes: meta.len(),
+            });
+        }
+    }
+
+    let mut scanned = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(artifact_dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if seen.contains(&name) || !is_valid_artifact_name(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let Some(kind) = artifact_kind_for_path(&path) else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_ARTIFACT_BYTES {
+                continue;
+            }
+            let cur_sig = (meta.len(), meta.modified().ok());
+            if before.get(&name) == Some(&cur_sig) {
+                continue;
+            }
+            let Ok(canonical) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canonical.starts_with(&canonical_dir)
+                || canonical.parent() != Some(canonical_dir.as_path())
+            {
+                continue;
+            }
+            scanned.push(BenchmarkArtifact {
+                name,
+                kind: kind.to_owned(),
+                bytes: meta.len(),
+            });
+        }
+    }
+    scanned.sort_by(|a, b| a.name.cmp(&b.name));
+    for item in scanned {
+        if out.len() >= MAX_ARTIFACTS_PER_RUN {
+            break;
+        }
+        if seen.insert(item.name.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Remove regular artifact files (`.html`, `.svg`, `.png`, `.txt`, `.md`) in the default
+/// `<state_dir>/benchmarks/artifacts` directory older than `retention_days` (when > 0) and keep
+/// at most `keep_files` newest files. Never called on a user-configured `[astrolabe].output_dir`.
+pub fn prune_benchmark_artifacts(artifact_dir: &Path, keep_files: usize, retention_days: u64) {
+    let Ok(entries) = std::fs::read_dir(artifact_dir) else {
+        return;
+    };
+    let cutoff = (retention_days > 0)
+        .then(|| {
+            SystemTime::now()
+                .checked_sub(Duration::from_secs(retention_days.saturating_mul(86_400)))
+        })
+        .flatten();
+
+    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if artifact_kind_for_path(&path).is_none() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if let Some(c) = cutoff
+            && modified < c
+        {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        files.push((modified, path));
+    }
+
+    if files.len() > keep_files {
+        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let drop_count = files.len() - keep_files;
+        for (_, path) in files.into_iter().take(drop_count) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// Remove `bench-*.json` reports older than `retention_days` (when > 0) and keep at most

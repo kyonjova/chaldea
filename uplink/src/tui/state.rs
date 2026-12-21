@@ -246,6 +246,8 @@ pub struct ComfyView {
 pub struct BenchmarkParsedView {
     #[serde(default)]
     pub headline: Vec<String>,
+    #[serde(default)]
+    pub timings: Option<crate::bench::ParsedTimings>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

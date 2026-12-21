@@ -709,6 +709,9 @@ pub struct AstrolabeConfig {
     pub program: PathBuf,
     /// Seconds an `astrolabe run` may take before being terminated.
     pub timeout_seconds: u64,
+    /// Optional absolute directory for Astrolabe suite artifacts (e.g. Tetris HTML).
+    /// Absent uses `<state_dir>/benchmarks/artifacts`.
+    pub output_dir: Option<PathBuf>,
 }
 
 impl Default for AstrolabeConfig {
@@ -716,7 +719,27 @@ impl Default for AstrolabeConfig {
         Self {
             program: PathBuf::from("astrolabe"),
             timeout_seconds: 1800,
+            output_dir: None,
         }
+    }
+}
+
+impl AstrolabeConfig {
+    /// Configured non-empty custom `output_dir` (trimmed), if any.
+    pub fn configured_output_dir(&self) -> Option<PathBuf> {
+        self.output_dir.as_deref().and_then(|p| {
+            let trimmed = p.to_string_lossy();
+            let trimmed = trimmed.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        })
+    }
+
+    /// Directory where Astrolabe runs and writes suite artifacts (e.g. Tetris HTML).
+    /// Returns the configured `output_dir` when set and non-empty, otherwise
+    /// `<state_dir>/benchmarks/artifacts`.
+    pub fn effective_output_dir(&self, state_dir: &Path) -> PathBuf {
+        self.configured_output_dir()
+            .unwrap_or_else(|| state_dir.join("benchmarks").join("artifacts"))
     }
 }
 
@@ -1344,6 +1367,15 @@ impl Config {
         if config.schema_version == Some(0) {
             return Err("schema_version must be >= 1".to_owned());
         }
+        if let Some(ref raw_dir) = config.astrolabe.output_dir {
+            let trimmed = raw_dir.to_string_lossy();
+            let trimmed = trimmed.trim();
+            if !trimmed.is_empty() && !Path::new(trimmed).is_absolute() {
+                return Err(format!(
+                    "astrolabe.output_dir must be an absolute path (got '{trimmed}')"
+                ));
+            }
+        }
 
         let unknown_fields: Vec<String> = unknown.into_iter().collect();
         let mut warnings = Vec::new();
@@ -1797,5 +1829,39 @@ connect_timeout_seconds = 5
         assert!(!odbg.contains("sk-super-secret-infer"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_astrolabe_output_dir_and_defaults_to_state_artifacts() {
+        let state_dir = PathBuf::from("/var/lib/chaldea");
+        let default_cfg = AstrolabeConfig::default();
+        assert_eq!(default_cfg.output_dir, None);
+        assert_eq!(
+            default_cfg.effective_output_dir(&state_dir),
+            PathBuf::from("/var/lib/chaldea/benchmarks/artifacts")
+        );
+
+        let parsed =
+            Config::parse_str("[astrolabe]\noutput_dir = \"/srv/astrolabe-out\"\n").unwrap();
+        assert_eq!(
+            parsed.config.astrolabe.output_dir,
+            Some(PathBuf::from("/srv/astrolabe-out"))
+        );
+        assert_eq!(
+            parsed.config.astrolabe.effective_output_dir(&state_dir),
+            PathBuf::from("/srv/astrolabe-out")
+        );
+
+        // Whitespace-only falls back to default artifacts dir.
+        let empty = Config::parse_str("[astrolabe]\noutput_dir = \"   \"\n").unwrap();
+        assert_eq!(
+            empty.config.astrolabe.effective_output_dir(&state_dir),
+            PathBuf::from("/var/lib/chaldea/benchmarks/artifacts")
+        );
+
+        // Relative paths are rejected during Config::parse_str.
+        let err =
+            Config::parse_str("[astrolabe]\noutput_dir = \"relative/artifacts\"\n").unwrap_err();
+        assert!(err.contains("astrolabe.output_dir"), "{err}");
     }
 }

@@ -800,6 +800,7 @@ define_protected_routes! {
     "/api/gateway/sync" => { POST: system::sync_gateway => Control },
     "/api/gateway/idle-unload" => { POST: system::set_idle_unload => Admin },
     "/api/groups" => { GET: groups::groups => Read },
+    "/api/groups/crash/dismiss" => { POST: groups::dismiss_crash => Control },
     // Pure dry-run preview builder (zero side effects).
     "/api/groups/build-command" => { POST: groups::build_group_command => Read },
     "/api/groups/launch" => { POST: groups::launch_group => Admin },
@@ -829,6 +830,7 @@ define_protected_routes! {
     },
     "/api/benchmark/stream" => { GET: jobs::stream_benchmark => Read },
     "/api/benchmark/cancel" => { POST: jobs::cancel_benchmark => Control },
+    "/api/benchmark/artifacts/{name}" => { GET: jobs::download_benchmark_artifact => Read },
     "/api/tools" => { GET: system::get_tools => Read },
     "/api/tools/orca-server/upgrade" => { POST: system::upgrade_orca_server => Admin },
     "/api/tools/hf/upgrade" => { POST: system::upgrade_hf => Admin },
