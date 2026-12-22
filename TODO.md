@@ -358,6 +358,14 @@ HyperFlare.
       post-hotswap `NOT_FOUND` continuation re-hydration. Defer the chat WebUI
       placement decision (standalone `flare-chat` vs. Aurora-integrated `/chat`)
       until this gateway contract is live.
+- [ ] **Multi-Uplink fleet support in centralized Aurora** (`aurora/gateway/`,
+      `aurora/src/lib/server/uplink.ts`, `aurora/src/routes/`): extend Aurora
+      from a single `UPLINK_URL` / `UPLINK_INFERENCE_URL` target to multiple
+      named Uplink nodes/clusters, each with its own control and inference
+      credentials, health/telemetry polling, and unified gateway model routing
+      (aggregating `/v1/models*` and routing HTTP `/v1/*` and gRPC
+      `flare.continuations.v1` traffic to the owning Uplink cluster with
+      cluster-scoped cockpit switching and per-key cluster/model allowlists).
 
 ### v1.3.0
 
