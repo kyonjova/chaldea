@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink usage:
-[uplink/README.md](uplink/README.md). Updated 2026-12-22.
+[uplink/README.md](uplink/README.md). Updated 2026-12-23.
 
 ## State
 
@@ -116,10 +116,12 @@ browser cockpit; `chaldea top` is the terminal cockpit.
       `stream_format: "sse"`, `X-Audio-Sample-Rate` / `X-Audio-Channels`,
       omitted-model/alias routing, voice upload/list/delete, and TTS/Audio
       badges.
-- [ ] **HyperFlare sleep/wake (Flare `v0.7.6` / `#996`, `#977`):** verify
-      level-2 sleep/wake memory reclaim and CUDA graph preservation, sleep/level
-      status, manual API/UI controls, `--wake-on-request`, `--sleep-on-idle`,
-      pure-diffusion sleep/wake, and rejection of level 1/multi-host transfers.
+- [ ] **HyperFlare sleep/wake (Flare `v0.7.6` / `#996`, `#977` + `v0.7.9` / `#1268`, `#1314`):**
+      verify level-2 sleep/wake memory reclaim and CUDA graph preservation,
+      sleep/level status, manual API/UI controls, `--wake-on-request`,
+      `--sleep-on-idle`, multi-host `Execution.async_transfers` tiered-MoE
+      sleep/wake (`#1268`), pure-diffusion idle sleep and wake-on-request
+      (`#1314`), and rejection of level 1 on unified memory.
 - [ ] **Orbit fabric, v0.7.5 metrics, and native Diffusers Ignition:** run
       read-only `chaldea doctor --fabric ring` and `--fabric chain,proxy`;
       confirm `discover`/`check` do not modify `orbit.toml`; verify KV-page and
@@ -245,6 +247,77 @@ stays the stateless Spark-side router (no Uplink gateway database or key store).
       `rustls::crypto::ring::default_provider` (deprecated in `rustls 0.23.49`)
       to `aws-lc-rs` or keep `ring` explicitly; add Dependabot update `groups`
       in `.github/dependabot.yml` so lockfile PRs don't pile up individually.
+- [ ] **Strip browser `Origin` and `Sec-Fetch-Site` on OpenAI proxy (Flare `v0.7.10` / `#1326`, breaking compatibility fix)**
+      (`uplink/src/openai/proxy.rs`, `aurora/gateway/`, `aurora/src/lib/components/CommandBuilderModal.svelte`,
+      `docs/api.md`): Helios `v0.7.10` enforces fail-closed `Origin` and
+      `Sec-Fetch-Site` checks (`403 Forbidden`) on unauthenticated non-safe HTTP
+      methods and all WebSocket upgrades. Because Uplink `:7979` terminates
+      client auth and strips `Authorization` / `x-api-key` before forwarding to
+      unauthenticated LAN Helios, forwarding browser `Origin` / `Sec-Fetch-Site`
+      headers causes browser-based OpenAI clients (Open WebUI, playgrounds, etc.)
+      to fail with `403`. Strip `origin` and `sec-fetch-site` in
+      `is_hop_by_hop_or_stripped` on `:7979` (and ensure Aurora `:3001` does not
+      forward them upstream), add regression tests, and optionally expose
+      validated `--allow-origin` in Command Builder for direct Helios access.
+- [ ] **Multi-host Ignition rendezvous authentication (Flare `v0.7.10` / `#1324`, breaking compatibility fix)**
+      (`uplink/src/catalog/ignition.rs`, `uplink/src/catalog/ignition_runner.rs`,
+      `uplink/src/init/doctor.rs`, `docs/operations.md`): Multi-host Ignition
+      `v0.7.10` bumped `PROTOCOL` `6 -> 7` (requiring matching Ignition versions
+      across all participating hosts) and requires a mode-`0600` >= 32-byte
+      shared token file (`--checkpoint-token-file` / `[preparation]
+      checkpoint_token_file`, default `~/.config/flare/agent.token`) on Rank 0
+      and every peer before admitting `ignition export --ranks N --rendezvous
+      ...` and `ignition join ...`. Generate an ephemeral 32-byte `0600` token
+      per multi-node Ignition build, stage it atomically (`0600`) on Rank 0 and
+      peer hosts with guaranteed cleanup on completion/cancel/drop, pass
+      `--checkpoint-token-file <path>` to both `ignition export` and
+      `ignition join` (matching `flare orbit prepare`), and add unit/fixture
+      tests.
+- [ ] **`flare plan` single-host serving-plan preview (Flare `v0.7.10` / `#1348`)**
+      (`uplink/src/api/`, `uplink/src/control/`,
+      `aurora/src/lib/components/CommandBuilderModal.svelte`,
+      `aurora/src/lib/components/catalog/CoresTab.svelte`,
+      `aurora/src/lib/server/mock.ts`, `docs/api.md`): add a Read-scoped
+      `POST /api/groups/plan` (or `/api/catalog/cores/plan`) endpoint wrapping
+      `flare plan CORE --offline --json` with validated Command Builder
+      placement, memory, and policy flags (rejecting launch-only/peer flags and
+      leaving trust stores, downloads, and listeners untouched), and add a
+      **Preview Plan** action in Aurora's Command Builder (and/or Catalog Cores)
+      displaying the chosen deployment, rejected candidates with reasons,
+      per-rank pool bytes, estimated concurrency, and device KV token budget
+      before launch (clearly scoped to single-host previews).
+- [ ] **Native `video_url` input capability and badges (Flare `v0.7.9` / `#1316`)**
+      (`uplink/src/prom.rs`, `uplink/src/openai/models.rs`, `uplink/src/tui/`,
+      `aurora/src/lib/types.ts`, `aurora/src/routes/models/`,
+      `aurora/src/lib/server/mock.ts`, `docs/api.md`): add
+      `ModelMetadata::accepts_video()` alongside `accepts_image()` for cores
+      declaring `input_modalities` containing `"video"` (keeping video input
+      strictly distinct from `/v1/videos` generation via `produces_video()`),
+      expose `supports_video_input` / `video_input` in `/v1/model/info` and
+      `GET /api/metrics`, and display a `Video-In` badge in Aurora model cards
+      and `chaldea top` (existing `32 MiB` `openai.max_body_bytes` default
+      already matches Helios).
+- [ ] **Multi-host and diffusion VMM GPU sleep/wake docs & qualification refresh (Flare `v0.7.9` / `#1268`, `#1314`)**
+      (`docs/`, `TODO.md`): update docs and checklists that still describe
+      multi-host `Execution.async_transfers` or pure-diffusion `--sleep-on-idle`
+      / `--wake-on-request` as unsupported (Uplink `control/ops.rs` and Command
+      Builder already permit them while keeping Level 1 blocked on unified
+      memory), and qualify both paths on 4-Spark hardware.
+- [ ] **Optional — Prepared core rebuild (`ignition rebuild`, Flare `v0.7.10` / `#1278`)**
+      (`uplink/src/catalog/`, `aurora/src/lib/components/catalog/CoresTab.svelte`):
+      expose a single-host **Rebuild Core** action for signed payload cores
+      carrying `PreparedWeightCatalog` so operators can re-target serving-profile
+      parameters (`--max-concurrency`, `--prefill-chunk-size`, etc.) directly
+      from the signed core without retaining the original HF source checkpoint,
+      gated on upstream `hyperflare-recipes` implementing `Recipe.rebuild`
+      callbacks.
+- [ ] **Optional — Core metadata & `reasoning_effort` vocabulary inspection (Flare `v0.7.9` / `#1336`)**
+      (`uplink/src/catalog/`, `aurora/src/lib/components/catalog/CoresTab.svelte`):
+      upstream intentionally kept OpenAI `/v1/models` unchanged (arbitrary
+      `reasoning_effort` already passes through `:7979` unchanged, and Helios
+      enforces declared vocabularies on admission); if Catalog adds a
+      `flare core describe` / `flare inspect` detail view, display declared
+      `reasoning_effort` values and default level alongside core capabilities.
 
 ### v1.5.0
 
@@ -307,12 +380,12 @@ minimal.
 ### v1.6.0
 
 Route HyperFlare's HTTP/2 gRPC transactional continuation service
-(`flare.continuations.v1.ContinuationService`, proposed in
-`NVIDIA/hyperflare-inference#1294`) through Uplink and Aurora so remote coding
-agents (`flare code`) and future continuation-backed chat clients gain virtual
-keys, model routing, hotswapping, sticky replica pinning, and KV-reuse
-accounting. Requires upstream `flare.continuations.v1` to stabilize/land in
-HyperFlare.
+(`flare.continuations.v1.ContinuationService`, landed in Flare `v0.7.9` /
+`NVIDIA/hyperflare-inference#1294`, with `reasoning_effort` vocabulary on
+`GetCapabilities` in `#1336` and ephemeral branch VRAM eviction in `v0.7.10` /
+`#1358`) through Uplink and Aurora so remote coding agents (`flare code`) and
+future continuation-backed chat clients gain virtual keys, model routing,
+hotswapping, sticky replica pinning, and KV-reuse accounting.
 
 - [ ] **Uplink `:7979` HTTP/2 gRPC multiplexing and model routing**
       (`uplink/Cargo.toml`, `uplink/src/openai/`): multiplex
