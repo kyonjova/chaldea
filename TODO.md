@@ -188,10 +188,12 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
       and add `tsconfig.gateway.json` (`erasableSyntaxOnly: true`,
       `noEmit: true`) verified in `pnpm check`, preparing for native TypeScript
       and built-in `node:sqlite` in `v1.5.0`.
-- [ ] **`x-chaldea-group` response header on `:7979`** (`uplink/src/openai/`):
-      emit the resolved serving Orbit group name in `x-chaldea-group` on proxied
-      `:7979` responses so downstream gateways (including Aurora `:3001` in
-      `v1.5.0`) record exact group attribution without guessing from aliases.
+- [ ] **`x-chaldea-group` response header and `core` ID persistence**
+      (`uplink/src/openai/`, `uplink/src/metrics.rs`): verify `x-chaldea-group`
+      header coverage on all `:7979` routes and persist each saved group's
+      `core` identifier (`core: Option<String>`) alongside remembered model
+      records in `state/group-models.json` so dormant saved groups retain core
+      provenance ahead of `v1.5.0`/`v1.6.0`.
 - [ ] **`ntfy` topic-path validation and error-body diagnostics**
       (`uplink/src/notify.rs`, `uplink/src/settings.rs`, `uplink/src/init/`):
       require a valid single-segment topic path on `notify.ntfy_url` (rejecting
@@ -270,6 +272,28 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
       / `--wake-on-request` as unsupported (Uplink `control/ops.rs` and Command
       Builder already permit them while keeping Level 1 blocked on unified
       memory), and qualify both paths on 4-Spark hardware.
+- [ ] **Uplink `:7979` HTTP/2 gRPC Continuations (`flare.continuations.v1` for `flare code`, Flare `v0.7.9` / `#1294`, `#1336`, `v0.7.10` / `#1358`)**
+      (`uplink/Cargo.toml`, `uplink/src/main.rs`, `uplink/src/openai/`):
+      multiplex HTTP/1.1 and HTTP/2 (`h2c`) gRPC
+      `flare.continuations.v1.ContinuationService` (`GetCapabilities`,
+      `CreateContinuation`, `GetContinuation`, `DeleteContinuation`, streaming
+      `Append`, and bidirectional `Session`) onto Uplink's `:7979` listener
+      via `hyper-util` `server-auto` and opaque gRPC frame pass-through with
+      minimal protobuf wire-tag peeking (zero `protoc` build dependency, full
+      forward-compatibility with future proto fields, preserving `:7979`
+      listener isolation and returning `grpc-status: 16` `UNAUTHENTICATED` on
+      bad Bearer keys). Route `GetCapabilities`, `CreateContinuation`, and root
+      `StartTurn` via optional `x-chaldea-model` gRPC metadata (falling back to
+      `active_model_alias` or the sole active text group so unmodified remote
+      `flare code` works out of the box) through `rank_targets`, opt-in
+      wake-before-routing, and single-flight hotswap. Add a bounded,
+      TTL-evicted in-memory `ContinuationRegistry` (never locked across
+      `.await`) pinning follow-up `Append`, `StartTurn(parent_continuation_id)`,
+      `GetContinuation`, and `DeleteContinuation` to the owning rank-0 replica
+      (returning gRPC `NOT_FOUND` on restart/hotswap for transparent client
+      re-hydration) and hold `ActiveStreamGuard` / `InflightGuard` across open
+      `Session` and `Append` streams so idle unload and `fleet_down` cannot
+      interrupt active turns or background prefills.
 - [ ] **Protected groups and hard-conflict guards**
       (`uplink/src/control/ops.rs`, `uplink/src/openai/hotswap.rs`,
       `uplink/src/settings.rs`, `aurora/src/lib/types.ts`,
@@ -289,10 +313,11 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
 
 ### v1.5.0
 
-Aurora becomes the single HTTP inference gateway with virtual keys, optional
-model-ID prefixing, and persistent SQLite request/usage logging while Uplink
-stays the stateless Spark-side router (no Uplink gateway database or key store),
-paired with advisory placement previews in Uplink and Aurora.
+Aurora becomes the single HTTP + HTTP/2 gRPC inference gateway with virtual
+keys, optional model-ID prefixing, persistent SQLite request/usage/KV-reuse
+logging, and Prometheus observability while Uplink stays the stateless
+Spark-side router (no Uplink gateway database or key store), paired with
+advisory placement previews in Uplink and Aurora.
 
 - [ ] **SQLite gateway store (`node:sqlite` + worker-thread writer)**
       (`aurora/gateway/`, `aurora/package.json`): adopt Node 24's built-in
@@ -301,70 +326,90 @@ paired with advisory placement previews in Uplink and Aurora.
       cache, incremental auto-vacuum, and numbered `PRAGMA user_version`
       migrations. Split `/data` (`AURORA_DATA_DIR`, mode `0700`; database and
       audit files `0600`) into `gateway.db` (virtual keys, settings),
-      `gateway-logs.db` (request rows, hourly rollups), and
-      `gateway-audit.jsonl`. Own writable database connections inside a
+      `gateway-logs.db` (request rows and hourly rollups with forward-compatible
+      `cluster_id TEXT NOT NULL DEFAULT 'default'` for `v1.7.0` Multi-Uplink),
+      and `gateway-audit.jsonl`. Own writable database connections inside a
       dedicated `node:worker_threads` writer with a bounded queue and drop
       counter so inference never waits on logging; fail closed on startup if
       gateway is configured and database open or migration fails; document and
       verify WAL-safe online backup/restore using `node:sqlite` `backup()` or
       `VACUUM INTO`.
-- [ ] **Dedicated raw HTTP inference listener (`:3001`) and model-ID prefixing**
+- [ ] **Dedicated HTTP/1.1 + HTTP/2 gRPC inference listener (`:3001`) and model-ID prefixing**
       (`aurora/server.ts`, `aurora/gateway/`, `aurora/Dockerfile`,
       `aurora/docker-compose.yml`, `aurora/.env.example`): add a Node 24
-      entrypoint running SvelteKit (`:3000`) and a separate raw `node:http`
-      inference listener (`AURORA_INFERENCE_PORT`, default `3001`, outside
-      SvelteKit session/CSRF/512 KiB limits; serving only `/v1/*`, `/models*`,
-      `/model/info`, `/tokenize`, and `/health`, with `/api/*` returning `404`;
-      graceful standby when `UPLINK_INFERENCE_URL` is unset) with coordinated
-      graceful shutdown that drains active streams and flushes SQLite cleanly.
-      Forward all `/v1/*` routes (Chat Completions, Completions, Embeddings,
-      stateful Responses, Anthropic `/v1/messages` and `count_tokens`, Images,
-      Videos with `Range`/`206` pass-through, Audio/TTS/voices, and
-      `POST /v1/{*path}`) to `UPLINK_INFERENCE_URL` using a dedicated
-      `UPLINK_INFERENCE_KEY` (never `UPLINK_API_KEY`), preserving safe client
-      headers (`anthropic-version`, `anthropic-beta`, `range`, `if-range`,
-      `content-type`, `accept`, `cache-control`, `x-chaldea-model`) and
-      stripping `origin`/`sec-fetch-site` under a bounded `32 MiB` body ceiling
-      (`AURORA_GATEWAY_MAX_BODY_BYTES`). Support configurable
-      `AURORA_GATEWAY_MODEL_PREFIX` published on `/v1/models*` and
-      `/v1/model/info`, accepting both prefixed and bare IDs on input (stripping
-      one prefix before Uplink) and echoing the client's prefix form on JSON/SSE
-      response `model` fields. Expose a loopback-only per-boot-token admin API
-      bridged by session-authenticated SvelteKit `/api/inference/*` routes.
+      entrypoint running SvelteKit (`:3000`) and a separate `node:http2`
+      (`allowHTTP1: true`) inference listener (`AURORA_INFERENCE_PORT`, default
+      `3001`, outside SvelteKit session/CSRF/512 KiB limits; serving only
+      `/v1/*`, `/models*`, `/model/info`, `/tokenize`,
+      `/flare.continuations.v1.ContinuationService/*`, `/metrics` when enabled,
+      and `/health`, with `/api/*` returning `404`; graceful standby when
+      `UPLINK_INFERENCE_URL` is unset) with coordinated graceful shutdown that
+      drains active HTTP and gRPC streams and flushes SQLite cleanly. Forward
+      all `/v1/*` routes (Chat Completions, Completions, Embeddings, stateful
+      Responses, Anthropic `/v1/messages` and `count_tokens`, Images, Videos
+      with `Range`/`206` pass-through, Audio/TTS/voices, and `POST /v1/{*path}`)
+      plus HTTP/2 gRPC `flare.continuations.v1.ContinuationService` to
+      `UPLINK_INFERENCE_URL` using a dedicated `UPLINK_INFERENCE_KEY` (never
+      `UPLINK_API_KEY`), preserving safe client headers (`anthropic-version`,
+      `anthropic-beta`, `range`, `if-range`, `content-type`, `accept`,
+      `cache-control`, `x-chaldea-model`) and stripping `origin`/`sec-fetch-site`
+      under a bounded `32 MiB` body ceiling (`AURORA_GATEWAY_MAX_BODY_BYTES`).
+      Support configurable `AURORA_GATEWAY_MODEL_PREFIX` published on
+      `/v1/models*` and `/v1/model/info`, accepting both prefixed and bare IDs
+      on HTTP and gRPC `x-chaldea-model` (stripping one prefix before Uplink)
+      and echoing the client's prefix form on JSON/SSE response `model` fields.
+      Expose a loopback-only per-boot-token admin API bridged by
+      session-authenticated SvelteKit `/api/inference/*` routes.
 - [ ] **Per-client virtual key minting and lifecycle** (`aurora/gateway/`,
       `aurora/src/routes/api/inference/keys/`): mint inference-only virtual keys
       (`sk-chaldea-vk_<id>_<secret>`) storing only a SHA-256 secret digest
       verified in constant time against an in-memory key cache (zero SQL on the
-      inference request path). Accept `Authorization: Bearer` or `x-api-key`
-      (Bearer takes precedence), reject Uplink static inference keys and control
-      keys on `:3001`, support list/create (secret displayed once)/update/
-      rotate/enable-disable/revoke, batch `last_used` updates in memory, and
-      append every mutation to `gateway-audit.jsonl`.
-- [ ] **Persistent request logging, usage accounting, and core Gateway UI**
+      inference request path) across both HTTP `/v1/*` and gRPC
+      `flare.continuations.v1`. Accept `Authorization: Bearer` or `x-api-key`
+      (Bearer takes precedence; gRPC returns `grpc-status: 16`
+      `UNAUTHENTICATED`), reject Uplink static inference keys and control keys
+      on `:3001`, support list/create (secret displayed once)/update/rotate/
+      enable-disable/revoke, batch `last_used` updates in memory, and append
+      every mutation to `gateway-audit.jsonl`.
+- [ ] **Persistent request/gRPC KV-reuse logging, Prometheus `/metrics`, and core Gateway UI**
       (`aurora/gateway/`, `aurora/src/routes/gateway/`, `aurora/src/lib/types.ts`,
-      `aurora/src/lib/server/mock.ts`): tee upstream responses without buffering
-      or delaying streams to record request rows (`x-chaldea-request-id`,
-      start/end timestamps, key snapshot, endpoint, protocol, requested/served
-      model, `x-chaldea-group`, streaming flag, status/error code, duration,
-      TTFT, prompt/completion/total/cached/reasoning tokens, byte counts, and
-      media metadata) across Chat Completions (safely injecting
-      `stream_options.include_usage = true` upstream and stripping the synthetic
-      usage chunk when the client did not request it), Completions, Anthropic
-      Messages (`message_start`/`message_delta`), Responses (`response.completed`
-      / `response.incomplete`), Embeddings, and bounded non-stream JSON;
-      maintain hourly rollups and raw-log retention pruning
-      (`AURORA_GATEWAY_REQUEST_RETENTION_DAYS`). Ship initial **Gateway** UI
-      pages (**Keys**, **Requests** with filters and keyset pagination, and
+      `aurora/src/lib/server/mock.ts`): tee upstream HTTP and gRPC responses
+      without buffering or delaying streams to record request rows
+      (`x-chaldea-request-id`, start/end timestamps, key snapshot, endpoint,
+      protocol, requested/served model, `x-chaldea-group`, streaming flag,
+      status/error code, duration, TTFT, prompt/completion/total/cached/reused/
+      reasoning tokens, byte counts, and media metadata) across Chat Completions
+      (safely injecting `stream_options.include_usage = true` upstream and
+      stripping the synthetic usage chunk when the client did not request it),
+      Completions, Anthropic Messages (`message_start`/`message_delta`),
+      Responses (`response.completed` / `response.incomplete`), gRPC
+      `ContinuationService` (`TurnCompleted` / `AppendResponse` exact
+      `prompt_tokens`, `reused_tokens`, `output_tokens`, `ttft_ms`, and KV
+      prefix reuse rate), Embeddings, and bounded non-stream JSON; maintain
+      hourly rollups and raw-log retention pruning
+      (`AURORA_GATEWAY_REQUEST_RETENTION_DAYS`). Expose authenticated
+      Prometheus `/metrics` on `:3001` (`AURORA_METRICS_TOKEN`, disabled when
+      unset) with bounded labels (`chaldea_gateway_requests_total`,
+      `chaldea_gateway_request_duration_seconds`, `chaldea_gateway_ttft_seconds`,
+      `chaldea_gateway_tokens_total`, `chaldea_gateway_media_requests_total`,
+      `chaldea_gateway_active_streams`, `chaldea_gateway_log_dropped_total`,
+      `chaldea_gateway_store_errors_total`). Ship initial **Gateway** UI pages
+      (**Keys**, **Requests** with filters and keyset pagination, and
       **Overview / Usage** uPlot charts) in `v1.4.0`'s decluttered visual style
       with `AURORA_MOCK=1` parity and tests.
-- [ ] **Gateway cutover and Uplink `:7979` isolation** (`docs/gateways.md`,
-      `docs/operations.md`, `aurora/README.md`): document reverse-proxy routing
-      (`/v1/*` to `:3001` with `X-Accel-Buffering: no`, long hotswap/media read
-      timeouts, `Range`/`206` pass-through, and `>32 MiB` body limit; `/` and
-      `/api/*` to `:3000`), rotate Uplink's static inference key into Aurora
-      only, document firewalling Uplink `:7979` to the Aurora host (keeping
-      `:7979` as operator break-glass only), and retire external inference
-      gateway requirements.
+- [ ] **Gateway cutover, remote `flare code` validation, and Uplink `:7979` isolation**
+      (`docs/gateways.md`, `docs/operations.md`, `aurora/README.md`): document
+      reverse-proxy routing (`/v1/*` and gRPC `h2c`
+      `/flare.continuations.v1.ContinuationService/*` to `:3001` with
+      `X-Accel-Buffering: no`, long hotswap/media read timeouts, `Range`/`206`
+      pass-through, and `>32 MiB` body limit; `/` and `/api/*` to `:3000`),
+      verify remote `flare code` end-to-end through reverse-proxy TLS ->
+      Aurora `:3001` -> Uplink `:7979` -> Helios across cold hotswap,
+      wake-before-routing, multi-replica sticky forks, and post-hotswap
+      `NOT_FOUND` continuation re-hydration, rotate Uplink's static inference
+      key into Aurora only, document firewalling Uplink `:7979` to the Aurora
+      host (keeping `:7979` as operator break-glass only), and retire external
+      inference gateway requirements.
 - [ ] **Placement preview and explicit wait reasons**
       (`uplink/src/control/ops.rs`, `uplink/src/openai/hotswap.rs`,
       `uplink/src/api/`, `aurora/src/routes/models/`, `aurora/src/lib/types.ts`,
@@ -386,13 +431,13 @@ multi-model Spark coexistence and prepared core rebuilds.
       allowlists** (rejecting dynamic aliases such as the active alias,
       `model_map` aliases, or group names for restricted keys unless explicitly
       allowlisted) and **endpoint category allowlists** (chat, responses,
-      messages, count-tokens, embeddings, images, videos, audio; denying unknown
-      paths for restricted keys). Enforce fixed UTC minute/day/month **request
+      messages, count-tokens, continuations, embeddings, images, videos, audio;
+      denying unknown paths for restricted keys). Enforce fixed UTC minute/day/month **request
       and token quotas** (warm-started from hourly rollups and settled in memory
       on completion with documented concurrent overshoot) and per-key
       **concurrency limits**, returning protocol-shaped `401`/`403`/`429` errors
-      (OpenAI shape, or Anthropic shape on `/v1/messages`) with `Retry-After`
-      without contacting Uplink.
+      (OpenAI shape, Anthropic shape on `/v1/messages`, or gRPC status codes on
+      `ContinuationService`) with `Retry-After` without contacting Uplink.
 - [ ] **Opt-in content capture and privacy controls** (`aurora/gateway/`,
       `aurora/src/routes/api/inference/requests/`): default off globally
       (`AURORA_GATEWAY_CONTENT_LOGGING=false`) with per-key policy override
@@ -405,28 +450,20 @@ multi-model Spark coexistence and prepared core rebuilds.
       audit every content view in `gateway-audit.jsonl`, and surface a content
       tab in the Request detail drawer (optional FTS5 search later).
 - [ ] **Model metadata overrides and provenance** (`aurora/gateway/`,
-      `aurora/src/routes/models/`, `aurora/src/routes/api/inference/model-overrides/`,
-      optional `uplink/src/openai/`): merge model metadata in strict precedence
-      (`manual override` -> `observed/remembered` from Uplink `/v1/models` and
-      `state/group-models.json` -> `recipe-inferred` -> `unknown`, never
-      inventing context limits), add override editing with provenance indicators
-      on the Models page, and optionally persist the saved-group `core`
-      identifier alongside Uplink's remembered model records so never-observed
-      dormant groups can infer modality from recipes.
-- [ ] **Gateway Prometheus metrics, alerting, and operator test playground**
-      (`aurora/gateway/`, `aurora/src/routes/gateway/`): expose authenticated
-      `/metrics` on `:3001` (`AURORA_METRICS_TOKEN`, disabled when unset) with
-      bounded labels (`chaldea_gateway_requests_total`,
-      `chaldea_gateway_request_duration_seconds`,
-      `chaldea_gateway_ttft_seconds`, `chaldea_gateway_tokens_total`,
-      `chaldea_gateway_media_requests_total`, `chaldea_gateway_active_streams`,
-      `chaldea_gateway_log_dropped_total`, `chaldea_gateway_store_errors_total`)
-      while keeping per-key breakdowns in SQLite. Add optional `ntfy` webhook
-      alerts for gateway 5xx spikes, store/drop failures, and quota exhaustion.
-      Add a simple **Prompt Library** and lightweight single-turn **Test
-      Playground** routed server-side over loopback with an auto-provisioned
-      internal virtual key and dormant-model hotswap confirmation (kept as an
-      operator test console rather than a full multi-branch chat client).
+      `aurora/src/routes/models/`, `aurora/src/routes/api/inference/model-overrides/`):
+      merge model metadata in strict precedence (`manual override` ->
+      `observed/remembered` from Uplink `/v1/models` and `state/group-models.json`
+      with `core` persisted since `v1.4.0` -> `recipe-inferred` -> `unknown`,
+      never inventing context limits) and add override editing with provenance
+      indicators on the Models page.
+- [ ] **Gateway `ntfy` alerting and operator test playground**
+      (`aurora/gateway/`, `aurora/src/routes/gateway/`): add optional `ntfy`
+      webhook alerts for gateway 5xx spikes, store/drop failures, and quota
+      exhaustion, plus a simple **Prompt Library** and lightweight single-turn
+      **Test Playground** routed server-side over loopback with an
+      auto-provisioned internal virtual key and dormant-model hotswap
+      confirmation (kept as an operator test console rather than a full
+      multi-branch chat client).
 - [ ] **MCP gateway evaluation spike (off critical path)** (`docs/`): prototype
       either a single remote Streamable-HTTP MCP server proxied behind Aurora
       `/mcp` with per-key tool allowlists and audit logging, or a narrow
@@ -463,58 +500,11 @@ multi-model Spark coexistence and prepared core rebuilds.
 
 ### v1.7.0
 
-Route HyperFlare's HTTP/2 gRPC transactional continuation service
-(`flare.continuations.v1.ContinuationService`, landed in Flare `v0.7.9` /
-`NVIDIA/hyperflare-inference#1294`, with `reasoning_effort` vocabulary on
-`GetCapabilities` in `#1336` and ephemeral branch VRAM eviction in `v0.7.10` /
-`#1358`) through Uplink and Aurora so remote coding agents (`flare code`) and
-future continuation-backed chat clients gain virtual keys, model routing,
-hotswapping, sticky replica pinning, and KV-reuse accounting.
+Extend centralized Aurora from a single Uplink controller/router to a
+multi-Uplink fleet spanning multiple independent Spark clusters or GPU nodes,
+reusing `v1.5.0`'s `cluster_id`-tagged gateway schema and unified HTTP/gRPC
+routing layer.
 
-- [ ] **Uplink `:7979` HTTP/2 gRPC multiplexing and model routing**
-      (`uplink/Cargo.toml`, `uplink/src/openai/`): multiplex
-      `flare.continuations.v1.ContinuationService` (`GetCapabilities`,
-      `CreateContinuation`, `GetContinuation`, `DeleteContinuation`, streaming
-      `Append`, and bidirectional `Session`) onto Uplink's `:7979` `axum`
-      listener via `tonic` + `prost` over HTTP/2 (`h2c`), preserving Uplink's
-      zero-SQLite router design and `:7979` listener isolation. Route
-      `GetCapabilities`, `CreateContinuation`, and root `StartTurn` via an
-      `x-chaldea-model` gRPC metadata header through `rank_targets`, opt-in
-      wake-before-routing, and single-flight `ensure_hotswapped_group`, falling
-      back to `active_model_alias` (or the sole active text group) when omitted
-      so unmodified remote `flare code` clients work out of the box.
-- [ ] **Uplink sticky `ContinuationRegistry` and lifecycle protection**
-      (`uplink/src/openai/`): add a bounded, TTL-evicted in-memory
-      `ContinuationRegistry` (mirroring `VideoJobRegistry` and `/v1/responses`
-      affinity, never locked across `.await`) mapping `continuation_id` to
-      `(group, rank0_url, instance_epoch)` so follow-up `Append`,
-      `StartTurn(parent_continuation_id)`, `GetContinuation`, and
-      `DeleteContinuation` always pin to the owning rank-0 Helios replica
-      across `TP2 + TP2` or multi-group launches. Fail fast with gRPC
-      `NOT_FOUND` when a continuation's recorded group has restarted or been
-      hotswapped out so clients can transparently re-hydrate via
-      `CreateContinuation`. Hold `ActiveStreamGuard` and `InflightGuard` across
-      open `Session` and `Append` streams so `idle_unload_minutes`,
-      `idle_return_group`, and `fleet_down` cannot interrupt an in-flight turn
-      or background prefill.
-- [ ] **Aurora `:3001` gRPC continuation gateway and KV-reuse telemetry**
-      (`aurora/gateway/`, `aurora/src/routes/gateway/`, `docs/gateways.md`):
-      expose and proxy `flare.continuations.v1.ContinuationService` over HTTP/2
-      (`node:http2` / `@grpc/grpc-js`) on `:3001` with reverse-proxy `h2c`
-      configuration guidance. Enforce Aurora virtual keys,
-      `AURORA_GATEWAY_MODEL_PREFIX` stripping on `x-chaldea-model`,
-      model/endpoint allowlists (`continuations` endpoint category), quotas,
-      and concurrency limits. Record exact structured usage (`prompt_tokens`,
-      `reused_tokens`, `output_tokens`, `ttft_ms`, and KV prefix reuse rate)
-      directly from `TurnCompleted` and `AppendResponse` into `gateway-logs.db`,
-      Prometheus metrics, and Gateway Overview/Requests views.
-- [ ] **Remote continuation validation across hotswap and multi-replica clusters**:
-      verify remote `flare code` running on a separate host through reverse-proxy
-      TLS -> Aurora `:3001` -> Uplink `:7979` -> Helios on Spark nodes across
-      cold hotswap, wake-before-routing, multi-replica sticky forks, and
-      post-hotswap `NOT_FOUND` continuation re-hydration. Defer the chat WebUI
-      placement decision (standalone `flare-chat` vs. Aurora-integrated `/chat`)
-      until this gateway contract is live.
 - [ ] **Multi-Uplink fleet support in centralized Aurora** (`aurora/gateway/`,
       `aurora/src/lib/server/uplink.ts`, `aurora/src/routes/`): extend Aurora
       from a single `UPLINK_URL` / `UPLINK_INFERENCE_URL` target to multiple
