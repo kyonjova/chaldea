@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { onDestroy, untrack } from 'svelte';
-	import { Lock, RefreshCw, RotateCw, Save } from '@lucide/svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
+	import { ChevronRight, Lock, RefreshCw, RotateCw, Save, Search, X } from '@lucide/svelte';
 	import { apiGet, apiPost } from '$lib/api';
 	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -25,6 +25,17 @@
 		type GatewayHooksDraft,
 		type TableDraft
 	} from '$lib/settingsForm';
+	import {
+		READONLY_SECTION_ID,
+		buildSettingsNavState,
+		collapseAllGroups,
+		createDefaultExpandedGroups,
+		expandAllGroups,
+		expandGroup,
+		readonlySectionMatchesQuery,
+		settingsGroupId,
+		toggleGroup
+	} from '$lib/settingsNav';
 
 	let { active = true }: { active?: boolean } = $props();
 
@@ -38,6 +49,10 @@
 	let error = $state<string | null>(null);
 	let clearSecrets = $state<Record<string, boolean>>({});
 	let testingNotify = $state(false);
+
+	let filterQuery = $state('');
+	let expandedGroups = $state<Set<string>>(createDefaultExpandedGroups());
+	let activeSectionId = $state<string | null>(null);
 
 	let pendingRestart = $state(false);
 	let savedKeysSinceRestart = $state<string[]>([]);
@@ -144,13 +159,85 @@
 	);
 	let changes = $derived(form.changes);
 	let changedCount = $derived(form.changedCount);
-	let hasErrors = $derived(Object.keys(form.errors).length > 0);
+	let errorCount = $derived(Object.keys(form.errors).length);
+	let hasErrors = $derived(errorCount > 0);
 	let notifyDraftDirty = $derived(
 		Boolean(clearSecrets['notify.ntfy_url']) ||
 			Boolean(clearSecrets['notify.token']) ||
 			String(draft['notify.ntfy_url'] ?? '').trim().length > 0 ||
 			String(draft['notify.token'] ?? '').trim().length > 0
 	);
+
+	let readonlyCommandHooks = $derived(
+		(gatewayHooksDraft['gateway_hooks'] ?? []).filter(
+			(hook) => hook.readonly || hook.kind === 'command'
+		)
+	);
+
+	let nav = $derived(
+		buildSettingsNavState({
+			groups: view?.groups ?? [],
+			expandedGroups,
+			query: filterQuery,
+			changes,
+			errors: form.errors,
+			draft,
+			clearSecrets,
+			gatewayHooksDraft,
+			tableDraft,
+			extraGroupIds: view ? [READONLY_SECTION_ID] : []
+		})
+	);
+
+	let readonlyMatchesFilter = $derived(
+		readonlySectionMatchesQuery(filterQuery, [
+			view?.settings_path ?? '',
+			...readonlyCommandHooks.map((hook) => `${hook.name} ${hook.command_summary ?? ''}`)
+		])
+	);
+	let readonlyExpanded = $derived(
+		(nav.isFiltered && readonlyMatchesFilter) || expandedGroups.has(READONLY_SECTION_ID)
+	);
+	let allGroupIds = $derived(
+		view ? [...view.groups.map((group) => settingsGroupId(group.name)), READONLY_SECTION_ID] : []
+	);
+
+	async function jumpToSection(sectionId: string) {
+		if (!sectionId) return;
+		expandedGroups = expandGroup(expandedGroups, sectionId);
+		activeSectionId = sectionId;
+		await tick();
+		const target = document.getElementById(sectionId);
+		if (target) {
+			const reducedMotion =
+				typeof window !== 'undefined' &&
+				window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+			target.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'nearest' });
+		}
+	}
+
+	function handleDrawerToggle(sectionId: string, lockedOpen = false) {
+		activeSectionId = sectionId;
+		if (lockedOpen) return;
+		expandedGroups = toggleGroup(expandedGroups, sectionId);
+	}
+
+	function handleExpandAll() {
+		expandedGroups = expandAllGroups(allGroupIds);
+	}
+
+	function handleCollapseAll() {
+		expandedGroups = collapseAllGroups();
+	}
+
+	function isWideField(field: SettingsFieldView): boolean {
+		return (
+			field.kind === 'string_map' ||
+			field.kind === 'string_list' ||
+			field.kind === 'table_list' ||
+			field.kind === 'gateway_hooks'
+		);
+	}
 
 	async function saveOnly(): Promise<string[] | null> {
 		if (!view || changedCount === 0 || hasErrors || saving || restarting) return null;
@@ -363,665 +450,1345 @@
 	});
 </script>
 
-<div class="space-y-4">
-	<section class="cockpit-card space-y-3 p-4">
-		<div class="flex flex-wrap items-start justify-between gap-3">
+<div class="settings-shell">
+	<!-- Flat header directly on canvas -->
+	<header class="settings-header pb-3">
+		<div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
 			<div class="min-w-0">
-				<div class="text-xs font-bold uppercase" style="color: var(--c-accent)">
+				<h2 class="text-sm font-bold tracking-tight" style="color: var(--c-text)">
 					Validated Uplink Settings
-				</div>
-				<p class="mt-1 text-xs" style="color: var(--c-muted)">
-					Whitelisted <code class="font-mono">uplink.toml</code> fields. Changes are validated,
-					written atomically with mode 0600 (with a <code class="font-mono">.bak</code> backup), audited
-					by changed key name only, and take effect after an Uplink restart. Secret values are write-only
-					and never returned. Dedicated live controls (Quiet Hours, idle auto-unload, Flare update) remain
-					available and show their effective source separately. Executable paths and env-var selectors
-					stay config-file-only. Recipe/core source tables replace the whole array on save, so coordinate
-					concurrent edits.
+				</h2>
+				<p class="mt-0.5 max-w-[68ch] text-xs" style="color: var(--c-muted)">
+					Whitelisted <code class="font-mono">uplink.toml</code> fields validated before atomic mode
+					0600 write and applied on Uplink restart.
 				</p>
-				{#if view}
-					<p class="mt-1 font-mono text-[11px]" style="color: var(--c-subtext)">
-						{view.settings_path}
-					</p>
+			</div>
+			{#if view}
+				<p
+					class="max-w-full truncate font-mono text-[11px]"
+					style="color: var(--c-muted)"
+					title={view.settings_path}
+				>
+					{view.settings_path}
+				</p>
+			{/if}
+		</div>
+	</header>
+
+	<!-- Mobile compact search + jump bar (< md) -->
+	{#if view}
+		<div class="settings-mobile-bar flex flex-col gap-2 py-3 md:hidden">
+			<div class="relative flex items-center">
+				<Search
+					class="pointer-events-none absolute left-2.5 h-3.5 w-3.5"
+					style="color: var(--c-muted)"
+				/>
+				<input
+					type="search"
+					aria-label="Filter settings"
+					placeholder="Filter settings…"
+					value={filterQuery}
+					class="settings-input settings-search-input w-full"
+					oninput={(event) => (filterQuery = event.currentTarget.value)}
+				/>
+				{#if filterQuery}
+					<button
+						type="button"
+						aria-label="Clear filter"
+						class="settings-icon-btn absolute right-1.5"
+						onclick={() => (filterQuery = '')}
+					>
+						<X class="h-3.5 w-3.5" />
+					</button>
 				{/if}
 			</div>
-			<button
-				type="button"
-				class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
-				style="border-color: var(--c-border); color: var(--c-subtext)"
-				disabled={loading || saving || restarting}
-				onclick={() => {
-					if (
-						(changedCount > 0 || hasErrors) &&
-						!window.confirm('Discard unsaved settings changes and reload from Uplink?')
-					) {
-						return;
-					}
-					void loadSettings();
-				}}
-			>
-				<RefreshCw class="h-3 w-3 {loading ? 'animate-spin' : ''}" />
-				Reload
-			</button>
-		</div>
-
-		{#if view?.warnings && view.warnings.length > 0}
-			<div
-				class="rounded-lg border p-2.5 text-xs"
-				style="border-color: var(--c-amber); color: var(--c-amber)"
-			>
-				{#each view.warnings as warning}
-					<p>{warning}</p>
-				{/each}
-			</div>
-		{/if}
-		{#if error}
-			<AlertBanner tone="error" message={error} ondismiss={() => (error = null)} />
-		{/if}
-		{#if restartStatus}
-			<AlertBanner tone="info" message={restartStatus} dismissible={false} autoHideMs={0} />
-		{/if}
-		{#if restartBusy}
-			<AlertBanner
-				tone="warn"
-				title="Uplink is busy — confirm restart"
-				message={`Active workload(s): ${describeBusyWorkloads(restartBusy.busy)}.`}
-				autoHideMs={0}
-				ondismiss={() => (restartBusy = null)}
-			>
-				{#snippet actions()}
-					<button
-						type="button"
-						class="rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:bg-white/5"
-						style="border-color: var(--c-border); color: var(--c-subtext)"
-						onclick={() => (restartBusy = null)}
-					>
-						Cancel
-					</button>
-					<button
-						type="button"
-						class="rounded-lg px-2.5 py-1 text-[11px] font-semibold transition"
-						style="background: var(--c-crimson); color: var(--c-bg)"
-						disabled={restarting}
-						onclick={() => requestRestart(true)}
-					>
-						Force Restart
-					</button>
-				{/snippet}
-			</AlertBanner>
-		{/if}
-		{#if postRestartNotice}
-			<AlertBanner
-				tone="ok"
-				message={postRestartNotice.message}
-				autoHideMs={postRestartNotice.offerNotifyTest ? 0 : undefined}
-				ondismiss={() => (postRestartNotice = null)}
-			>
-				{#snippet actions()}
-					{#if postRestartNotice?.offerNotifyTest}
-						<button
-							type="button"
-							class="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:bg-white/5 disabled:opacity-50"
-							style="border-color: var(--c-ok); color: var(--c-ok)"
-							disabled={testingNotify}
-							onclick={() => testNotification('runtime')}
-						>
-							{testingNotify ? 'Sending…' : 'Send Test Notification'}
-						</button>
+			<div class="flex items-center gap-2">
+				<select
+					aria-label="Jump to settings section"
+					class="settings-input min-w-0 flex-1"
+					value={activeSectionId ?? ''}
+					onchange={(event) => {
+						const targetId = event.currentTarget.value;
+						if (targetId) void jumpToSection(targetId);
+					}}
+				>
+					<option value="">Jump to section…</option>
+					{#each nav.visibleGroups as group (group.id)}
+						<option value={group.id}>
+							{group.name} ({group.totalCount}){group.errorCount > 0
+								? ` · ${group.errorCount} err`
+								: group.changedCount > 0
+									? ` · ${group.changedCount} edited`
+									: ''}
+						</option>
+					{/each}
+					{#if readonlyMatchesFilter}
+						<option value={READONLY_SECTION_ID}>Read-only / Config-file-only</option>
 					{/if}
-				{/snippet}
-			</AlertBanner>
-		{/if}
-		{#if notice}
-			<AlertBanner
-				tone="ok"
-				message={notice}
-				autoHideMs={pendingRestart ? 0 : undefined}
-				ondismiss={() => (notice = null)}
-			>
-				{#snippet actions()}
-					{#if pendingRestart && !restarting}
-						<button
-							type="button"
-							class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition"
-							style="background: var(--c-accent); color: var(--c-bg)"
-							disabled={saving || restarting}
-							onclick={() => requestRestart(false)}
-						>
-							<RotateCw class="h-3 w-3" />
-							Restart Uplink Now
-						</button>
-					{/if}
-				{/snippet}
-			</AlertBanner>
-		{:else if pendingRestart && !restarting}
-			<AlertBanner
-				tone="warn"
-				message="Saved uplink.toml changes are waiting for an Uplink restart to take effect."
-				dismissible={false}
-				autoHideMs={0}
-			>
-				{#snippet actions()}
-					<button
-						type="button"
-						class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition"
-						style="background: var(--c-accent); color: var(--c-bg)"
-						disabled={saving || restarting}
-						onclick={() => requestRestart(false)}
-					>
-						<RotateCw class="h-3 w-3" />
-						Restart Uplink Now
-					</button>
-				{/snippet}
-			</AlertBanner>
-		{/if}
-		<div class="flex flex-wrap items-center justify-between gap-2">
-			<span class="text-xs" style="color: var(--c-muted)">
-				{hasErrors
-					? `${Object.keys(form.errors).length} field error${Object.keys(form.errors).length === 1 ? '' : 's'}`
-					: changedCount > 0
-						? `${changedCount} unsaved change${changedCount === 1 ? '' : 's'}`
-						: 'No unsaved changes'}
-			</span>
-			<div class="flex flex-wrap items-center gap-2">
+				</select>
 				<button
 					type="button"
-					class="inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
-					style="border-color: var(--c-accent); color: var(--c-accent)"
-					disabled={saving || loading || restarting || changedCount === 0 || hasErrors}
-					onclick={() => saveSettings()}
+					class="settings-link-btn shrink-0"
+					onclick={() => (nav.allExpanded ? handleCollapseAll() : handleExpandAll())}
 				>
-					<Save class="h-3.5 w-3.5" />
-					{saving ? 'Saving…' : 'Save Settings'}
-				</button>
-				<button
-					type="button"
-					class="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition disabled:opacity-45"
-					style="background: var(--c-accent); color: var(--c-bg)"
-					disabled={saving || loading || restarting || changedCount === 0 || hasErrors}
-					onclick={() => saveAndRestart()}
-				>
-					<RotateCw class="h-3.5 w-3.5 {restarting ? 'animate-spin' : ''}" />
-					{restarting ? 'Restarting…' : 'Save & Restart Uplink'}
+					{nav.allExpanded ? 'Collapse all' : 'Expand all'}
 				</button>
 			</div>
 		</div>
-	</section>
+	{/if}
 
-	{#if view}
-		<div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
-			{#each view.groups as group (group.name)}
-				<section class="cockpit-card space-y-3 p-4">
-					<div class="flex flex-wrap items-center justify-between gap-2">
-						<h2 class="text-xs font-bold uppercase" style="color: var(--c-accent)">{group.name}</h2>
-						{#if group.name === 'Notifications'}
+	<!-- Two-column desktop layout: sticky TOC sidebar + right drawers pane -->
+	<div class="mt-3 grid grid-cols-1 gap-6 md:grid-cols-[220px_minmax(0,1fr)]">
+		<!-- Left sticky TOC (desktop) -->
+		<aside class="hidden md:block">
+			<nav aria-label="Settings sections" class="sticky top-4 space-y-3">
+				<div class="relative flex items-center">
+					<Search
+						class="pointer-events-none absolute left-2.5 h-3.5 w-3.5"
+						style="color: var(--c-muted)"
+					/>
+					<input
+						type="search"
+						aria-label="Filter settings"
+						placeholder="Filter settings…"
+						value={filterQuery}
+						class="settings-input settings-search-input w-full"
+						oninput={(event) => (filterQuery = event.currentTarget.value)}
+					/>
+					{#if filterQuery}
+						<button
+							type="button"
+							aria-label="Clear filter"
+							class="settings-icon-btn absolute right-1.5"
+							onclick={() => (filterQuery = '')}
+						>
+							<X class="h-3.5 w-3.5" />
+						</button>
+					{/if}
+				</div>
+
+				{#if view}
+					<ul class="space-y-0.5">
+						{#each nav.visibleGroups as group (group.id)}
+							{@const isActive = activeSectionId === group.id}
+							<li>
+								<button
+									type="button"
+									class="settings-toc-item"
+									class:is-active={isActive}
+									aria-current={isActive ? 'true' : undefined}
+									onclick={() => void jumpToSection(group.id)}
+								>
+									<span class="min-w-0 truncate">{group.name}</span>
+									<span class="tabular flex shrink-0 items-center gap-1.5 text-[11px]">
+										{#if group.errorCount > 0}
+											<span class="font-semibold" style="color: var(--c-crimson)">
+												{group.errorCount} err
+											</span>
+										{:else if group.changedCount > 0}
+											<span
+												class="inline-flex items-center gap-1 font-semibold"
+												style="color: var(--c-accent)"
+											>
+												<span class="settings-dot" style="background: var(--c-accent)"></span>
+												{group.changedCount}
+											</span>
+										{:else}
+											<span style="color: var(--c-muted)">
+												{nav.isFiltered ? group.matchedCount : group.totalCount}
+											</span>
+										{/if}
+									</span>
+								</button>
+							</li>
+						{/each}
+					</ul>
+
+					{#if readonlyMatchesFilter}
+						<div class="settings-divider-top pt-2">
 							<button
 								type="button"
-								class="rounded-lg border px-2 py-0.5 text-[10px] font-medium transition hover:bg-white/5 disabled:opacity-50"
-								style="border-color: var(--c-border); color: var(--c-subtext)"
-								disabled={testingNotify || restarting}
-								title={notifyDraftDirty
-									? 'Send a test alert using your unsaved form draft'
-									: 'Send a test alert using the saved uplink.toml notification settings'}
-								onclick={() => testNotification()}
+								class="settings-toc-item"
+								class:is-active={activeSectionId === READONLY_SECTION_ID}
+								aria-current={activeSectionId === READONLY_SECTION_ID ? 'true' : undefined}
+								onclick={() => void jumpToSection(READONLY_SECTION_ID)}
 							>
-								{testingNotify ? 'Sending…' : notifyDraftDirty ? 'Send Test (Draft)' : 'Send Test'}
-							</button>
-						{/if}
-					</div>
-					<div class="space-y-2.5">
-						{#each group.fields as field (field.key)}
-							<div class="rounded-xl p-2.5" style="background: var(--c-bg)">
-								<div class="flex flex-wrap items-center justify-between gap-2">
-									<label
-										class="text-xs font-semibold"
-										style="color: var(--c-text)"
-										for={field.kind === 'table_list' || field.kind === 'gateway_hooks'
-											? undefined
-											: `setting-${field.key}`}
-									>
-										{field.label}
-									</label>
-									<span class="font-mono text-[10px]" style="color: var(--c-muted)">
-										{field.configured ? 'in file' : 'default'} · {field.key}
+								<span class="min-w-0 truncate">Read-only / Config-file-only</span>
+								{#if readonlyCommandHooks.length > 0}
+									<span class="tabular shrink-0 text-[11px]" style="color: var(--c-muted)">
+										{readonlyCommandHooks.length}
 									</span>
-								</div>
-								{#if field.kind === 'bool'}
-									<label
-										class="mt-2 inline-flex cursor-pointer items-center gap-2 text-xs"
-										style="color: var(--c-subtext)"
+								{/if}
+							</button>
+						</div>
+					{/if}
+
+					<div class="settings-divider-top flex items-center gap-3 pt-2.5 text-[11px]">
+						<button
+							type="button"
+							class="settings-link-btn"
+							disabled={nav.allExpanded}
+							onclick={handleExpandAll}
+						>
+							Expand all
+						</button>
+						<span aria-hidden="true" style="color: var(--c-border)">·</span>
+						<button
+							type="button"
+							class="settings-link-btn"
+							disabled={!nav.anyExpanded}
+							onclick={handleCollapseAll}
+						>
+							Collapse all
+						</button>
+					</div>
+				{/if}
+			</nav>
+		</aside>
+
+		<!-- Right pane: sticky action strip + banners + collapsible drawers -->
+		<div class="min-w-0">
+			<!-- Sticky compact action strip directly on canvas -->
+			<div
+				class="settings-action-bar sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 py-2.5"
+			>
+				<div class="tabular flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+					{#if hasErrors}
+						<span class="font-semibold" style="color: var(--c-crimson)">
+							{errorCount} field error{errorCount === 1 ? '' : 's'}
+						</span>
+					{:else if changedCount > 0}
+						<span class="font-semibold" style="color: var(--c-accent)">
+							{changedCount} unsaved change{changedCount === 1 ? '' : 's'}
+						</span>
+					{:else}
+						<span style="color: var(--c-muted)">No unsaved changes</span>
+					{/if}
+					{#if nav.isFiltered}
+						<span aria-hidden="true" style="color: var(--c-border)">·</span>
+						<span style="color: var(--c-muted)">
+							{nav.totalMatchedFields} match{nav.totalMatchedFields === 1 ? '' : 'es'}
+						</span>
+					{/if}
+				</div>
+
+				<div class="flex flex-wrap items-center gap-2">
+					<button
+						type="button"
+						class="settings-ghost-btn"
+						disabled={loading || saving || restarting}
+						onclick={() => {
+							if (
+								(changedCount > 0 || hasErrors) &&
+								!window.confirm('Discard unsaved settings changes and reload from Uplink?')
+							) {
+								return;
+							}
+							void loadSettings();
+						}}
+					>
+						<RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
+						Reload
+					</button>
+					<button
+						type="button"
+						class="settings-secondary-btn"
+						disabled={saving || loading || restarting || changedCount === 0 || hasErrors}
+						onclick={() => saveSettings()}
+					>
+						<Save class="h-3.5 w-3.5" />
+						{saving ? 'Saving…' : 'Save Settings'}
+					</button>
+					<button
+						type="button"
+						class="settings-primary-btn"
+						disabled={saving || loading || restarting || changedCount === 0 || hasErrors}
+						onclick={() => saveAndRestart()}
+					>
+						<RotateCw class="h-3.5 w-3.5 {restarting ? 'animate-spin' : ''}" />
+						{restarting ? 'Restarting…' : 'Save & Restart Uplink'}
+					</button>
+				</div>
+			</div>
+
+			<!-- Status banners & warnings -->
+			{#if (view?.warnings && view.warnings.length > 0) || error || restartStatus || restartBusy || postRestartNotice || notice || (pendingRestart && !restarting)}
+				<div class="space-y-2 pt-3">
+					{#if view?.warnings && view.warnings.length > 0}
+						<div
+							class="border-l-2 py-1.5 pl-3 text-xs"
+							style="border-color: var(--c-amber); color: var(--c-amber)"
+						>
+							{#each view.warnings as warning}
+								<p>{warning}</p>
+							{/each}
+						</div>
+					{/if}
+					{#if error}
+						<AlertBanner tone="error" message={error} ondismiss={() => (error = null)} />
+					{/if}
+					{#if restartStatus}
+						<AlertBanner tone="info" message={restartStatus} dismissible={false} autoHideMs={0} />
+					{/if}
+					{#if restartBusy}
+						<AlertBanner
+							tone="warn"
+							title="Uplink is busy — confirm restart"
+							message={`Active workload(s): ${describeBusyWorkloads(restartBusy.busy)}.`}
+							autoHideMs={0}
+							ondismiss={() => (restartBusy = null)}
+						>
+							{#snippet actions()}
+								<button
+									type="button"
+									class="settings-ghost-btn"
+									onclick={() => (restartBusy = null)}
+								>
+									Cancel
+								</button>
+								<button
+									type="button"
+									class="settings-danger-btn"
+									disabled={restarting}
+									onclick={() => requestRestart(true)}
+								>
+									Force Restart
+								</button>
+							{/snippet}
+						</AlertBanner>
+					{/if}
+					{#if postRestartNotice}
+						<AlertBanner
+							tone="ok"
+							message={postRestartNotice.message}
+							autoHideMs={postRestartNotice.offerNotifyTest ? 0 : undefined}
+							ondismiss={() => (postRestartNotice = null)}
+						>
+							{#snippet actions()}
+								{#if postRestartNotice?.offerNotifyTest}
+									<button
+										type="button"
+										class="settings-secondary-btn"
+										style="color: var(--c-ok)"
+										disabled={testingNotify}
+										onclick={() => testNotification('runtime')}
 									>
-										<input
-											id={`setting-${field.key}`}
-											type="checkbox"
-											checked={Boolean(draft[field.key])}
-											class="accent-[var(--c-accent)]"
-											onchange={(event) => (draft[field.key] = event.currentTarget.checked)}
+										{testingNotify ? 'Sending…' : 'Send Test Notification'}
+									</button>
+								{/if}
+							{/snippet}
+						</AlertBanner>
+					{/if}
+					{#if notice}
+						<AlertBanner
+							tone="ok"
+							message={notice}
+							autoHideMs={pendingRestart ? 0 : undefined}
+							ondismiss={() => (notice = null)}
+						>
+							{#snippet actions()}
+								{#if pendingRestart && !restarting}
+									<button
+										type="button"
+										class="settings-primary-btn"
+										disabled={saving || restarting}
+										onclick={() => requestRestart(false)}
+									>
+										<RotateCw class="h-3 w-3" />
+										Restart Uplink Now
+									</button>
+								{/if}
+							{/snippet}
+						</AlertBanner>
+					{:else if pendingRestart && !restarting}
+						<AlertBanner
+							tone="warn"
+							message="Saved uplink.toml changes are waiting for an Uplink restart to take effect."
+							dismissible={false}
+							autoHideMs={0}
+						>
+							{#snippet actions()}
+								<button
+									type="button"
+									class="settings-primary-btn"
+									disabled={saving || restarting}
+									onclick={() => requestRestart(false)}
+								>
+									<RotateCw class="h-3 w-3" />
+									Restart Uplink Now
+								</button>
+							{/snippet}
+						</AlertBanner>
+					{/if}
+				</div>
+			{/if}
+
+			{#if loading && !view}
+				<p class="py-8 text-xs" style="color: var(--c-muted)">Loading Uplink settings…</p>
+			{:else if view}
+				{#if nav.isFiltered && nav.visibleGroups.length === 0 && !readonlyMatchesFilter}
+					<div class="settings-drawer py-8 text-xs">
+						<p style="color: var(--c-subtext)">
+							No settings match <span class="font-mono">"{nav.query}"</span>.
+						</p>
+						<button type="button" class="settings-link-btn mt-2" onclick={() => (filterQuery = '')}>
+							Clear filter
+						</button>
+					</div>
+				{:else}
+					<div class="mt-1">
+						{#each nav.visibleGroups as group (group.id)}
+							{@const lockedOpen = group.autoExpandedByError || group.autoExpandedByFilter}
+							<section id={group.id} class="settings-drawer scroll-mt-16">
+								<div class="flex items-center justify-between gap-2">
+									<button
+										type="button"
+										class="settings-drawer-trigger flex min-w-0 flex-1 items-center gap-2.5 py-3 text-left"
+										aria-expanded={group.isExpanded}
+										aria-controls={`${group.id}-panel`}
+										title={group.autoExpandedByError
+											? 'Expanded because this section has validation errors'
+											: undefined}
+										onclick={() => handleDrawerToggle(group.id, lockedOpen)}
+									>
+										<ChevronRight
+											class="h-3.5 w-3.5 shrink-0 transition-transform duration-150 {group.isExpanded
+												? 'rotate-90'
+												: ''}"
+											style="color: var(--c-muted)"
 										/>
-										<span>{draft[field.key] ? 'Enabled' : 'Disabled'}</span>
-									</label>
-								{:else if field.kind === 'string_map'}
-									<textarea
-										id={`setting-${field.key}`}
-										rows="3"
-										value={String(draft[field.key] ?? '')}
-										placeholder="requested-model = saved-group"
-										class="mt-2 w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
-										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-										oninput={(event) => (draft[field.key] = event.currentTarget.value)}></textarea>
-								{:else if field.kind === 'secret'}
-									<div class="mt-2 flex flex-wrap items-center gap-2">
-										<input
-											id={`setting-${field.key}`}
-											type="password"
-											autocomplete="off"
-											value={String(draft[field.key] ?? '')}
-											placeholder={secretPlaceholder(field)}
-											class="min-h-9 min-w-0 flex-1 rounded-lg border px-2.5 font-mono text-xs outline-none"
-											style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-											oninput={(event) => {
-												draft[field.key] = event.currentTarget.value;
-												if (event.currentTarget.value) clearSecrets[field.key] = false;
-											}}
-										/>
-										{#if field.configured}
-											<label
-												class="inline-flex cursor-pointer items-center gap-1.5 text-xs"
-												style="color: var(--c-subtext)"
+										<span class="settings-drawer-title truncate text-sm font-semibold">
+											{group.name}
+										</span>
+										<span
+											class="tabular hidden truncate text-xs sm:inline"
+											style="color: var(--c-muted)"
+										>
+											{group.summary}
+										</span>
+										{#if nav.isFiltered}
+											<span class="tabular shrink-0 text-[11px]" style="color: var(--c-subtext)">
+												({group.matchedCount}/{group.totalCount})
+											</span>
+										{/if}
+									</button>
+
+									<div class="tabular flex shrink-0 items-center gap-3 text-xs">
+										{#if group.name === 'Notifications'}
+											<button
+												type="button"
+												class="settings-ghost-btn"
+												disabled={testingNotify || restarting}
+												title={notifyDraftDirty
+													? 'Send a test alert using your unsaved form draft'
+													: 'Send a test alert using the saved uplink.toml notification settings'}
+												onclick={() => testNotification()}
 											>
-												<input
-													type="checkbox"
-													checked={Boolean(clearSecrets[field.key])}
-													class="accent-[var(--c-crimson)]"
-													onchange={(event) =>
-														(clearSecrets[field.key] = event.currentTarget.checked)}
-												/>
-												Clear
-											</label>
+												{testingNotify
+													? 'Sending…'
+													: notifyDraftDirty
+														? 'Send Test (Draft)'
+														: 'Send Test'}
+											</button>
+										{/if}
+
+										{#if group.errorCount > 0}
+											<span class="font-semibold" style="color: var(--c-crimson)">
+												{group.errorCount} error{group.errorCount === 1 ? '' : 's'}
+											</span>
+										{:else if group.changedCount > 0}
+											<span
+												class="inline-flex items-center gap-1.5 font-semibold"
+												style="color: var(--c-accent)"
+											>
+												<span class="settings-dot" style="background: var(--c-accent)"></span>
+												{group.changedCount} unsaved
+											</span>
 										{/if}
 									</div>
-								{:else if field.kind === 'enum'}
-									<select
-										id={`setting-${field.key}`}
-										value={String(draft[field.key] ?? '')}
-										class="mt-2 min-h-9 w-full rounded-lg border px-2 text-xs outline-none"
-										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-										onchange={(event) => (draft[field.key] = event.currentTarget.value)}
-									>
-										{#each field.options ?? [] as option}
-											<option value={option}>{option}</option>
-										{/each}
-									</select>
-								{:else if field.kind === 'int'}
-									<input
-										id={`setting-${field.key}`}
-										type="number"
-										min={field.min}
-										max={field.max}
-										step="1"
-										value={String(draft[field.key] ?? '')}
-										class="mt-2 min-h-9 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
-										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-										oninput={(event) => (draft[field.key] = event.currentTarget.value)}
-									/>
-								{:else if field.kind === 'string_list'}
-									<textarea
-										id={`setting-${field.key}`}
-										rows="2"
-										value={String(draft[field.key] ?? '')}
-										placeholder="comma-separated values"
-										class="mt-2 w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs outline-none"
-										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-										oninput={(event) => (draft[field.key] = event.currentTarget.value)}></textarea>
-								{:else if field.kind === 'table_list'}
-									<div id={`setting-${field.key}-table`} class="mt-2 space-y-2">
-										{#each tableDraft[field.key] ?? [] as row, index (index)}
+								</div>
+
+								{#if group.isExpanded}
+									<div id={`${group.id}-panel`} class="settings-field-list pb-2 sm:pl-6">
+										{#each group.matchedFields as field (field.key)}
+											{@const wide = isWideField(field)}
+											{@const fieldErr = form.errors[field.key]}
 											<div
-												class="rounded-lg border p-2.5"
-												style="background: var(--c-surface); border-color: var(--c-border)"
+												class="settings-field-row py-3 {wide
+													? 'space-y-2'
+													: 'grid grid-cols-1 gap-2.5 sm:grid-cols-[minmax(0,1fr)_minmax(210px,280px)] sm:items-start sm:gap-6'}"
 											>
-												<div class="flex items-center justify-between gap-2">
-													<span class="font-mono text-[10px]" style="color: var(--c-muted)">
-														#{index + 1}
-													</span>
-													<button
-														type="button"
-														class="rounded border px-1.5 py-0.5 text-[10px] transition hover:bg-white/5"
-														style="border-color: var(--c-border); color: var(--c-muted)"
-														onclick={() => removeTableRow(field.key, index)}
-													>
-														Remove
-													</button>
-												</div>
-												<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
-													{#each field.columns ?? [] as column (column.key)}
-														<label class="block text-[11px]" style="color: var(--c-subtext)">
-															<span class="font-semibold" style="color: var(--c-text)">
-																{column.label}{#if column.required}
-																	*{/if}
-															</span>
-															{#if column.kind === 'tri_state_bool'}
-																<select
-																	value={row[column.key] ?? 'auto'}
-																	class="mt-1 min-h-8 w-full rounded-lg border px-2 text-xs outline-none"
-																	style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-																	onchange={(event) =>
-																		updateTableRowField(
-																			field.key,
-																			index,
-																			column.key,
-																			event.currentTarget.value
-																		)}
-																>
-																	<option value="auto">auto</option>
-																	<option value="true">true</option>
-																	<option value="false">false</option>
-																</select>
-															{:else}
-																<input
-																	type="text"
-																	value={row[column.key] ?? ''}
-																	placeholder={column.kind === 'optional_text'
-																		? 'empty = unset'
-																		: (column.default ?? '')}
-																	class="mt-1 min-h-8 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
-																	style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-																	oninput={(event) =>
-																		updateTableRowField(
-																			field.key,
-																			index,
-																			column.key,
-																			event.currentTarget.value
-																		)}
-																/>
-															{/if}
-															<span class="mt-1 block text-[10px]" style="color: var(--c-muted)">
-																{column.help}
-															</span>
-														</label>
-													{/each}
-												</div>
-											</div>
-										{/each}
-										<button
-											type="button"
-											class="rounded-lg border px-2 py-1 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-45"
-											style="border-color: var(--c-border); color: var(--c-subtext)"
-											disabled={(tableDraft[field.key]?.length ?? 0) >= (field.max_items ?? 64)}
-											onclick={() => addTableRow(field)}
-										>
-											+ Add {field.label.toLowerCase()}
-										</button>
-									</div>
-								{:else if field.kind === 'gateway_hooks'}
-									<div id={`setting-${field.key}-hooks`} class="mt-2 space-y-2.5">
-										{#each gatewayHooksDraft[field.key] ?? [] as hook, index (index)}
-											{#if hook.readonly || hook.kind === 'command'}
-												<div
-													class="rounded-lg border p-2.5 opacity-85"
-													style="background: var(--c-surface); border-color: var(--c-border)"
-												>
-													<div class="flex flex-wrap items-center justify-between gap-2">
-														<div
-															class="flex items-center gap-1.5 text-xs font-semibold"
+												<div class="min-w-0">
+													<div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+														<label
+															class="text-xs font-semibold"
 															style="color: var(--c-text)"
+															for={field.kind === 'table_list' || field.kind === 'gateway_hooks'
+																? undefined
+																: `setting-${field.key}`}
 														>
-															<Lock class="h-3.5 w-3.5" style="color: var(--c-amber)" />
-															<span>{hook.name || `hook-${index + 1}`}</span>
-															<span
-																class="rounded-full border px-2 py-0.5 font-mono text-[10px]"
-																style="border-color: var(--c-border); color: var(--c-muted)"
-															>
-																{hook.enabled ? 'enabled' : 'disabled'}
-															</span>
-														</div>
-														<span
-															class="rounded-full border px-2 py-0.5 text-[10px] font-medium"
-															style="border-color: var(--c-amber); color: var(--c-amber)"
-														>
-															Command hook — edit in uplink.toml
+															{field.label}
+														</label>
+														<span class="font-mono text-[10px]" style="color: var(--c-muted)">
+															{field.configured ? 'in file' : 'default'} · {field.key}
 														</span>
 													</div>
-													{#if hook.command_summary}
-														<p class="mt-1.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-															{hook.command_summary}
+													<p
+														class="mt-1 max-w-[62ch] text-[11px] leading-relaxed"
+														style="color: var(--c-muted)"
+													>
+														{field.help}
+													</p>
+													{#if fieldErr}
+														<p
+															id={`setting-err-${field.key}`}
+															class="mt-1 text-[11px] font-medium"
+															style="color: var(--c-crimson)"
+														>
+															{fieldErr}
 														</p>
 													{/if}
 												</div>
-											{:else}
-												<div
-													class="rounded-lg border p-2.5"
-													style="background: var(--c-surface); border-color: var(--c-border)"
-												>
-													<div class="flex flex-wrap items-center justify-between gap-2">
-														<div class="flex items-center gap-2">
-															<span class="font-mono text-[10px]" style="color: var(--c-muted)">
-																#{index + 1} · webhook
-															</span>
-															<label
-																class="inline-flex cursor-pointer items-center gap-1.5 text-[11px]"
-																style="color: var(--c-subtext)"
-															>
-																<input
-																	type="checkbox"
-																	checked={hook.enabled}
-																	class="accent-[var(--c-accent)]"
-																	onchange={(event) =>
-																		updateGatewayHook(field.key, index, {
-																			enabled: event.currentTarget.checked
-																		})}
-																/>
-																<span>{hook.enabled ? 'Enabled' : 'Disabled'}</span>
-															</label>
-														</div>
-														<button
-															type="button"
-															class="rounded border px-1.5 py-0.5 text-[10px] transition hover:bg-white/5"
-															style="border-color: var(--c-border); color: var(--c-muted)"
-															onclick={() => removeGatewayHook(field.key, index)}
-														>
-															Remove
-														</button>
-													</div>
-													<div class="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
-														<label class="block text-[11px]" style="color: var(--c-subtext)">
-															<span class="font-semibold" style="color: var(--c-text)">Name*</span>
-															<input
-																type="text"
-																value={hook.name}
-																placeholder="bifrost-refresh"
-																class="mt-1 min-h-8 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
-																style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-																oninput={(event) =>
-																	updateGatewayHook(field.key, index, {
-																		name: event.currentTarget.value
-																	})}
-															/>
-														</label>
-														<label class="block text-[11px]" style="color: var(--c-subtext)">
-															<span class="font-semibold" style="color: var(--c-text)">
-																Timeout (s)*
-															</span>
-															<input
-																type="number"
-																min="1"
-																max="60"
-																step="1"
-																value={hook.timeout_seconds}
-																class="mt-1 min-h-8 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
-																style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-																oninput={(event) =>
-																	updateGatewayHook(field.key, index, {
-																		timeout_seconds: event.currentTarget.value
-																	})}
-															/>
-														</label>
+
+												<div class="min-w-0">
+													{#if field.kind === 'bool'}
 														<label
-															class="block text-[11px] sm:col-span-2"
+															class="inline-flex min-h-8 cursor-pointer items-center gap-2 text-xs"
 															style="color: var(--c-subtext)"
 														>
-															<span class="font-semibold" style="color: var(--c-text)">URL*</span>
 															<input
-																type="text"
-																value={hook.url}
-																placeholder="http://192.0.2.20:8080/refresh"
-																class="mt-1 min-h-8 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
-																style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-																oninput={(event) =>
-																	updateGatewayHook(field.key, index, {
-																		url: event.currentTarget.value
-																	})}
+																id={`setting-${field.key}`}
+																type="checkbox"
+																checked={Boolean(draft[field.key])}
+																aria-invalid={Boolean(fieldErr)}
+																aria-describedby={fieldErr ? `setting-err-${field.key}` : undefined}
+																class="accent-[var(--c-accent)]"
+																onchange={(event) =>
+																	(draft[field.key] = event.currentTarget.checked)}
 															/>
+															<span>{draft[field.key] ? 'Enabled' : 'Disabled'}</span>
 														</label>
-														<label class="block text-[11px]" style="color: var(--c-subtext)">
-															<span class="font-semibold" style="color: var(--c-text)">Method</span>
-															<select
-																value={hook.method}
-																class="mt-1 min-h-8 w-full rounded-lg border px-2 text-xs outline-none"
-																style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-																onchange={(event) =>
-																	updateGatewayHook(field.key, index, {
-																		method: event.currentTarget.value === 'PUT' ? 'PUT' : 'POST'
-																	})}
-															>
-																<option value="POST">POST</option>
-																<option value="PUT">PUT</option>
-															</select>
-														</label>
-														<label class="block text-[11px]" style="color: var(--c-subtext)">
-															<span class="font-semibold" style="color: var(--c-text)">
-																Payload
-															</span>
-															<select
-																value={hook.payload}
-																class="mt-1 min-h-8 w-full rounded-lg border px-2 text-xs outline-none"
-																style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-																onchange={(event) =>
-																	updateGatewayHook(field.key, index, {
-																		payload:
-																			event.currentTarget.value === 'empty' ? 'empty' : 'chaldea'
-																	})}
-															>
-																<option value="chaldea">chaldea</option>
-																<option value="empty">empty</option>
-															</select>
-														</label>
-														<div class="sm:col-span-2">
-															<span
-																class="block text-[11px] font-semibold"
-																style="color: var(--c-text)"
-															>
-																Bearer Token (write-only)
-															</span>
-															<div class="mt-1 flex flex-wrap items-center gap-2">
-																<input
-																	type="password"
-																	autocomplete="off"
-																	value={hook.token}
-																	placeholder={hook.has_token
-																		? 'write-only; leave blank to keep'
-																		: 'optional bearer token'}
-																	class="min-h-8 min-w-0 flex-1 rounded-lg border px-2.5 font-mono text-xs outline-none"
-																	style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-																	oninput={(event) =>
-																		updateGatewayHook(field.key, index, {
-																			token: event.currentTarget.value,
-																			clear_token: event.currentTarget.value
-																				? false
-																				: hook.clear_token
-																		})}
-																/>
-																{#if hook.has_token}
-																	<label
-																		class="inline-flex cursor-pointer items-center gap-1.5 text-xs"
-																		style="color: var(--c-subtext)"
-																	>
-																		<input
-																			type="checkbox"
-																			checked={hook.clear_token}
-																			class="accent-[var(--c-crimson)]"
-																			onchange={(event) =>
-																				updateGatewayHook(field.key, index, {
-																					clear_token: event.currentTarget.checked,
-																					token: event.currentTarget.checked ? '' : hook.token
-																				})}
-																		/>
-																		Clear
-																	</label>
-																{/if}
-															</div>
-														</div>
-													</div>
-													{#if hook.token_env || hook.header_envs.length > 0 || hook.inline_headers.length > 0}
-														<div class="mt-2 flex flex-wrap items-center gap-1.5">
-															{#if hook.token_env}
-																<span
-																	class="cockpit-pill px-2 py-0.5 font-mono text-[10px]"
-																	style="color: var(--c-cyan)"
-																	title="Preserved from uplink.toml on save"
-																>
-																	token_env: {hook.token_env}
-																</span>
-															{/if}
-															{#if hook.header_envs.length > 0}
-																<span
-																	class="cockpit-pill px-2 py-0.5 font-mono text-[10px]"
-																	style="color: var(--c-cyan)"
-																	title="Env-backed headers preserved from uplink.toml on save"
-																>
-																	header_envs: {hook.header_envs.join(', ')}
-																</span>
-															{/if}
-															{#if hook.inline_headers.length > 0}
-																<span
-																	class="cockpit-pill px-2 py-0.5 font-mono text-[10px]"
+													{:else if field.kind === 'string_map'}
+														<textarea
+															id={`setting-${field.key}`}
+															rows="3"
+															value={String(draft[field.key] ?? '')}
+															placeholder="requested-model = saved-group"
+															aria-invalid={Boolean(fieldErr)}
+															aria-describedby={fieldErr ? `setting-err-${field.key}` : undefined}
+															class="settings-input w-full py-1.5 font-mono"
+															oninput={(event) => (draft[field.key] = event.currentTarget.value)}
+														></textarea>
+													{:else if field.kind === 'secret'}
+														<div class="flex flex-wrap items-center gap-2">
+															<input
+																id={`setting-${field.key}`}
+																type="password"
+																autocomplete="off"
+																value={String(draft[field.key] ?? '')}
+																placeholder={secretPlaceholder(field)}
+																aria-invalid={Boolean(fieldErr)}
+																aria-describedby={fieldErr ? `setting-err-${field.key}` : undefined}
+																class="settings-input min-w-0 flex-1 font-mono"
+																oninput={(event) => {
+																	draft[field.key] = event.currentTarget.value;
+																	if (event.currentTarget.value) clearSecrets[field.key] = false;
+																}}
+															/>
+															{#if field.configured}
+																<label
+																	class="inline-flex cursor-pointer items-center gap-1.5 text-xs"
 																	style="color: var(--c-subtext)"
-																	title="Inline headers preserved from uplink.toml on save"
 																>
-																	headers: {hook.inline_headers.join(', ')}
-																</span>
+																	<input
+																		type="checkbox"
+																		checked={Boolean(clearSecrets[field.key])}
+																		class="accent-[var(--c-crimson)]"
+																		onchange={(event) =>
+																			(clearSecrets[field.key] = event.currentTarget.checked)}
+																	/>
+																	Clear
+																</label>
 															{/if}
 														</div>
+													{:else if field.kind === 'enum'}
+														<select
+															id={`setting-${field.key}`}
+															value={String(draft[field.key] ?? '')}
+															aria-invalid={Boolean(fieldErr)}
+															aria-describedby={fieldErr ? `setting-err-${field.key}` : undefined}
+															class="settings-input w-full"
+															onchange={(event) => (draft[field.key] = event.currentTarget.value)}
+														>
+															{#each field.options ?? [] as option}
+																<option value={option}>{option}</option>
+															{/each}
+														</select>
+													{:else if field.kind === 'int'}
+														<input
+															id={`setting-${field.key}`}
+															type="number"
+															min={field.min}
+															max={field.max}
+															step="1"
+															value={String(draft[field.key] ?? '')}
+															aria-invalid={Boolean(fieldErr)}
+															aria-describedby={fieldErr ? `setting-err-${field.key}` : undefined}
+															class="settings-input tabular w-full font-mono"
+															oninput={(event) => (draft[field.key] = event.currentTarget.value)}
+														/>
+													{:else if field.kind === 'string_list'}
+														<textarea
+															id={`setting-${field.key}`}
+															rows="2"
+															value={String(draft[field.key] ?? '')}
+															placeholder="comma-separated values"
+															aria-invalid={Boolean(fieldErr)}
+															aria-describedby={fieldErr ? `setting-err-${field.key}` : undefined}
+															class="settings-input w-full py-1.5 font-mono"
+															oninput={(event) => (draft[field.key] = event.currentTarget.value)}
+														></textarea>
+													{:else if field.kind === 'table_list'}
+														<div id={`setting-${field.key}-table`} class="space-y-3">
+															<div class="settings-sub-list">
+																{#each tableDraft[field.key] ?? [] as row, index (index)}
+																	<div class="settings-sub-row py-3">
+																		<div class="flex items-center justify-between gap-2">
+																			<span
+																				class="tabular font-mono text-[11px] font-medium"
+																				style="color: var(--c-muted)"
+																			>
+																				#{index + 1}
+																			</span>
+																			<button
+																				type="button"
+																				class="settings-link-btn"
+																				onclick={() => removeTableRow(field.key, index)}
+																			>
+																				Remove
+																			</button>
+																		</div>
+																		<div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2">
+																			{#each field.columns ?? [] as column (column.key)}
+																				<label
+																					class="block text-[11px]"
+																					style="color: var(--c-subtext)"
+																				>
+																					<span class="font-semibold" style="color: var(--c-text)">
+																						{column.label}{#if column.required}*{/if}
+																					</span>
+																					{#if column.kind === 'tri_state_bool'}
+																						<select
+																							value={row[column.key] ?? 'auto'}
+																							class="settings-input mt-1 w-full"
+																							onchange={(event) =>
+																								updateTableRowField(
+																									field.key,
+																									index,
+																									column.key,
+																									event.currentTarget.value
+																								)}
+																						>
+																							<option value="auto">auto</option>
+																							<option value="true">true</option>
+																							<option value="false">false</option>
+																						</select>
+																					{:else}
+																						<input
+																							type="text"
+																							value={row[column.key] ?? ''}
+																							placeholder={column.kind === 'optional_text'
+																								? 'empty = unset'
+																								: (column.default ?? '')}
+																							class="settings-input mt-1 w-full font-mono"
+																							oninput={(event) =>
+																								updateTableRowField(
+																									field.key,
+																									index,
+																									column.key,
+																									event.currentTarget.value
+																								)}
+																						/>
+																					{/if}
+																					<span
+																						class="mt-1 block text-[10px]"
+																						style="color: var(--c-muted)"
+																					>
+																						{column.help}
+																					</span>
+																				</label>
+																			{/each}
+																		</div>
+																	</div>
+																{/each}
+															</div>
+															<button
+																type="button"
+																class="settings-ghost-btn"
+																disabled={(tableDraft[field.key]?.length ?? 0) >=
+																	(field.max_items ?? 64)}
+																onclick={() => addTableRow(field)}
+															>
+																+ Add {field.label.toLowerCase()}
+															</button>
+														</div>
+													{:else if field.kind === 'gateway_hooks'}
+														<div id={`setting-${field.key}-hooks`} class="space-y-3">
+															<div class="settings-sub-list">
+																{#each gatewayHooksDraft[field.key] ?? [] as hook, index (index)}
+																	{#if hook.readonly || hook.kind === 'command'}
+																		<div
+																			class="settings-sub-row border-l-2 py-3 pl-3"
+																			style="border-left-color: var(--c-amber)"
+																		>
+																			<div
+																				class="flex flex-wrap items-center justify-between gap-2"
+																			>
+																				<div
+																					class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs"
+																				>
+																					<Lock
+																						class="h-3.5 w-3.5 shrink-0"
+																						style="color: var(--c-amber)"
+																					/>
+																					<span class="font-semibold" style="color: var(--c-text)">
+																						{hook.name || `hook-${index + 1}`}
+																					</span>
+																					<span
+																						class="font-mono text-[11px]"
+																						style="color: var(--c-muted)"
+																					>
+																						{hook.enabled ? 'enabled' : 'disabled'} · command
+																					</span>
+																				</div>
+																				<span
+																					class="text-[11px] font-medium"
+																					style="color: var(--c-amber)"
+																				>
+																					Command hook — edit in uplink.toml
+																				</span>
+																			</div>
+																			{#if hook.command_summary}
+																				<p
+																					class="mt-1.5 break-all font-mono text-[11px]"
+																					style="color: var(--c-subtext)"
+																				>
+																					{hook.command_summary}
+																				</p>
+																			{/if}
+																		</div>
+																	{:else}
+																		<div class="settings-sub-row py-3">
+																			<div
+																				class="flex flex-wrap items-center justify-between gap-2"
+																			>
+																				<div class="flex items-center gap-3">
+																					<span
+																						class="tabular font-mono text-[11px]"
+																						style="color: var(--c-muted)"
+																					>
+																						#{index + 1} · webhook
+																					</span>
+																					<label
+																						class="inline-flex cursor-pointer items-center gap-1.5 text-[11px]"
+																						style="color: var(--c-subtext)"
+																					>
+																						<input
+																							type="checkbox"
+																							checked={hook.enabled}
+																							class="accent-[var(--c-accent)]"
+																							onchange={(event) =>
+																								updateGatewayHook(field.key, index, {
+																									enabled: event.currentTarget.checked
+																								})}
+																						/>
+																						<span>{hook.enabled ? 'Enabled' : 'Disabled'}</span>
+																					</label>
+																				</div>
+																				<button
+																					type="button"
+																					class="settings-link-btn"
+																					onclick={() => removeGatewayHook(field.key, index)}
+																				>
+																					Remove
+																				</button>
+																			</div>
+
+																			<div class="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+																				<label
+																					class="block text-[11px]"
+																					style="color: var(--c-subtext)"
+																				>
+																					<span class="font-semibold" style="color: var(--c-text)">
+																						Name*
+																					</span>
+																					<input
+																						type="text"
+																						value={hook.name}
+																						placeholder="bifrost-refresh"
+																						class="settings-input mt-1 w-full font-mono"
+																						oninput={(event) =>
+																							updateGatewayHook(field.key, index, {
+																								name: event.currentTarget.value
+																							})}
+																					/>
+																				</label>
+																				<label
+																					class="block text-[11px]"
+																					style="color: var(--c-subtext)"
+																				>
+																					<span class="font-semibold" style="color: var(--c-text)">
+																						Timeout (s)*
+																					</span>
+																					<input
+																						type="number"
+																						min="1"
+																						max="60"
+																						step="1"
+																						value={hook.timeout_seconds}
+																						class="settings-input tabular mt-1 w-full font-mono"
+																						oninput={(event) =>
+																							updateGatewayHook(field.key, index, {
+																								timeout_seconds: event.currentTarget.value
+																							})}
+																					/>
+																				</label>
+																				<label
+																					class="block text-[11px] sm:col-span-2"
+																					style="color: var(--c-subtext)"
+																				>
+																					<span class="font-semibold" style="color: var(--c-text)">
+																						URL*
+																					</span>
+																					<input
+																						type="text"
+																						value={hook.url}
+																						placeholder="http://192.0.2.20:8080/refresh"
+																						class="settings-input mt-1 w-full font-mono"
+																						oninput={(event) =>
+																							updateGatewayHook(field.key, index, {
+																								url: event.currentTarget.value
+																							})}
+																					/>
+																				</label>
+																				<label
+																					class="block text-[11px]"
+																					style="color: var(--c-subtext)"
+																				>
+																					<span class="font-semibold" style="color: var(--c-text)">
+																						Method
+																					</span>
+																					<select
+																						value={hook.method}
+																						class="settings-input mt-1 w-full"
+																						onchange={(event) =>
+																							updateGatewayHook(field.key, index, {
+																								method:
+																									event.currentTarget.value === 'PUT'
+																										? 'PUT'
+																										: 'POST'
+																							})}
+																					>
+																						<option value="POST">POST</option>
+																						<option value="PUT">PUT</option>
+																					</select>
+																				</label>
+																				<label
+																					class="block text-[11px]"
+																					style="color: var(--c-subtext)"
+																				>
+																					<span class="font-semibold" style="color: var(--c-text)">
+																						Payload
+																					</span>
+																					<select
+																						value={hook.payload}
+																						class="settings-input mt-1 w-full"
+																						onchange={(event) =>
+																							updateGatewayHook(field.key, index, {
+																								payload:
+																									event.currentTarget.value === 'empty'
+																										? 'empty'
+																										: 'chaldea'
+																							})}
+																					>
+																						<option value="chaldea">chaldea</option>
+																						<option value="empty">empty</option>
+																					</select>
+																				</label>
+																				<div class="sm:col-span-2">
+																					<span
+																						class="block text-[11px] font-semibold"
+																						style="color: var(--c-text)"
+																					>
+																						Bearer Token (write-only)
+																					</span>
+																					<div class="mt-1 flex flex-wrap items-center gap-2">
+																						<input
+																							type="password"
+																							autocomplete="off"
+																							value={hook.token}
+																							placeholder={hook.has_token
+																								? 'write-only; leave blank to keep'
+																								: 'optional bearer token'}
+																							class="settings-input min-w-0 flex-1 font-mono"
+																							oninput={(event) =>
+																								updateGatewayHook(field.key, index, {
+																									token: event.currentTarget.value,
+																									clear_token: event.currentTarget.value
+																										? false
+																										: hook.clear_token
+																								})}
+																						/>
+																						{#if hook.has_token}
+																							<label
+																								class="inline-flex cursor-pointer items-center gap-1.5 text-xs"
+																								style="color: var(--c-subtext)"
+																							>
+																								<input
+																									type="checkbox"
+																									checked={hook.clear_token}
+																									class="accent-[var(--c-crimson)]"
+																									onchange={(event) =>
+																										updateGatewayHook(field.key, index, {
+																											clear_token: event.currentTarget.checked,
+																											token: event.currentTarget.checked
+																												? ''
+																												: hook.token
+																										})}
+																								/>
+																								Clear
+																							</label>
+																						{/if}
+																					</div>
+																				</div>
+																			</div>
+
+																			{#if hook.token_env || hook.header_envs.length > 0 || hook.inline_headers.length > 0}
+																				<p
+																					class="mt-2 break-words font-mono text-[11px]"
+																					style="color: var(--c-muted)"
+																					title="Preserved from uplink.toml on save"
+																				>
+																					Preserved from uplink.toml:{#if hook.token_env}{' '}token_env={hook.token_env}{/if}{#if hook.header_envs.length > 0}{hook.token_env
+																							? ' · '
+																							: ' '}header_envs={hook.header_envs.join(
+																							', '
+																						)}{/if}{#if hook.inline_headers.length > 0}{hook.token_env ||
+																						hook.header_envs.length > 0
+																							? ' · '
+																							: ' '}headers={hook.inline_headers.join(', ')}{/if}
+																				</p>
+																			{/if}
+																		</div>
+																	{/if}
+																{/each}
+															</div>
+															<button
+																type="button"
+																class="settings-ghost-btn"
+																disabled={editableWebhookCount(field.key) >=
+																	(field.max_items ?? 32)}
+																onclick={() => addGatewayHook(field)}
+															>
+																+ Add Webhook Hook
+															</button>
+														</div>
+													{:else}
+														<input
+															id={`setting-${field.key}`}
+															type="text"
+															value={String(draft[field.key] ?? '')}
+															placeholder={field.kind === 'optional_string'
+																? 'empty = unset'
+																: field.format === 'hhmm'
+																	? '02:00'
+																	: ''}
+															aria-invalid={Boolean(fieldErr)}
+															aria-describedby={fieldErr ? `setting-err-${field.key}` : undefined}
+															class="settings-input w-full font-mono"
+															oninput={(event) => (draft[field.key] = event.currentTarget.value)}
+														/>
 													{/if}
 												</div>
-											{/if}
+											</div>
 										{/each}
-										<button
-											type="button"
-											class="rounded-lg border px-2 py-1 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-45"
-											style="border-color: var(--c-border); color: var(--c-subtext)"
-											disabled={editableWebhookCount(field.key) >= (field.max_items ?? 32)}
-											onclick={() => addGatewayHook(field)}
-										>
-											+ Add Webhook Hook
-										</button>
 									</div>
-								{:else}
-									<input
-										id={`setting-${field.key}`}
-										type="text"
-										value={String(draft[field.key] ?? '')}
-										placeholder={field.kind === 'optional_string'
-											? 'empty = unset'
-											: field.format === 'hhmm'
-												? '02:00'
-												: ''}
-										class="mt-2 min-h-9 w-full rounded-lg border px-2.5 font-mono text-xs outline-none"
-										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-										oninput={(event) => (draft[field.key] = event.currentTarget.value)}
-									/>
 								{/if}
-								<p class="mt-1.5 text-[11px]" style="color: var(--c-muted)">{field.help}</p>
-								{#if form.errors[field.key]}
-									<p class="mt-1 text-[11px]" style="color: var(--c-crimson)">
-										{form.errors[field.key]}
-									</p>
-								{/if}
-							</div>
+							</section>
 						{/each}
+
+						<!-- Read-only / Config-file-only collapsible section -->
+						{#if readonlyMatchesFilter}
+							<section id={READONLY_SECTION_ID} class="settings-drawer scroll-mt-16">
+								<div class="flex items-center justify-between gap-2">
+									<button
+										type="button"
+										class="settings-drawer-trigger flex min-w-0 flex-1 items-center gap-2.5 py-3 text-left"
+										aria-expanded={readonlyExpanded}
+										aria-controls={`${READONLY_SECTION_ID}-panel`}
+										onclick={() =>
+											handleDrawerToggle(
+												READONLY_SECTION_ID,
+												nav.isFiltered && readonlyMatchesFilter
+											)}
+									>
+										<ChevronRight
+											class="h-3.5 w-3.5 shrink-0 transition-transform duration-150 {readonlyExpanded
+												? 'rotate-90'
+												: ''}"
+											style="color: var(--c-muted)"
+										/>
+										<span class="settings-drawer-title truncate text-sm font-semibold">
+											Read-only / Config-file-only
+										</span>
+										<span
+											class="tabular hidden truncate text-xs sm:inline"
+											style="color: var(--c-muted)"
+										>
+											{readonlyCommandHooks.length > 0
+												? `uplink.toml · ${readonlyCommandHooks.length} command hook${readonlyCommandHooks.length === 1 ? '' : 's'}`
+												: 'uplink.toml boundaries'}
+										</span>
+									</button>
+								</div>
+
+								{#if readonlyExpanded}
+									<dl id={`${READONLY_SECTION_ID}-panel`} class="settings-field-list pb-2 sm:pl-6">
+										<div
+											class="settings-field-row grid grid-cols-1 gap-1.5 py-3 sm:grid-cols-[180px_minmax(0,1fr)] sm:gap-6"
+										>
+											<dt class="text-xs font-semibold" style="color: var(--c-text)">
+												Config file path
+											</dt>
+											<dd class="break-all font-mono text-xs" style="color: var(--c-subtext)">
+												{view.settings_path}
+											</dd>
+										</div>
+										<div
+											class="settings-field-row grid grid-cols-1 gap-1.5 py-3 sm:grid-cols-[180px_minmax(0,1fr)] sm:gap-6"
+										>
+											<dt class="text-xs font-semibold" style="color: var(--c-text)">
+												Config-file-only fields
+											</dt>
+											<dd
+												class="max-w-[62ch] text-xs leading-relaxed"
+												style="color: var(--c-muted)"
+											>
+												Executable paths, env-var selectors, and command gateway hooks stay
+												config-file-only in <code class="font-mono">uplink.toml</code>.
+											</dd>
+										</div>
+										<div
+											class="settings-field-row grid grid-cols-1 gap-1.5 py-3 sm:grid-cols-[180px_minmax(0,1fr)] sm:gap-6"
+										>
+											<dt class="text-xs font-semibold" style="color: var(--c-text)">
+												Write &amp; audit policy
+											</dt>
+											<dd
+												class="max-w-[62ch] text-xs leading-relaxed"
+												style="color: var(--c-muted)"
+											>
+												Changes are validated, written atomically with mode 0600 (with a
+												<code class="font-mono">.bak</code> backup), audited by changed key name only,
+												and take effect after an Uplink restart. Secret values are write-only and never
+												returned.
+											</dd>
+										</div>
+										<div
+											class="settings-field-row grid grid-cols-1 gap-1.5 py-3 sm:grid-cols-[180px_minmax(0,1fr)] sm:gap-6"
+										>
+											<dt class="text-xs font-semibold" style="color: var(--c-text)">
+												Live controls &amp; arrays
+											</dt>
+											<dd
+												class="max-w-[62ch] text-xs leading-relaxed"
+												style="color: var(--c-muted)"
+											>
+												Dedicated live controls (Quiet Hours, idle auto-unload, Flare update) remain
+												available and show their effective source separately. Recipe/core source
+												tables replace the whole array on save, so coordinate concurrent edits.
+											</dd>
+										</div>
+										{#if readonlyCommandHooks.length > 0}
+											<div
+												class="settings-field-row grid grid-cols-1 gap-1.5 py-3 sm:grid-cols-[180px_minmax(0,1fr)] sm:gap-6"
+											>
+												<dt class="text-xs font-semibold" style="color: var(--c-text)">
+													Command gateway hooks
+												</dt>
+												<dd class="space-y-1.5 text-xs">
+													{#each readonlyCommandHooks as hook (hook.name)}
+														<div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+															<span class="font-semibold" style="color: var(--c-text)">
+																{hook.name}
+															</span>
+															<span class="font-mono text-[11px]" style="color: var(--c-muted)">
+																{hook.enabled ? 'enabled' : 'disabled'}
+															</span>
+															{#if hook.command_summary}
+																<span
+																	class="break-all font-mono text-[11px]"
+																	style="color: var(--c-subtext)"
+																>
+																	· {hook.command_summary}
+																</span>
+															{/if}
+														</div>
+													{/each}
+												</dd>
+											</div>
+										{/if}
+									</dl>
+								{/if}
+							</section>
+						{/if}
 					</div>
-				</section>
-			{/each}
+				{/if}
+			{/if}
 		</div>
-	{/if}
+	</div>
 </div>
+
+<style>
+	.settings-header,
+	.settings-mobile-bar,
+	.settings-action-bar,
+	.settings-drawer {
+		border-bottom: 1px solid color-mix(in srgb, var(--c-border) 45%, transparent);
+	}
+
+	.settings-divider-top {
+		border-top: 1px solid color-mix(in srgb, var(--c-border) 40%, transparent);
+	}
+
+	.settings-action-bar {
+		background: color-mix(in srgb, var(--c-bg) 94%, transparent);
+		backdrop-filter: blur(8px);
+	}
+
+	.settings-toc-item {
+		display: flex;
+		width: 100%;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem;
+		padding: 0.4rem 0.5rem 0.4rem 0.625rem;
+		border-left: 2px solid transparent;
+		font-size: 0.75rem;
+		color: var(--c-subtext);
+		text-align: left;
+		transition:
+			background-color 120ms ease,
+			color 120ms ease,
+			border-color 120ms ease;
+	}
+
+	.settings-toc-item:hover {
+		background: color-mix(in srgb, var(--c-text) 6%, transparent);
+		color: var(--c-text);
+	}
+
+	.settings-toc-item.is-active {
+		border-left-color: var(--c-accent);
+		background: color-mix(in srgb, var(--c-accent) 9%, transparent);
+		color: var(--c-text);
+		font-weight: 600;
+	}
+
+	.settings-toc-item:focus-visible,
+	.settings-drawer-trigger:focus-visible,
+	.settings-link-btn:focus-visible,
+	.settings-ghost-btn:focus-visible,
+	.settings-secondary-btn:focus-visible,
+	.settings-primary-btn:focus-visible,
+	.settings-danger-btn:focus-visible,
+	.settings-icon-btn:focus-visible,
+	.settings-input:focus-visible {
+		outline: 2px solid var(--c-accent);
+		outline-offset: 2px;
+	}
+
+	.settings-drawer-title {
+		color: var(--c-text);
+		transition: color 120ms ease;
+	}
+
+	.settings-drawer-trigger:hover .settings-drawer-title {
+		color: var(--c-accent);
+	}
+
+	.settings-field-list > .settings-field-row + .settings-field-row,
+	.settings-sub-list > .settings-sub-row + .settings-sub-row {
+		border-top: 1px solid color-mix(in srgb, var(--c-border) 32%, transparent);
+	}
+
+	.settings-input {
+		min-height: 2.125rem;
+		padding: 0.375rem 0.625rem;
+		border: 1px solid color-mix(in srgb, var(--c-border) 75%, transparent);
+		border-radius: 0.375rem;
+		background: var(--c-surface);
+		color: var(--c-text);
+		font-size: 0.75rem;
+		transition: border-color 120ms ease;
+	}
+
+	.settings-search-input {
+		padding-left: 2rem;
+		padding-right: 1.75rem;
+	}
+
+	.settings-input::placeholder {
+		color: var(--c-muted);
+	}
+
+	.settings-input:hover {
+		border-color: var(--c-border);
+	}
+
+	.settings-input:focus {
+		border-color: var(--c-accent);
+	}
+
+	.settings-input[aria-invalid='true'] {
+		border-color: var(--c-crimson);
+	}
+
+	.settings-search-input::-webkit-search-cancel-button {
+		-webkit-appearance: none;
+		appearance: none;
+	}
+
+	.settings-dot {
+		display: inline-block;
+		width: 0.375rem;
+		height: 0.375rem;
+		border-radius: 9999px;
+	}
+
+	.settings-icon-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		padding: 0.2rem;
+		color: var(--c-muted);
+		transition: color 120ms ease;
+	}
+
+	.settings-icon-btn:hover {
+		color: var(--c-text);
+	}
+
+	.settings-link-btn {
+		font-size: 0.75rem;
+		font-weight: 500;
+		color: var(--c-subtext);
+		transition: color 120ms ease;
+	}
+
+	.settings-link-btn:hover:not(:disabled) {
+		color: var(--c-text);
+	}
+
+	.settings-link-btn:disabled {
+		opacity: 0.4;
+		cursor: not-allowed;
+	}
+
+	.settings-ghost-btn {
+		display: inline-flex;
+		min-height: 2rem;
+		align-items: center;
+		gap: 0.375rem;
+		padding: 0 0.55rem;
+		border-radius: 0.375rem;
+		font-size: 0.75rem;
+		font-weight: 500;
+		color: var(--c-subtext);
+		transition:
+			background-color 120ms ease,
+			color 120ms ease;
+	}
+
+	.settings-ghost-btn:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--c-text) 7%, transparent);
+		color: var(--c-text);
+	}
+
+	.settings-ghost-btn:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.settings-secondary-btn {
+		display: inline-flex;
+		min-height: 2rem;
+		align-items: center;
+		gap: 0.375rem;
+		padding: 0 0.65rem;
+		border: 1px solid color-mix(in srgb, var(--c-accent) 60%, transparent);
+		border-radius: 0.375rem;
+		font-size: 0.75rem;
+		font-weight: 600;
+		color: var(--c-accent);
+		transition:
+			background-color 120ms ease,
+			border-color 120ms ease;
+	}
+
+	.settings-secondary-btn:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--c-accent) 10%, transparent);
+		border-color: var(--c-accent);
+	}
+
+	.settings-secondary-btn:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.settings-primary-btn {
+		display: inline-flex;
+		min-height: 2rem;
+		align-items: center;
+		gap: 0.375rem;
+		padding: 0 0.75rem;
+		border-radius: 0.375rem;
+		background: var(--c-accent);
+		color: var(--c-bg);
+		font-size: 0.75rem;
+		font-weight: 600;
+		transition: filter 120ms ease;
+	}
+
+	.settings-primary-btn:hover:not(:disabled) {
+		filter: brightness(1.06);
+	}
+
+	.settings-primary-btn:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+
+	.settings-danger-btn {
+		display: inline-flex;
+		min-height: 1.75rem;
+		align-items: center;
+		gap: 0.375rem;
+		padding: 0 0.65rem;
+		border-radius: 0.375rem;
+		background: var(--c-crimson);
+		color: var(--c-bg);
+		font-size: 0.6875rem;
+		font-weight: 600;
+		transition: filter 120ms ease;
+	}
+
+	.settings-danger-btn:hover:not(:disabled) {
+		filter: brightness(1.06);
+	}
+
+	.settings-danger-btn:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+</style>
