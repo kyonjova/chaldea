@@ -264,7 +264,7 @@
 											Hide
 										{:else}
 											<Info class="h-3 w-3" />
-											{descState?.loading ? 'Inspecting…' : 'Inspect'}
+											{descState?.loading ? 'Inspecting…' : 'Specs'}
 										{/if}
 									</button>
 								{/if}

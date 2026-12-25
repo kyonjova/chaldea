@@ -30,20 +30,20 @@
 
 {#if total > minPageSize}
 	<div
-		class="cockpit-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs"
-		style="color: var(--c-subtext)"
+		class="flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-xs"
+		style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent); color: var(--c-subtext)"
 	>
 		<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
 			Showing {rangeStart}–{rangeEnd} of {total} {label}
 		</span>
 
-		<div class="flex flex-wrap items-center gap-2">
+		<div class="flex flex-wrap items-center gap-3">
 			<label class="inline-flex items-center gap-1.5 text-[11px]" style="color: var(--c-muted)">
 				<span>Per page</span>
 				<select
 					bind:value={pageSize}
 					onchange={() => (page = 1)}
-					class="rounded-lg border px-2 py-1 font-mono text-[11px] outline-none"
+					class="rounded-md border px-2 py-1 font-mono text-[11px] outline-none"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				>
 					{#each pageSizes as size (size)}
@@ -56,21 +56,21 @@
 				<button
 					type="button"
 					disabled={safePage <= 1}
-					class="inline-flex h-8 w-8 items-center justify-center rounded-lg border transition hover:bg-white/5 disabled:opacity-40"
-					style="border-color: var(--c-border); color: var(--c-text)"
+					class="inline-flex h-8 w-8 items-center justify-center rounded-md transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] disabled:opacity-35"
+					style="color: var(--c-text)"
 					onclick={() => (page = Math.max(1, safePage - 1))}
 					aria-label="Previous page"
 				>
 					<ChevronLeft class="h-3.5 w-3.5" />
 				</button>
-				<span class="tabular px-2 font-mono text-[11px]" style="color: var(--c-text)">
+				<span class="tabular px-1.5 font-mono text-[11px]" style="color: var(--c-text)">
 					{safePage} / {totalPages}
 				</span>
 				<button
 					type="button"
 					disabled={safePage >= totalPages}
-					class="inline-flex h-8 w-8 items-center justify-center rounded-lg border transition hover:bg-white/5 disabled:opacity-40"
-					style="border-color: var(--c-border); color: var(--c-text)"
+					class="inline-flex h-8 w-8 items-center justify-center rounded-md transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] disabled:opacity-35"
+					style="color: var(--c-text)"
 					onclick={() => (page = Math.min(totalPages, safePage + 1))}
 					aria-label="Next page"
 				>

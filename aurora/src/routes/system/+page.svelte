@@ -139,8 +139,8 @@
 		</button>
 	</nav>
 
-	<!-- Live Fleet Node Liveness Strip (Flat Canvas Bar) -->
-	{#if fleetStripNodes.length > 0}
+	<!-- Live Fleet Node Liveness Strip (Flat Canvas Bar, operational tabs only) -->
+	{#if fleetStripNodes.length > 0 && (tab === 'maintenance' || tab === 'quiet-hours' || tab === 'doctor')}
 		<div
 			class="grid grid-cols-2 gap-x-4 gap-y-2 border-b pb-3 sm:grid-cols-4"
 			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"

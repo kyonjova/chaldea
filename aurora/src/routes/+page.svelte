@@ -41,12 +41,7 @@
 		};
 	});
 
-	let upsPillColor = $derived.by(() => {
-		if (ups?.on_battery === true || ups?.low_battery === true) return 'var(--c-crimson)';
-		if (ups?.connection_state !== 'ok') return 'var(--c-muted)';
-		if ((ups.load_pct ?? 0) >= 80) return 'var(--c-coral)';
-		return 'var(--c-amber)';
-	});
+	let upsOnBattery = $derived(ups?.on_battery === true || ups?.low_battery === true);
 
 	let nodeChartData = $derived.by(() => {
 		const _v = cluster.historyVersion;
@@ -92,21 +87,26 @@
 			</p>
 		</div>
 
-		<div class="flex flex-wrap items-center gap-2">
+		<div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
 			{#if ups}
 				<a
 					href="/system"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 font-mono text-xs font-medium tabular transition hover:bg-white/5"
+					class="tabular inline-flex min-h-8 items-center gap-1.5 rounded-md border px-2.5 font-mono text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_6%,transparent)]"
 					style="
-						border-color: {ups.on_battery === true ? 'var(--c-crimson)' : 'var(--c-border)'};
-						background: {ups.on_battery === true
-						? 'color-mix(in srgb, var(--c-crimson) 14%, transparent)'
-						: 'var(--c-surface)'};
-						color: {upsPillColor};
+						border-color: {upsOnBattery
+						? 'color-mix(in srgb, var(--c-crimson) 60%, transparent)'
+						: 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+						background: {upsOnBattery
+						? 'color-mix(in srgb, var(--c-crimson) 12%, transparent)'
+						: 'transparent'};
+						color: {upsOnBattery ? 'var(--c-crimson)' : 'var(--c-subtext)'};
 					"
 					title={`Fleet Wall Power (UPS${ups.model ? ` · ${ups.model}` : ''}) — ${ups.status_label}${ups.battery_charge != null ? ` · Battery ${ups.battery_charge}%` : ''}`}
 				>
-					<Zap class="h-3.5 w-3.5 shrink-0" />
+					<Zap
+						class="h-3.5 w-3.5 shrink-0"
+						style="color: {upsOnBattery ? 'var(--c-crimson)' : 'var(--c-muted)'}"
+					/>
 					{#if ups.connection_state === 'ok' && (ups.estimated_load_w != null || ups.load_pct != null)}
 						<span>
 							{#if ups.estimated_load_w != null}
@@ -115,7 +115,7 @@
 								{ups.load_pct}% UPS
 							{/if}
 						</span>
-						<span class="hidden sm:inline" style="color: var(--c-muted)">
+						<span class="hidden sm:inline" style="color: {upsOnBattery ? 'var(--c-crimson)' : 'var(--c-muted)'}">
 							· {ups.on_battery === true ? `OB ${ups.battery_charge ?? '?'}%` : 'OL'}
 						</span>
 					{:else}
@@ -127,9 +127,9 @@
 			{#if page.data.mockMode}
 				<button
 					type="button"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
+					class="inline-flex min-h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 					style="
-						border-color: {demoBusy ? 'var(--c-crimson)' : 'var(--c-border)'};
+						background: {demoBusy ? 'color-mix(in srgb, var(--c-crimson) 12%, transparent)' : 'transparent'};
 						color: {demoBusy ? 'var(--c-crimson)' : 'var(--c-subtext)'};
 					"
 					onclick={toggleMockBusy}
@@ -141,8 +141,8 @@
 
 			<button
 				type="button"
-				class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
-				style="border-color: var(--c-border); color: var(--c-subtext)"
+				class="inline-flex min-h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+				style="color: var(--c-subtext)"
 				onclick={() => cluster.purgeCaches()}
 			>
 				<Trash2 class="h-3.5 w-3.5" style="color: var(--c-amber)" />
@@ -151,8 +151,8 @@
 
 			<button
 				type="button"
-				class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
-				style="border-color: var(--c-border); color: var(--c-subtext)"
+				class="inline-flex min-h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+				style="color: var(--c-subtext)"
 				onclick={() => cluster.refreshAll()}
 				aria-label="Refresh cluster state"
 			>
