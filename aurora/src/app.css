@@ -215,8 +215,8 @@
 	}
 }
 
-/* Override utility .outline-none / .cb-field on keyboard focus so all fields keep a single real outline. */
-:where(.outline-none, .cb-field):focus-visible {
+/* Override utility .outline-none on keyboard focus so form controls keep a single real outline. */
+:where(input, select, textarea).outline-none:focus-visible {
 	outline: 2px solid var(--c-accent);
 	outline-offset: 1px;
 }

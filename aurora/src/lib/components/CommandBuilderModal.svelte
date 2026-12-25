@@ -1350,7 +1350,6 @@
 		border: 1px solid color-mix(in srgb, var(--c-border) 55%, transparent);
 		border-radius: 0.375rem;
 		color: var(--c-text);
-		outline: none;
 		transition: border-color 150ms ease;
 	}
 

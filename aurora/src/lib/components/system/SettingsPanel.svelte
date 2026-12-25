@@ -1616,8 +1616,7 @@
 	.settings-secondary-btn:focus-visible,
 	.settings-primary-btn:focus-visible,
 	.settings-danger-btn:focus-visible,
-	.settings-icon-btn:focus-visible,
-	.settings-input:focus-visible {
+	.settings-icon-btn:focus-visible {
 		outline: 2px solid var(--c-accent);
 		outline-offset: 2px;
 	}
