@@ -66,7 +66,6 @@
 		Copy,
 		Flame,
 		Loader2,
-		Network,
 		Server,
 		SlidersHorizontal,
 		Square,
@@ -262,6 +261,14 @@
 		!isLocked && (slot.selectedNodes.length < slot.tpSize || slot.tpSize > availableNodes.length)
 	);
 
+	let activeTp = $derived(liveJob?.tp_size ?? slot.tpSize);
+	let activeRoce = $derived(liveJob?.roce_flag ?? slot.roceFlag);
+	let slotMeta = $derived(
+		[`TP${activeTp}`, activeRoce ? activeRoce : activeTp === 2 ? 'Direct CX-7' : null].filter(
+			Boolean
+		)
+	);
+
 	async function loadRecipeHelp() {
 		if (!slot.model.trim()) return;
 		helpAbort?.abort();
@@ -296,48 +303,34 @@
 </script>
 
 <div
-	class="space-y-3 rounded-2xl border p-4"
+	class="cockpit-card space-y-3.5 p-4"
 	style="
-		background: var(--c-surface);
 		border-color: {isRunning
 			? 'color-mix(in srgb, var(--c-amber) 50%, transparent)'
 			: liveJob?.state === 'succeeded'
 				? 'color-mix(in srgb, var(--c-ok) 45%, transparent)'
-				: 'var(--c-border)'};
+				: 'color-mix(in srgb, var(--c-border) 50%, transparent)'};
 	"
 >
 	<!-- Slot Header -->
-	<div class="flex flex-wrap items-center justify-between gap-2">
-		<div class="flex flex-wrap items-center gap-2">
+	<div
+		class="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5"
+		style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+	>
+		<div class="flex flex-wrap items-center gap-x-2 gap-y-1">
 			<span
-				class="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 font-mono text-[11px] font-bold"
-				style="background: color-mix(in srgb, var(--c-accent) 16%, transparent); color: var(--c-accent)"
+				class="inline-flex items-center gap-1 font-mono text-xs font-bold"
+				style="color: var(--c-accent)"
 			>
-				<Flame class="h-3 w-3" />
+				<Flame class="h-3.5 w-3.5" />
 				{liveJob ? `Job #${liveJob.id}` : `Slot #${slotIndex + 1}`}
 			</span>
 			<span class="text-xs font-bold" style="color: var(--c-text)">
 				{liveJob ? liveJob.model : slot.model || 'Select model recipe'}
 			</span>
-			<span
-				class="cockpit-pill px-2 py-0.5 font-mono text-[10px]"
-				style="color: var(--c-cyan)"
-			>
-				TP{liveJob?.tp_size ?? slot.tpSize}
+			<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
+				· {slotMeta.join(' · ')}
 			</span>
-			{#if (liveJob?.roce_flag ?? slot.roceFlag)}
-				<span
-					class="cockpit-pill inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[10px]"
-					style="color: var(--c-subtext)"
-				>
-					<Network class="h-2.5 w-2.5" />
-					{liveJob?.roce_flag ?? slot.roceFlag}
-				</span>
-			{:else if (liveJob?.tp_size ?? slot.tpSize) === 2}
-				<span class="cockpit-pill px-2 py-0.5 font-mono text-[10px]" style="color: var(--c-ok)">
-					Direct CX-7
-				</span>
-			{/if}
 			{#if liveJob}
 				<StatusBadge
 					tone={liveJob.state === 'succeeded'
@@ -352,12 +345,12 @@
 			{/if}
 		</div>
 
-		<div class="flex items-center gap-1.5">
+		<div class="flex items-center gap-3 text-xs">
 			{#if liveJob?.state === 'succeeded'}
 				<a
 					href="/models"
-					class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold"
-					style="background: var(--c-ok); color: var(--c-bg)"
+					class="inline-flex items-center gap-1 font-semibold transition hover:underline"
+					style="color: var(--c-ok)"
 				>
 					<CheckCircle2 class="h-3.5 w-3.5" /> Launch in Models
 				</a>
@@ -366,8 +359,8 @@
 				<button
 					type="button"
 					disabled={slot.submitting}
-					class="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition hover:bg-white/5 disabled:opacity-45"
-					style="border-color: var(--c-border); color: var(--c-muted)"
+					class="inline-flex items-center gap-1 font-medium transition hover:underline disabled:opacity-45"
+					style="color: var(--c-muted)"
 					onclick={onRemove}
 					title="Remove this parallel slot"
 				>
@@ -387,7 +380,7 @@
 						<select
 							value={recipes.some((r) => r.alias === slot.model) ? slot.model : '__custom__'}
 							disabled={slot.submitting}
-							class="min-h-9 w-full rounded-xl border px-2.5 font-mono text-xs outline-none"
+							class="min-h-9 w-full rounded-md border px-2.5 font-mono text-xs outline-none"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 							onchange={(e) => {
 								const val = e.currentTarget.value;
@@ -411,7 +404,7 @@
 							bind:value={slot.model}
 							disabled={slot.submitting}
 							placeholder="e.g. qwen3.8-27b or org/repo"
-							class="min-h-9 w-full rounded-xl border px-2.5 font-mono text-xs outline-none"
+							class="min-h-9 w-full rounded-md border px-2.5 font-mono text-xs outline-none"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>
 					{/if}
@@ -420,17 +413,20 @@
 
 			<div class="space-y-1 text-xs sm:col-span-3">
 				<span class="font-semibold" style="color: var(--c-subtext)">Tensor Parallel (Sparks)</span>
-				<div class="flex flex-wrap gap-1">
+				<div
+					class="flex divide-x overflow-hidden rounded-md border"
+					style="border-color: var(--c-border)"
+				>
 					{#each selectableTpSizes as tp (tp)}
 						{@const fitsFree = tp <= availableNodes.length}
 						<button
 							type="button"
 							disabled={slot.submitting || !fitsFree}
-							class="min-h-9 flex-1 rounded-xl border px-2 font-mono text-xs font-semibold transition disabled:opacity-35"
+							class="min-h-9 flex-1 px-2 font-mono text-xs font-semibold transition disabled:opacity-35"
 							style="
-								border-color: {slot.tpSize === tp ? 'var(--c-accent)' : 'var(--c-border)'};
+								border-color: color-mix(in srgb, var(--c-border) 50%, transparent);
 								background: {slot.tpSize === tp ? 'color-mix(in srgb, var(--c-accent) 16%, transparent)' : 'var(--c-bg)'};
-								color: {slot.tpSize === tp ? 'var(--c-accent)' : 'var(--c-text)'};
+								color: {slot.tpSize === tp ? 'var(--c-accent)' : 'var(--c-subtext)'};
 							"
 							onclick={() => onChangeTp(tp)}
 							title={fitsFree ? `Ignite across ${tp} Spark${tp === 1 ? '' : 's'}` : `Needs ${tp} idle Sparks (${availableNodes.length} free)`}
@@ -450,7 +446,7 @@
 					<select
 						value={slot.selectedNodes[0] ?? ''}
 						disabled={slot.submitting || availableNodes.length === 0}
-						class="min-h-9 w-full rounded-xl border px-2.5 font-mono text-xs outline-none"
+						class="min-h-9 w-full rounded-md border px-2.5 font-mono text-xs outline-none"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						onchange={(e) => onChangePlacement(e.currentTarget.value ? [e.currentTarget.value] : [], null)}
 					>
@@ -464,7 +460,7 @@
 					<select
 						value={selectedPlacementKey}
 						disabled={slot.submitting || matchingPlacements.length === 0}
-						class="min-h-9 w-full rounded-xl border px-2.5 font-mono text-xs outline-none"
+						class="min-h-9 w-full rounded-md border px-2.5 font-mono text-xs outline-none"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						onchange={(e) => {
 							const opt = matchingPlacements.find((p) => p.nodes.join(',') === e.currentTarget.value);
@@ -487,8 +483,8 @@
 
 		{#if placementUnavailable}
 			<div
-				class="flex items-center gap-2 rounded-xl border px-3 py-2 text-xs"
-				style="border-color: color-mix(in srgb, var(--c-amber) 45%, transparent); color: var(--c-amber)"
+				class="flex items-center gap-2 border-l-2 py-0.5 pl-2.5 text-xs"
+				style="border-color: var(--c-amber); color: var(--c-amber)"
 			>
 				<AlertTriangle class="h-4 w-4 shrink-0" />
 				<span>
@@ -499,18 +495,20 @@
 		{/if}
 
 		<!-- Weight Source + Core Destination Hint -->
-		<div class="grid gap-3 sm:grid-cols-2">
-			<div class="space-y-1 text-xs">
+		<div
+			class="grid gap-3 border-t pt-3 sm:grid-cols-2"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
+			<div class="space-y-1.5 text-xs">
 				<span class="font-semibold" style="color: var(--c-subtext)">Checkpoint Weight Source</span>
-				<div class="grid grid-cols-2 gap-1.5">
+				<div class="flex flex-wrap items-start gap-4">
 					<button
 						type="button"
 						disabled={!localSourceAccessible || slot.submitting}
-						class="rounded-xl border px-2.5 py-1.5 text-left text-[11px] transition disabled:opacity-45"
+						class="border-b-2 pb-1 text-left text-[11px] transition disabled:opacity-45"
 						style="
-							border-color: {slot.weightSource === 'local' ? 'var(--c-accent)' : 'var(--c-border)'};
-							background: {slot.weightSource === 'local' ? 'color-mix(in srgb, var(--c-accent) 12%, transparent)' : 'var(--c-bg)'};
-							color: var(--c-text);
+							border-color: {slot.weightSource === 'local' ? 'var(--c-accent)' : 'transparent'};
+							color: {slot.weightSource === 'local' ? 'var(--c-text)' : 'var(--c-muted)'};
 						"
 						onclick={() => (slot.weightSource = 'local')}
 					>
@@ -526,11 +524,10 @@
 					<button
 						type="button"
 						disabled={slot.submitting}
-						class="rounded-xl border px-2.5 py-1.5 text-left text-[11px] transition"
+						class="border-b-2 pb-1 text-left text-[11px] transition"
 						style="
-							border-color: {slot.weightSource === 'alias' ? 'var(--c-accent)' : 'var(--c-border)'};
-							background: {slot.weightSource === 'alias' ? 'color-mix(in srgb, var(--c-accent) 12%, transparent)' : 'var(--c-bg)'};
-							color: var(--c-text);
+							border-color: {slot.weightSource === 'alias' ? 'var(--c-accent)' : 'transparent'};
+							color: {slot.weightSource === 'alias' ? 'var(--c-text)' : 'var(--c-muted)'};
 						"
 						onclick={() => (slot.weightSource = 'alias')}
 					>
@@ -542,10 +539,7 @@
 				</div>
 			</div>
 
-			<div
-				class="flex flex-col justify-center rounded-xl border px-3 py-2 text-[11px]"
-				style="border-color: var(--c-border); background: var(--c-bg); color: var(--c-muted)"
-			>
+			<div class="flex flex-col justify-center text-[11px]" style="color: var(--c-muted)">
 				<div>
 					Core output cache: <code class="font-mono" style="color: var(--c-text)">{rank0Name || 'rank 0'}:~/.cache/flare/cores</code>
 				</div>
@@ -558,14 +552,17 @@
 		</div>
 
 		<!-- Structured Options -->
-		<div class="grid gap-2 sm:grid-cols-5">
+		<div
+			class="grid gap-2 border-t pt-3 sm:grid-cols-5"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
 			<label class="space-y-1 text-[11px]">
 				<span style="color: var(--c-muted)">--max-concurrency</span>
 				<input
 					bind:value={slot.maxConcurrency}
 					disabled={slot.submitting}
 					placeholder="default"
-					class="min-h-8 w-full rounded-lg border px-2 font-mono text-xs outline-none"
+					class="min-h-8 w-full rounded-md border px-2 font-mono text-xs outline-none"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</label>
@@ -575,7 +572,7 @@
 					bind:value={slot.prefillChunkSize}
 					disabled={slot.submitting}
 					placeholder="e.g. 4096"
-					class="min-h-8 w-full rounded-lg border px-2 font-mono text-xs outline-none"
+					class="min-h-8 w-full rounded-md border px-2 font-mono text-xs outline-none"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</label>
@@ -584,7 +581,7 @@
 				<select
 					bind:value={slot.autotuneEffort}
 					disabled={slot.submitting}
-					class="min-h-8 w-full rounded-lg border px-2 font-mono text-xs outline-none"
+					class="min-h-8 w-full rounded-md border px-2 font-mono text-xs outline-none"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				>
 					<option value="default">default</option>
@@ -598,7 +595,7 @@
 					bind:value={slot.compileWorkers}
 					disabled={slot.submitting}
 					placeholder="auto"
-					class="min-h-8 w-full rounded-lg border px-2 font-mono text-xs outline-none"
+					class="min-h-8 w-full rounded-md border px-2 font-mono text-xs outline-none"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</label>
@@ -608,7 +605,7 @@
 					bind:value={slot.transferStreams}
 					disabled={slot.submitting || slot.tpSize <= 1}
 					placeholder={slot.tpSize > 1 ? '8 (1..64)' : 'TP>1 only'}
-					class="min-h-8 w-full rounded-lg border px-2 font-mono text-xs outline-none disabled:opacity-45"
+					class="min-h-8 w-full rounded-md border px-2 font-mono text-xs outline-none disabled:opacity-45"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</label>
@@ -659,7 +656,10 @@
 		</div>
 
 		{#if showAdvanced}
-			<div class="space-y-2">
+			<div
+				class="space-y-2 border-t pt-3"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+			>
 				<div class="grid gap-2 sm:grid-cols-12">
 					<label class="space-y-1 text-[11px] sm:col-span-6">
 						<span style="color: var(--c-muted)">
@@ -669,7 +669,7 @@
 							bind:value={slot.tpSizesText}
 							disabled={slot.submitting}
 							placeholder="e.g. 1,2,4 (optional)"
-							class="min-h-8 w-full rounded-lg border px-2 font-mono text-xs outline-none"
+							class="min-h-8 w-full rounded-md border px-2 font-mono text-xs outline-none"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>
 						{#if unifiedTpParsed.error}
@@ -698,8 +698,8 @@
 					<button
 						type="button"
 						disabled={helpLoading}
-						class="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition hover:bg-white/5"
-						style="border-color: var(--c-border); color: var(--c-subtext)"
+						class="inline-flex items-center gap-1 text-[11px] font-medium transition hover:underline"
+						style="color: var(--c-subtext)"
 						onclick={() => void loadRecipeHelp()}
 					>
 						{#if helpLoading}
@@ -713,21 +713,24 @@
 					bind:value={slot.extraArgsText}
 					disabled={slot.submitting}
 					placeholder="--mtp-draft-tokens 7 --speculative-token-capacity 128"
-					class="min-h-8 w-full rounded-xl border px-3 font-mono text-xs outline-none"
+					class="min-h-8 w-full rounded-md border px-2.5 font-mono text-xs outline-none"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 				{#if helpError}
 					<AlertBanner tone="error" message={helpError} ondismiss={() => (helpError = null)} />
 				{/if}
 				{#if helpData}
-					<div class="rounded-xl border p-2.5" style="border-color: var(--c-border); background: var(--c-bg)">
+					<div
+						class="border-t pt-2"
+						style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+					>
 						<div class="mb-1 flex items-center justify-between text-[10px]" style="color: var(--c-muted)">
 							<span class="font-mono">{helpData.command} (on {helpData.node})</span>
 							{#if helpData.truncated}<span>truncated</span>{/if}
 						</div>
 						<pre
-							class="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[10px] leading-relaxed"
-							style="color: var(--c-subtext)">{helpData.output}</pre>
+							class="max-h-40 overflow-auto whitespace-pre-wrap p-2 font-mono text-[10px] leading-relaxed"
+							style="background: var(--c-bg); color: var(--c-subtext)">{helpData.output}</pre>
 					</div>
 				{/if}
 			</div>
@@ -735,9 +738,12 @@
 	{/if}
 
 	<!-- Command Preview (Rank 0 + Peer Join Commands) -->
-	<div class="space-y-1.5 rounded-xl border p-2.5" style="border-color: var(--c-border); background: var(--c-bg)">
+	<div
+		class="space-y-1.5 border-t pt-2.5"
+		style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+	>
 		<div class="flex items-center justify-between text-[10px]" style="color: var(--c-muted)">
-			<span class="flex items-center gap-1 font-semibold uppercase tracking-wide">
+			<span class="flex items-center gap-1 font-semibold tracking-wide uppercase">
 				<Terminal class="h-3 w-3" />
 				{slot.tpSize > 1 || (liveJob?.tp_size ?? 1) > 1
 					? `Rank 0 (${liveJob?.node ?? (rank0Name || 'rank0')})`
@@ -745,8 +751,8 @@
 			</span>
 			<button
 				type="button"
-				class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] hover:bg-white/5"
-				style="border-color: var(--c-border); color: var(--c-subtext)"
+				class="inline-flex items-center gap-1 text-[10px] font-medium transition hover:underline"
+				style="color: var(--c-subtext)"
 				onclick={() => copyText(commandPreview)}
 			>
 				<Copy class="h-3 w-3" /> Copy
@@ -756,7 +762,10 @@
 			{commandPreview}
 		</code>
 		{#if peerPreviews.length > 0}
-			<div class="space-y-1 border-t pt-1.5" style="border-color: color-mix(in srgb, var(--c-border) 60%, transparent)">
+			<div
+				class="space-y-1 border-t pt-1.5"
+				style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
+			>
 				{#each peerPreviews as pc (pc.rank)}
 					<div class="flex items-start justify-between gap-2 font-mono text-[10px]">
 						<div class="min-w-0 break-all" style="color: var(--c-subtext)">
@@ -765,9 +774,10 @@
 						</div>
 						<button
 							type="button"
-							class="shrink-0 inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] hover:bg-white/5"
-							style="border-color: var(--c-border); color: var(--c-subtext)"
+							class="inline-flex shrink-0 items-center gap-1 text-[10px] transition hover:opacity-80"
+							style="color: var(--c-subtext)"
 							onclick={() => copyText(pc.command)}
+							aria-label="Copy rank {pc.rank} command"
 						>
 							<Copy class="h-2.5 w-2.5" />
 						</button>
@@ -786,15 +796,24 @@
 	{/if}
 
 	<!-- Launch / Cancel Action Row -->
-	<div class="flex flex-wrap items-center justify-between gap-2">
+	<div
+		class="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5"
+		style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+	>
 		{#if liveJob?.ranks && liveJob.ranks.length > 1}
-			<div class="flex flex-wrap items-center gap-1.5">
-				{#each liveJob.ranks as r (r.rank)}
+			<div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[11px]">
+				{#each liveJob.ranks as r, i (r.rank)}
+					{#if i > 0}
+						<span style="color: var(--c-border)" aria-hidden="true">·</span>
+					{/if}
 					<span
-						class="cockpit-pill inline-flex items-center gap-1 px-2 py-0.5 font-mono text-[10px]"
-						style="color: {r.state === 'succeeded' ? 'var(--c-ok)' : r.state === 'running' ? 'var(--c-amber)' : 'var(--c-crimson)'}"
+						style="color: {r.state === 'succeeded'
+							? 'var(--c-ok)'
+							: r.state === 'running'
+								? 'var(--c-amber)'
+								: 'var(--c-crimson)'}"
 					>
-						r{r.rank} · {r.node}: {r.state}
+						r{r.rank} {r.node}: {r.state}
 					</span>
 				{/each}
 			</div>
@@ -805,8 +824,8 @@
 		{#if liveJob && isRunning}
 			<button
 				type="button"
-				class="inline-flex min-h-8 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/5"
-				style="border-color: color-mix(in srgb, var(--c-crimson) 55%, transparent); color: var(--c-crimson)"
+				class="inline-flex min-h-8 items-center gap-1.5 text-xs font-semibold transition hover:underline"
+				style="color: var(--c-crimson)"
 				onclick={() => void onCancelJob(liveJob.id)}
 			>
 				<Square class="h-3 w-3" /> Cancel Job #{liveJob.id}
@@ -815,7 +834,7 @@
 			<button
 				type="button"
 				disabled={slot.submitting || !effectiveModelArg || placementUnavailable}
-				class="inline-flex min-h-8 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
+				class="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
 				style="background: var(--c-amber); color: var(--c-bg)"
 				onclick={() => void onLaunch()}
 			>
@@ -831,7 +850,10 @@
 
 	<!-- Live Job Output Log -->
 	{#if liveJob}
-		<div class="space-y-1.5">
+		<div
+			class="space-y-1.5 border-t pt-2.5"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
 			{#if liveJob.error && !isSignatureDismissed(dismissedJobErrorSig, liveJobErrorSig)}
 				<AlertBanner
 					tone="error"
@@ -842,7 +864,7 @@
 			{/if}
 			<pre
 				use:autoScroll={{ watch: liveJob.log?.length ?? 0 }}
-				class="max-h-52 overflow-auto whitespace-pre-wrap rounded-xl p-2.5 font-mono text-[10px] leading-relaxed"
+				class="max-h-52 overflow-auto whitespace-pre-wrap p-2.5 font-mono text-[10px] leading-relaxed"
 				style="background: var(--c-bg); color: var(--c-subtext)">{(liveJob.log ?? []).join('\n') || 'Waiting for Ignition output…'}</pre>
 		</div>
 	{/if}

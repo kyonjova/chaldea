@@ -419,7 +419,7 @@
 </script>
 
 <!-- Fleet HyperFlare Update (flare + selene + hyperflare-recipes + Parity Verification) -->
-<section class="cockpit-card space-y-3 p-4">
+<section class="cockpit-card space-y-3.5 p-4">
 	<div class="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
 		<div class="space-y-1">
 			<div class="flex flex-wrap items-center gap-2">
@@ -434,13 +434,20 @@
 							: flareUpdateJob.state === 'failed'
 								? 'crimson'
 								: 'cyan'}
-						size="md"
+						size="xs"
 						mono
 					>
 						{flareUpdateJob.state.replaceAll('_', ' ')}
 					</StatusBadge>
-				{/if}
-				{#if flareParity}
+					{#if flareParity}
+						<span
+							class="font-mono text-[11px] font-semibold"
+							style="color: {flareParity.parity_ok ? 'var(--c-ok)' : 'var(--c-amber)'}"
+						>
+							· {flareParity.parity_ok ? 'Parity: MATCH' : 'Parity: DRIFT'}
+						</span>
+					{/if}
+				{:else if flareParity}
 					<StatusBadge tone={flareParity.parity_ok ? 'ok' : 'amber'} size="xs" mono>
 						{flareParity.parity_ok ? 'Fleet Parity: MATCH' : 'Fleet Parity: DRIFT'}
 					</StatusBadge>
@@ -470,7 +477,7 @@
 				</span>
 				{#if flareUpdateActiveSettings.update_recipes}
 					<span>
-						Recipes: {flareUpdateActiveSettings.recipes_repo_url.replace(
+						· Recipes: {flareUpdateActiveSettings.recipes_repo_url.replace(
 							/^https:\/\/github\.com\//,
 							''
 						)} @ <strong>{flareUpdateActiveSettings.recipes_branch}</strong>
@@ -478,7 +485,7 @@
 				{/if}
 				{#if flareUpdateActiveSettings.update_diffusion_recipes}
 					<span>
-						Diffusion: {flareUpdateActiveSettings.diffusion_recipes_repo_url.replace(
+						· Diffusion: {flareUpdateActiveSettings.diffusion_recipes_repo_url.replace(
 							/^https:\/\/github\.com\//,
 							''
 						)} @ <strong>{flareUpdateActiveSettings.diffusion_recipes_branch}</strong>
@@ -493,8 +500,8 @@
 					</span>
 					<button
 						type="button"
-						class="rounded-md border px-2 py-0.5 font-mono text-[10px] transition hover:bg-white/5"
-						style="border-color: var(--c-border); color: var(--c-subtext)"
+						class="font-mono text-[11px] underline transition hover:opacity-80"
+						style="color: var(--c-subtext)"
 						onclick={() => {
 							if (flareUpdateSaved) flareUpdateDraft = { ...flareUpdateSaved };
 						}}
@@ -519,19 +526,19 @@
 			{/if}
 		</div>
 
-		<div class="flex flex-wrap items-center gap-2">
+		<div class="flex flex-wrap items-center gap-3 text-xs sm:shrink-0">
 			<button
 				type="button"
-				class="min-h-9 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
-				style="border-color: var(--c-border); color: var(--c-subtext)"
+				class="min-h-8 font-medium transition hover:underline"
+				style="color: var(--c-subtext)"
 				onclick={() => (flareUpdateShowSettings = !flareUpdateShowSettings)}
 			>
 				{flareUpdateShowSettings ? 'Hide Fork Settings' : 'Fork & Branch Settings'}
 			</button>
 			<button
 				type="button"
-				class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
-				style="border-color: var(--c-cyan); color: var(--c-cyan)"
+				class="inline-flex min-h-8 items-center gap-1.5 font-semibold transition hover:underline disabled:opacity-45"
+				style="color: var(--c-cyan)"
 				disabled={flareUpdateVerifying || flareUpdateActive || flareUpdateDirty}
 				onclick={runFleetFlareVerify}
 			>
@@ -541,8 +548,8 @@
 			{#if flareUpdateActive}
 				<button
 					type="button"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold"
-					style="border-color: var(--c-crimson); color: var(--c-crimson)"
+					class="inline-flex min-h-8 items-center gap-1.5 font-semibold transition hover:underline"
+					style="color: var(--c-crimson)"
 					onclick={cancelFleetFlareUpdate}
 				>
 					<Square class="h-3.5 w-3.5" /> Cancel
@@ -550,8 +557,8 @@
 			{:else}
 				<button
 					type="button"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
-					style="background: var(--c-cyan); color: var(--c-bg)"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 font-semibold transition hover:bg-white/5 disabled:opacity-45"
+					style="border-color: var(--c-cyan); color: var(--c-cyan)"
 					disabled={flareUpdateBusy ||
 						maintActive ||
 						!flareUpdateActiveSettings.enabled ||
@@ -566,15 +573,18 @@
 	</div>
 
 	<!-- Quick per-run options bar -->
-	<div class="space-y-2 text-xs" style="color: var(--c-muted)">
+	<div
+		class="space-y-2 border-t pt-3 text-xs"
+		style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent); color: var(--c-muted)"
+	>
 		<div class="flex flex-wrap items-center gap-2.5">
-			<label class="flex items-center gap-1.5">
-				<span>One-run core:</span>
+			<label class="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none">
+				<span class="shrink-0">One-run core:</span>
 				<input
 					type="text"
 					placeholder={flareUpdateActiveSettings.core_repo_url}
 					bind:value={flareRepoUrlOverride}
-					class="w-72 rounded-lg border px-2 py-1 font-mono text-xs"
+					class="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-xs sm:w-72 sm:flex-none"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</label>
@@ -584,14 +594,14 @@
 					type="text"
 					placeholder={flareUpdateActiveSettings.core_branch}
 					bind:value={flareBranchOverride}
-					class="w-28 rounded-lg border px-2 py-1 font-mono text-xs"
+					class="w-28 rounded-md border px-2 py-1 font-mono text-xs"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</label>
 			<button
 				type="button"
-				class="rounded-lg border px-2.5 py-1 font-mono text-[11px] font-medium transition hover:bg-white/5"
-				style="border-color: var(--c-cyan); color: var(--c-cyan)"
+				class="font-mono text-[11px] font-medium transition hover:underline"
+				style="color: var(--c-cyan)"
 				title="Fill one-run override with upstream NVIDIA/hyperflare-inference @ main"
 				onclick={applyUpstreamMainOneRun}
 			>
@@ -600,8 +610,8 @@
 			{#if hasFlareOneRunOverride}
 				<button
 					type="button"
-					class="rounded-lg border px-2 py-1 text-[11px] transition hover:bg-white/5"
-					style="border-color: var(--c-border); color: var(--c-subtext)"
+					class="text-[11px] transition hover:underline"
+					style="color: var(--c-subtext)"
 					onclick={clearFlareOneRunOverrides}
 				>
 					Clear override
@@ -610,18 +620,18 @@
 		</div>
 		<div class="flex flex-wrap items-center gap-2.5">
 			<label
-				class="flex items-center gap-1.5"
+				class="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none"
 				title={flareUpdateActiveSettings.update_recipes
 					? 'Override hyperflare-recipes repository for this run only'
 					: 'Enable "Update hyperflare-recipes" in Fork & Branch Settings to override recipes'}
 			>
-				<span>One-run recipes:</span>
+				<span class="shrink-0">One-run recipes:</span>
 				<input
 					type="text"
 					placeholder={flareUpdateActiveSettings.recipes_repo_url}
 					bind:value={flareRecipesRepoUrlOverride}
 					disabled={!flareUpdateActiveSettings.update_recipes}
-					class="w-72 rounded-lg border px-2 py-1 font-mono text-xs disabled:opacity-45"
+					class="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-xs disabled:opacity-45 sm:w-72 sm:flex-none"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</label>
@@ -637,7 +647,7 @@
 					placeholder={flareUpdateActiveSettings.recipes_branch}
 					bind:value={flareRecipesBranchOverride}
 					disabled={!flareUpdateActiveSettings.update_recipes}
-					class="w-28 rounded-lg border px-2 py-1 font-mono text-xs disabled:opacity-45"
+					class="w-28 rounded-md border px-2 py-1 font-mono text-xs disabled:opacity-45"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</label>
@@ -653,15 +663,15 @@
 		{#if flareUpdateActiveSettings.update_diffusion_recipes}
 			<div class="flex flex-wrap items-center gap-2.5">
 				<label
-					class="flex items-center gap-1.5"
+					class="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none"
 					title="Override hyperflare-diffusion-recipes repository for this run only"
 				>
-					<span>One-run diffusion:</span>
+					<span class="shrink-0">One-run diffusion:</span>
 					<input
 						type="text"
 						placeholder={flareUpdateActiveSettings.diffusion_recipes_repo_url}
 						bind:value={flareDiffusionRepoUrlOverride}
-						class="w-72 rounded-lg border px-2 py-1 font-mono text-xs"
+						class="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-xs sm:w-72 sm:flex-none"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
@@ -674,7 +684,7 @@
 						type="text"
 						placeholder={flareUpdateActiveSettings.diffusion_recipes_branch}
 						bind:value={flareDiffusionBranchOverride}
-						class="w-28 rounded-lg border px-2 py-1 font-mono text-xs"
+						class="w-28 rounded-md border px-2 py-1 font-mono text-xs"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
@@ -685,8 +695,8 @@
 	<!-- Collapsible Default Fork & Branch Settings -->
 	{#if flareUpdateShowSettings}
 		<div
-			class="space-y-3 rounded-xl border p-3.5 text-xs"
-			style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 50%, transparent)"
+			class="space-y-3 border-t pt-3.5 text-xs"
+			style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
 		>
 			<div class="flex flex-wrap items-center justify-between gap-2">
 				<span class="font-semibold" style="color: var(--c-subtext)">
@@ -694,8 +704,8 @@
 				</span>
 				<button
 					type="button"
-					class="rounded-lg border px-2.5 py-1 font-mono text-[11px] font-medium transition hover:bg-white/5"
-					style="border-color: var(--c-cyan); color: var(--c-cyan)"
+					class="font-mono text-[11px] font-medium transition hover:underline"
+					style="color: var(--c-cyan)"
 					onclick={applyUpstreamMainDefault}
 				>
 					Switch default to Upstream NVIDIA (main)
@@ -707,8 +717,8 @@
 					<input
 						type="text"
 						bind:value={flareUpdateDraft.core_repo_url}
-						class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
-						style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+						class="w-full rounded-md border px-2.5 py-1.5 font-mono text-xs"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
 				<label class="space-y-1">
@@ -716,8 +726,8 @@
 					<input
 						type="text"
 						bind:value={flareUpdateDraft.core_branch}
-						class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
-						style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+						class="w-full rounded-md border px-2.5 py-1.5 font-mono text-xs"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
 				<label class="space-y-1">
@@ -725,8 +735,8 @@
 					<input
 						type="text"
 						bind:value={flareUpdateDraft.core_dir}
-						class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs"
-						style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+						class="w-full rounded-md border px-2.5 py-1.5 font-mono text-xs"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
 				<label class="space-y-1">
@@ -735,8 +745,8 @@
 						type="text"
 						bind:value={flareUpdateDraft.recipes_repo_url}
 						disabled={!flareUpdateDraft.update_recipes}
-						class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
-						style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+						class="w-full rounded-md border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
 				<label class="space-y-1">
@@ -745,8 +755,8 @@
 						type="text"
 						bind:value={flareUpdateDraft.recipes_branch}
 						disabled={!flareUpdateDraft.update_recipes}
-						class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
-						style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+						class="w-full rounded-md border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
 				<label class="space-y-1">
@@ -755,8 +765,8 @@
 						type="text"
 						bind:value={flareUpdateDraft.recipes_dir}
 						disabled={!flareUpdateDraft.update_recipes}
-						class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
-						style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+						class="w-full rounded-md border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
 				<label class="space-y-1">
@@ -765,8 +775,8 @@
 						type="text"
 						bind:value={flareUpdateDraft.diffusion_recipes_repo_url}
 						disabled={!flareUpdateDraft.update_diffusion_recipes}
-						class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
-						style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+						class="w-full rounded-md border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
 				<label class="space-y-1">
@@ -775,8 +785,8 @@
 						type="text"
 						bind:value={flareUpdateDraft.diffusion_recipes_branch}
 						disabled={!flareUpdateDraft.update_diffusion_recipes}
-						class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
-						style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+						class="w-full rounded-md border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
 				<label class="space-y-1">
@@ -785,8 +795,8 @@
 						type="text"
 						bind:value={flareUpdateDraft.diffusion_recipes_dir}
 						disabled={!flareUpdateDraft.update_diffusion_recipes}
-						class="w-full rounded-lg border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
-						style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+						class="w-full rounded-md border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
 			</div>
@@ -794,7 +804,7 @@
 			<div class="flex flex-wrap items-center justify-between gap-3 pt-1">
 				<div class="flex flex-wrap items-center gap-4" style="color: var(--c-subtext)">
 					<label
-						class="flex cursor-pointer items-center gap-1.5 select-none font-semibold"
+						class="flex cursor-pointer items-center gap-1.5 font-semibold select-none"
 						style="color: var(--c-text)"
 					>
 						<input
@@ -841,8 +851,8 @@
 							<span style="color: var(--c-muted)">Recipes scope:</span>
 							<select
 								bind:value={flareUpdateDraft.recipes_nodes}
-								class="rounded-lg border px-2 py-1 text-xs"
-								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+								class="rounded-md border px-2 py-1 text-xs"
+								style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 							>
 								<option value="all">All Sparks (multi-node Ignition)</option>
 								<option value="controller">Controller only</option>
@@ -853,7 +863,7 @@
 
 				<button
 					type="button"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
 					style="background: var(--c-accent); color: var(--c-bg)"
 					disabled={flareUpdateSaving}
 					onclick={saveFlareUpdateConfig}
@@ -912,7 +922,10 @@
 
 	<!-- Live Per-Node Build & Install Logs -->
 	{#if flareUpdateJob}
-		<div class="space-y-2">
+		<div
+			class="space-y-2 border-t pt-3"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
 			<div
 				class="flex flex-wrap items-center justify-between gap-2 text-[11px]"
 				style="color: var(--c-muted)"
@@ -925,28 +938,30 @@
 						</code>
 					{/if}
 				</span>
-				<div class="flex flex-wrap items-center gap-1">
+				<div class="flex flex-wrap items-center gap-3">
 					{#if flareLogsExpanded}
-						{#each flareUpdateJob.order as nodeName (nodeName)}
-							{@const ns = flareUpdateJob.nodes[nodeName]}
-							<button
-								type="button"
-								class="rounded-lg border px-2 py-0.5 font-mono text-[11px]"
-								style="
-											border-color: {flareActiveNodeTab === nodeName ? 'var(--c-cyan)' : 'var(--c-border)'};
-											color: {statusColor(ns?.status ?? 'pending')};
-										"
-								onclick={() => (flareActiveNodeTab = nodeName)}
-							>
-								{nodeName}: {ns?.status}
-							</button>
-						{/each}
+						<div class="flex flex-wrap items-center gap-2.5 lg:hidden">
+							{#each flareUpdateJob.order as nodeName (nodeName)}
+								{@const ns = flareUpdateJob.nodes[nodeName]}
+								<button
+									type="button"
+									class="border-b-2 pb-0.5 font-mono text-[11px] transition"
+									style="
+										border-color: {flareActiveNodeTab === nodeName ? 'var(--c-cyan)' : 'transparent'};
+										color: {statusColor(ns?.status ?? 'pending')};
+									"
+									onclick={() => (flareActiveNodeTab = nodeName)}
+								>
+									{nodeName}: {ns?.status}
+								</button>
+							{/each}
+						</div>
 					{/if}
 					{#if !flareUpdateActive}
 						<button
 							type="button"
-							class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:bg-white/5"
-							style="border-color: var(--c-border); color: var(--c-subtext)"
+							class="inline-flex items-center gap-1 text-[11px] font-medium transition hover:underline"
+							style="color: var(--c-subtext)"
 							onclick={toggleFlareLogs}
 							title={flareLogsExpanded
 								? 'Close the finished update logs now'
@@ -961,8 +976,8 @@
 						<button
 							type="button"
 							disabled={flareUpdateClearing}
-							class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-45"
-							style="border-color: var(--c-border); color: var(--c-muted)"
+							class="inline-flex items-center gap-1 text-[11px] font-medium transition hover:underline disabled:opacity-45"
+							style="color: var(--c-muted)"
 							onclick={clearFleetFlareUpdate}
 						>
 							<Trash2 class="h-3 w-3" /> Clear
@@ -973,21 +988,21 @@
 			{#if flareLogsExpanded}
 				{#if flareUpdateJob.order.length > 0}
 					<div
-						class="hidden gap-2 lg:grid"
-						style="grid-template-columns: repeat({Math.min(
-							4,
-							flareUpdateJob.order.length
-						)}, minmax(0, 1fr))"
+						class="hidden divide-x border-t lg:grid"
+						style="
+							grid-template-columns: repeat({Math.min(4, flareUpdateJob.order.length)}, minmax(0, 1fr));
+							border-color: color-mix(in srgb, var(--c-border) 35%, transparent);
+						"
 					>
 						{#each flareUpdateJob.order as nodeName (nodeName)}
 							{@const ns = flareUpdateJob.nodes[nodeName]}
 							<div
-								class="flex flex-col overflow-hidden rounded-xl border"
-								style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+								class="flex min-w-0 flex-col"
+								style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
 							>
 								<div
 									class="flex items-center justify-between border-b px-2.5 py-1.5 font-mono text-[11px]"
-									style="background: var(--c-surface-alt); border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+									style="border-color: color-mix(in srgb, var(--c-border) 28%, transparent)"
 								>
 									<span class="font-bold" style="color: var(--c-text)">
 										{nodeName}{#if nodeName === flareUpdateCtrlName}
@@ -998,7 +1013,7 @@
 								<div
 									use:autoScroll={{ watch: ns?.log.length ?? 0, enabled: flareUpdateActive }}
 									class="h-44 overflow-y-auto p-2 font-mono text-[10px] leading-relaxed"
-									style="color: var(--c-subtext)"
+									style="background: var(--c-bg); color: var(--c-subtext)"
 								>
 									{#if ns?.log.length}
 										{#each ns.log as line, idx (idx)}
@@ -1015,13 +1030,13 @@
 				{#if flareActiveNodeTab && flareUpdateJob.nodes[flareActiveNodeTab]}
 					{@const ns = flareUpdateJob.nodes[flareActiveNodeTab]}
 					<div
-						class="overflow-hidden rounded-xl border lg:hidden"
-						style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+						class="border-t pt-2 lg:hidden"
+						style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 					>
 						<div
 							use:autoScroll={{ watch: ns.log.length, enabled: flareUpdateActive }}
 							class="h-48 overflow-y-auto p-2.5 font-mono text-[11px] leading-relaxed"
-							style="color: var(--c-subtext)"
+							style="background: var(--c-bg); color: var(--c-subtext)"
 						>
 							{#each ns.log as line, idx (idx)}
 								<div class="whitespace-pre-wrap break-all">{line}</div>

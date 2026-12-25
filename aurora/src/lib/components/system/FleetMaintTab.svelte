@@ -373,15 +373,17 @@
 			<div class="flex flex-col justify-between gap-2.5 sm:flex-row sm:items-center">
 				<div class="flex flex-wrap items-center gap-2 text-xs">
 					<span
-						class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold"
-						style="
-							background: color-mix(in srgb, {fleetHasWorkloads ? 'var(--c-amber)' : 'var(--c-ok)'} 16%, transparent);
-							color: {fleetHasWorkloads ? 'var(--c-amber)' : 'var(--c-ok)'};
-						"
+						class="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold"
+						style="color: {fleetHasWorkloads ? 'var(--c-amber)' : 'var(--c-ok)'}"
 					>
+						<span
+							class="h-2 w-2 rounded-full"
+							style="background: {fleetHasWorkloads ? 'var(--c-amber)' : 'var(--c-ok)'}"
+						></span>
 						{fleetHasWorkloads ? 'Workloads Running' : 'Fleet Idle'}
 					</span>
 					<span style="color: var(--c-subtext)">
+						·
 						{#if fleetHasWorkloads}
 							{[
 								runningFlareNames.length
@@ -414,8 +416,8 @@
 			</div>
 			{#if fleetDownActiveNotice.length > 0}
 				<div
-					class="flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
-					style="background: color-mix(in srgb, var(--c-amber) 12%, var(--c-bg)); border-color: var(--c-amber)"
+					class="flex items-start justify-between gap-2 border-t border-l-2 pt-2 pl-2.5 text-xs"
+					style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent); border-left-color: var(--c-amber)"
 				>
 					<div class="flex items-start gap-2">
 						<AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" style="color: var(--c-amber)" />
@@ -458,7 +460,7 @@
 											: maintJob.state === 'cancelled'
 												? 'muted'
 												: 'cyan'}
-								size="md"
+								size="xs"
 								mono
 							>
 								{maintJob.state.replaceAll('_', ' ')}
@@ -471,7 +473,7 @@
 					</p>
 				</div>
 
-				<div class="flex flex-wrap items-center gap-2">
+				<div class="flex flex-wrap items-center gap-3">
 					<label class="flex cursor-pointer items-center gap-1.5 text-xs select-none" style="color: var(--c-muted)">
 						<input type="checkbox" bind:checked={forceUpdate} class="accent-[var(--c-accent)]" />
 						<span>Force while serving</span>
@@ -480,7 +482,7 @@
 					{#if maintActive}
 						<button
 							type="button"
-							class="inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold disabled:opacity-45"
+							class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold disabled:opacity-45"
 							style="border-color: var(--c-crimson); color: var(--c-crimson)"
 							disabled={anyMaintBusy}
 							onclick={cancelMaintenance}
@@ -490,7 +492,7 @@
 					{:else}
 						<button
 							type="button"
-							class="inline-flex min-h-10 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
+							class="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
 							style="background: var(--c-accent); color: var(--c-bg)"
 							disabled={anyMaintBusy}
 							onclick={startMaintenanceUpdate}
@@ -505,8 +507,8 @@
 			<!-- Post-Reboot Readiness Verification Banner -->
 			{#if maintJob?.state === 'verifying_reboot'}
 				<div
-					class="flex items-start gap-2.5 rounded-xl border p-3.5 text-xs"
-					style="background: color-mix(in srgb, var(--c-cyan) 10%, var(--c-bg)); border-color: var(--c-cyan)"
+					class="flex items-start gap-2.5 border-t border-l-2 pt-3 pl-3 text-xs"
+					style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent); border-left-color: var(--c-cyan)"
 				>
 					<RefreshCw class="mt-0.5 h-4 w-4 shrink-0 animate-spin" style="color: var(--c-cyan)" />
 					<div>
@@ -523,8 +525,8 @@
 			<!-- Gated "Reboot or Shutdown Now?" Confirmation Prompt -->
 			{#if maintJob?.state === 'awaiting_reboot'}
 				<div
-					class="flex flex-col justify-between gap-3 rounded-xl border p-3.5 sm:flex-row sm:items-center"
-					style="background: color-mix(in srgb, var(--c-amber) 12%, var(--c-bg)); border-color: var(--c-amber)"
+					class="flex flex-col justify-between gap-3 border-t border-l-2 pt-3 pl-3 sm:flex-row sm:items-center"
+					style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent); border-left-color: var(--c-amber)"
 				>
 					<div class="flex items-start gap-2.5 text-xs">
 						<Power class="mt-0.5 h-4 w-4 shrink-0" style="color: var(--c-amber)" />
@@ -538,11 +540,11 @@
 							</p>
 						</div>
 					</div>
-					<div class="flex shrink-0 flex-wrap gap-2">
+					<div class="flex shrink-0 flex-wrap items-center gap-3">
 						<button
 							type="button"
-							class="min-h-10 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5"
-							style="border-color: var(--c-border); color: var(--c-text)"
+							class="min-h-9 px-2 text-xs font-medium transition hover:underline"
+							style="color: var(--c-subtext)"
 							disabled={anyMaintBusy}
 							onclick={dismissReboot}
 						>
@@ -550,7 +552,7 @@
 						</button>
 						<button
 							type="button"
-							class="inline-flex min-h-10 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110"
+							class="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold transition hover:brightness-110"
 							style="background: var(--c-amber); color: var(--c-bg)"
 							disabled={anyMaintBusy}
 							onclick={confirmReboot}
@@ -563,7 +565,7 @@
 							label="Shutdown Fleet"
 							confirmLabel="Confirm Shutdown"
 							tone="crimson"
-							sizeClass="min-h-10"
+							sizeClass="min-h-9"
 							disabled={anyMaintBusy}
 							onconfirm={confirmPostUpgradeShutdown}
 						>
@@ -589,6 +591,7 @@
 							: maintJob.state === 'failed'
 								? 'crimson'
 								: 'muted'}
+						size="xs"
 						mono
 					>
 						{maintJob.state.replaceAll('_', ' ')}
@@ -597,11 +600,11 @@
 						{maintJob.order.join(' · ')}
 					</span>
 				</div>
-				<div class="flex items-center gap-2">
+				<div class="flex items-center gap-3">
 					<button
 						type="button"
-						class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:bg-white/5"
-						style="border-color: var(--c-border); color: var(--c-subtext)"
+						class="inline-flex items-center gap-1 text-[11px] font-medium transition hover:underline"
+						style="color: var(--c-subtext)"
 						onclick={() => (showFinishedLogs = !showFinishedLogs)}
 					>
 						{#if logsExpanded}
@@ -613,8 +616,8 @@
 					<button
 						type="button"
 						disabled={anyMaintBusy}
-						class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-45"
-						style="border-color: var(--c-border); color: var(--c-muted)"
+						class="inline-flex items-center gap-1 text-[11px] font-medium transition hover:underline disabled:opacity-45"
+						style="color: var(--c-muted)"
 						onclick={clearMaintenanceJob}
 					>
 						<Trash2 class="h-3 w-3" /> Clear
@@ -626,14 +629,17 @@
 		{#if logsExpanded}
 			<!-- Desktop: 3-Pane Peer Log Viewer with Synced Scrollbar + Hover-to-Individual Scroll -->
 			{#if peerNames.length > 0}
-				<section class="cockpit-card hidden space-y-3 p-4 lg:block">
-					<div class="flex flex-wrap items-center justify-between gap-3 text-xs">
-						<div class="flex items-center gap-2">
+				<section class="cockpit-card hidden overflow-hidden lg:block">
+					<div
+						class="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-2.5 text-xs"
+						style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+					>
+						<div class="flex items-center gap-2.5">
 							<span class="font-bold uppercase" style="color: var(--c-subtext)">
 								Peer Upgrade Logs ({peerNames.join(' · ')})
 							</span>
 							<span
-								class="cockpit-pill inline-flex items-center gap-1.5 px-2.5 py-0.5 text-[11px]"
+								class="inline-flex items-center gap-1 text-[11px]"
 								style="color: {hoveredPeer ? 'var(--c-cyan)' : syncScrollEnabled ? 'var(--c-ok)' : 'var(--c-muted)'}"
 							>
 								{#if hoveredPeer}
@@ -663,8 +669,8 @@
 							</label>
 							<button
 								type="button"
-								class="rounded-lg border px-2.5 py-1 text-[11px] font-medium"
-								style="border-color: var(--c-border); color: var(--c-subtext)"
+								class="text-[11px] font-medium transition hover:underline"
+								style="color: var(--c-subtext)"
 								onclick={() => (syncScrollEnabled = !syncScrollEnabled)}
 							>
 								{syncScrollEnabled ? 'Lock Sync: ON' : 'Lock Sync: OFF'}
@@ -672,17 +678,18 @@
 						</div>
 					</div>
 
-					<div class="grid grid-cols-3 gap-3">
+					<div
+						class="grid grid-cols-3 divide-x"
+						style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+					>
 						{#each peerNames as peer (peer)}
 							{@const st = maintJob.nodes[peer]}
 							{@const isHovered = hoveredPeer === peer}
 							<div
-								class="flex flex-col overflow-hidden rounded-xl border transition"
+								class="flex min-w-0 flex-col border-t-2 transition"
 								style="
-									background: var(--c-bg);
-									border-color: {isHovered
-									? 'var(--c-cyan)'
-									: 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+									border-color: color-mix(in srgb, var(--c-border) 30%, transparent);
+									border-top-color: {isHovered ? 'var(--c-cyan)' : 'transparent'};
 								"
 								role="region"
 								aria-label="{peer} upgrade log"
@@ -693,15 +700,15 @@
 							>
 								<div
 									class="flex items-center justify-between border-b px-3 py-2 text-xs"
-									style="background: var(--c-surface-alt); border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+									style="border-color: color-mix(in srgb, var(--c-border) 28%, transparent)"
 								>
 									<span class="font-mono font-bold" style="color: var(--c-text)">{peer}</span>
 									<div class="flex items-center gap-1.5">
 										{#if isHovered}
-											<span class="text-[10px]" style="color: var(--c-cyan)">solo scroll</span>
+											<span class="text-[10px]" style="color: var(--c-cyan)">solo scroll ·</span>
 										{/if}
 										<span
-											class="rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold uppercase"
+											class="font-mono text-[10px] font-semibold uppercase"
 											style="color: {statusColor(st.status)}"
 										>
 											{st.status}
@@ -712,7 +719,7 @@
 									bind:this={peerEls[peer]}
 									onscroll={(e) => handlePeerScroll(peer, e.currentTarget)}
 									class="h-72 overflow-y-auto p-2.5 font-mono text-[11px] leading-relaxed"
-									style="color: var(--c-subtext)"
+									style="background: var(--c-bg); color: var(--c-subtext)"
 								>
 									{#each st.log as line, idx (idx)}
 										<div class="py-0.5 break-all whitespace-pre-wrap">{line}</div>
@@ -733,7 +740,7 @@
 				>
 					<div
 						class="flex items-center justify-between border-b px-4 py-2.5 text-xs"
-						style="background: var(--c-surface-alt); border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+						style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 					>
 						<div class="flex items-center gap-2">
 							<span class="font-mono font-bold" style="color: var(--c-accent)">{controllerName}</span>
@@ -763,14 +770,17 @@
 
 			<!-- Mobile: Tabbed Node Logs (clean on S23 Ultra 412px) -->
 			<section class="cockpit-card overflow-hidden lg:hidden">
-				<div class="flex gap-1 overflow-x-auto border-b p-2" style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)">
+				<div
+					class="flex gap-4 overflow-x-auto border-b px-3"
+					style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+				>
 					{#each maintJob.order as nodeName (nodeName)}
 						{@const st = maintJob.nodes[nodeName]}
 						<button
 							type="button"
-							class="flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 font-mono text-xs font-semibold"
+							class="-mb-px flex shrink-0 items-center gap-1.5 border-b-2 py-2 font-mono text-xs font-semibold transition"
 							style="
-								background: {mobileMaintNode === nodeName ? 'var(--c-surface-alt)' : 'var(--c-bg)'};
+								border-color: {mobileMaintNode === nodeName ? 'var(--c-accent)' : 'transparent'};
 								color: {mobileMaintNode === nodeName ? 'var(--c-accent)' : 'var(--c-muted)'};
 							"
 							onclick={() => (mobileMaintNode = nodeName)}

@@ -9,7 +9,6 @@
 		Trash2
 	} from '@lucide/svelte';
 	import { apiPost } from '$lib/api';
-	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { coreCardTone, coreLocalStatusLabel, corePrimaryAction } from '$lib/coreStatus';
 	import { fmtBytes } from '$lib/format';
 	import { hfRepoUrl } from '$lib/hf';
@@ -115,10 +114,15 @@
 <div class="grid min-w-0 gap-3">
 	{#each repos as repo (repo.repository)}
 		{@const repoUrl = hfRepoUrl(repo.repository)}
-		<article class="cockpit-card min-w-0 space-y-3 overflow-hidden p-3.5 sm:p-4">
-			<div class="flex min-w-0 flex-wrap items-start justify-between gap-2">
-				<div class="min-w-0 flex-1">
-					<div class="flex min-w-0 flex-wrap items-center gap-1.5">
+		{@const headerMeta = [
+			repo.source_name,
+			repo.modality === 'diffusion' ? 'Diffusion' : repo.modality === 'omni' ? 'Omni' : null,
+			repo.gated ? 'Gated' : null
+		].filter(Boolean)}
+		<article class="cockpit-card min-w-0 overflow-hidden">
+			<div class="flex min-w-0 flex-wrap items-start justify-between gap-2 px-4 py-3">
+				<div class="min-w-0 flex-1 space-y-0.5">
+					<div class="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
 						<h2 class="min-w-0 break-all font-mono text-sm font-bold" style="color: var(--c-text)">
 							{#if repoUrl}
 								<a
@@ -136,28 +140,12 @@
 								{repo.repository}
 							{/if}
 						</h2>
-						<span
-							class="cockpit-pill shrink-0 px-2 py-0.5 text-[10px]"
-							style="color: var(--c-muted)"
-						>
-							{repo.source_name}
+						<span class="font-mono text-[11px]" style="color: var(--c-muted)">
+							{headerMeta.join(' · ')}
 						</span>
-						{#if repo.modality === 'diffusion'}
-							<StatusBadge tone="violet" size="xs" class="shrink-0">Diffusion</StatusBadge>
-						{:else if repo.modality === 'omni'}
-							<StatusBadge tone="cyan" size="xs" class="shrink-0">Omni</StatusBadge>
-						{/if}
-						{#if repo.gated}
-							<span
-								class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
-								style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)"
-							>
-								GATED
-							</span>
-						{/if}
 					</div>
 					{#if repo.base_model}
-						<p class="mt-0.5 break-all text-xs" style="color: var(--c-muted)">
+						<p class="break-all text-xs" style="color: var(--c-muted)">
 							Base: {repo.base_model}
 						</p>
 					{/if}
@@ -165,8 +153,8 @@
 
 				<button
 					type="button"
-					class="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
-					style="border-color: var(--c-accent); color: var(--c-accent)"
+					class="inline-flex min-h-8 shrink-0 items-center gap-1.5 text-xs font-semibold transition hover:underline"
+					style="color: var(--c-accent)"
 					onclick={() => onInspect(repo.repository)}
 				>
 					<Search class="h-3.5 w-3.5" />
@@ -174,144 +162,135 @@
 				</button>
 			</div>
 
-			<div class="grid min-w-0 gap-2 sm:grid-cols-2">
+			<div
+				class="divide-y border-t"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+			>
 				{#each repo.variants as v (v.revision)}
 					{@const tone = coreCardTone(v)}
 					{@const primaryAction = corePrimaryAction(v)}
 					{@const dKey = variantKey(repo.repository, v.revision)}
 					{@const descState = described[dKey]}
 					{@const canDescribe = isLocallyInspectable(v)}
+					{@const statusColor =
+						tone === 'ok' ? 'var(--c-ok)' : tone === 'amber' ? 'var(--c-amber)' : 'var(--c-muted)'}
+					{@const variantMeta = [
+						v.matches_cluster ? `Matches ${clusterPlatform}` : null,
+						v.total_bytes ? fmtBytes(v.total_bytes, 1) : null,
+						v.has_engram ? 'Engram' : null
+					].filter(Boolean)}
 					<div
-						class="flex min-w-0 flex-col justify-between gap-2 overflow-hidden rounded-xl border p-3 text-xs"
-						style="
-							background: var(--c-bg);
-							border-color: {tone === 'ok'
-							? 'color-mix(in srgb, var(--c-ok) 55%, transparent)'
-							: tone === 'amber'
-								? 'color-mix(in srgb, var(--c-amber) 60%, transparent)'
-								: 'color-mix(in srgb, var(--c-border) 35%, transparent)'};
-						"
+						class="min-w-0 space-y-2 px-4 py-2.5 text-xs"
+						style="border-color: color-mix(in srgb, var(--c-border) 28%, transparent)"
 					>
-						<div class="space-y-1">
-							<div class="flex flex-wrap items-center gap-1.5">
-								<span class="font-mono font-bold" style="color: var(--c-text)">{v.revision}</span>
-								{#if v.matches_cluster}
+						<div class="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+							<div class="min-w-0 space-y-0.5">
+								<div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
 									<span
-										class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
-										style="background: color-mix(in srgb, var(--c-ok) 18%, transparent); color: var(--c-ok)"
-									>
-										Matches {clusterPlatform}
+										class="h-2 w-2 shrink-0 rounded-full"
+										style="background: {tone === 'ok'
+											? 'var(--c-ok)'
+											: tone === 'amber'
+												? 'var(--c-amber)'
+												: 'var(--c-border)'}"
+										title={coreLocalStatusLabel(v.local_status)}
+									></span>
+									<span class="font-mono font-bold" style="color: var(--c-text)">
+										{v.revision}
 									</span>
-								{/if}
-								{#if v.total_bytes}
-									<span class="tabular font-mono text-[11px]" style="color: var(--c-subtext)">
-										{fmtBytes(v.total_bytes, 1)}
-									</span>
-								{/if}
-								{#if v.has_engram}
-									<span
-										class="rounded px-1.5 py-0.5 font-mono text-[10px]"
-										style="background: color-mix(in srgb, var(--c-violet) 18%, transparent); color: var(--c-violet)"
-									>
-										ENGRAM
-									</span>
+									{#if variantMeta.length > 0}
+										<span class="tabular font-mono text-[11px]" style="color: var(--c-subtext)">
+											{variantMeta.join(' · ')}
+										</span>
+									{/if}
+								</div>
+
+								{#if v.cached_on_nodes && v.cached_on_nodes.length > 0}
+									<div class="font-mono text-[11px]" style="color: var(--c-ok)">
+										Cached on: {v.cached_on_nodes.join(', ')}
+									</div>
+								{:else}
+									<div class="text-[11px]" style="color: {statusColor}">
+										{coreLocalStatusLabel(v.local_status)}
+									</div>
 								{/if}
 							</div>
 
-							{#if v.cached_on_nodes && v.cached_on_nodes.length > 0}
-								<div class="font-mono text-[11px]" style="color: var(--c-ok)">
-									Cached on: {v.cached_on_nodes.join(', ')}
-								</div>
-							{:else}
-								<div
-									class="text-[11px]"
-									style="color: {tone === 'ok'
-										? 'var(--c-ok)'
-										: tone === 'amber'
+							<div class="flex flex-wrap items-center gap-3 text-[11px] sm:shrink-0">
+								{#if primaryAction !== 'none'}
+									{@const isUpdate = primaryAction === 'update'}
+									{@const isRedownload = primaryAction === 'redownload'}
+									<button
+										type="button"
+										class="inline-flex min-h-8 items-center gap-1 font-semibold transition hover:underline"
+										style="color: {isUpdate
 											? 'var(--c-amber)'
-											: 'var(--c-muted)'}"
-								>
-									Local status: {coreLocalStatusLabel(v.local_status)}
-								</div>
-							{/if}
-						</div>
-
-						<div class="flex flex-wrap gap-1.5">
-							{#if primaryAction !== 'none'}
-								{@const isUpdate = primaryAction === 'update'}
-								{@const isRedownload = primaryAction === 'redownload'}
-								<button
-									type="button"
-									class="inline-flex min-h-8 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition hover:brightness-110"
-									style={isUpdate
-										? 'background: var(--c-amber); color: var(--c-bg)'
-										: isRedownload
-											? 'border: 1px solid var(--c-border); color: var(--c-subtext)'
-											: 'background: var(--c-accent); color: var(--c-bg)'}
-									title={isUpdate
-										? `Download the newer commit on ${v.revision}`
-										: isRedownload
-											? 'Re-download to verify this core against the latest branch commit'
-											: undefined}
-									onclick={() =>
-										onDownload({
-											repository: repo.repository,
-											revision: v.revision,
-											mode: 'hf',
-											target: 'cores',
-											dir_name: v.dir_name
-										})}
-								>
-									{#if isUpdate}
-										<ArrowUpCircle class="h-3 w-3" />
-									{:else}
-										<Download class="h-3 w-3" />
-									{/if}
-									{isUpdate ? 'Update' : isRedownload ? 'Re-download' : 'Download'}
-								</button>
-							{/if}
-							{#if canDescribe}
-								<button
-									type="button"
-									class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-50"
-									style="border-color: var(--c-border); color: {descState
-										? 'var(--c-accent)'
-										: 'var(--c-cyan)'}"
-									disabled={descState?.loading}
-									title="Run offline flare inspect --frontend --json to inspect reasoning_effort, deployments, and speech metadata"
-									onclick={() => void describeVariant(repo.repository, v)}
-								>
-									{#if descState && !descState.loading}
-										<ChevronUp class="h-3 w-3" />
-										Hide
-									{:else}
-										<Info class="h-3 w-3" />
-										{descState?.loading ? 'Inspecting…' : 'Inspect'}
-									{/if}
-								</button>
-							{/if}
-							{#if v.local_status !== 'not_downloaded'}
-								<button
-									type="button"
-									class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] transition hover:bg-white/5"
-									style="border-color: color-mix(in srgb, var(--c-crimson) 55%, transparent); color: var(--c-crimson)"
-									onclick={() =>
-										onDelete({
-											dir_name: v.dir_name,
-											target: 'cores',
-											label: `${repo.repository} (${v.revision})`
-										})}
-								>
-									<Trash2 class="h-3 w-3" />
-									Delete
-								</button>
-							{/if}
+											: isRedownload
+												? 'var(--c-subtext)'
+												: 'var(--c-accent)'}"
+										title={isUpdate
+											? `Download the newer commit on ${v.revision}`
+											: isRedownload
+												? 'Re-download to verify this core against the latest branch commit'
+												: undefined}
+										onclick={() =>
+											onDownload({
+												repository: repo.repository,
+												revision: v.revision,
+												mode: 'hf',
+												target: 'cores',
+												dir_name: v.dir_name
+											})}
+									>
+										{#if isUpdate}
+											<ArrowUpCircle class="h-3 w-3" />
+										{:else}
+											<Download class="h-3 w-3" />
+										{/if}
+										{isUpdate ? 'Update' : isRedownload ? 'Re-download' : 'Download'}
+									</button>
+								{/if}
+								{#if canDescribe}
+									<button
+										type="button"
+										class="inline-flex min-h-8 items-center gap-1 font-medium transition hover:underline disabled:opacity-50"
+										style="color: {descState ? 'var(--c-accent)' : 'var(--c-cyan)'}"
+										disabled={descState?.loading}
+										title="Run offline flare inspect --frontend --json to inspect reasoning_effort, deployments, and speech metadata"
+										onclick={() => void describeVariant(repo.repository, v)}
+									>
+										{#if descState && !descState.loading}
+											<ChevronUp class="h-3 w-3" />
+											Hide
+										{:else}
+											<Info class="h-3 w-3" />
+											{descState?.loading ? 'Inspecting…' : 'Inspect'}
+										{/if}
+									</button>
+								{/if}
+								{#if v.local_status !== 'not_downloaded'}
+									<button
+										type="button"
+										class="inline-flex min-h-8 items-center gap-1 font-medium transition hover:underline"
+										style="color: var(--c-crimson)"
+										onclick={() =>
+											onDelete({
+												dir_name: v.dir_name,
+												target: 'cores',
+												label: `${repo.repository} (${v.revision})`
+											})}
+									>
+										<Trash2 class="h-3 w-3" />
+										Delete
+									</button>
+								{/if}
+							</div>
 						</div>
 
 						{#if descState}
 							<div
-								class="mt-1 space-y-2 border-t pt-2.5 text-[11px]"
-								style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
+								class="space-y-2 border-t pt-2.5 text-[11px]"
+								style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 							>
 								{#if descState.error}
 									<p class="font-mono" style="color: var(--c-crimson)">{descState.error}</p>
@@ -327,8 +306,8 @@
 											<label class="inline-flex items-center gap-1.5" style="color: var(--c-muted)">
 												<span>Deployment</span>
 												<select
-													class="rounded border px-1.5 py-0.5 font-mono text-[11px] outline-none"
-													style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+													class="rounded-md border px-1.5 py-0.5 font-mono text-[11px] outline-none"
+													style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 													value={info.deployment ?? info.deployments[0]}
 													disabled={descState.loading}
 													onchange={(e) =>
@@ -355,7 +334,7 @@
 											Reasoning Effort
 										</div>
 										{#if info.reasoning_effort && info.reasoning_effort.values.length > 0}
-											<div class="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono">
+											<div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono">
 												{#each info.reasoning_effort.values as val (val)}
 													{@const isDefault = info.reasoning_effort.default_value === val}
 													<span

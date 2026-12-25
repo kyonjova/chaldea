@@ -133,8 +133,11 @@
 <!-- TAB 2: Doctor & Companion Tools -->
 <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
 	<!-- Doctor Preflight -->
-	<section class="cockpit-card space-y-3 p-4">
-		<div class="flex items-center justify-between">
+	<section class="cockpit-card overflow-hidden">
+		<div
+			class="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
 			<div
 				class="flex items-center gap-2 text-xs font-bold uppercase"
 				style="color: var(--c-accent)"
@@ -142,11 +145,11 @@
 				<ShieldCheck class="h-4 w-4" />
 				Chaldea Doctor ({doctor?.host ?? 'controller'})
 			</div>
-			<div class="flex flex-wrap items-center gap-1.5">
+			<div class="flex flex-wrap items-center gap-3 text-xs">
 				<button
 					type="button"
-					class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
-					style="border-color: var(--c-border); color: var(--c-subtext)"
+					class="inline-flex min-h-8 items-center gap-1 font-medium transition hover:underline disabled:opacity-45"
+					style="color: var(--c-subtext)"
 					disabled={loadingDoctor}
 					onclick={() => loadDoctor(false)}
 				>
@@ -155,46 +158,56 @@
 				</button>
 				<button
 					type="button"
-					class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
-					style="border-color: var(--c-border); color: var(--c-accent)"
+					class="inline-flex min-h-8 items-center gap-1 font-semibold transition hover:underline disabled:opacity-45"
+					style="color: var(--c-accent)"
 					disabled={loadingDoctor}
 					onclick={() => loadDoctor(true)}
 				>
 					Probe SSH Peers
 				</button>
-				<select
-					bind:value={fabricMode}
-					aria-label="Orbit fabric check mode"
-					title="Read-only Orbit fabric check mode; Chaldea never passes --write"
-					class="min-h-8 rounded-lg border px-2 text-xs outline-none"
-					style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-				>
-					<option value="ring">Fabric: ring</option>
-					<option value="chain">Fabric: chain</option>
-					<option value="ring,proxy">Fabric: ring + proxy</option>
-					<option value="chain,proxy">Fabric: chain + proxy</option>
-					<option value="ring,switch-only">Fabric: ring switch-only</option>
-					<option value="chain,switch-only">Fabric: chain switch-only</option>
-				</select>
-				<button
-					type="button"
-					class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs transition hover:bg-white/5"
-					style="border-color: var(--c-border); color: var(--c-cyan)"
-					disabled={loadingDoctor}
-					onclick={() => probeFabric()}
-				>
-					Probe Fabric
-				</button>
+				<div class="inline-flex items-center gap-1.5">
+					<select
+						bind:value={fabricMode}
+						aria-label="Orbit fabric check mode"
+						title="Read-only Orbit fabric check mode; Chaldea never passes --write"
+						class="min-h-8 rounded-md border px-2 text-xs outline-none"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+					>
+						<option value="ring">Fabric: ring</option>
+						<option value="chain">Fabric: chain</option>
+						<option value="ring,proxy">Fabric: ring + proxy</option>
+						<option value="chain,proxy">Fabric: chain + proxy</option>
+						<option value="ring,switch-only">Fabric: ring switch-only</option>
+						<option value="chain,switch-only">Fabric: chain switch-only</option>
+					</select>
+					<button
+						type="button"
+						class="inline-flex min-h-8 items-center gap-1 font-medium transition hover:underline disabled:opacity-45"
+						style="color: var(--c-cyan)"
+						disabled={loadingDoctor}
+						onclick={() => probeFabric()}
+					>
+						Probe Fabric
+					</button>
+				</div>
 			</div>
 		</div>
 
 		{#if doctorError}
-			<AlertBanner tone="error" message={doctorError} ondismiss={() => (doctorError = null)} />
+			<div class="px-4 pt-3">
+				<AlertBanner tone="error" message={doctorError} ondismiss={() => (doctorError = null)} />
+			</div>
 		{/if}
 
-		<div class="space-y-2">
+		<div
+			class="divide-y"
+			style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
+		>
 			{#each doctor?.checks ?? [] as chk (chk.name)}
-				<div class="rounded-xl p-2.5 text-xs" style="background: var(--c-bg)">
+				<div
+					class="px-4 py-2.5 text-xs"
+					style="border-color: color-mix(in srgb, var(--c-border) 28%, transparent)"
+				>
 					<div class="flex items-start gap-2">
 						{#if chk.status === 'pass'}
 							<CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0" style="color: var(--c-ok)" />
@@ -221,16 +234,19 @@
 	</section>
 
 	<!-- Companion Tools -->
-	<section class="cockpit-card space-y-3 p-4">
-		<div class="flex items-center justify-between">
+	<section class="cockpit-card overflow-hidden">
+		<div
+			class="flex items-center justify-between gap-2 border-b px-4 py-3"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
 			<div class="flex items-center gap-2 text-xs font-bold uppercase" style="color: var(--c-cyan)">
 				<Package class="h-4 w-4" />
 				Companion Tools
 			</div>
 			<button
 				type="button"
-				class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition hover:bg-white/5"
-				style="border-color: var(--c-cyan); color: var(--c-cyan)"
+				class="inline-flex min-h-8 items-center gap-1 text-xs font-semibold transition hover:underline disabled:opacity-45"
+				style="color: var(--c-cyan)"
 				disabled={checkingUpdates}
 				onclick={() => loadTools(true)}
 			>
@@ -239,31 +255,46 @@
 			</button>
 		</div>
 
-		<div class="space-y-2">
-			{#if toolsError}
+		{#if toolsError}
+			<div class="px-4 pt-3">
 				<AlertBanner tone="error" message={toolsError} ondismiss={() => (toolsError = null)} />
-			{/if}
+			</div>
+		{/if}
+
+		<div
+			class="divide-y"
+			style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
+		>
 			{#each tools as tool (tool.name)}
 				{@const repoUrl = toolRepoUrl(tool.repo)}
-				<div class="rounded-xl p-3 text-xs" style="background: var(--c-bg)">
+				<div
+					class="px-4 py-3 text-xs"
+					style="border-color: color-mix(in srgb, var(--c-border) 28%, transparent)"
+				>
 					<div class="flex flex-wrap items-center justify-between gap-2">
-						{#if repoUrl}
-							<a
-								href={repoUrl}
-								target="_blank"
-								rel="noopener noreferrer"
-								class="font-mono text-sm font-bold underline-offset-2 transition hover:underline"
-								style="color: var(--c-text)"
-								title="Open {tool.name} repository"
-							>
-								{tool.name}
-							</a>
-						{:else}
-							<span class="font-mono text-sm font-bold" style="color: var(--c-text)">
-								{tool.name}
+						<div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+							{#if repoUrl}
+								<a
+									href={repoUrl}
+									target="_blank"
+									rel="noopener noreferrer"
+									class="font-mono text-sm font-bold underline-offset-2 transition hover:underline"
+									style="color: var(--c-text)"
+									title="Open {tool.name} repository"
+								>
+									{tool.name}
+								</a>
+							{:else}
+								<span class="font-mono text-sm font-bold" style="color: var(--c-text)">
+									{tool.name}
+								</span>
+							{/if}
+							<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
+								{tool.installed ? tool.version || 'installed' : 'missing'}
 							</span>
-						{/if}
-						<div class="flex items-center gap-1.5">
+						</div>
+
+						<div class="flex flex-wrap items-center gap-2.5">
 							{#if tool.update_available === true}
 								<StatusBadge tone="amber" size="xs" mono uppercase={false}>
 									Update: {tool.latest}
@@ -273,24 +304,16 @@
 									Up to date ({tool.latest})
 								</StatusBadge>
 							{/if}
-							<span
-								class="cockpit-pill px-2 py-0.5 font-mono text-[11px]"
-								style="color: var(--c-subtext)"
-							>
-								{tool.installed ? tool.version || 'installed' : 'missing'}
-							</span>
 							{#if tool.upgradeable}
 								{@const upToDate = tool.update_available === false}
 								{@const busy = upgradingTool !== null}
 								<button
 									type="button"
 									disabled={busy || upToDate}
-									class="inline-flex min-h-7 items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:brightness-100"
-									style="background: {tool.update_available === true
+									class="inline-flex min-h-7 items-center gap-1 text-[11px] font-semibold transition hover:underline disabled:cursor-not-allowed disabled:opacity-40"
+									style="color: {tool.update_available === true
 										? 'var(--c-amber)'
-										: 'var(--c-surface-alt)'}; color: {tool.update_available === true
-										? 'var(--c-bg)'
-										: 'var(--c-muted)'}"
+										: 'var(--c-subtext)'}"
 									title={upgradingTool === tool.name
 										? `${tool.name} upgrade is running`
 										: upToDate
@@ -311,8 +334,8 @@
 								</button>
 							{:else if tool.update_available === true && tool.upgrade_hint}
 								<code
-									class="max-w-full rounded-md px-2 py-1 font-mono text-[10.5px] break-all"
-									style="background: var(--c-surface-alt); color: var(--c-amber)"
+									class="max-w-full font-mono text-[10.5px] break-all"
+									style="color: var(--c-amber)"
 									title="Upgrade manually with this command"
 								>
 									{tool.upgrade_hint}
@@ -326,8 +349,8 @@
 					{/if}
 					{#if toolUpgradeLogs[tool.name]}
 						<pre
-							class="mt-2 max-h-36 overflow-auto rounded-lg p-2 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap"
-							style="background: var(--c-surface); color: var(--c-subtext)">{toolUpgradeLogs[
+							class="mt-2 max-h-36 overflow-auto border-t p-2 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap"
+							style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent); background: var(--c-bg); color: var(--c-subtext)">{toolUpgradeLogs[
 								tool.name
 							]}</pre>
 					{/if}
