@@ -21,6 +21,9 @@ use reqwest::redirect::Policy;
 const USER_AGENT: &str = "chaldea-uplink";
 
 fn install_crypto_provider() {
+    // Keep `ring` as the default rustls 0.23 provider so Uplink builds stay free of
+    // `aws-lc-sys` C/CMake toolchain dependencies on ARM64 Sparks and CI runners.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
