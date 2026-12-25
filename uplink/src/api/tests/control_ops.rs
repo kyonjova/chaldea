@@ -1633,3 +1633,104 @@ EOF\n\
 
     ta.cleanup();
 }
+
+#[tokio::test]
+async fn groups_plan_enforces_core_path_containment_and_resolves_local_dir_async() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("groups-plan-contain");
+    let cores_dir = dir.join("cores");
+    let local_core_dir = cores_dir.join("qwen-local");
+    let outside_dir = dir.join("outside");
+    std::fs::create_dir_all(&local_core_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(local_core_dir.join("model.safetensors"), b"stub").unwrap();
+    std::fs::write(outside_dir.join("secret.safetensors"), b"secret").unwrap();
+    let escape_link = cores_dir.join("escape-link");
+    std::os::unix::fs::symlink(&outside_dir, &escape_link).unwrap();
+
+    let argv_file = dir.join("argv.txt");
+    let fake_flare = dir.join("fake-flare-plan-contain.sh");
+    let local_node = crate::sys::hostname_short();
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"plan\" ]; then\n\
+               echo \"$@\" > \"{argv}\"\n\
+               echo '{{\"deployment\":\"gb10-tp1\",\"candidates\":[],\"estimates\":{{}}}}'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            argv = argv_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta = TestApp::builder("groups-plan-contain")
+        .dir(dir.clone())
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .scoped_key("reader", KeyScope::Read)
+        .with_config(|cfg| {
+            cfg.catalog.cores_dir = Some(cores_dir.clone());
+            cfg.topology.nodes = vec![local_node.clone(), "spark-1".into()];
+        })
+        .build();
+    let read_key = ta.key("reader").to_owned();
+
+    // 1. Arbitrary local or peer-prefixed paths outside allowed storage roots fail closed with 400.
+    for bad_core in [
+        "/etc/shadow".to_owned(),
+        "spark-1:/etc/shadow".to_owned(),
+        outside_dir.display().to_string(),
+        format!("spark-1:{}", outside_dir.display()),
+        escape_link.display().to_string(),
+        format!("{}/../outside", cores_dir.display()),
+        "relative/path/too/deep".to_owned(),
+    ] {
+        let (st, err) = post_json(
+            &ta.router,
+            "/api/groups/plan",
+            &read_key,
+            &json!({"core": bad_core}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for core {bad_core:?}, got {st} {err}"
+        );
+    }
+    // Also reject peer-targeted `/etc/shadow` before attempting SSH.
+    let (st, peer_err) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"/etc/shadow","node":"spark-1"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{peer_err}");
+
+    // 2. Contained local core directory resolves asynchronously to `model.safetensors` on local runs.
+    let (st, ok_body) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        &json!({"core": local_core_dir.display().to_string()}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_body}");
+    let seen_argv = std::fs::read_to_string(&argv_file).unwrap();
+    assert!(
+        seen_argv.contains(
+            &local_core_dir
+                .join("model.safetensors")
+                .display()
+                .to_string()
+        ),
+        "expected async local dir resolution to model.safetensors, got: {seen_argv}"
+    );
+
+    ta.cleanup();
+}

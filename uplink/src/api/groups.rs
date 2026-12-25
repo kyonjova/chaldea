@@ -618,17 +618,6 @@ fn is_missing_plan_subcommand(stderr: &str) -> bool {
         || (lower.contains("unknown command") && lower.contains("plan"))
 }
 
-fn build_remote_flare_cmdline(args: &[String]) -> String {
-    const SCRIPT: &str = r#"if [ -x "$HOME/.local/bin/flare" ]; then BIN="$HOME/.local/bin/flare"; elif command -v flare >/dev/null 2>&1; then BIN="flare"; else echo "flare binary not found on peer" >&2; exit 127; fi; exec "$BIN" "$@""#;
-    let mut argv = Vec::with_capacity(args.len() + 4);
-    argv.push("bash".to_owned());
-    argv.push("-lc".to_owned());
-    argv.push(SCRIPT.to_owned());
-    argv.push("_".to_owned());
-    argv.extend(args.iter().cloned());
-    crate::util::shell_join(&argv)
-}
-
 fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> Value {
     let explicit_deployment = raw
         .get("deployment")
@@ -722,9 +711,10 @@ pub(super) async fn plan_group(
     State(app): State<Arc<App>>,
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
-    let req: GroupPlanRequest = required_body(&bytes)?;
-    let built = control::build_flare_plan_args(&req.spec, req.node.as_deref(), req.gpus.as_deref())
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+    let mut req: GroupPlanRequest = required_body(&bytes)?;
+    let initial_plan =
+        control::build_flare_plan_args(&req.spec, req.node.as_deref(), req.gpus.as_deref())
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
 
     let local_node = app
         .config
@@ -735,7 +725,7 @@ pub(super) async fn plan_group(
         .cloned()
         .unwrap_or_else(crate::sys::hostname_short);
 
-    let (target_node, run_locally) = match built.node.as_deref() {
+    let (target_node, run_locally) = match initial_plan.node.as_deref() {
         None => (local_node, true),
         Some(node) if crate::sys::is_local_node(node) => (node.to_owned(), true),
         Some(node) => {
@@ -748,6 +738,37 @@ pub(super) async fn plan_group(
             (node.to_owned(), false)
         }
     };
+
+    // Enforce the same strict path/repo containment as `POST /api/catalog/cores/describe` before
+    // running `flare plan` locally or over SSH (stripping any `<node>:` prefix before checking
+    // allowed storage roots).
+    let mut validated_core =
+        crate::catalog::validate_contained_core_ref(&app, &req.spec.core, run_locally, true)
+            .await?;
+
+    // Resolve a bare local core directory to `<dir>/model.safetensors` asynchronously and ONLY
+    // when executing on the local controller (never probing controller FS for a remote peer).
+    if run_locally
+        && validated_core.starts_with('/')
+        && tokio::fs::metadata(&validated_core)
+            .await
+            .is_ok_and(|m| m.is_dir())
+    {
+        let candidate = std::path::Path::new(&validated_core).join("model.safetensors");
+        if tokio::fs::metadata(&candidate)
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
+            let candidate_str = candidate.to_string_lossy().into_owned();
+            validated_core =
+                crate::catalog::validate_contained_core_ref(&app, &candidate_str, true, false)
+                    .await?;
+        }
+    }
+
+    req.spec.core = validated_core.clone();
+    let built = control::build_flare_plan_args(&req.spec, req.node.as_deref(), req.gpus.as_deref())
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
 
     let output = if run_locally {
         let mut cmd = tokio::process::Command::new(&app.flare.program);
@@ -788,7 +809,14 @@ pub(super) async fn plan_group(
         .await
         .unwrap_or_default();
         let targets = crate::ssh::candidate_targets(&target_node, &app.config.ssh, &orbit_addrs);
-        let remote_cmd = build_remote_flare_cmdline(&built.args);
+        let remote_roots = crate::catalog::remote_core_inspection_roots(&app);
+        let remote_cmd = crate::catalog::build_remote_flare_cmdline_with_containment(
+            &built.args,
+            validated_core
+                .starts_with('/')
+                .then_some(validated_core.as_str()),
+            &remote_roots,
+        );
         let mut final_out = None;
         let mut last_err = format!("cannot reach peer Spark '{target_node}' over SSH");
         for (idx, target) in targets.iter().enumerate() {
@@ -842,6 +870,16 @@ pub(super) async fn plan_group(
         } else {
             stderr
         };
+        if output.status.code() == Some(crate::catalog::REMOTE_CONTAINMENT_EXIT_CODE) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                if fallback.is_empty() {
+                    "remote core path escapes allowed storage roots".into()
+                } else {
+                    fallback
+                },
+            ));
+        }
         if is_missing_plan_subcommand(&fallback) {
             return Err(ApiError(
                 StatusCode::NOT_IMPLEMENTED,

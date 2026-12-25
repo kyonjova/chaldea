@@ -765,21 +765,15 @@ pub fn build_flare_plan_args(
     };
 
     // Strip any `<node>:` prefix if present (single-host `flare plan` expects a local path or repo).
+    // Local filesystem resolution (e.g. resolving a bare directory to `model.safetensors`) is
+    // performed asynchronously by the API handler only after containment validation and only when
+    // targeting the local controller.
     let mut core = raw_core.to_owned();
     if let Some((prefix, rest)) = raw_core.split_once(':')
         && rest.starts_with('/')
         && is_safe_token(prefix, false)
     {
         core = rest.to_owned();
-    }
-    if core.starts_with('/')
-        && let Ok(meta) = std::fs::metadata(&core)
-        && meta.is_dir()
-    {
-        let candidate = std::path::Path::new(&core).join("model.safetensors");
-        if candidate.is_file() {
-            core = candidate.to_string_lossy().into_owned();
-        }
     }
 
     let mut args = vec!["plan".to_owned(), core, "--offline".to_owned()];

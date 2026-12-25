@@ -26,6 +26,11 @@ pub(super) const GRPC_CONTINUATIONS_PREFIX: &str = "/flare.continuations.v1.Cont
 
 /// Bounded buffer limit for unary requests and frame 1 peeking on streaming RPCs (64 MiB).
 const MAX_GRPC_FIRST_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Bounded timeout for reading a unary gRPC body or frame 1 of a streaming RPC.
+const GRPC_INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// HTTP/2 server limits on `:7979` to bound per-connection memory and stream fan-out.
+const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 256;
+const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 /// Bounded per-frame tap limit when inspecting downstream response metadata frames (16 MiB).
 const MAX_TAP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONTINUATION_ID_LEN: usize = 256;
@@ -351,7 +356,12 @@ pub(super) fn is_grpc_content_type(headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| {
             let trimmed = ct.trim();
-            trimmed.len() >= 16 && trimmed[..16].eq_ignore_ascii_case("application/grpc")
+            trimmed.len() >= 16
+                && trimmed[..16].eq_ignore_ascii_case("application/grpc")
+                && trimmed
+                    .as_bytes()
+                    .get(16)
+                    .is_none_or(|&b| b == b'+' || b == b';')
         })
 }
 
@@ -480,7 +490,13 @@ fn is_stripped_grpc_request_header(name: &str) -> bool {
 fn is_stripped_grpc_response_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "te"
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "transfer-encoding"
+            | "upgrade"
+            | "te"
+            | "x-chaldea-group"
     )
 }
 
@@ -704,29 +720,45 @@ async fn resolve_unpinned_targets(
 
 // ---- Request body framing helpers ----
 
-async fn read_body_bounded(mut body: Body, max_bytes: usize) -> Result<Bytes, Box<Response>> {
-    let mut out = Vec::new();
-    while let Some(frame_res) = body.frame().await {
-        let frame = frame_res.map_err(|err| {
-            Box::new(grpc_error_response(
-                GRPC_STATUS_INVALID_ARGUMENT,
-                &format!("failed reading gRPC request body: {err}"),
-            ))
-        })?;
-        if let Some(data) = frame.data_ref() {
-            if out.len().saturating_add(data.len()) > max_bytes {
-                return Err(Box::new(grpc_error_response(
-                    GRPC_STATUS_RESOURCE_EXHAUSTED,
-                    "gRPC request frame exceeded maximum allowed size",
-                )));
-            }
-            out.extend_from_slice(data);
-        }
-    }
-    Ok(Bytes::from(out))
+async fn read_body_bounded(body: Body, max_bytes: usize) -> Result<Bytes, Box<Response>> {
+    read_body_bounded_with_timeout(body, max_bytes, GRPC_INITIAL_READ_TIMEOUT).await
 }
 
-struct FirstGrpcFrame {
+pub(super) async fn read_body_bounded_with_timeout(
+    mut body: Body,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Bytes, Box<Response>> {
+    let read_fut = async {
+        let mut out = Vec::new();
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res.map_err(|err| {
+                Box::new(grpc_error_response(
+                    GRPC_STATUS_INVALID_ARGUMENT,
+                    &format!("failed reading gRPC request body: {err}"),
+                ))
+            })?;
+            if let Some(data) = frame.data_ref() {
+                if out.len().saturating_add(data.len()) > max_bytes {
+                    return Err(Box::new(grpc_error_response(
+                        GRPC_STATUS_RESOURCE_EXHAUSTED,
+                        "gRPC request frame exceeded maximum allowed size",
+                    )));
+                }
+                out.extend_from_slice(data);
+            }
+        }
+        Ok(Bytes::from(out))
+    };
+    tokio::time::timeout(timeout, read_fut).await.map_err(|_| {
+        Box::new(grpc_error_response(
+            GRPC_STATUS_DEADLINE_EXCEEDED,
+            "timed out waiting for gRPC request body",
+        ))
+    })?
+}
+
+pub(super) struct FirstGrpcFrame {
     /// All bytes already read from the client stream (contains frame 1 plus any trailing bytes
     /// already received from frame 2+ so zero bytes are lost when replaying).
     prefix: Bytes,
@@ -735,68 +767,84 @@ struct FirstGrpcFrame {
 }
 
 async fn read_first_grpc_frame(
-    mut body: Body,
+    body: Body,
     max_frame_bytes: usize,
 ) -> Result<FirstGrpcFrame, Box<Response>> {
-    let mut buf = Vec::new();
-    let mut expected_total: Option<usize> = None;
+    read_first_grpc_frame_with_timeout(body, max_frame_bytes, GRPC_INITIAL_READ_TIMEOUT).await
+}
 
-    loop {
-        if expected_total.is_none() && buf.len() >= 5 {
-            let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-            if msg_len > max_frame_bytes {
-                return Err(Box::new(grpc_error_response(
-                    GRPC_STATUS_RESOURCE_EXHAUSTED,
-                    "initial gRPC frame exceeded maximum allowed size",
-                )));
+pub(super) async fn read_first_grpc_frame_with_timeout(
+    mut body: Body,
+    max_frame_bytes: usize,
+    timeout: Duration,
+) -> Result<FirstGrpcFrame, Box<Response>> {
+    let read_fut = async {
+        let mut buf = Vec::new();
+        let mut expected_total: Option<usize> = None;
+
+        loop {
+            if expected_total.is_none() && buf.len() >= 5 {
+                let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                if msg_len > max_frame_bytes {
+                    return Err(Box::new(grpc_error_response(
+                        GRPC_STATUS_RESOURCE_EXHAUSTED,
+                        "initial gRPC frame exceeded maximum allowed size",
+                    )));
+                }
+                let total = 5usize.checked_add(msg_len).ok_or_else(|| {
+                    Box::new(grpc_error_response(
+                        GRPC_STATUS_RESOURCE_EXHAUSTED,
+                        "initial gRPC frame length overflow",
+                    ))
+                })?;
+                expected_total = Some(total);
             }
-            let total = 5usize.checked_add(msg_len).ok_or_else(|| {
-                Box::new(grpc_error_response(
-                    GRPC_STATUS_RESOURCE_EXHAUSTED,
-                    "initial gRPC frame length overflow",
-                ))
-            })?;
-            expected_total = Some(total);
-        }
-        if let Some(total) = expected_total
-            && buf.len() >= total
-        {
-            return Ok(FirstGrpcFrame {
-                prefix: Bytes::from(buf),
-                rest: body,
-            });
-        }
-        match body.frame().await {
-            Some(Ok(frame)) => {
-                if let Some(data) = frame.data_ref() {
-                    let cap = expected_total
-                        .unwrap_or(5)
-                        .max(max_frame_bytes.saturating_add(5));
-                    // Guard against an unbounded chunk arriving before the 5-byte header or
-                    // far beyond a single frame.
-                    if buf.len().saturating_add(data.len()) > cap.saturating_add(1024 * 1024) {
-                        return Err(Box::new(grpc_error_response(
-                            GRPC_STATUS_RESOURCE_EXHAUSTED,
-                            "initial gRPC frame chunk exceeded maximum allowed size",
-                        )));
+            if let Some(total) = expected_total
+                && buf.len() >= total
+            {
+                return Ok(FirstGrpcFrame {
+                    prefix: Bytes::from(buf),
+                    rest: body,
+                });
+            }
+            match body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        let cap = expected_total
+                            .unwrap_or(5)
+                            .max(max_frame_bytes.saturating_add(5));
+                        // Guard against an unbounded chunk arriving before the 5-byte header or
+                        // far beyond a single frame.
+                        if buf.len().saturating_add(data.len()) > cap.saturating_add(1024 * 1024) {
+                            return Err(Box::new(grpc_error_response(
+                                GRPC_STATUS_RESOURCE_EXHAUSTED,
+                                "initial gRPC frame chunk exceeded maximum allowed size",
+                            )));
+                        }
+                        buf.extend_from_slice(data);
                     }
-                    buf.extend_from_slice(data);
+                }
+                Some(Err(err)) => {
+                    return Err(Box::new(grpc_error_response(
+                        GRPC_STATUS_INVALID_ARGUMENT,
+                        &format!("failed reading initial gRPC frame: {err}"),
+                    )));
+                }
+                None => {
+                    return Err(Box::new(grpc_error_response(
+                        GRPC_STATUS_INVALID_ARGUMENT,
+                        "truncated or missing initial gRPC frame",
+                    )));
                 }
             }
-            Some(Err(err)) => {
-                return Err(Box::new(grpc_error_response(
-                    GRPC_STATUS_INVALID_ARGUMENT,
-                    &format!("failed reading initial gRPC frame: {err}"),
-                )));
-            }
-            None => {
-                return Err(Box::new(grpc_error_response(
-                    GRPC_STATUS_INVALID_ARGUMENT,
-                    "truncated or missing initial gRPC frame",
-                )));
-            }
         }
-    }
+    };
+    tokio::time::timeout(timeout, read_fut).await.map_err(|_| {
+        Box::new(grpc_error_response(
+            GRPC_STATUS_DEADLINE_EXCEEDED,
+            "timed out waiting for initial gRPC frame",
+        ))
+    })?
 }
 
 /// Upstream request body that replays buffered initial bytes (frame 1 + any coalesced bytes) and
@@ -993,22 +1041,24 @@ impl<S: Unpin> HttpBody for GrpcResponseBody<S> {
                     });
                 } else if let Some(trailers) = frame.trailers_ref() {
                     this.saw_trailers = true;
-                    let status_ok = trailers
+                    let status_str = trailers
                         .get("grpc-status")
                         .and_then(|v| v.to_str().ok())
-                        .is_some_and(|s| s.trim() == "0");
-                    if status_ok {
-                        if let Some(id) = this.pending_register_id.take() {
-                            this.registry.record(
-                                id,
-                                this.group.clone(),
-                                this.rank0_url.clone(),
-                                this.instance_epoch.clone(),
-                            );
-                        }
-                        if let Some(del_id) = this.pending_delete_id.take() {
-                            this.registry.remove(&del_id);
-                        }
+                        .map(str::trim);
+                    if status_str == Some("0")
+                        && let Some(id) = this.pending_register_id.take()
+                    {
+                        this.registry.record(
+                            id,
+                            this.group.clone(),
+                            this.rank0_url.clone(),
+                            this.instance_epoch.clone(),
+                        );
+                    }
+                    if matches!(status_str, Some("0" | "5"))
+                        && let Some(del_id) = this.pending_delete_id.take()
+                    {
+                        this.registry.remove(&del_id);
                     }
                 }
                 Poll::Ready(Some(Ok(frame)))
@@ -1167,8 +1217,8 @@ fn build_downstream_grpc_response<S: Unpin + Send + 'static>(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_owned());
 
-    // Handle Trailers-Only OK on DeleteContinuation immediately before building body.
-    if initial_grpc_status.as_deref() == Some("0")
+    // Handle Trailers-Only OK or NOT_FOUND on DeleteContinuation immediately before building body.
+    if matches!(initial_grpc_status.as_deref(), Some("0" | "5"))
         && let Some(ref del_id) = pending_delete_id
     {
         app.openai.continuations.remove(del_id);
@@ -1180,9 +1230,6 @@ fn build_downstream_grpc_response<S: Unpin + Send + 'static>(
             continue;
         }
         resp_builder = resp_builder.header(k.clone(), v.clone());
-    }
-    if let Ok(hv) = HeaderValue::from_str(&target.group) {
-        resp_builder = resp_builder.header("x-chaldea-group", hv);
     }
 
     let body = GrpcResponseBody {
@@ -1207,12 +1254,16 @@ fn build_downstream_grpc_response<S: Unpin + Send + 'static>(
         _guard: session.guard,
     };
 
-    resp_builder.body(Body::new(body)).unwrap_or_else(|_| {
+    let mut resp = resp_builder.body(Body::new(body)).unwrap_or_else(|_| {
         grpc_error_response(
             GRPC_STATUS_INTERNAL,
             "failed to build downstream gRPC response",
         )
-    })
+    });
+    if let Ok(hv) = HeaderValue::from_str(&target.group) {
+        resp.headers_mut().insert("x-chaldea-group", hv);
+    }
+    resp
 }
 
 pub(super) async fn proxy_continuations_grpc(
@@ -1502,7 +1553,11 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let mut builder = AutoServerBuilder::new(TokioExecutor::new());
-    builder.http2().adaptive_window(true);
+    builder
+        .http2()
+        .adaptive_window(true)
+        .max_concurrent_streams(HTTP2_MAX_CONCURRENT_STREAMS)
+        .max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE);
     let graceful = GracefulShutdown::new();
     let mut shutdown = pin!(shutdown);
 

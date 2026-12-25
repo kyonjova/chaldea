@@ -1,8 +1,10 @@
 use super::*;
 use crate::openai::continuations::{
     CONTINUATION_IDLE_TTL, ContinuationEntry, ContinuationRegistry, GrpcFramePeek,
-    MAX_CONTINUATION_ENTRIES, peek_append_parent_id, peek_append_response_id, peek_continuation_id,
-    peek_grpc_frame, peek_session_start_parent_id, peek_session_turn_completed_id,
+    MAX_CONTINUATION_ENTRIES, is_grpc_content_type, peek_append_parent_id, peek_append_response_id,
+    peek_continuation_id, peek_grpc_frame, peek_session_start_parent_id,
+    peek_session_turn_completed_id, read_body_bounded_with_timeout,
+    read_first_grpc_frame_with_timeout,
 };
 use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -362,6 +364,33 @@ async fn spawn_mock_helios_grpc(
                         });
 
                         let (tx, rx) = mpsc::channel(4);
+                        if hdrs
+                            .get("x-test-force-not-found-trailers")
+                            .map(String::as_str)
+                            == Some("1")
+                        {
+                            let mut trailers = HeaderMap::new();
+                            trailers.insert("grpc-status", HeaderValue::from_static("5"));
+                            trailers
+                                .insert("grpc-message", HeaderValue::from_static("already%20gone"));
+                            let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                            return Ok(hyper::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/grpc")
+                                .body(ChannelBody { rx })
+                                .unwrap());
+                        }
+                        if hdrs.get("x-test-force-not-found-only").map(String::as_str) == Some("1")
+                        {
+                            drop(tx);
+                            return Ok(hyper::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/grpc")
+                                .header("grpc-status", "5")
+                                .header("grpc-message", "already%20gone")
+                                .body(ChannelBody { rx })
+                                .unwrap());
+                        }
                         if hdrs.get("x-test-force-trailers-only").map(String::as_str) == Some("1") {
                             drop(tx);
                             return Ok(hyper::Response::builder()
@@ -427,11 +456,13 @@ async fn spawn_mock_helios_grpc(
                         trailers.insert("x-mock-replica", HeaderValue::from_static(replica));
                         let _ = tx.send(Ok(Frame::trailers(trailers))).await;
 
-                        Ok(hyper::Response::builder()
+                        let mut resp_builder = hyper::Response::builder()
                             .status(StatusCode::OK)
-                            .header(header::CONTENT_TYPE, "application/grpc")
-                            .body(ChannelBody { rx })
-                            .unwrap())
+                            .header(header::CONTENT_TYPE, "application/grpc");
+                        if hdrs.get("x-test-upstream-group-hdr").map(String::as_str) == Some("1") {
+                            resp_builder = resp_builder.header("x-chaldea-group", "spoofed-group");
+                        }
+                        Ok(resp_builder.body(ChannelBody { rx }).unwrap())
                     }
                 });
                 let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
@@ -1377,6 +1408,169 @@ async fn open_session_and_append_streams_hold_guards_block_idle_unload_and_relea
     }
     assert_eq!(app.openai.counters().0, 0);
     assert_eq!(app.openai.inflight_count("stream-grp"), 0);
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    srv_a.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grpc_content_type_matching_rejects_grpc_web_and_prefix_lookalikes() {
+    let check = |ct: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
+        is_grpc_content_type(&headers)
+    };
+    assert!(check("application/grpc"));
+    assert!(check("application/grpc+proto"));
+    assert!(check("application/grpc+json"));
+    assert!(check("application/grpc; charset=utf-8"));
+    assert!(check("APPLICATION/GRPC+PROTO"));
+    assert!(!check("application/grpc-web"));
+    assert!(!check("application/grpc-web+proto"));
+    assert!(!check("application/grpcfoo"));
+    assert!(!check("application/json"));
+}
+
+#[tokio::test]
+async fn stalled_grpc_client_body_and_first_frame_return_deadline_exceeded() {
+    // 1. Stalled unary body returns gRPC status 4 (DEADLINE_EXCEEDED).
+    let (tx_unary, rx_unary) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(2);
+    // Keep `tx_unary` open without sending FIN or full payload.
+    tx_unary
+        .send(Ok(Frame::data(Bytes::from_static(&[0, 0, 0, 0, 10]))))
+        .await
+        .unwrap();
+    let err = read_body_bounded_with_timeout(
+        Body::new(ChannelBody { rx: rx_unary }),
+        1024,
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status(), StatusCode::OK);
+    assert_eq!(
+        err.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("4")
+    );
+    drop(tx_unary);
+
+    // 2. Stalled streaming frame 1 (header says 100 bytes, only 4 arrive) returns status 4.
+    let (tx_stream, rx_stream) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(2);
+    tx_stream
+        .send(Ok(Frame::data(Bytes::from_static(&[
+            0, 0, 0, 0, 100, 1, 2, 3, 4,
+        ]))))
+        .await
+        .unwrap();
+    let err = read_first_grpc_frame_with_timeout(
+        Body::new(ChannelBody { rx: rx_stream }),
+        1024,
+        Duration::from_millis(50),
+    )
+    .await
+    .err()
+    .expect("stalled frame 1 must time out");
+    assert_eq!(err.status(), StatusCode::OK);
+    assert_eq!(
+        err.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("4")
+    );
+    drop(tx_stream);
+}
+
+#[tokio::test]
+async fn delete_continuation_evicts_on_upstream_not_found_and_replaces_upstream_group_header() {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let (url_a, srv_a) =
+        spawn_mock_helios_grpc("rep-a", hits.clone(), MockHeliosGrpcHooks::default()).await;
+
+    let (app, dir) = make_test_app(
+        "grpc-nits",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(&app.store, "rep-a", "Qwen3-Coder", &url_a, 0, 0);
+
+    let (addr, shutdown_tx, server_handle) = spawn_chaldea_openai_server(app.clone()).await;
+
+    // 1. Upstream `x-chaldea-group: spoofed-group` is replaced (not duplicated) with `rep-a`.
+    let cap = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/GetCapabilities",
+        &[("x-test-upstream-group-hdr", "1")],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    assert_eq!(cap.grpc_status(), Some("0"));
+    let group_vals: Vec<&str> = cap
+        .headers
+        .get_all("x-chaldea-group")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(group_vals, vec!["rep-a"]);
+
+    // 2. DeleteContinuation evicts from ContinuationRegistry when upstream returns NOT_FOUND (5)
+    //    in trailing HEADERS.
+    let c1 = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/CreateContinuation",
+        &[],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    let id1 = peek_continuation_id(&decode_grpc_frames(&c1.data)[0].1).unwrap();
+    assert!(app.openai.continuations.lookup(&id1).is_some());
+
+    let mut del1 = Vec::new();
+    encode_len_field(1, id1.as_bytes(), &mut del1);
+    let r1 = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/DeleteContinuation",
+        &[("x-test-force-not-found-trailers", "1")],
+        grpc_frame(0, &del1),
+    )
+    .await;
+    assert_eq!(r1.grpc_status(), Some("5"));
+    assert!(
+        app.openai.continuations.lookup(&id1).is_none(),
+        "DeleteContinuation receiving upstream NOT_FOUND trailers must evict entry"
+    );
+
+    // 3. DeleteContinuation also evicts when upstream returns Trailers-Only NOT_FOUND (5).
+    let c2 = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/CreateContinuation",
+        &[],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    let id2 = peek_continuation_id(&decode_grpc_frames(&c2.data)[0].1).unwrap();
+    assert!(app.openai.continuations.lookup(&id2).is_some());
+
+    let mut del2 = Vec::new();
+    encode_len_field(1, id2.as_bytes(), &mut del2);
+    let r2 = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/DeleteContinuation",
+        &[("x-test-force-not-found-only", "1")],
+        grpc_frame(0, &del2),
+    )
+    .await;
+    assert_eq!(r2.grpc_status(), Some("5"));
+    assert!(
+        app.openai.continuations.lookup(&id2).is_none(),
+        "DeleteContinuation receiving Trailers-Only NOT_FOUND must evict entry"
+    );
 
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;

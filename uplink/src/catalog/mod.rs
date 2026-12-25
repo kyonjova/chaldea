@@ -125,6 +125,7 @@ pub(super) async fn paths_overlap(model: &Path, target: &Path) -> bool {
 
 const CORE_DESCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CORE_DESCRIBE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const REMOTE_CONTAINMENT_EXIT_CODE: i32 = 40;
 
 fn is_valid_deployment_id(raw: &str) -> bool {
     !raw.is_empty()
@@ -136,12 +137,45 @@ fn is_valid_deployment_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-async fn validate_describe_core_arg(
+pub(crate) fn allowed_core_inspection_roots(app: &App) -> Vec<PathBuf> {
+    let mut roots = vec![
+        app.config.catalog.effective_cores_dir(),
+        CatalogConfig::flare_core_cache_dir(),
+    ];
+    if let Some(ref mount) = app.config.topology.shared_models_mount {
+        roots.push(mount.clone());
+    }
+    roots
+}
+
+pub(crate) fn remote_core_inspection_roots(app: &App) -> Vec<PathBuf> {
+    let mut roots = allowed_core_inspection_roots(app);
+    let tilde_cache = PathBuf::from("~/.cache/flare/cores");
+    if !roots.contains(&tilde_cache) {
+        roots.push(tilde_cache);
+    }
+    roots
+}
+
+/// Validate a core reference for read-scoped offline inspection (`flare inspect`, `flare plan`).
+/// Accepts `ORG/MODEL[@REV]` or an absolute path contained under `[catalog].cores_dir`,
+/// `~/.cache/flare/cores`, or `[topology].shared_models_mount` (verifying canonical symlink
+/// containment when `run_locally` is true). When `strip_node_prefix` is true, strips an optional
+/// `<node>:` prefix before validating the resulting absolute path against allowed roots.
+pub(crate) async fn validate_contained_core_ref(
     app: &App,
     raw: &str,
     run_locally: bool,
+    strip_node_prefix: bool,
 ) -> Result<String, CatalogError> {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
+    if strip_node_prefix
+        && let Some((prefix, rest)) = trimmed.split_once(':')
+        && rest.starts_with('/')
+        && crate::control::is_safe_token(prefix, false)
+    {
+        trimmed = rest;
+    }
     if trimmed.is_empty()
         || trimmed.len() > 256
         || trimmed.starts_with('-')
@@ -158,13 +192,7 @@ async fn validate_describe_core_arg(
     }
 
     if trimmed.starts_with('/') {
-        let mut allowed_roots = vec![
-            app.config.catalog.effective_cores_dir(),
-            CatalogConfig::flare_core_cache_dir(),
-        ];
-        if let Some(ref mount) = app.config.topology.shared_models_mount {
-            allowed_roots.push(mount.clone());
-        }
+        let allowed_roots = allowed_core_inspection_roots(app);
         let target = Path::new(trimmed);
         let lex_ok = allowed_roots
             .iter()
@@ -214,13 +242,55 @@ async fn validate_describe_core_arg(
     Ok(trimmed.to_owned())
 }
 
-fn build_remote_flare_inspect_cmdline(args: &[String]) -> String {
-    const SCRIPT: &str = r#"if [ -x "$HOME/.local/bin/flare" ]; then BIN="$HOME/.local/bin/flare"; elif command -v flare >/dev/null 2>&1; then BIN="flare"; else echo "flare binary not found on peer" >&2; exit 127; fi; exec "$BIN" "$@""#;
-    let mut argv = Vec::with_capacity(args.len() + 4);
+/// Build a shell-safe remote `flare` command using a constant script and positional parameters.
+/// When `core_path` is `Some(abs_path)`, resolves `realpath -e -- "$core"` on the remote peer and
+/// verifies the canonical target stays within `allowed_roots` before `exec "$BIN" "$@"`, exiting
+/// with status `40` on symlink escape or unresolvable path.
+pub(crate) fn build_remote_flare_cmdline_with_containment(
+    args: &[String],
+    core_path: Option<&str>,
+    allowed_roots: &[PathBuf],
+) -> String {
+    const SCRIPT: &str = r#"core="$1"; nroots="$2"; shift 2;
+if [ -n "$core" ]; then
+  real_core="$(realpath -e -- "$core")" || { echo "cannot resolve remote core path" >&2; exit 40; };
+  ok=0; i=0;
+  while [ "$i" -lt "$nroots" ]; do
+    r="$1"; shift; i=$((i + 1));
+    case "$r" in
+      "~") r="$HOME" ;;
+      "~/"*) r="$HOME/${r#\~/}" ;;
+    esac;
+    real_r="$(realpath -m -- "$r" 2>/dev/null || printf '%s' "$r")";
+    real_r="${real_r%/}";
+    if [ -n "$real_r" ]; then
+      case "$real_core" in
+        "$real_r"|"$real_r"/*) ok=1 ;;
+      esac;
+    fi;
+  done;
+  if [ "$ok" -ne 1 ]; then
+    echo "remote core path escapes allowed storage roots" >&2;
+    exit 40;
+  fi;
+else
+  shift "$nroots";
+fi;
+if [ -x "$HOME/.local/bin/flare" ]; then BIN="$HOME/.local/bin/flare";
+elif command -v flare >/dev/null 2>&1; then BIN="flare";
+else echo "flare binary not found on peer" >&2; exit 127; fi;
+exec "$BIN" "$@""#;
+
+    let mut argv = Vec::with_capacity(args.len() + allowed_roots.len() + 6);
     argv.push("bash".to_owned());
     argv.push("-lc".to_owned());
     argv.push(SCRIPT.to_owned());
     argv.push("_".to_owned());
+    argv.push(core_path.unwrap_or("").to_owned());
+    argv.push(allowed_roots.len().to_string());
+    for root in allowed_roots {
+        argv.push(root.to_string_lossy().into_owned());
+    }
     argv.extend(args.iter().cloned());
     crate::util::shell_join(&argv)
 }
@@ -229,6 +299,7 @@ async fn run_flare_inspect_cmd(
     app: &App,
     target_node: &str,
     run_locally: bool,
+    core: &str,
     args: &[String],
 ) -> Result<crate::proc_runner::BoundedOutput, CatalogError> {
     if run_locally {
@@ -244,7 +315,7 @@ async fn run_flare_inspect_cmd(
         {
             Ok(crate::proc_runner::BoundedOutcome::Exited(out)) => Ok(out),
             Ok(crate::proc_runner::BoundedOutcome::TimedOut) => {
-                Err(CatalogError::Internal(format!(
+                Err(CatalogError::GatewayTimeout(format!(
                     "flare inspect timed out after {}s",
                     CORE_DESCRIBE_TIMEOUT.as_secs()
                 )))
@@ -261,7 +332,12 @@ async fn run_flare_inspect_cmd(
             .await
             .unwrap_or_default();
     let targets = crate::ssh::candidate_targets(target_node, &app.config.ssh, &orbit_addrs);
-    let remote_cmd = build_remote_flare_inspect_cmdline(args);
+    let remote_roots = remote_core_inspection_roots(app);
+    let remote_cmd = build_remote_flare_cmdline_with_containment(
+        args,
+        core.starts_with('/').then_some(core),
+        &remote_roots,
+    );
     let mut last_err = format!("cannot reach peer Spark '{target_node}' over SSH");
     for (idx, target) in targets.iter().enumerate() {
         let cmd = crate::ssh::build_peer_ssh_command(target, &remote_cmd, 10, false);
@@ -280,7 +356,7 @@ async fn run_flare_inspect_cmd(
                 return Ok(out);
             }
             Ok(crate::proc_runner::BoundedOutcome::TimedOut) => {
-                return Err(CatalogError::Internal(format!(
+                return Err(CatalogError::GatewayTimeout(format!(
                     "flare inspect on '{target_node}' timed out after {}s",
                     CORE_DESCRIBE_TIMEOUT.as_secs()
                 )));
@@ -388,7 +464,7 @@ pub async fn describe_local_core(
             }
         };
 
-    let core = validate_describe_core_arg(app, &req.core, run_locally).await?;
+    let core = validate_contained_core_ref(app, &req.core, run_locally, false).await?;
     let mut selected_deployment = match req
         .deployment
         .as_deref()
@@ -417,16 +493,19 @@ pub async fn describe_local_core(
         args.push(dep.clone());
     }
 
-    let mut out = run_flare_inspect_cmd(app, &target_node, run_locally, &args).await?;
+    let mut out = run_flare_inspect_cmd(app, &target_node, run_locally, &core, &args).await?;
     let mut discovered_deployments: Vec<String> = Vec::new();
 
-    if !out.status.success() && selected_deployment.is_none() {
+    if !out.status.success()
+        && out.status.code() != Some(REMOTE_CONTAINMENT_EXIT_CODE)
+        && selected_deployment.is_none()
+    {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.to_ascii_lowercase().contains("--deployment") {
             // Multi-deployment core: query deployment list first, then inspect the first deployment.
             let list_args = vec!["inspect".to_owned(), core.clone(), "--json".to_owned()];
             let list_out =
-                run_flare_inspect_cmd(app, &target_node, run_locally, &list_args).await?;
+                run_flare_inspect_cmd(app, &target_node, run_locally, &core, &list_args).await?;
             if list_out.status.success()
                 && let Ok(list_json) = serde_json::from_slice::<Value>(&list_out.stdout)
             {
@@ -445,8 +524,8 @@ pub async fn describe_local_core(
                         "--deployment".to_owned(),
                         first_dep,
                     ];
-                    out =
-                        run_flare_inspect_cmd(app, &target_node, run_locally, &retry_args).await?;
+                    out = run_flare_inspect_cmd(app, &target_node, run_locally, &core, &retry_args)
+                        .await?;
                 }
             }
         }

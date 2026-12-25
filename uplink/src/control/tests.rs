@@ -1051,4 +1051,28 @@ fn build_flare_plan_args_filters_launch_only_flags_and_rejects_multi_node() {
     // Invalid `--gpus` and conflicting node selectors are rejected.
     assert!(build_flare_plan_args(&spec, None, Some("0;rm -rf /")).is_err());
     assert!(build_flare_plan_args(&spec, Some("spark-1"), None).is_err());
+
+    // `build_flare_plan_args` must remain pure (never probe controller FS for bare core dirs).
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-plan-pure-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), b"weights").unwrap();
+    let dir_spec = OrbitRunSpec {
+        core: dir.display().to_string(),
+        nodes: vec!["spark-1".into()],
+        ..OrbitRunSpec::default()
+    };
+    let pure_plan = build_flare_plan_args(&dir_spec, None, None).unwrap();
+    assert_eq!(
+        pure_plan.args[1],
+        dir.display().to_string(),
+        "build_flare_plan_args must not probe local controller FS"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

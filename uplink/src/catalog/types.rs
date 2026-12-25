@@ -714,6 +714,7 @@ pub enum CatalogError {
     Conflict(String),
     NotFound(String),
     TooManyRequests(String),
+    GatewayTimeout(String),
     Internal(String),
 }
 

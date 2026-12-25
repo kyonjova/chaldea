@@ -1467,7 +1467,7 @@ fn stage_local_checkpoint_token(
 }
 
 fn build_remote_token_stage_cmdline(job_id: u64) -> String {
-    const SCRIPT: &str = r#"umask 077 && dir="${XDG_RUNTIME_DIR:-/tmp}/chaldea-ignition" && mkdir -p "$dir" && chmod 700 "$dir" && f="$dir/job-$1.token" && cat > "$f" && chmod 600 "$f" && printf '%s\n' "$f""#;
+    const SCRIPT: &str = r#"umask 077 && dir="${XDG_RUNTIME_DIR:-$HOME/.local/state/chaldea/ignition-tokens}" && mkdir -p "$dir" && chmod 700 "$dir" && f="$(mktemp "$dir/job-$1.XXXXXX.token")" && { cat > "$f" && chmod 600 "$f" && printf '%s\n' "$f" || { rm -f -- "$f"; exit 1; }; }"#;
     let argv = vec![
         "bash".to_owned(),
         "-lc".to_owned(),
@@ -2064,16 +2064,86 @@ mod tests {
         let stage_cmd = build_remote_token_stage_cmdline(42);
         assert!(stage_cmd.starts_with("bash -lc "));
         assert!(stage_cmd.contains("umask 077"));
+        assert!(stage_cmd.contains("chmod 700"));
         assert!(stage_cmd.contains("chmod 600"));
-        assert!(stage_cmd.contains("cat >"));
+        assert!(stage_cmd.contains("mktemp"));
+        assert!(stage_cmd.contains("$HOME/.local/state/chaldea/ignition-tokens"));
+        assert!(
+            !stage_cmd.contains("/tmp/chaldea-ignition"),
+            "remote token staging must not use shared /tmp/chaldea-ignition: {stage_cmd}"
+        );
         assert!(stage_cmd.ends_with(" _ 42"));
 
-        let evil_path = "/tmp/chaldea-ignition/job-42.token";
+        let evil_path = "/home/user/.local/state/chaldea/ignition-tokens/job-42.abc123.token";
         let rm_cmd = build_remote_token_cleanup_cmdline(evil_path);
         assert!(rm_cmd.starts_with("bash -lc "));
         let (script_part, positional_part) = rm_cmd.split_once(" _ ").unwrap();
         assert!(!script_part.contains(evil_path));
         assert!(positional_part.contains(evil_path));
+
+        // Execute the generated stage + cleanup scripts against a private temp HOME (with XDG_RUNTIME_DIR unset)
+        // to verify O_CREAT|O_EXCL mktemp, 0700 dir, 0600 file, exact token content, and cleanup.
+        let fake_home = std::env::temp_dir().join(format!(
+            "chaldea-ign-remote-stage-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", &stage_cmd])
+            .env("HOME", &fake_home)
+            .env_remove("XDG_RUNTIME_DIR")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(tok1.as_bytes())
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "remote stage script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let staged_remote = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        assert!(staged_remote.starts_with(fake_home.join(".local/state/chaldea/ignition-tokens")));
+        assert!(staged_remote.is_file());
+        assert_eq!(
+            std::fs::metadata(staged_remote.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&staged_remote)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&staged_remote).unwrap(), tok1);
+
+        let cleanup_real = build_remote_token_cleanup_cmdline(staged_remote.to_str().unwrap());
+        let rm_out = std::process::Command::new("sh")
+            .args(["-c", &cleanup_real])
+            .output()
+            .unwrap();
+        assert!(rm_out.status.success());
+        assert!(!staged_remote.exists());
+        let _ = std::fs::remove_dir_all(&fake_home);
 
         // Dropping `StagedCheckpointTokens` removes the local token file synchronously.
         let dir = std::env::temp_dir().join(format!(

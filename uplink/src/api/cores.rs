@@ -49,6 +49,7 @@ impl From<CatalogError> for ApiError {
             CatalogError::Conflict(msg) => Self(StatusCode::CONFLICT, msg),
             CatalogError::NotFound(msg) => Self(StatusCode::NOT_FOUND, msg),
             CatalogError::TooManyRequests(msg) => Self(StatusCode::TOO_MANY_REQUESTS, msg),
+            CatalogError::GatewayTimeout(msg) => Self(StatusCode::GATEWAY_TIMEOUT, msg),
             CatalogError::Internal(msg) => Self(StatusCode::INTERNAL_SERVER_ERROR, msg),
         }
     }
