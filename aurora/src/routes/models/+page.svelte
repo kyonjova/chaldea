@@ -432,7 +432,7 @@
 {#snippet pinButton(name: string)}
 	<button
 		type="button"
-		class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition hover:bg-white/10"
+		class="inline-flex h-6 w-6 shrink-0 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 		style="color: {isPinned(name) ? 'var(--c-amber)' : 'var(--c-muted)'}"
 		title={isPinned(name) ? 'Unpin favorite' : 'Pin favorite to top'}
 		aria-label={isPinned(name) ? `Unpin ${name}` : `Pin ${name}`}
@@ -448,8 +448,8 @@
 			type="button"
 			class="{compact
 				? 'h-7 px-2 text-[11px]'
-				: 'min-h-11 sm:min-h-9 px-3 text-xs'} inline-flex items-center gap-1 rounded-lg border font-semibold transition hover:bg-white/5"
-			style="border-color: var(--c-crimson); background: color-mix(in srgb, var(--c-crimson) 18%, transparent); color: var(--c-crimson)"
+				: 'min-h-10 sm:min-h-8 px-2.5 text-xs'} inline-flex items-center gap-1 font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-crimson)_18%,transparent)]"
+			style="background: color-mix(in srgb, var(--c-crimson) 12%, transparent); color: var(--c-crimson)"
 			onclick={() => scheduleDelete(name)}
 			title="Confirm removal in 5 seconds"
 		>
@@ -460,8 +460,8 @@
 			type="button"
 			class="{compact
 				? 'h-7 w-7'
-				: 'min-h-11 sm:min-h-9 px-2.5'} inline-flex items-center justify-center rounded-lg border transition hover:bg-white/5"
-			style="border-color: var(--c-border); color: var(--c-subtext)"
+				: 'min-h-10 sm:min-h-8 px-2'} inline-flex items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+			style="color: var(--c-subtext)"
 			aria-label="Cancel delete"
 			onclick={() => (confirmDeleteGroup = null)}
 		>
@@ -470,8 +470,8 @@
 	{:else if compact && pendingDeletes[name]}
 		<button
 			type="button"
-			class="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-semibold transition hover:bg-white/10"
-			style="border-color: var(--c-ok); color: var(--c-ok)"
+			class="inline-flex h-7 items-center gap-1 px-2 text-[11px] font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+			style="color: var(--c-ok)"
 			onclick={() => undoDelete(name)}
 			title="Undo removal"
 		>
@@ -483,13 +483,13 @@
 			type="button"
 			class="{compact
 				? 'h-7 px-2 text-[11px]'
-				: 'min-h-11 sm:min-h-9 px-3 text-xs'} inline-flex items-center rounded-lg border transition hover:bg-white/5"
-			style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-muted)"
+				: 'min-h-10 sm:min-h-8 px-2 text-xs'} inline-flex items-center transition hover:bg-[color-mix(in_srgb,var(--c-crimson)_10%,transparent)]"
+			style="color: var(--c-muted)"
 			onclick={() => scheduleDelete(name)}
 			title="Remove saved group via flare orbit rm"
 			aria-label="Remove {name}"
 		>
-			<Trash2 class="h-3 w-3" />
+			<Trash2 class="h-3.5 w-3.5" />
 		</button>
 	{/if}
 {/snippet}
@@ -509,7 +509,7 @@
 		<div class="flex flex-wrap items-center gap-2">
 			<button
 				type="button"
-				class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110"
+				class="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold transition hover:brightness-110"
 				style="background: var(--c-accent); color: var(--c-bg)"
 				onclick={() => {
 					builderCore = '';
@@ -525,8 +525,8 @@
 
 			<button
 				type="button"
-				class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
-				style="border-color: var(--c-border); color: var(--c-subtext)"
+				class="inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+				style="color: var(--c-subtext)"
 				onclick={() => {
 					void cluster.refreshGroups();
 					void loadGateway();
@@ -538,7 +538,7 @@
 		</div>
 	</div>
 
-	<!-- Unified OpenAI Router, Standalone Idle Unload & Gateway Sync Bar -->
+	<!-- Unified OpenAI Router, Standalone Idle Unload & Gateway Sync Bar (Hairline on Canvas) -->
 	{#if gateway && (gateway.openai?.enabled || (gateway.openai?.hotswap.idle_unload_minutes_config ?? gateway.openai?.hotswap.idle_unload_minutes ?? 0) > 0 || (gateway.openai?.hotswap.idle_unload_minutes_override ?? null) !== null || gateway.hooks.length > 0)}
 		{@const oa = gateway.openai}
 		{@const endpointUrl = resolveOpenAiEndpoint(oa)}
@@ -561,49 +561,46 @@
 				)
 		)}
 		<div
-			class="cockpit-card flex flex-col gap-2.5 p-3.5 text-xs sm:flex-row sm:items-center sm:justify-between"
-			style="border-color: color-mix(in srgb, var(--c-accent) 40%, var(--c-border))"
+			class="flex flex-col gap-2.5 border-y py-3 text-xs lg:flex-row lg:items-center lg:justify-between"
+			style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
 		>
 			<div class="min-w-0 flex-1 space-y-1.5">
-				<div class="flex flex-wrap items-center gap-2">
+				<div class="tabular flex flex-wrap items-center gap-x-2 gap-y-1">
 					{#if oa?.enabled && endpointUrl}
 						<span
 							class="inline-flex items-center gap-1.5 font-semibold"
 							style="color: var(--c-text)"
 						>
 							<Router class="h-3.5 w-3.5" style="color: var(--c-accent)" />
-							Unified OpenAI Router
+							OpenAI Router
 						</span>
 						<button
 							type="button"
-							class="inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-0.5 font-mono text-[11px] transition hover:bg-white/5"
-							style="border-color: var(--c-border); color: var(--c-accent)"
+							class="inline-flex max-w-full items-center gap-1 font-mono text-[11px] transition hover:underline"
+							style="color: var(--c-accent)"
 							onclick={() => copyUrl(endpointUrl)}
 							title="Copy unified /v1 base URL"
 						>
 							<span class="truncate">{endpointUrl}</span>
 							<Copy class="h-3 w-3 shrink-0" />
 						</button>
-						<span
-							class="cockpit-pill px-2 py-0.5 font-mono text-[11px]"
-							style="color: var(--c-subtext)"
-						>
+						<span style="color: var(--c-muted)">·</span>
+						<span class="font-mono text-[11px]" style="color: var(--c-subtext)">
 							{oa.routes.length} model{oa.routes.length === 1 ? '' : 's'}
 						</span>
 						{#if oa.active_model_alias}
+							<span style="color: var(--c-muted)">·</span>
 							<span
-								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
-								style="background: color-mix(in srgb, var(--c-ok) 14%, transparent); color: var(--c-ok)"
+								class="font-mono text-[11px]"
+								style="color: var(--c-ok)"
 								title={`Virtual alias "${oa.active_model_alias}" always routes directly to the currently loaded model without triggering hotswap`}
 							>
-								alias · {oa.active_model_alias}
+								alias: {oa.active_model_alias}
 							</span>
 						{/if}
 						{#if maxReplicas > 1}
-							<span
-								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
-								style="background: color-mix(in srgb, var(--c-ok) 16%, transparent); color: var(--c-ok)"
-							>
+							<span style="color: var(--c-muted)">·</span>
+							<span class="font-mono text-[11px]" style="color: var(--c-ok)">
 								{maxReplicas}× load-balanced
 							</span>
 						{/if}
@@ -611,11 +608,11 @@
 							{@const effGroups = oa.hotswap.effective_allowed_groups ?? oa.hotswap.allowed_groups}
 							{@const allowedCount = effGroups.length}
 							{@const persistedCount = oa.hotswap.persisted_models_count ?? 0}
-							{@const pillColor = oa.hotswap.active_swap
+							{@const hotswapColor = oa.hotswap.active_swap
 								? 'var(--c-amber)'
 								: allowedCount === 0
 									? 'var(--c-muted)'
-									: 'var(--c-violet)'}
+									: 'var(--c-subtext)'}
 							{@const tipParts = [
 								allowedCount === 0
 									? 'Fail-closed: no eligible hotswap groups'
@@ -630,18 +627,20 @@
 									? `LRU cap: ${oa.hotswap.max_loaded_groups} loaded`
 									: null
 							].filter(Boolean)}
+							<span style="color: var(--c-muted)">·</span>
 							<span
-								class="rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
-								style="background: color-mix(in srgb, {pillColor} 16%, transparent); color: {pillColor}"
+								class="font-mono text-[11px] {oa.hotswap.active_swap ? 'font-semibold' : ''}"
+								style="color: {hotswapColor}"
 								title={tipParts.join(' · ')}
 							>
 								{oa.hotswap.active_swap
 									? `swapping → ${oa.hotswap.active_swap.target_group}`
 									: allowedCount === 0
-										? 'hotswap · no groups allowed'
-										: `hotswap · ${allowedCount} group${allowedCount === 1 ? '' : 's'}${oa.hotswap.include_saved_groups ? ' (auto)' : ''}`}
+										? 'hotswap: none'
+										: `hotswap: ${allowedCount} group${allowedCount === 1 ? '' : 's'}${oa.hotswap.include_saved_groups ? ' (auto)' : ''}`}
 							</span>
 						{/if}
+						<span style="color: var(--c-muted)">·</span>
 						<span class="font-mono text-[11px]" style="color: var(--c-muted)">
 							{oa.active_streams} stream{#if (oa.active_video_jobs ?? 0) > 0}
 								· {oa.active_video_jobs} vid{/if} · {oa.requests_total} req
@@ -663,130 +662,59 @@
 							Idle Auto-Unload
 						</span>
 					{/if}
-					{#if oa}
-						{@const idleEntries = Object.entries(oa.hotswap.group_idle_seconds ?? {})}
-						{@const idleTipParts = [
-							idleReturnGroup
-								? `Both idle_return_group and idle_unload_minutes are set: ${idleReturnGroup} stays warm while other auxiliary groups auto-unload after ${idleUnloadMinutes}m`
-								: idleUnloadMinutes > 0
-									? `Auto-unloads idle Flare groups after ${idleUnloadMinutes}m of inactivity`
-									: 'Idle auto-unload is off (0m)',
-							idleUnloadOverride !== null
-								? `Runtime override active (config default: ${idleUnloadLabel(idleUnloadConfig)})`
-								: `Using the configured [openai.hotswap].idle_unload_minutes value (${idleUnloadLabel(idleUnloadConfig)})`,
-							idleUnloadAction === 'sleep'
-								? 'On idle expiry the group is put to sleep instead of stopped (requires --wake-on-request)'
-								: 'On idle expiry the group is stopped',
-							idleEntries.length > 0
-								? `current idle: ${idleEntries.map(([name, s]) => `${name} ${Math.floor(s / 60)}m${s % 60}s`).join(', ')}`
-								: null
-						].filter(Boolean)}
+
+					{#if gateway.hooks.length > 0}
+						<span style="color: var(--c-muted)">·</span>
 						<span
-							class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px]"
-							style="
-								border-color: {idleUnloadOverride !== null ? 'var(--c-amber)' : 'var(--c-border)'};
-								color: {idleUnloadOverride !== null ? 'var(--c-amber)' : 'var(--c-cyan)'};
-								background: {idleUnloadOverride !== null
-								? 'color-mix(in srgb, var(--c-amber) 12%, transparent)'
-								: 'color-mix(in srgb, var(--c-cyan) 12%, transparent)'};
-							"
-							title={idleTipParts.join(' · ')}
+							class="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px]"
 						>
-							<span>idle unload</span>
-							{#key idleUnloadSelectKey}
-								<select
-									class="cursor-pointer bg-transparent font-mono text-[11px] font-semibold outline-none disabled:cursor-not-allowed"
-									style="color: var(--c-text)"
-									value={String(idleUnloadMinutes)}
-									disabled={idleUnloadSaving}
-									aria-label="Idle auto-unload timeout"
-									title="Adjust [openai.hotswap].idle_unload_minutes live without restarting Uplink"
-									onchange={(e) => {
-										const next = Number((e.currentTarget as HTMLSelectElement).value);
-										if (Number.isFinite(next) && next !== idleUnloadMinutes) {
-											void setIdleUnload(next);
-										}
-									}}
-								>
-									{#each idleUnloadChoices as option}
-										<option
-											value={String(option)}
-											style="background: var(--c-surface); color: var(--c-text)"
-										>
-											{idleUnloadLabel(option)}
-										</option>
-									{/each}
-								</select>
-							{/key}
-							{#if idleUnloadOverride !== null}
-								<span>· override</span>
-							{/if}
-							{#if idleUnloadAction === 'sleep'}
-								<span>· sleep</span>
-							{/if}
+							<span style="color: var(--c-muted)">hook:</span>
+							{#each gateway.hooks as h, idx (`${idx}:${h.name}`)}
+								{@const hookColor = !h.enabled
+									? 'var(--c-muted)'
+									: h.last_ok === false
+										? 'var(--c-crimson)'
+										: h.last_ok === true
+											? 'var(--c-ok)'
+											: 'var(--c-subtext)'}
+								{#if idx > 0}<span style="color: var(--c-muted)">,</span>{/if}
+								{#if h.enabled}
+									<button
+										type="button"
+										disabled={syncingGateways}
+										class="inline-flex items-center gap-1 transition hover:underline disabled:opacity-50"
+										style="color: {hookColor}"
+										title={h.last_error
+											? `${h.last_error} (click to retry)`
+											: `Click to sync ${h.name}${h.url ? ` (${h.url})` : ''}`}
+										onclick={() => syncGateways(h.name)}
+									>
+										{#if h.last_ok === true}
+											<CheckCircle2 class="h-3 w-3" />
+										{:else if h.last_ok === false}
+											<XCircle class="h-3 w-3" />
+										{:else}
+											<Webhook class="h-3 w-3" />
+										{/if}
+										<span>{h.name}</span>
+										{#if h.last_latency_ms != null}
+											<span style="color: var(--c-muted)">({h.last_latency_ms}ms)</span>
+										{/if}
+									</button>
+								{:else}
+									<span
+										class="inline-flex items-center gap-1 opacity-70"
+										style="color: {hookColor}"
+										title={`Disabled (${h.url || h.kind})`}
+									>
+										<span>{h.name}</span>
+										<span style="color: var(--c-muted)">(off)</span>
+									</span>
+								{/if}
+							{/each}
 						</span>
-						{#if idleUnloadOverride !== null}
-							<button
-								type="button"
-								disabled={idleUnloadSaving}
-								class="rounded-lg border px-2 py-0.5 text-[10px] font-medium transition hover:bg-white/5 disabled:opacity-50"
-								style="border-color: var(--c-border); color: var(--c-muted)"
-								title="Remove the runtime override and use [openai.hotswap].idle_unload_minutes from uplink.toml"
-								onclick={() => setIdleUnload(null)}
-							>
-								Reset to {idleUnloadLabel(idleUnloadConfig)}
-							</button>
-						{/if}
 					{/if}
 				</div>
-
-				{#if gateway.hooks.length > 0}
-					<div class="flex flex-wrap items-center gap-1.5">
-						{#each gateway.hooks as h, idx (`${idx}:${h.name}`)}
-							{@const pillColor = !h.enabled
-								? 'var(--c-muted)'
-								: h.last_ok === false
-									? 'var(--c-crimson)'
-									: h.last_ok === true
-										? 'var(--c-ok)'
-										: 'var(--c-subtext)'}
-							{#if h.enabled}
-								<button
-									type="button"
-									disabled={syncingGateways}
-									class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] transition hover:bg-white/5 disabled:opacity-50"
-									style="border-color: var(--c-border); color: {pillColor}"
-									title={h.last_error
-										? `${h.last_error} (click to retry)`
-										: `Click to sync ${h.name}${h.url ? ` (${h.url})` : ''}`}
-									onclick={() => syncGateways(h.name)}
-								>
-									{#if h.last_ok === true}
-										<CheckCircle2 class="h-3 w-3" />
-									{:else if h.last_ok === false}
-										<XCircle class="h-3 w-3" />
-									{:else}
-										<Webhook class="h-3 w-3" />
-									{/if}
-									<span>{h.name}</span>
-									{#if h.last_latency_ms != null}
-										<span style="color: var(--c-muted)">{h.last_latency_ms}ms</span>
-									{/if}
-								</button>
-							{:else}
-								<span
-									class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] opacity-70"
-									style="border-color: var(--c-border); color: {pillColor}"
-									title={`Disabled (${h.url || h.kind})`}
-								>
-									<Webhook class="h-3 w-3" />
-									<span>{h.name}</span>
-									<span style="color: var(--c-muted)">off</span>
-								</span>
-							{/if}
-						{/each}
-					</div>
-				{/if}
 
 				{#if visibleFailedHooks.length > 0}
 					<div class="space-y-1.5">
@@ -810,18 +738,90 @@
 				{/if}
 			</div>
 
-			{#if gateway.hooks.some((h) => h.enabled)}
-				<button
-					type="button"
-					disabled={syncingGateways}
-					class="inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-50"
-					style="border-color: var(--c-accent); color: var(--c-accent)"
-					onclick={() => syncGateways()}
-				>
-					<RefreshCw class="h-3.5 w-3.5 {syncingGateways ? 'animate-spin' : ''}" />
-					{syncingGateways ? 'Syncing…' : 'Sync Gateways'}
-				</button>
-			{/if}
+			<div class="flex shrink-0 flex-wrap items-center gap-3">
+				{#if oa}
+					{@const idleEntries = Object.entries(oa.hotswap.group_idle_seconds ?? {})}
+					{@const idleTipParts = [
+						idleReturnGroup
+							? `Both idle_return_group and idle_unload_minutes are set: ${idleReturnGroup} stays warm while other auxiliary groups auto-unload after ${idleUnloadMinutes}m`
+							: idleUnloadMinutes > 0
+								? `Auto-unloads idle Flare groups after ${idleUnloadMinutes}m of inactivity`
+								: 'Idle auto-unload is off (0m)',
+						idleUnloadOverride !== null
+							? `Runtime override active (config default: ${idleUnloadLabel(idleUnloadConfig)})`
+							: `Using the configured [openai.hotswap].idle_unload_minutes value (${idleUnloadLabel(idleUnloadConfig)})`,
+						idleUnloadAction === 'sleep'
+							? 'On idle expiry the group is put to sleep instead of stopped (requires --wake-on-request)'
+							: 'On idle expiry the group is stopped',
+						idleEntries.length > 0
+							? `current idle: ${idleEntries.map(([name, s]) => `${name} ${Math.floor(s / 60)}m${s % 60}s`).join(', ')}`
+							: null
+					].filter(Boolean)}
+					<div
+						class="inline-flex items-center gap-1.5 font-mono text-[11px]"
+						style="color: {idleUnloadOverride !== null ? 'var(--c-amber)' : 'var(--c-muted)'}"
+						title={idleTipParts.join(' · ')}
+					>
+						<span>Idle unload</span>
+						{#key idleUnloadSelectKey}
+							<select
+								class="cursor-pointer border-b bg-transparent py-0.5 font-mono text-[11px] font-semibold outline-none disabled:cursor-not-allowed"
+								style="border-color: {idleUnloadOverride !== null
+									? 'var(--c-amber)'
+									: 'var(--c-border)'}; color: var(--c-text)"
+								value={String(idleUnloadMinutes)}
+								disabled={idleUnloadSaving}
+								aria-label="Idle auto-unload timeout"
+								title="Adjust [openai.hotswap].idle_unload_minutes live without restarting Uplink"
+								onchange={(e) => {
+									const next = Number((e.currentTarget as HTMLSelectElement).value);
+									if (Number.isFinite(next) && next !== idleUnloadMinutes) {
+										void setIdleUnload(next);
+									}
+								}}
+							>
+								{#each idleUnloadChoices as option}
+									<option
+										value={String(option)}
+										style="background: var(--c-surface); color: var(--c-text)"
+									>
+										{idleUnloadLabel(option)}
+									</option>
+								{/each}
+							</select>
+						{/key}
+						{#if idleUnloadOverride !== null}
+							<span>· override</span>
+							<button
+								type="button"
+								disabled={idleUnloadSaving}
+								class="underline transition hover:opacity-80 disabled:opacity-50"
+								style="color: var(--c-subtext)"
+								title="Remove the runtime override and use [openai.hotswap].idle_unload_minutes from uplink.toml"
+								onclick={() => setIdleUnload(null)}
+							>
+								Reset ({idleUnloadLabel(idleUnloadConfig)})
+							</button>
+						{/if}
+						{#if idleUnloadAction === 'sleep'}
+							<span>· sleep</span>
+						{/if}
+					</div>
+				{/if}
+
+				{#if gateway.hooks.some((h) => h.enabled)}
+					<button
+						type="button"
+						disabled={syncingGateways}
+						class="inline-flex min-h-8 shrink-0 items-center justify-center gap-1.5 px-2 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] disabled:opacity-50"
+						style="color: var(--c-accent)"
+						onclick={() => syncGateways()}
+					>
+						<RefreshCw class="h-3.5 w-3.5 {syncingGateways ? 'animate-spin' : ''}" />
+						{syncingGateways ? 'Syncing…' : 'Sync Gateways'}
+					</button>
+				{/if}
+			</div>
 		</div>
 	{/if}
 
@@ -829,19 +829,19 @@
 	{#if cluster.operation && cluster.operation.state === 'running'}
 		{@const op = cluster.operation}
 		<div
-			class="cockpit-card flex flex-wrap items-center justify-between gap-3 p-3.5"
-			style="border-color: var(--c-amber); background: color-mix(in srgb, var(--c-amber) 10%, var(--c-surface))"
+			class="flex flex-wrap items-center justify-between gap-3 border-y border-l-2 py-2.5 pl-3"
+			style="border-color: color-mix(in srgb, var(--c-amber) 45%, transparent); border-left-color: var(--c-amber); background: color-mix(in srgb, var(--c-amber) 7%, transparent)"
 		>
-			<div class="min-w-0 flex-1 space-y-1">
-				<div class="flex items-center gap-2 text-xs font-semibold">
+			<div class="min-w-0 flex-1 space-y-0.5">
+				<div class="flex flex-wrap items-center gap-2 text-xs font-semibold">
 					<span class="h-2 w-2 animate-pulse rounded-full" style="background: var(--c-amber)"
 					></span>
 					<span class="uppercase" style="color: var(--c-amber)">{op.kind}</span>
 					{#if op.group}
 						<span style="color: var(--c-text)">{op.group}</span>
 					{/if}
-					<span class="cockpit-pill px-2 py-0.5 text-[11px]" style="color: var(--c-subtext)">
-						{op.phase ?? op.state}
+					<span class="font-mono text-[11px] font-normal" style="color: var(--c-subtext)">
+						· {op.phase ?? op.state}
 					</span>
 				</div>
 				{#if op.log && op.log.length > 0}
@@ -851,11 +851,11 @@
 				{/if}
 			</div>
 
-			<div class="flex items-center gap-2">
+			<div class="flex items-center gap-1">
 				<button
 					type="button"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/10"
-					style="border-color: var(--c-border); color: var(--c-text)"
+					class="inline-flex min-h-8 items-center gap-1.5 px-2.5 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+					style="color: var(--c-text)"
 					onclick={() => cluster.openOperationLogs()}
 				>
 					<Terminal class="h-3.5 w-3.5" />
@@ -863,8 +863,8 @@
 				</button>
 				<button
 					type="button"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/10"
-					style="border-color: var(--c-crimson); color: var(--c-crimson)"
+					class="inline-flex min-h-8 items-center gap-1.5 px-2.5 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-crimson)_12%,transparent)]"
+					style="color: var(--c-crimson)"
 					onclick={() => cluster.cancelOperation()}
 				>
 					<Square class="h-3.5 w-3.5" />
@@ -882,10 +882,10 @@
 				Unexpected exit: {cr.group}
 				{#if cr.likely_oom}
 					<span
-						class="ml-1.5 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase"
-						style="background: var(--c-crimson); color: var(--c-bg)"
+						class="ml-1.5 font-mono text-[10px] font-bold uppercase"
+						style="color: var(--c-crimson)"
 					>
-						LIKELY OOM
+						· LIKELY OOM
 					</span>
 				{/if}
 			</div>
@@ -893,20 +893,20 @@
 		</AlertBanner>
 	{/if}
 
-	<!-- Filter, Sort & Search Toolbar -->
+	<!-- Filter, Sort & Search Toolbar (Canvas-First Underline Tabs) -->
 	{#if cluster.groups.length > 0}
-		<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-			<div class="flex flex-wrap items-center gap-1.5">
+		<div
+			class="flex flex-wrap items-end justify-between gap-3 border-b pb-2.5 text-xs"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
+			<div class="flex flex-wrap items-center gap-4">
 				{#each [{ id: 'all', label: `All (${cluster.groups.length})` }, { id: 'running', label: `Running (${cluster.groups.filter((g) => g.state === 'running').length})` }, { id: 'stopped', label: `Stopped (${cluster.groups.filter((g) => g.state !== 'running').length})` }, ...(hotswapAllowedSet.size > 0 ? [{ id: 'hotswap', label: `Hotswap (${cluster.groups.filter((g) => hotswapAllowedSet.has(g.name)).length})` }] : [])] as chip (chip.id)}
 					<button
 						type="button"
-						class="rounded-full px-3 py-1 font-medium transition"
+						class="tabular -mb-[11px] border-b-2 pb-2.5 font-medium transition"
 						style="
-							background: {modelFilter === chip.id ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
+							border-color: {modelFilter === chip.id ? 'var(--c-accent)' : 'transparent'};
 							color: {modelFilter === chip.id ? 'var(--c-accent)' : 'var(--c-muted)'};
-							border: 1px solid {modelFilter === chip.id
-							? 'var(--c-accent)'
-							: 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
 						"
 						onclick={() => (modelFilter = chip.id as typeof modelFilter)}
 					>
@@ -918,21 +918,21 @@
 			<div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
 				<div class="relative flex-1 sm:w-56 sm:flex-none">
 					<Search
-						class="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2"
+						class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2"
 						style="color: var(--c-muted)"
 					/>
 					<input
 						bind:value={modelSearch}
 						placeholder="Search groups, models, nodes…"
-						class="min-h-9 w-full rounded-xl border pr-3 pl-8 text-xs outline-none"
-						style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+						class="min-h-8 w-full rounded-md border pr-2.5 pl-8 text-xs outline-none"
+						style="background: var(--c-surface); border-color: color-mix(in srgb, var(--c-border) 55%, transparent); color: var(--c-text)"
 					/>
 				</div>
 				<select
 					bind:value={modelSort}
 					aria-label="Sort saved groups"
-					class="min-h-9 rounded-xl border px-2.5 text-xs outline-none"
-					style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+					class="min-h-8 rounded-md border px-2 text-xs outline-none"
+					style="background: var(--c-surface); border-color: color-mix(in srgb, var(--c-border) 55%, transparent); color: var(--c-text)"
 				>
 					<option value="state">Sort: State</option>
 					<option value="name">Sort: Name (A–Z)</option>
@@ -952,7 +952,7 @@
 			No saved groups match the current filter.
 		</div>
 	{:else}
-		<div class="grid min-w-0 gap-3">
+		<div class="grid min-w-0 gap-2.5">
 			{#each pagedGroups as g (g.name)}
 				{@const live = liveStats(g.name)}
 				{@const isRunning = g.state === 'running'}
@@ -967,6 +967,15 @@
 				{@const deletingIn = pendingDeletes[g.name]}
 				{@const allowsSleepLevel1 = sleepAllowsLevel1(g)}
 				{@const groupSleepLevel = sleepLevelFor(g)}
+				{@const hasVision = isRunning && modelAcceptsImage(g.name)}
+				{@const hasVideoIn = isRunning && modelAcceptsVideo(g.name)}
+				{@const isHotswapEligible =
+					!isRunning &&
+					gateway?.openai?.enabled &&
+					gateway.openai.hotswap.enabled &&
+					(
+						gateway.openai.hotswap.effective_allowed_groups ?? gateway.openai.hotswap.allowed_groups
+					).includes(g.name)}
 
 				{#if isHidden(g.name) && !isRunning}
 					<!-- Compact hidden row (auto-expands while running so it can always be observed/stopped) -->
@@ -978,24 +987,23 @@
 							? 'var(--c-crimson)'
 							: 'color-mix(in srgb, var(--c-border) 35%, transparent)'}"
 					>
-						<div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+						<div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden text-xs">
 							{@render pinButton(g.name)}
-							<h2 class="truncate font-mono text-xs font-bold" style="color: var(--c-text)">
+							<h2 class="truncate font-mono font-bold" style="color: var(--c-text)">
 								{g.name}
 							</h2>
 							<span
-								class="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase"
-								style="background: var(--c-bg); color: var(--c-muted)"
+								class="shrink-0 font-mono text-[10.5px] uppercase"
+								style="color: var(--c-muted)"
 							>
 								Stopped
 							</span>
 							{#if g.model}
-								<span class="truncate text-xs" style="color: var(--c-subtext)">{g.model}</span>
+								<span style="color: var(--c-muted)">·</span>
+								<span class="truncate" style="color: var(--c-subtext)">{g.model}</span>
 							{/if}
-							<span
-								class="cockpit-pill shrink-0 px-1.5 py-0.5 font-mono text-[10px]"
-								style="color: var(--c-cyan)"
-							>
+							<span style="color: var(--c-muted)">·</span>
+							<span class="shrink-0 font-mono text-[11px]" style="color: var(--c-muted)">
 								TP{g.nodes.length}
 							</span>
 						</div>
@@ -1003,7 +1011,7 @@
 							{@render deleteControls(g.name, true)}
 							<button
 								type="button"
-								class="inline-flex h-7 w-7 items-center justify-center rounded-lg transition hover:bg-white/10"
+								class="inline-flex h-7 w-7 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 								style="color: var(--c-muted)"
 								title="Show model card"
 								aria-label={`Show ${g.name}`}
@@ -1026,19 +1034,9 @@
 					>
 						<div class="flex min-w-0 flex-col justify-between gap-3 sm:flex-row sm:items-start">
 							<!-- Group Identity & Metadata -->
-							<div class="min-w-0 flex-1 space-y-1.5">
+							<div class="min-w-0 flex-1 space-y-1">
 								<div class="flex flex-wrap items-center gap-2">
 									{@render pinButton(g.name)}
-									<span
-										class="h-2.5 w-2.5 shrink-0 rounded-full"
-										style="background: {isSleeping
-											? 'var(--c-cyan)'
-											: isServing
-												? 'var(--c-ok)'
-												: isRunning
-													? 'var(--c-amber)'
-													: 'var(--c-border)'}"
-									></span>
 									<h2 class="text-base font-bold" style="color: var(--c-text)">{g.name}</h2>
 
 									<StatusBadge
@@ -1052,17 +1050,40 @@
 													? 'Loading'
 													: 'Stopped'}
 									</StatusBadge>
-									{#if !isRunning && gateway?.openai?.enabled && gateway.openai.hotswap.enabled && (gateway.openai.hotswap.effective_allowed_groups ?? gateway.openai.hotswap.allowed_groups).includes(g.name)}
-										<StatusBadge
-											tone="violet"
+
+									{#if isHotswapEligible}
+										<span
+											class="font-mono text-[11px]"
+											style="color: var(--c-violet)"
 											title="Listed as dormant on /v1/models and auto-loaded on demand"
 										>
-											Hotswap
-										</StatusBadge>
+											· Hotswap
+										</span>
 									{/if}
+
+									{#if isRunning && !isSleeping}
+										<span
+											class="tabular font-mono text-[11px] {isBusy ? 'font-semibold' : ''}"
+											style="color: {isBusy ? 'var(--c-amber)' : 'var(--c-muted)'}"
+										>
+											· {isBusy
+												? `ACTIVE ${activeReq} req${pendingReq > 0 ? ` + ${pendingReq} q` : ''}`
+												: 'idle'}
+										</span>
+									{/if}
+
+									{#if isServing && !isSleeping && live?.latest}
+										<span
+											class="tabular font-mono text-xs font-semibold"
+											style="color: var(--c-accent)"
+										>
+											· {fmtTps(live.latest.generation_tps)} tok/s
+										</span>
+									{/if}
+
 									<button
 										type="button"
-										class="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition hover:bg-white/10"
+										class="inline-flex h-6 w-6 shrink-0 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 										style="color: {isHidden(g.name)
 											? 'var(--c-accent)'
 											: 'var(--c-muted)'}; opacity: {isHidden(g.name) ? 1 : 0.55}"
@@ -1080,77 +1101,42 @@
 											<Eye class="h-3.5 w-3.5" />
 										{/if}
 									</button>
-
-									{#if isRunning && !isSleeping}
-										<span
-											class="tabular rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold"
-											style="
-											background: {isBusy ? 'color-mix(in srgb, var(--c-amber) 20%, transparent)' : 'var(--c-bg)'};
-											color: {isBusy ? 'var(--c-amber)' : 'var(--c-muted)'};
-										"
-										>
-											{isBusy
-												? `ACTIVE · ${activeReq} req${pendingReq > 0 ? ` + ${pendingReq} q` : ''}`
-												: 'IDLE'}
-										</span>
-									{/if}
-
-									{#if isServing && !isSleeping && live?.latest}
-										<span
-											class="tabular font-mono text-xs font-semibold"
-											style="color: var(--c-accent)"
-										>
-											{fmtTps(live.latest.generation_tps)} tok/s
-										</span>
-									{/if}
 								</div>
 
 								{#if g.model}
-									{@const hasVision = isRunning && modelAcceptsImage(g.name)}
-									{@const hasVideoIn = isRunning && modelAcceptsVideo(g.name)}
-									<div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-										<span class="truncate text-sm font-medium" style="color: var(--c-subtext)">
-											{g.model}
-										</span>
-										{#if hasVision}
-											<span
-												class="font-mono text-[11px]"
-												style="color: var(--c-muted)"
-												title="Accepts image inputs (Vision)"
-											>
-												Vision
-											</span>
-										{/if}
-										{#if hasVideoIn}
-											<span
-												class="font-mono text-[11px]"
-												style="color: var(--c-cyan)"
-												title="Accepts video_url inputs in multimodal chat requests"
-											>
-												Video-In
-											</span>
-										{/if}
+									<div class="truncate text-sm font-medium" style="color: var(--c-subtext)">
+										{g.model}
 									</div>
 								{/if}
 
-								<div class="flex flex-wrap items-center gap-2 pt-0.5 font-mono text-[11px]">
-									<span class="cockpit-pill px-2 py-0.5" style="color: var(--c-cyan)">
-										TP{g.nodes.length}
-									</span>
-									{#each g.nodes as n (n)}
+								<div
+									class="tabular flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px]"
+									style="color: var(--c-muted)"
+								>
+									<span style="color: var(--c-subtext)">TP{g.nodes.length}</span>
+									{#if g.nodes.length > 0}
+										<span>·</span>
+										<span style="color: var(--c-subtext)">{g.nodes.join(', ')}</span>
+									{/if}
+									{#if hasVision}
+										<span>·</span>
+										<span title="Accepts image inputs (Vision)">Vision</span>
+									{/if}
+									{#if hasVideoIn}
+										<span>·</span>
 										<span
-											class="rounded-md px-2 py-0.5"
-											style="background: var(--c-bg); color: var(--c-subtext)"
+											style="color: var(--c-cyan)"
+											title="Accepts video_url inputs in multimodal chat requests"
 										>
-											{n}
+											Video-In
 										</span>
-									{/each}
-
+									{/if}
 									{#if g.url}
+										<span>·</span>
 										<button
 											type="button"
-											class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition hover:bg-white/10"
-											style="background: var(--c-bg); color: var(--c-muted)"
+											class="inline-flex items-center gap-1 transition hover:underline"
+											style="color: var(--c-muted)"
 											onclick={() => copyUrl(g.url!)}
 											title="Copy OpenAI endpoint URL"
 										>
@@ -1167,13 +1153,13 @@
 								{/if}
 							</div>
 
-							<!-- Controls -->
-							<div class="flex flex-wrap items-center gap-2 sm:shrink-0">
+							<!-- Right-aligned Flat Ghost/Text Controls -->
+							<div class="flex flex-wrap items-center gap-1 sm:shrink-0 sm:justify-end">
 								{#if isRunning}
 									<button
 										type="button"
-										class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5 disabled:opacity-45 sm:min-h-9 sm:flex-none"
-										style="border-color: var(--c-border); color: var(--c-text)"
+										class="inline-flex min-h-10 items-center justify-center gap-1.5 px-2.5 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] disabled:opacity-45 sm:min-h-8"
+										style="color: var(--c-text)"
 										disabled={!isServing || isSleeping || pingingGroup === g.name}
 										onclick={() => pingGroup(g.name)}
 									>
@@ -1183,8 +1169,8 @@
 
 									<button
 										type="button"
-										class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5 sm:min-h-9 sm:flex-none"
-										style="border-color: var(--c-border); color: var(--c-subtext)"
+										class="inline-flex min-h-10 items-center justify-center gap-1.5 px-2.5 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] sm:min-h-8"
+										style="color: var(--c-subtext)"
 										onclick={() => cluster.openGroupLogs(g.name)}
 									>
 										<Terminal class="h-3.5 w-3.5" />
@@ -1194,8 +1180,8 @@
 									{#if isSleeping}
 										<button
 											type="button"
-											class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5 disabled:opacity-45 sm:min-h-9 sm:flex-none"
-											style="border-color: var(--c-cyan); color: var(--c-cyan)"
+											class="inline-flex min-h-10 items-center justify-center gap-1.5 px-2.5 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-cyan)_12%,transparent)] disabled:opacity-45 sm:min-h-8"
+											style="color: var(--c-cyan)"
 											disabled={opActive || cluster.actionBusy}
 											onclick={() => cluster.wakeGroup(g.name)}
 										>
@@ -1207,8 +1193,8 @@
 											value={groupSleepLevel}
 											aria-label={`Sleep level for ${g.name}`}
 											title="Manual sleep level: Auto selects level 2 on GB10 unified-memory nodes; L1 is available only on discrete-memory nodes"
-											class="min-h-11 rounded-xl border px-2 text-xs outline-none sm:min-h-9"
-											style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+											class="min-h-10 rounded-md border px-2 text-xs outline-none sm:min-h-8"
+											style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 50%, transparent); color: var(--c-text)"
 											onchange={(event) => {
 												sleepLevels = {
 													...sleepLevels,
@@ -1224,8 +1210,8 @@
 										</select>
 										<button
 											type="button"
-											class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5 disabled:opacity-45 sm:min-h-9 sm:flex-none"
-											style="border-color: var(--c-cyan); color: var(--c-cyan)"
+											class="inline-flex min-h-10 items-center justify-center gap-1.5 px-2.5 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-cyan)_12%,transparent)] disabled:opacity-45 sm:min-h-8"
+											style="color: var(--c-cyan)"
 											disabled={opActive || cluster.actionBusy}
 											onclick={() =>
 												requestSleep(
@@ -1240,8 +1226,8 @@
 
 									<button
 										type="button"
-										class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border px-4 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45 sm:min-h-9 sm:flex-none"
-										style="border-color: var(--c-crimson); color: var(--c-crimson)"
+										class="inline-flex min-h-10 items-center justify-center gap-1.5 px-2.5 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-crimson)_12%,transparent)] disabled:opacity-45 sm:min-h-8"
+										style="color: var(--c-crimson)"
 										disabled={opActive || cluster.actionBusy}
 										onclick={() => cluster.stopGroup(g.name)}
 									>
@@ -1255,8 +1241,8 @@
 										</span>
 										<button
 											type="button"
-											class="inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:bg-white/10"
-											style="border-color: var(--c-ok); color: var(--c-ok)"
+											class="inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-ok)_12%,transparent)]"
+											style="color: var(--c-ok)"
 											onclick={() => undoDelete(g.name)}
 										>
 											<Undo2 class="h-3.5 w-3.5" />
@@ -1266,8 +1252,8 @@
 								{:else}
 									<button
 										type="button"
-										class="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45 sm:min-h-9 sm:flex-none"
-										style="background: var(--c-accent); color: var(--c-bg)"
+										class="inline-flex min-h-10 items-center justify-center gap-1.5 px-3 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-accent)_14%,transparent)] disabled:opacity-45 sm:min-h-8"
+										style="color: var(--c-accent)"
 										disabled={opActive || cluster.actionBusy}
 										onclick={() => cluster.startGroup(g.name)}
 									>
