@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink usage:
-[uplink/README.md](uplink/README.md). Updated 2026-12-23.
+[uplink/README.md](uplink/README.md). Updated 2026-12-25.
 
 ## State
 
@@ -11,27 +11,37 @@ Ignition, maintenance, and diagnostics; Aurora (`aurora/`, SvelteKit) is the
 browser cockpit; `chaldea top` is the terminal cockpit.
 
 - **Uplink:** health/ready (with process-unique `instance_id`), cluster/group
-  control, start/stop/sleep/wake/switch/fleet-down, telemetry (Flare v0.7.5/v0.7.7
-  Prometheus histograms & pressure counters, host/NVML, SSH peers, NUT UPS,
-  native Orbit v7/v6 wire), OpenAI `:7979` router (LLM, stateful `/v1/responses`
-  chaining/`GET`/`DELETE`, `Cache-Control: no-store`, images, videos,
-  multi-model TTS/voices, tokenize, active-alias, hotswap, opt-in
-  wake-before-routing, idle unload, gateway hooks), ComfyUI/auxiliary services,
-  Quiet Hours, Astrolabe benchmarks (`output_dir`, sandboxed artifact downloads,
-  per-request `timings`), catalogs/downloads, single- and multi-node Ignition,
-  fleet maintenance, scoped API keys, validated Settings + webhook hooks +
-  draft/saved `ntfy` testing + safe `POST /api/system/restart`, `last_crash`
-  TTL/dismiss, self-metrics, TLS, and doctor/init/config with pre-existing
-  config visibility.
+  control, start/stop/sleep/wake/switch/fleet-down, single-host `flare plan`
+  previews (`POST /api/groups/plan`), telemetry (Flare v0.7.5/v0.7.7
+  Prometheus histograms & pressure counters, `video_url` `Video-In` input
+  capability, host/NVML, SSH peers, NUT UPS, native Orbit v7/v6 wire), dual
+  HTTP/1.1 + HTTP/2 (`h2c`) OpenAI `:7979` router (LLM, stateful
+  `/v1/responses` chaining/`GET`/`DELETE`, `Cache-Control: no-store`, browser
+  `Origin`/`Sec-Fetch-*` stripping, images, videos, multi-model TTS/voices,
+  tokenize, HTTP/2 gRPC `flare.continuations.v1.ContinuationService` with
+  sticky `ContinuationRegistry`, active-alias, hotswap, opt-in
+  wake-before-routing, idle unload, persisted `core` provenance in
+  `group-models.json`, gateway hooks), ComfyUI/auxiliary services, Quiet Hours,
+  Astrolabe benchmarks (`output_dir`, sandboxed artifact downloads, per-request
+  `timings`), catalogs/downloads (including offline
+  `POST /api/catalog/cores/describe` with `reasoning_effort`), single- and
+  multi-node Ignition (with Protocol 7 ephemeral `0600`
+  `--checkpoint-token-file` staging), fleet maintenance, scoped API keys,
+  validated Settings + webhook hooks + draft/saved `ntfy` testing + safe
+  `POST /api/system/restart`, `last_crash` TTL/dismiss, self-metrics, TLS, and
+  doctor/init/config with pre-existing config visibility.
 - **Aurora:** server-side `/api` and SSE proxy (with attachment/security header
   forwarding), single-admin auth (plus `AURORA_DISABLE_AUTH`), all 9 Corona
-  themes, Overview (including Request Latency & Pressure), Models (`--core-parameter`
-  Command Builder, wake-before-routing visibility), Services, Benchmarks
-  (`timings` view & artifact downloads), Catalog, System (Settings with webhook
-  `[[gateway_hook]]` editor, draft/saved `ntfy` test, and Save & Restart Uplink),
-  dismissible/auto-expiring alert banners & `last_crash` dismissal, mobile view,
-  mock mode, and Docker Compose.
-- **Verification:** **371 Rust tests** and **95 Aurora Node tests** pass
+  themes, Overview (including Request Latency & Pressure and `Video-In`/Vision
+  capability markers), Models (`--core-parameter`, `--allow-origin`, and
+  single-host **Preview Plan** in Command Builder, `Video-In`/Vision markers,
+  wake-before-routing visibility), Services, Benchmarks (`timings` view &
+  artifact downloads), Catalog (including offline local core **Inspect** for
+  `reasoning_effort`, deployments, and speech metadata), System (Settings with
+  webhook `[[gateway_hook]]` editor, draft/saved `ntfy` test, and Save &
+  Restart Uplink), dismissible/auto-expiring alert banners & `last_crash`
+  dismissal, mobile view, mock mode, and Docker Compose.
+- **Verification:** **390 Rust tests** and **99 Aurora Node tests** pass
   (`cargo fmt`, `cargo clippy -D warnings`, `svelte-check`,
   `tsc -p tsconfig.gateway.json`, Vite build, Prettier, release-metadata
   checks, and the Playwright smoke test).
@@ -195,7 +205,7 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
       `uplink/src/openai/videos.rs`): emitted and unit-tested across all `:7979`
       routes (chat, completions, responses, images, videos, audio/voices,
       tokenize, and hotswap).
-- [ ] **`core` ID persistence in `state/group-models.json`**
+- [x] **`core` ID persistence in `state/group-models.json`**
       (`uplink/src/metrics.rs`, `uplink/src/openai/`): persist each saved
       group's `core` identifier (`core: Option<String>`) alongside remembered
       model records in `state/group-models.json` so dormant saved groups retain
@@ -217,7 +227,7 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
       the explicit `ring` provider (avoiding `aws-lc-sys` C/CMake build
       dependencies on ARM64 Sparks and CI runners) and grouped weekly
       Dependabot updates per ecosystem (`cargo`, `npm`, `github-actions`).
-- [ ] **Strip browser `Origin` and `Sec-Fetch-Site` on OpenAI proxy (Flare `v0.7.10` / `#1326`, breaking compatibility fix)**
+- [x] **Strip browser `Origin` and `Sec-Fetch-Site` on OpenAI proxy (Flare `v0.7.10` / `#1326`, breaking compatibility fix)**
       (`uplink/src/openai/proxy.rs`,
       `aurora/src/lib/components/CommandBuilderModal.svelte`, `docs/api.md`):
       Helios `v0.7.10` enforces fail-closed `Origin` and `Sec-Fetch-Site` checks
@@ -229,7 +239,7 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
       `403`. Strip `origin` and `sec-fetch-site` in `is_hop_by_hop_or_stripped`
       on `:7979`, add regression tests, and optionally expose validated
       `--allow-origin` in Command Builder for direct Helios access.
-- [ ] **Multi-host Ignition rendezvous authentication (Flare `v0.7.10` / `#1324`, breaking compatibility fix)**
+- [x] **Multi-host Ignition rendezvous authentication (Flare `v0.7.10` / `#1324`, breaking compatibility fix)**
       (`uplink/src/catalog/ignition.rs`, `uplink/src/catalog/ignition_runner.rs`,
       `uplink/src/init/doctor.rs`, `docs/operations.md`): Multi-host Ignition
       `v0.7.10` bumped `PROTOCOL` `6 -> 7` (requiring matching Ignition versions
@@ -243,7 +253,7 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
       `--checkpoint-token-file <path>` to both `ignition export` and
       `ignition join` (matching `flare orbit prepare`), and add unit/fixture
       tests.
-- [ ] **`flare plan` single-host serving-plan preview (Flare `v0.7.10` / `#1348`)**
+- [x] **`flare plan` single-host serving-plan preview (Flare `v0.7.10` / `#1348`)**
       (`uplink/src/api/`, `uplink/src/control/`,
       `aurora/src/lib/components/CommandBuilderModal.svelte`,
       `aurora/src/lib/components/catalog/CoresTab.svelte`,
@@ -256,7 +266,7 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
       displaying the chosen deployment, rejected candidates with reasons,
       per-rank pool bytes, estimated concurrency, and device KV token budget
       before launch (clearly scoped to single-host previews).
-- [ ] **Native `video_url` input capability and badges (Flare `v0.7.9` / `#1316`)**
+- [x] **Native `video_url` input capability and badges (Flare `v0.7.9` / `#1316`)**
       (`uplink/src/prom.rs`, `uplink/src/openai/models.rs`, `uplink/src/tui/`,
       `aurora/src/lib/types.ts`, `aurora/src/routes/models/`,
       `aurora/src/lib/server/mock.ts`, `docs/api.md`): add
@@ -267,7 +277,7 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
       `GET /api/metrics`, and display a `Video-In` badge in Aurora model cards
       and `chaldea top` (existing `32 MiB` `openai.max_body_bytes` default
       already matches Helios).
-- [ ] **Core metadata & `reasoning_effort` vocabulary inspection (Flare `v0.7.9` / `#1336`)**
+- [x] **Core metadata & `reasoning_effort` vocabulary inspection (Flare `v0.7.9` / `#1336`)**
       (`uplink/src/catalog/`, `uplink/src/api/`,
       `aurora/src/lib/components/catalog/CoresTab.svelte`,
       `aurora/src/lib/server/mock.ts`, `docs/api.md`): add read-only local core
@@ -276,13 +286,13 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
       values and default level alongside core capabilities for cores that declare
       them (OpenAI `/v1/models` remains unchanged and arbitrary
       `reasoning_effort` already passes through `:7979` verbatim).
-- [ ] **Multi-host and diffusion VMM GPU sleep/wake docs & qualification refresh (Flare `v0.7.9` / `#1268`, `#1314`)**
+- [x] **Multi-host and diffusion VMM GPU sleep/wake docs & qualification refresh (Flare `v0.7.9` / `#1268`, `#1314`)**
       (`docs/`, `TODO.md`): update docs and checklists that still describe
       multi-host `Execution.async_transfers` or pure-diffusion `--sleep-on-idle`
       / `--wake-on-request` as unsupported (Uplink `control/ops.rs` and Command
       Builder already permit them while keeping Level 1 blocked on unified
       memory), and qualify both paths on 4-Spark hardware.
-- [ ] **Uplink `:7979` HTTP/2 gRPC Continuations (`flare.continuations.v1` for `flare code`, Flare `v0.7.9` / `#1294`, `#1336`, `v0.7.10` / `#1358`)**
+- [x] **Uplink `:7979` HTTP/2 gRPC Continuations (`flare.continuations.v1` for `flare code`, Flare `v0.7.9` / `#1294`, `#1336`, `v0.7.10` / `#1358`)**
       (`uplink/Cargo.toml`, `uplink/src/main.rs`, `uplink/src/openai/`):
       multiplex HTTP/1.1 and HTTP/2 (`h2c`) gRPC
       `flare.continuations.v1.ContinuationService` (`GetCapabilities`,

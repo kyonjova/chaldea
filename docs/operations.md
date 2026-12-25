@@ -56,6 +56,10 @@ chaldea logs -f        # streams journalctl -u chaldea-uplink or uplink.log
 
 When editing whitelisted settings in Aurora **System → Settings** (`GET`/`POST /api/settings`), operators can also apply changes without SSH using **Save & Restart Uplink** or **Restart Uplink Now** (`POST /api/system/restart`). Uplink refuses the restart with `409` while a `FleetLease`, active `:7979` streams, video jobs, or hotswaps are in flight unless explicitly confirmed with `force: true`, restarts supervised systemd or detached daemons, and Aurora polls `/api/health` (`instance_id`) automatically until the new instance reconnects.
 
+**Multi-host Ignition Protocol 7 (`HyperFlare v0.7.10+`) & Sleep/Wake notes:**
+- Multi-host Ignition builds (`POST /api/catalog/ignition/build` with `tp_size > 1`) require matching HyperFlare/Ignition versions across every participating Spark (`PROTOCOL 7` in `v0.7.10+`). When the installed `ignition` binary supports `--checkpoint-token-file`, Uplink generates a per-job 32-byte CSPRNG token, stages it atomically with mode `0600` on Rank 0 (`<state_dir>/ignition/tokens/`) and over SSH `stdin` (never on remote command lines) to each peer Spark, passes `--checkpoint-token-file <path>` to both `ignition export` and peer `ignition join`, and removes all staged token files on completion, failure, or cancellation. Older pre-`v0.7.10` binaries without `--checkpoint-token-file` omit the flag automatically.
+- HyperFlare `v0.7.9+` supports multi-host `Execution.async_transfers` tiered-MoE GPU sleep/wake and pure-diffusion `--sleep-on-idle` / `--wake-on-request`. Level 1 sleep remains unsupported on unified-memory nodes such as GB10 Sparks; Uplink's sleep guards allow `"auto"` and explicit level `2` on unified-memory or unknown-memory nodes while rejecting explicit level `1` with `400`.
+
 ---
 
 ## 2. Upgrading the Binary & Config
@@ -113,7 +117,7 @@ chaldea doctor
   - `~/.local/state/chaldea/services.json`
   - `~/.local/state/chaldea/quiet-hours.json` (live Quiet Hours overrides saved via API/Aurora)
   - `~/.local/state/chaldea/flare-update.json` (live Fleet HyperFlare fork/branch defaults saved via API/Aurora)
-  - `~/.local/state/chaldea/group-models.json` (persisted dormant hotswap model-ID & modality metadata)
+  - `~/.local/state/chaldea/group-models.json` (persisted dormant hotswap model-ID, modality metadata, and saved `core` ID provenance)
   - `~/.local/state/chaldea/openai-idle-unload.json` (optional live runtime override for `idle_unload_minutes`)
   - `audit.jsonl` (rotates at 5 MiB into `.1`..`.3`, pruned after 90 days by
     default; `GET /api/audit` reads across rotated files seamlessly)
