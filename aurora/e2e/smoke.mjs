@@ -112,12 +112,33 @@ async function main() {
 	const pageErrors = [];
 	page.on('pageerror', (err) => pageErrors.push(err.message));
 
-	// 1. Settings form validation and save against the mock API.
+	// 1. Settings drawers start collapsed, expand via TOC, validate, and save against the mock API.
 	await page.goto(`${baseUrl}/system`, { waitUntil: 'networkidle' });
 	await page.getByRole('button', { name: 'Settings', exact: true }).click();
 	await page.getByText('Validated Uplink Settings').waitFor();
+	const openaiToc = page
+		.getByRole('navigation', { name: 'Settings sections' })
+		.getByRole('button', { name: /OpenAI Router/ });
+	await openaiToc.waitFor();
+	const openaiDrawerToggle = page.locator('#settings-group-openai-router button[aria-expanded]');
+	assert.equal(
+		await openaiDrawerToggle.getAttribute('aria-expanded'),
+		'false',
+		'Settings drawers must start collapsed by default'
+	);
 	const maxBody = page.locator('#setting-openai\\.max_body_bytes');
-	await maxBody.waitFor();
+	assert.equal(
+		await maxBody.isVisible(),
+		false,
+		'Collapsed Settings drawer inputs must remain hidden before expansion'
+	);
+	await openaiToc.click();
+	assert.equal(
+		await openaiDrawerToggle.getAttribute('aria-expanded'),
+		'true',
+		'Clicking a TOC item must expand its Settings drawer'
+	);
+	await maxBody.waitFor({ state: 'visible' });
 	await maxBody.fill('1');
 	await page.getByText('1 field error').waitFor();
 	assert.equal(

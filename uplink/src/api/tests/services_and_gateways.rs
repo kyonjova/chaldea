@@ -1839,15 +1839,23 @@ async fn settings_notify_test_supports_draft_saved_and_runtime_with_admin_scope(
     assert_eq!(body["source"], "draft");
     assert_eq!(body["ntfy_url"], format!("http://{addr}/<redacted>"));
 
-    // 5. Invalid URL -> 400 Bad Request; cleared URL -> 404 Not Found.
-    let (st, _) = post_json(
-        &ta.router,
-        "/api/settings/notify/test",
-        &admin_secret,
+    // 5. Invalid URL (bad scheme, bare host, trailing slash) or Bearer-prefixed token -> 400;
+    //    cleared URL -> 404 Not Found.
+    for bad_body in [
         r#"{"ntfy_url":"ftp://192.0.2.10/bad"}"#,
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
+        r#"{"ntfy_url":"http://192.0.2.10"}"#,
+        r#"{"ntfy_url":"http://192.0.2.10/chaldea/"}"#,
+        r#"{"token":"Bearer tk_prefixed"}"#,
+    ] {
+        let (st, _) = post_json(
+            &ta.router,
+            "/api/settings/notify/test",
+            &admin_secret,
+            bad_body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_body}");
+    }
     let (st, _) = post_json(
         &ta.router,
         "/api/settings/notify/test",

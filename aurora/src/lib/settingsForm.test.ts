@@ -297,11 +297,47 @@ test('normalizeSettingValue matches server-side JSON validation rules', () => {
 	const url = field({
 		key: 'notify.ntfy_url',
 		kind: 'secret',
-		format: 'url'
+		format: 'ntfy_topic_url'
 	});
 	assert.equal(normalizeSettingValue(url, 'https://ntfy.sh/topic').value, 'https://ntfy.sh/topic');
-	assert.ok(normalizeSettingValue(url, 'ftp://ntfy.sh/topic').error);
+	assert.equal(
+		normalizeSettingValue(url, 'https://proxy.example.com/ntfy/chaldea_alerts-1').value,
+		'https://proxy.example.com/ntfy/chaldea_alerts-1'
+	);
 	assert.equal(normalizeSettingValue(url, null).value, null);
+	for (const badUrl of [
+		'ftp://ntfy.sh/topic',
+		'https://ntfy.example.com',
+		'https://ntfy.example.com/',
+		'https://ntfy.example.com/chaldea/',
+		'https://ntfy.example.com//chaldea',
+		'https://ntfy.example.com/ntfy/./chaldea',
+		'https://ntfy.example.com/ntfy/../chaldea',
+		'https:///ntfy.example.com/chaldea',
+		'https://ntfy.example.com/a\\..\\chaldea',
+		'https://ntfy.example.com/a/%2e%2e/chaldea',
+		'https://ntfy.example.com/bad.topic!',
+		`https://ntfy.example.com/${'a'.repeat(65)}`
+	]) {
+		const res = normalizeSettingValue(url, badUrl);
+		assert.ok(res.error?.includes('topic path'), `${badUrl}: ${res.error}`);
+	}
+
+	const bearer = field({
+		key: 'notify.token',
+		kind: 'secret',
+		format: 'bearer_token'
+	});
+	assert.equal(normalizeSettingValue(bearer, 'tk_raw_123').value, 'tk_raw_123');
+	assert.equal(normalizeSettingValue(bearer, 'bearer_underscore').value, 'bearer_underscore');
+	assert.equal(normalizeSettingValue(bearer, null).value, null);
+	for (const badToken of ['Bearer tk_123', 'bearer tk_123', '  BEARER   tk_123']) {
+		const res = normalizeSettingValue(bearer, badToken);
+		assert.ok(
+			res.error?.includes("without a leading 'Bearer ' prefix"),
+			`${badToken}: ${res.error}`
+		);
+	}
 
 	const list = field({ key: 'openai.hotswap.allowed_groups', kind: 'string_list' });
 	assert.deepEqual(normalizeSettingValue(list, ['a', 'a', ' b ']).value, ['a', 'b']);

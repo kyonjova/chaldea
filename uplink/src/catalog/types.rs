@@ -197,6 +197,34 @@ pub struct CoreRepoEntry {
     pub variants: Vec<CoreBranchVariant>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoreDescribeRequest {
+    pub core: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    #[serde(default)]
+    pub deployment: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReasoningEffortSpec {
+    pub values: Vec<String>,
+    pub default_value: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CoreDescribeResponse {
+    pub core: String,
+    pub node: String,
+    pub deployment: Option<String>,
+    pub deployments: Vec<String>,
+    pub reasoning: Option<Value>,
+    pub reasoning_effort: Option<ReasoningEffortSpec>,
+    pub speech: Option<Value>,
+    pub raw: Value,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CoreSourceStatus {
     pub name: String,
@@ -686,6 +714,7 @@ pub enum CatalogError {
     Conflict(String),
     NotFound(String),
     TooManyRequests(String),
+    GatewayTimeout(String),
     Internal(String),
 }
 

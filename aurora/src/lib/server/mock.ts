@@ -50,9 +50,15 @@ import {
 	initialConfiguredSettingKeys,
 	redactSecretUrl
 } from './mock-settings.ts';
-import { normalizeSettingValue, type GatewayHookWriteRow } from '../settingsForm.ts';
+import {
+	BEARER_PREFIX_ERROR,
+	hasBearerPrefix,
+	normalizeSettingValue,
+	validateNtfyTopicUrl,
+	type GatewayHookWriteRow
+} from '../settingsForm.ts';
 import auroraPackage from '../../../package.json' with { type: 'json' };
-import { buildCommandPreview } from './mock-command.ts';
+import { buildCommandPreview, buildPlanPreview } from './mock-command.ts';
 import { simulateMockJob, sleepCancelable } from './mock-simulation.ts';
 import { jsonRes, sseRes } from './mock-http.ts';
 import { buildMockIgnitionNodes, buildMockIgnitionPlacements } from './mock-ignition.ts';
@@ -498,6 +504,7 @@ class MockCluster {
 								max_concurrency: 16,
 								prefill_chunk_size: 4096,
 								...(def.modality ? { modality: def.modality } : {}),
+								...(def.inputModalities ? { input_modalities: def.inputModalities } : {}),
 								...(def.outputModalities ? { output_modalities: def.outputModalities } : {})
 							},
 							max_concurrency: 16,
@@ -2412,6 +2419,10 @@ class MockCluster {
 					if (typeof rawBody.token !== 'string') {
 						return jsonRes({ error: 'token must be a string' }, 400);
 					}
+					const trimmedToken = rawBody.token.trim();
+					if (trimmedToken && hasBearerPrefix(trimmedToken)) {
+						return jsonRes({ error: BEARER_PREFIX_ERROR }, 400);
+					}
 				}
 			}
 
@@ -2422,23 +2433,9 @@ class MockCluster {
 				);
 			}
 			const trimmedUrl = targetUrl.trim();
-			let validUrl = false;
-			if (
-				(trimmedUrl.startsWith('http://') || trimmedUrl.startsWith('https://')) &&
-				!/\s/.test(trimmedUrl) &&
-				trimmedUrl.length <= 512
-			) {
-				try {
-					validUrl = Boolean(new URL(trimmedUrl).hostname);
-				} catch {
-					validUrl = false;
-				}
-			}
-			if (!validUrl) {
-				return jsonRes(
-					{ error: 'ntfy_url must be an http:// or https:// URL without whitespace' },
-					400
-				);
+			const urlError = validateNtfyTopicUrl(trimmedUrl);
+			if (urlError) {
+				return jsonRes({ error: urlError }, 400);
 			}
 
 			const title =
@@ -2827,6 +2824,15 @@ class MockCluster {
 			const built = buildCommandPreview(spec);
 			if ('error' in built) return jsonRes(built, 400);
 			return jsonRes(built);
+		}
+
+		if (subpath === 'groups/plan' && method === 'POST') {
+			if (!rawReqBody) return jsonRes({ error: 'request body is required' }, 400);
+			const plan = buildPlanPreview(reqBody as unknown as import('$lib/types').GroupPlanRequest);
+			if ('error' in plan) {
+				return jsonRes({ error: plan.error }, plan.status ?? 400);
+			}
+			return jsonRes(plan);
 		}
 
 		if (subpath === 'groups/launch' && method === 'POST') {
@@ -3428,6 +3434,113 @@ class MockCluster {
 
 		if (subpath === 'catalog/cores' && method === 'GET') {
 			return jsonRes(buildMockCatalogCores());
+		}
+
+		if (subpath === 'catalog/cores/describe' && method === 'POST') {
+			if (!rawReqBody) return jsonRes({ error: 'request body is required' }, 400);
+			const body = reqBody as {
+				core?: unknown;
+				node?: unknown;
+				deployment?: unknown;
+			};
+			const rawCore = typeof body.core === 'string' ? body.core.trim() : '';
+			if (
+				!rawCore ||
+				rawCore.startsWith('-') ||
+				rawCore.includes('..') ||
+				!/^[A-Za-z0-9_./@-]+$/.test(rawCore)
+			) {
+				return jsonRes({ error: `invalid core reference '${String(body.core ?? '')}'` }, 400);
+			}
+			if (rawCore.startsWith('/')) {
+				const allowedPrefixes = [
+					'/home/operator/hyperflare/flare-cores/',
+					'/home/operator/.cache/flare/cores/',
+					'/mnt/models/'
+				];
+				if (!allowedPrefixes.some((prefix) => rawCore.startsWith(prefix))) {
+					return jsonRes(
+						{
+							error:
+								'absolute core path must reside under configured cores_dir, Flare core cache, or shared_models_mount'
+						},
+						400
+					);
+				}
+			} else if (!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+(?:@[A-Za-z0-9._/-]+)?$/.test(rawCore)) {
+				return jsonRes(
+					{
+						error: `invalid core reference '${rawCore}' (expected ORG/MODEL[@REV] or contained absolute path)`
+					},
+					400
+				);
+			}
+
+			const targetNode =
+				typeof body.node === 'string' && body.node.trim() ? body.node.trim() : NODE_NAMES[0];
+			if (!(NODE_NAMES as readonly string[]).includes(targetNode)) {
+				return jsonRes({ error: `unknown cluster node '${targetNode}'` }, 400);
+			}
+
+			const reqDeployment =
+				typeof body.deployment === 'string' && body.deployment.trim()
+					? body.deployment.trim()
+					: null;
+			if (reqDeployment && !/^[A-Za-z0-9_.-]+$/.test(reqDeployment)) {
+				return jsonRes({ error: `invalid deployment '${reqDeployment}'` }, 400);
+			}
+
+			const lower = rawCore.toLowerCase();
+			const isTts = lower.includes('tts') || lower.includes('speech');
+			const isReasoning =
+				!isTts &&
+				(lower.includes('deepseek') || lower.includes('qwen3.8') || lower.includes('qwen'));
+			const deployments = isTts
+				? ['gb10-tp1']
+				: lower.includes('deepseek')
+					? ['gb10-tp4-engram', 'gb10-tp4-resident']
+					: ['gb10-tp4'];
+			const deployment = reqDeployment ?? deployments[0];
+			const reasoningEffort = isReasoning
+				? {
+						values: ['low', 'high', 'xhigh', 'max'],
+						default_value: 'high'
+					}
+				: null;
+			const reasoning = isReasoning
+				? {
+						parser: lower.includes('deepseek') ? 'deepseek_r1' : 'qwen3',
+						start_token: '<think>',
+						end_token: '</think>'
+					}
+				: null;
+			const speech = isTts
+				? {
+						sample_rate: 24000,
+						voices: ['alloy', 'nova', 'shimmer'],
+						formats: ['wav', 'mp3', 'opus']
+					}
+				: null;
+			const raw = {
+				core: rawCore,
+				deployment,
+				deployments,
+				frontend: {
+					reasoning,
+					reasoning_effort: reasoningEffort,
+					speech
+				}
+			};
+			return jsonRes({
+				core: rawCore,
+				node: targetNode,
+				deployment,
+				deployments,
+				reasoning,
+				reasoning_effort: reasoningEffort,
+				speech,
+				raw
+			});
 		}
 
 		if (subpath === 'catalog/cores/inspect' && method === 'GET') {

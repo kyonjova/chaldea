@@ -187,7 +187,7 @@
 		background-color: var(--c-bg);
 		color: var(--c-text);
 		min-height: 100dvh;
-		overflow-x: hidden;
+		overflow-x: clip;
 	}
 
 	code,
@@ -203,6 +203,26 @@
 			Consolas,
 			monospace;
 	}
+
+	:where(a, button, summary, [role='button'], [tabindex]:not([tabindex='-1'])):focus-visible {
+		outline: 2px solid var(--c-accent);
+		outline-offset: 2px;
+	}
+
+	:where(input, select, textarea):focus-visible {
+		outline: 2px solid var(--c-accent);
+		outline-offset: 1px;
+	}
+}
+
+/* Override utility .outline-none on keyboard focus so form controls keep a single real outline. */
+:where(input, select, textarea).outline-none:focus-visible {
+	outline: 2px solid var(--c-accent);
+	outline-offset: 1px;
+}
+
+:where(input, select, textarea)[aria-invalid='true']:focus-visible {
+	outline-color: var(--c-crimson);
 }
 
 .cockpit-card {

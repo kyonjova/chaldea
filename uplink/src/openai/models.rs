@@ -69,8 +69,15 @@ pub(super) async fn authorize_openai(
     if !cfg.require_auth {
         return next.run(request).await;
     }
+    let grpc = is_grpc_request(&request);
     let valid_keys = configured_keys(cfg);
     if valid_keys.is_empty() {
+        if grpc {
+            return grpc_error_response(
+                GRPC_STATUS_UNAVAILABLE,
+                "OpenAI router requires authentication ([openai].require_auth = true) but no api_keys or api_key_env is configured",
+            );
+        }
         return openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
@@ -101,6 +108,12 @@ pub(super) async fn authorize_openai(
         && constant_time_key_matches(tok, &valid_keys)
     {
         return next.run(request).await;
+    }
+    if grpc {
+        return grpc_error_response(
+            GRPC_STATUS_UNAUTHENTICATED,
+            "Invalid or missing API key for Chaldea OpenAI router",
+        );
     }
     let mut resp = openai_error(
         StatusCode::UNAUTHORIZED,
@@ -356,10 +369,12 @@ fn build_model_info_from_meta(
         ],
     };
     let supports_vision = meta.is_some_and(ModelMetadata::accepts_image);
+    let supports_video_input = meta.is_some_and(ModelMetadata::accepts_video);
     let mut info = serde_json::Map::new();
     info.insert("mode".into(), json!(mode));
     info.insert("supported_endpoints".into(), json!(supported_endpoints));
     info.insert("supports_vision".into(), json!(supports_vision));
+    info.insert("supports_video_input".into(), json!(supports_video_input));
     if let Some(st) = status {
         info.insert("chaldea_status".into(), json!(st));
     }

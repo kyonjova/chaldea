@@ -273,19 +273,16 @@
 	<!-- Header -->
 	<div class="flex flex-wrap items-center justify-between gap-2">
 		<div>
-			<div class="flex flex-wrap items-center gap-2">
+			<div class="flex flex-wrap items-baseline gap-2">
 				<h1 class="text-lg font-bold tracking-tight sm:text-xl" style="color: var(--c-text)">
 					Astrolabe Benchmarks
 				</h1>
 				{#if benchData?.version}
-					<span class="cockpit-pill px-2.5 py-0.5 font-mono text-[11px]" style="color: var(--c-ok)">
+					<span class="font-mono text-[11px]" style="color: var(--c-ok)">
 						{benchData.version}
 					</span>
 				{:else if !loading && benchData && !benchData.available}
-					<span
-						class="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
-						style="background: color-mix(in srgb, var(--c-crimson) 18%, transparent); color: var(--c-crimson)"
-					>
+					<span class="font-mono text-[11px] font-semibold" style="color: var(--c-crimson)">
 						astrolabe not found
 					</span>
 				{/if}
@@ -297,8 +294,8 @@
 
 		<button
 			type="button"
-			class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
-			style="border-color: var(--c-border); color: var(--c-subtext)"
+			class="inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs font-medium transition hover:underline"
+			style="color: var(--c-subtext)"
 			onclick={() => fetchBenchmark()}
 		>
 			<RefreshCw class="h-3.5 w-3.5" />
@@ -315,10 +312,7 @@
 					Recent crash on {cr.group}:
 				</span>
 				{#if cr.likely_oom}
-					<span
-						class="mx-1 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase"
-						style="background: var(--c-crimson); color: var(--c-bg)"
-					>
+					<span class="mx-1 font-mono text-[11px] font-bold uppercase" style="color: var(--c-crimson)">
 						LIKELY OOM
 					</span>
 				{/if}
@@ -330,28 +324,30 @@
 	<!-- Launch Configuration Card -->
 	<section class="cockpit-card space-y-4 p-4 sm:p-5">
 		<div class="flex flex-wrap items-center justify-between gap-2">
-			<div class="flex flex-wrap items-center gap-1.5 text-xs">
-				<span class="mr-1 font-semibold uppercase" style="color: var(--c-muted)">Presets:</span>
+			<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+				<span class="font-semibold uppercase" style="color: var(--c-muted)">Presets:</span>
 				<button
 					type="button"
-					class="cockpit-pill px-3 py-1 font-medium transition hover:bg-white/10"
+					class="font-medium transition hover:underline"
 					style="color: var(--c-text)"
 					onclick={() => applyPreset('smoke')}
 				>
 					Smoke (15 checks)
 				</button>
+				<span style="color: var(--c-border)" aria-hidden="true">·</span>
 				<button
 					type="button"
-					class="cockpit-pill inline-flex items-center gap-1 px-3 py-1 font-medium transition hover:bg-white/10"
+					class="inline-flex items-center gap-1 font-medium transition hover:underline"
 					style="color: var(--c-accent)"
 					onclick={() => applyPreset('speed')}
 				>
 					<Zap class="h-3 w-3" />
 					SPEED-Bench
 				</button>
+				<span style="color: var(--c-border)" aria-hidden="true">·</span>
 				<button
 					type="button"
-					class="cockpit-pill px-3 py-1 font-medium transition hover:bg-white/10"
+					class="font-medium transition hover:underline"
 					style="color: var(--c-cyan)"
 					onclick={() => applyPreset('perf')}
 				>
@@ -363,7 +359,7 @@
 				{#if isRunning}
 					<button
 						type="button"
-						class="inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-4 text-xs font-semibold transition hover:bg-white/10"
+						class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3.5 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 						style="border-color: var(--c-crimson); color: var(--c-crimson)"
 						onclick={cancelBenchmark}
 					>
@@ -373,7 +369,7 @@
 				{:else}
 					<button
 						type="button"
-						class="inline-flex min-h-10 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
+						class="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
 						style="background: var(--c-accent); color: var(--c-bg)"
 						disabled={submitting || servingGroups.length === 0 || !benchData?.available}
 						onclick={startBenchmark}
@@ -386,7 +382,10 @@
 		</div>
 
 		<!-- Target Group, Profile, Thinking -->
-		<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+		<div
+			class="grid grid-cols-1 gap-3 border-t pt-3.5 sm:grid-cols-3"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
 			<div>
 				<label class="mb-1 block text-xs font-medium" style="color: var(--c-subtext)" for="b-group">
 					Target Serving Group
@@ -395,7 +394,7 @@
 					<select
 						id="b-group"
 						bind:value={targetGroup}
-						class="min-h-10 w-full rounded-xl border px-3 text-xs font-medium outline-none"
+						class="min-h-9 w-full rounded-md border px-2.5 text-xs font-medium outline-none"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					>
 						{#each servingGroups as g (g.name)}
@@ -404,8 +403,8 @@
 					</select>
 				{:else}
 					<div
-						class="flex min-h-10 items-center rounded-xl border px-3 text-xs"
-						style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-amber) 45%, transparent); color: var(--c-amber)"
+						class="flex min-h-9 items-center border-l-2 pl-2.5 text-xs"
+						style="border-color: var(--c-amber); color: var(--c-amber)"
 					>
 						No serving Flare group — start a model first
 					</div>
@@ -414,13 +413,17 @@
 
 			<div>
 				<span class="mb-1 block text-xs font-medium" style="color: var(--c-subtext)">Profile</span>
-				<div class="grid grid-cols-4 gap-1 rounded-xl p-1" style="background: var(--c-bg)">
+				<div
+					class="grid grid-cols-4 divide-x overflow-hidden rounded-md border"
+					style="border-color: var(--c-border)"
+				>
 					{#each benchData?.catalog?.profiles ?? ['quick', 'c1', 'standard', 'full'] as p (p)}
 						<button
 							type="button"
-							class="min-h-8 rounded-lg font-mono text-xs font-medium transition"
+							class="min-h-9 font-mono text-xs font-medium transition"
 							style="
-								background: {profile === p ? 'var(--c-surface-alt)' : 'transparent'};
+								border-color: color-mix(in srgb, var(--c-border) 45%, transparent);
+								background: {profile === p ? 'color-mix(in srgb, var(--c-accent) 16%, var(--c-bg))' : 'var(--c-bg)'};
 								color: {profile === p ? 'var(--c-accent)' : 'var(--c-muted)'};
 							"
 							onclick={() => (profile = p)}
@@ -433,13 +436,17 @@
 
 			<div>
 				<span class="mb-1 block text-xs font-medium" style="color: var(--c-subtext)">Thinking Mode</span>
-				<div class="grid grid-cols-3 gap-1 rounded-xl p-1" style="background: var(--c-bg)">
+				<div
+					class="grid grid-cols-3 divide-x overflow-hidden rounded-md border"
+					style="border-color: var(--c-border)"
+				>
 					{#each benchData?.catalog?.thinking_modes ?? ['auto64', 'uncap', 'no-think'] as t (t)}
 						<button
 							type="button"
-							class="min-h-8 rounded-lg font-mono text-xs font-medium transition"
+							class="min-h-9 font-mono text-xs font-medium transition"
 							style="
-								background: {thinking === t ? 'var(--c-surface-alt)' : 'transparent'};
+								border-color: color-mix(in srgb, var(--c-border) 45%, transparent);
+								background: {thinking === t ? 'color-mix(in srgb, var(--c-cyan) 16%, var(--c-bg))' : 'var(--c-bg)'};
 								color: {thinking === t ? 'var(--c-cyan)' : 'var(--c-muted)'};
 							"
 							onclick={() => (thinking = t)}
@@ -452,22 +459,25 @@
 		</div>
 
 		<!-- Suite Picker -->
-		<div class="space-y-2.5">
+		<div
+			class="space-y-2.5 border-t pt-3.5"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
 			{#each suitesByCategory as [cat, list] (cat)}
 				<div>
-					<div class="mb-1.5 text-[11px] font-bold tracking-wider uppercase" style="color: var(--c-muted)">
+					<div class="mb-1 text-[11px] font-bold tracking-wider uppercase" style="color: var(--c-muted)">
 						{categoryLabel(cat)}
 					</div>
-					<div class="flex flex-wrap gap-1.5">
+					<div class="flex flex-wrap gap-x-3 gap-y-1">
 						{#each list as s (s.id)}
 							{@const active = selectedSuites.includes(s.id)}
 							<button
 								type="button"
-								class="rounded-xl border px-3 py-1.5 text-xs font-medium transition"
+								class="border-b-2 py-1 font-mono text-xs transition"
 								style="
-									background: {active ? 'var(--c-surface-alt)' : 'var(--c-bg)'};
-									border-color: {active ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 35%, transparent)'};
+									border-color: {active ? 'var(--c-accent)' : 'transparent'};
 									color: {active ? 'var(--c-accent)' : 'var(--c-subtext)'};
+									font-weight: {active ? 600 : 400};
 								"
 								title={s.description}
 								onclick={() => toggleSuite(s.id)}
@@ -482,10 +492,13 @@
 
 		<!-- Collapsible SPEED-Bench Options -->
 		{#if hasSpeedBench}
-			<div class="rounded-xl border" style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)">
+			<div
+				class="border-t pt-3"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+			>
 				<button
 					type="button"
-					class="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-semibold"
+					class="flex w-full items-center justify-between py-1 text-xs font-semibold"
 					style="color: var(--c-text)"
 					onclick={() => (showOptions = !showOptions)}
 				>
@@ -501,7 +514,7 @@
 				</button>
 
 				{#if showOptions}
-					<div class="space-y-3 border-t p-3.5 text-xs" style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)">
+					<div class="mt-2.5 space-y-3 text-xs">
 						<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
 							<div>
 								<label class="mb-1 block" style="color: var(--c-muted)" for="sb-per-cat">
@@ -513,8 +526,8 @@
 									min={0}
 									max={1000}
 									bind:value={sbPerCategory}
-									class="min-h-9 w-full rounded-lg border px-3 font-mono outline-none"
-									style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+									class="tabular min-h-9 w-full rounded-md border px-2.5 font-mono outline-none"
+									style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 								/>
 							</div>
 							<div>
@@ -527,8 +540,8 @@
 									min={64}
 									max={32768}
 									bind:value={sbMaxTokens}
-									class="min-h-9 w-full rounded-lg border px-3 font-mono outline-none"
-									style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+									class="tabular min-h-9 w-full rounded-md border px-2.5 font-mono outline-none"
+									style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 								/>
 							</div>
 							<div class="flex items-end pb-1.5">
@@ -540,19 +553,19 @@
 						</div>
 
 						<div>
-							<div class="mb-1.5" style="color: var(--c-muted)">
+							<div class="mb-1" style="color: var(--c-muted)">
 								Qualitative domains (leave empty for all 11):
 							</div>
-							<div class="flex flex-wrap gap-1.5">
+							<div class="flex flex-wrap gap-x-3 gap-y-1">
 								{#each SPEED_BENCH_DOMAINS as dom (dom)}
 									{@const on = sbCategories.includes(dom)}
 									<button
 										type="button"
-										class="rounded-lg border px-2.5 py-1 font-mono text-[11px] transition"
+										class="border-b-2 py-0.5 font-mono text-[11px] transition"
 										style="
-											background: {on ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
 											border-color: {on ? 'var(--c-cyan)' : 'transparent'};
 											color: {on ? 'var(--c-cyan)' : 'var(--c-muted)'};
+											font-weight: {on ? 600 : 400};
 										"
 										onclick={() => toggleSbCategory(dom)}
 									>
@@ -572,7 +585,7 @@
 		<section class="cockpit-card overflow-hidden" style="border-color: var(--c-amber)">
 			<div
 				class="flex items-center justify-between border-b px-4 py-2.5 text-xs"
-				style="background: color-mix(in srgb, var(--c-amber) 12%, var(--c-surface)); border-color: color-mix(in srgb, var(--c-amber) 35%, transparent)"
+				style="border-color: color-mix(in srgb, var(--c-amber) 35%, transparent)"
 			>
 				<div class="flex items-center gap-2 font-semibold">
 					<span class="h-2 w-2 animate-pulse rounded-full" style="background: var(--c-amber)"></span>
@@ -609,39 +622,46 @@
 		</div>
 
 		<!-- Run History Sidebar -->
-		<aside class="cockpit-card flex flex-col gap-2.5 p-4">
-			<div class="flex items-center gap-2 text-xs font-bold uppercase" style="color: var(--c-subtext)">
+		<aside class="cockpit-card flex flex-col overflow-hidden">
+			<div
+				class="flex items-center gap-2 border-b px-4 py-3 text-xs font-bold uppercase"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent); color: var(--c-subtext)"
+			>
 				<History class="h-3.5 w-3.5" style="color: var(--c-accent)" />
-				Recent Runs ({history.length})
+				Recent Runs <span class="tabular">({history.length})</span>
 			</div>
 
 			{#if history.length === 0}
-				<p class="py-4 text-xs" style="color: var(--c-muted)">No completed runs yet.</p>
+				<p class="px-4 py-6 text-xs" style="color: var(--c-muted)">No completed runs yet.</p>
 			{:else}
-				<div class="space-y-2">
+				<div
+					class="divide-y"
+					style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
+				>
 					{#each history as item (item.id)}
 						{@const active = inspectedRun?.id === item.id}
 						<button
 							type="button"
-							class="w-full rounded-xl border p-2.5 text-left text-xs transition"
+							class="w-full border-l-2 px-3.5 py-2.5 text-left text-xs transition"
 							style="
-								background: {active ? 'var(--c-surface-alt)' : 'var(--c-bg)'};
-								border-color: {active ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 35%, transparent)'};
+								border-color: color-mix(in srgb, var(--c-border) 28%, transparent);
+								border-left-color: {active ? 'var(--c-accent)' : 'transparent'};
+								background: {active ? 'color-mix(in srgb, var(--c-surface-alt) 55%, transparent)' : 'transparent'};
 							"
 							onclick={() => (selectedRunId = item.id)}
 						>
 							<div class="flex items-center justify-between gap-2">
-								<span class="font-mono font-semibold" style="color: var(--c-text)">
+								<span class="tabular font-mono font-semibold" style="color: var(--c-text)">
 									#{item.id} · {item.group}
 								</span>
 								<span
-									class="text-[10px] font-semibold uppercase"
+									class="font-mono text-[10px] font-semibold uppercase"
 									style="color: {item.state === 'succeeded' ? 'var(--c-ok)' : 'var(--c-crimson)'}"
 								>
 									{item.state}
 								</span>
 							</div>
-							<div class="mt-0.5 truncate font-mono text-[11px]" style="color: var(--c-muted)">
+							<div class="tabular mt-0.5 truncate font-mono text-[11px]" style="color: var(--c-muted)">
 								{item.suites.join(', ')} · {fmtTs(item.started_at)}
 							</div>
 						</button>

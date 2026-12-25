@@ -69,12 +69,18 @@ on `spark-0` by the operator.
    and safe `POST /api/system/restart` apply/reconnect while keeping executable
    paths, `kind = "command"` hooks, and env-var selectors config-file-only.
 6. **A "model" is an Orbit group.** Uplink starts, stops, sleeps, and wakes saved
-   definitions by name, and `POST /api/groups/launch` also builds allowlisted
-   `flare orbit run` commands (with structured fields including repeatable
-   `core_parameters` -> `--core-parameter NAME=VALUE`, Helios sleep/wake flags,
-   and `--audio-voices-dir`, strict token/flag validation, banned
-   `--dangerously-*` flags, `--` option termination, and `--persistent` so
-   Flare itself owns `orbit.toml`).
+   definitions by name, persists observed `group -> (model_id, ModelMetadata, core)`
+   provenance in `state/group-models.json` (mode `0600`), previews single-host
+   deployments offline via `POST /api/groups/plan` (`flare plan --offline --json`),
+   and `POST /api/groups/launch` builds allowlisted `flare orbit run` commands
+   (with structured fields including repeatable `core_parameters` ->
+   `--core-parameter NAME=VALUE`, `allow_origins` -> `--allow-origin <origin>`,
+   Helios sleep/wake flags, and `--audio-voices-dir`, strict token/flag
+   validation, banned `--dangerously-*` flags, `--` option termination, and
+   `--persistent` so Flare itself owns `orbit.toml`). Multi-host Ignition
+   builds stage ephemeral `0600` `--checkpoint-token-file` tokens over SSH
+   `stdin` for HyperFlare `v0.7.10+` Protocol 7 rendezvous authentication and
+   clean them up on finish or cancel.
 7. **Starting never stops anything implicitly.** `start` refuses when another
    group holds the nodes and says which one. `switch` is the explicit
    operation: stop the holders, start the target, wait until rank zero
@@ -103,8 +109,10 @@ on `spark-0` by the operator.
    memory between CPU and GPU, and Orbit reports the host's total and
    available memory as the GPU's, so those two numbers are the node's RAM
    usage (`memory_kind` is `unified`, `device`, or `unknown` until a GPU sample
-   establishes it; Helios sleep guards fail closed on explicit level 1 when
-   `unified` or `unknown`). KV cache use comes from the group's page counters
+   establishes it; HyperFlare `v0.7.9+` supports multi-host
+   `Execution.async_transfers` tiered-MoE and pure-diffusion GPU sleep/wake,
+   while Helios sleep guards fail closed on explicit level 1 when `unified` or
+   `unknown`). KV cache use comes from the group's page counters
    (`total_pages`, `free_pages`, `cached_pages`, `page_tokens`).
 10. **The served URL is overridable.** Orbit reports the URL with the node's
     name as recorded in the orbit file (`http://spark-0:7777`). Uplink
@@ -198,15 +206,17 @@ roughly SIZE minus 96 GiB being smaller than free memory minus 102 GiB.
    Request Latency & Pressure histograms/counters, UPS wall power, per-node
    GPU/RDMA telemetry, and 1-hour uPlot history), Models (`/models`: saved
    groups, unified `:7979` OpenAI router & hotswap/wake status, structured
-   command builder including `--core-parameter`, start/stop/sleep/wake/switch,
-   auto-clearing/dismissible `last_crash`, and live logs), Services (`/services`:
-   multi-node ComfyUI & auxiliary GPU containers), Benchmarks (`/benchmarks`:
-   Astrolabe suite runner, history, per-request `timings` digest, and sandboxed
-   artifact downloads from `[astrolabe].output_dir`), Catalog (`/catalog`:
-   Ignition recipes, FLARE core inspector, storage inventory, downloads &
-   relocations), and System (`/system`: Down Fleet, OS/firmware & HyperFlare
-   fleet updaters, UPS power controls, Quiet Hours, Doctor, Tools, Audit,
-   redacted Config, and validated Settings with webhook `[[gateway_hook]]`
+   command builder including `--core-parameter`, `--allow-origin`, and
+   single-host `flare plan` previews, `Video-In` / `Vision` capability markers,
+   start/stop/sleep/wake/switch, auto-clearing/dismissible `last_crash`, and
+   live logs), Services (`/services`: multi-node ComfyUI & auxiliary GPU
+   containers), Benchmarks (`/benchmarks`: Astrolabe suite runner, history,
+   per-request `timings` digest, and sandboxed artifact downloads from
+   `[astrolabe].output_dir`), Catalog (`/catalog`: Ignition recipes, FLARE core
+   inspector with offline `reasoning_effort` inspection, storage inventory,
+   downloads & relocations), and System (`/system`: Down Fleet, OS/firmware &
+   HyperFlare fleet updaters, UPS power controls, Quiet Hours, Doctor, Tools,
+   Audit, redacted Config, and validated Settings with webhook `[[gateway_hook]]`
    editing, draft/saved `ntfy` test, and Save & Restart Uplink). Inline error
    and notice banners use a shared dismissible/auto-expiring alert pattern.
 5. **Stack:** Implemented with SvelteKit (`@sveltejs/adapter-node`), Tailwind

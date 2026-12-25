@@ -102,7 +102,7 @@
 	<div class="flex min-h-dvh flex-col md:flex-row">
 		<!-- Desktop Left Sidebar -->
 		<aside
-			class="hidden w-56 shrink-0 flex-col border-r md:flex"
+			class="hidden w-56 shrink-0 flex-col border-r md:sticky md:top-0 md:flex md:h-dvh"
 			style="background: color-mix(in srgb, var(--c-surface) 75%, var(--c-bg)); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
 		>
 			<div
@@ -119,13 +119,16 @@
 							{cluster.sample?.cluster ?? 'Aurora'}
 						</div>
 						{#if formatVersion(data.version)}
-							<span
-								class="ml-auto shrink-0 text-[11px]"
+							<a
+								href="https://github.com/kyonjova/chaldea/blob/main/CHANGELOG.md"
+								target="_blank"
+								rel="noopener noreferrer"
+								class="tabular ml-auto shrink-0 text-[11px] transition hover:underline"
 								style="color: {auroraVersionMismatch ? 'var(--c-crimson)' : 'var(--c-muted)'}"
-								title={versionTooltip(data.version, cluster.health?.version)}
+								title={`${versionTooltip(data.version, cluster.health?.version)} · Open changelog`}
 							>
 								{formatVersion(data.version)}
-							</span>
+							</a>
 						{/if}
 					</div>
 				</div>
@@ -139,7 +142,7 @@
 				{/if}
 			</div>
 
-			<nav class="flex-1 space-y-1 p-2.5">
+			<nav class="flex-1 space-y-0.5 overflow-y-auto px-2 py-2.5" aria-label="Main navigation">
 				{#each navItems as item (item.href)}
 					{@const active =
 						item.href === '/'
@@ -148,11 +151,13 @@
 					{@const Icon = item.icon}
 					<a
 						href={item.href}
-						class="flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-sm font-medium transition"
+						aria-current={active ? 'page' : undefined}
+						class="flex items-center gap-2.5 border-l-2 py-2.5 pr-3 pl-2.5 text-sm transition hover:bg-[color-mix(in_srgb,var(--c-text)_6%,transparent)]"
 						style="
-							background: {active ? 'var(--c-surface-alt)' : 'transparent'};
+							border-left-color: {active ? 'var(--c-accent)' : 'transparent'};
+							background: {active ? 'color-mix(in srgb, var(--c-accent) 10%, transparent)' : 'transparent'};
 							color: {active ? 'var(--c-accent)' : 'var(--c-subtext)'};
-							border: 1px solid {active ? 'color-mix(in srgb, var(--c-accent) 40%, transparent)' : 'transparent'};
+							font-weight: {active ? 600 : 500};
 						"
 					>
 						<Icon class="h-4 w-4 shrink-0" />
@@ -162,13 +167,13 @@
 			</nav>
 
 			<div
-				class="space-y-2 border-t p-3 text-xs"
+				class="space-y-1.5 border-t p-2.5 text-xs"
 				style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
 			>
 				<button
 					type="button"
-					class="flex w-full items-center justify-between rounded-xl border px-3 py-2 transition hover:bg-white/5"
-					style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-subtext)"
+					class="flex w-full items-center justify-between rounded-md px-2.5 py-2 transition hover:bg-[color-mix(in_srgb,var(--c-text)_6%,transparent)]"
+					style="color: var(--c-subtext)"
 					onclick={() => cluster.openThemePicker()}
 				>
 					<span class="flex items-center gap-2">
@@ -178,30 +183,12 @@
 					<span class="font-medium capitalize" style="color: var(--c-text)">{cluster.themeName}</span>
 				</button>
 
-				<button
-					type="button"
-					class="flex w-full items-center justify-between rounded-xl border px-3 py-2 transition hover:bg-white/5"
-					style="
-						border-color: {cluster.logsOpen ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 45%, transparent)'};
-						color: {cluster.logsOpen ? 'var(--c-accent)' : 'var(--c-subtext)'};
-					"
-					onclick={() => (cluster.logsOpen ? cluster.closeLogs() : cluster.openGroupLogs())}
-				>
-					<span class="flex items-center gap-2">
-						<Terminal class="h-3.5 w-3.5" />
-						Live Logs
-					</span>
-					{#if cluster.operation?.state === 'running'}
-						<span class="h-2 w-2 animate-pulse rounded-full" style="background: var(--c-amber)"></span>
-					{/if}
-				</button>
-
 				{#if data.authMode === 'authenticated' && data.user}
-					<div class="flex items-center justify-between pt-1" style="color: var(--c-muted)">
+					<div class="flex items-center justify-between px-2.5 pt-1" style="color: var(--c-muted)">
 						<span class="truncate pr-2 text-[11px]">{data.user.email}</span>
 						<button
 							type="button"
-							class="rounded-lg p-1.5 transition hover:bg-white/10"
+							class="rounded-md p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 							onclick={logout}
 							title="Sign out"
 							aria-label="Sign out"
@@ -329,6 +316,9 @@
 					>
 						<Terminal class="h-4 w-4" />
 						<span class="hidden sm:inline">Logs</span>
+						{#if cluster.operation?.state === 'running'}
+							<span class="h-1.5 w-1.5 animate-pulse rounded-full" style="background: var(--c-amber)"></span>
+						{/if}
 					</button>
 
 					<button
@@ -357,7 +347,7 @@
 
 			<!-- Page Content -->
 			<main
-				class="main-with-logs min-w-0 flex-1 overflow-x-hidden p-3 pb-24 sm:p-5 md:pb-6"
+				class="main-with-logs min-w-0 flex-1 overflow-x-clip p-3 pb-24 sm:p-5 md:pb-6"
 				style="--logs-w: {cluster.logsOpen ? `${cluster.logsDesktopWidth}px` : '0px'}"
 			>
 				{@render children()}
@@ -378,6 +368,7 @@
 				{@const Icon = item.icon}
 				<a
 					href={item.href}
+					aria-current={active ? 'page' : undefined}
 					class="flex min-h-11 min-w-14 flex-col items-center justify-center gap-0.5 rounded-xl px-1.5 py-1 text-[11px] font-medium transition"
 					style="color: {active ? 'var(--c-accent)' : 'var(--c-muted)'}"
 					onclick={() => (mobileMoreOpen = false)}

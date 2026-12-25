@@ -221,6 +221,87 @@ async fn read_capped<R: AsyncRead + Unpin>(
     Ok(out)
 }
 
+/// Spawn `command` in an isolated POSIX process group (`ProcessGroupGuard`), pipe `stdin_bytes`
+/// to child stdin and close it, then capture stdout and stderr capped at `max_bytes` each.
+pub(crate) async fn run_bounded_output_with_stdin(
+    mut command: Command,
+    stdin_bytes: &[u8],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<BoundedOutcome, RunError> {
+    use tokio::io::AsyncWriteExt;
+
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    // SAFETY: `setpgid(0, 0)` is async-signal-safe and runs between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| RunError::Spawn(e.to_string()))?;
+    let child_pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
+    let mut pgid_guard = ProcessGroupGuard::new(child_pgid);
+    let mut stdin_pipe = child.stdin.take().expect("piped stdin");
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
+
+    let write_fut = async {
+        // Ignore BrokenPipe if the child exited early before reading all of stdin;
+        // the caller inspects `status` and `stderr`.
+        if let Err(err) = stdin_pipe.write_all(stdin_bytes).await
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(err);
+        }
+        let _ = stdin_pipe.shutdown().await;
+        drop(stdin_pipe);
+        Ok::<(), std::io::Error>(())
+    };
+
+    match tokio::time::timeout(timeout, async {
+        let ((), status, stdout, stderr) = tokio::try_join!(
+            write_fut,
+            child.wait(),
+            read_capped(stdout_pipe, max_bytes),
+            read_capped(stderr_pipe, max_bytes),
+        )?;
+        Ok::<_, std::io::Error>((status, stdout, stderr))
+    })
+    .await
+    {
+        Ok(Ok((status, stdout, stderr))) => {
+            pgid_guard.disarm();
+            Ok(BoundedOutcome::Exited(BoundedOutput {
+                status,
+                stdout,
+                stderr,
+            }))
+        }
+        Ok(Err(err)) => {
+            pgid_guard.kill_now();
+            let _ = tokio::time::timeout(POST_KILL_WAIT_GRACE, child.wait()).await;
+            Err(RunError::Wait(err.to_string()))
+        }
+        Err(_) => {
+            pgid_guard.kill_now();
+            let _ = tokio::time::timeout(POST_KILL_WAIT_GRACE, child.wait()).await;
+            Ok(BoundedOutcome::TimedOut)
+        }
+    }
+}
+
 /// Spawn `command` in an isolated POSIX process group (`ProcessGroupGuard`) and capture stdout
 /// and stderr capped at `max_bytes` each (continuing to drain excess bytes so the child never
 /// deadlocks on a full pipe). Kills the entire process group on timeout or future cancellation.

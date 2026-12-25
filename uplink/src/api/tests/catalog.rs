@@ -2135,6 +2135,9 @@ async fn ignition_multinode_tp2_orchestration_and_fail_fast_rank_cancellation() 
         &fake_ignition,
         format!(
             "#!/bin/sh\n\
+             if [ \"$2\" = \"--help\" ]; then\n\
+               exit 0\n\
+             fi\n\
              echo \"$@\" >> \"{log}\"\n\
              if [ \"$1\" = \"join\" ] && [ -f \"{fail}\" ]; then\n\
                echo \"peer join exploded\" >&2\n\
@@ -2260,6 +2263,263 @@ async fn ignition_multinode_tp2_orchestration_and_fail_fast_rank_cancellation() 
             .unwrap_or("")
             .contains("rank 1 (spark-3)"),
         "{failed:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ignition_multinode_stages_0600_checkpoint_token_and_cleans_up_on_finish_cancel_and_legacy()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-ignition-token-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    let models_dir = dir.join("models");
+    let obs_log = dir.join("obs.log");
+    let slow_flag = dir.join("slow.flag");
+    let legacy_flag = dir.join("legacy.flag");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let local_node = crate::sys::hostname_short();
+
+    let fake_flare = dir.join("fake-flare.sh");
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+               echo '{{\"cluster\":\"sparks\",\"nodes\":[{{\"name\":\"{local}\",\"reachable\":true,\"groups\":[]}},{{\"name\":\"spark-1\",\"reachable\":true,\"groups\":[]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            local = local_node,
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Fake ignition supporting `export --help` capability advertisement, recording token file
+    // path, octal mode, and contents for both `export` (rank 0) and `join` (peer).
+    let fake_ignition = dir.join("fake-ignition-token.sh");
+    std::fs::write(
+        &fake_ignition,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"export\" ] && [ \"$2\" = \"--help\" ]; then\n\
+               if [ -f \"{legacy}\" ]; then\n\
+                 echo \"usage: ignition export [--ranks N] [--rendezvous ADDR:PORT]\"\n\
+               else\n\
+                 echo \"usage: ignition export [--ranks N] [--rendezvous ADDR:PORT] [--checkpoint-token-file PATH]\"\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             role=\"$1\"\n\
+             tok_path=\"\"\n\
+             prev=\"\"\n\
+             for a in \"$@\"; do\n\
+               if [ \"$prev\" = \"--checkpoint-token-file\" ]; then\n\
+                 tok_path=\"$a\"\n\
+                 break\n\
+               fi\n\
+               prev=\"$a\"\n\
+             done\n\
+             if [ -n \"$tok_path\" ]; then\n\
+               mode=$(stat -c '%a' \"$tok_path\" 2>/dev/null || echo missing)\n\
+               val=$(cat \"$tok_path\" 2>/dev/null || echo missing)\n\
+               echo \"$role|$tok_path|$mode|$val\" >> \"{obs}\"\n\
+             else\n\
+               echo \"$role|NONE|NONE|NONE\" >> \"{obs}\"\n\
+             fi\n\
+             if [ -f \"{slow}\" ]; then\n\
+               sleep 30\n\
+             fi\n\
+             exit 0\n",
+            obs = obs_log.display(),
+            slow = slow_flag.display(),
+            legacy = legacy_flag.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ignition, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta = TestApp::builder("ignition-token")
+        .dir(state_dir.clone())
+        .state_dir(state_dir.clone())
+        .scoped_key("admin", KeyScope::Admin)
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.topology.kind = crate::config::TopologyKind::Ring;
+            cfg.topology.nodes = vec![local_node.clone(), "spark-1".into()];
+        })
+        .build();
+    ta.app
+        .catalog
+        .ignition
+        .set_bin_override_for_test(fake_ignition);
+    let (app, r) = (ta.app.clone(), ta.router.clone());
+    let admin = ta.key("admin").to_owned();
+
+    // 1. v0.7.10+ cluster: stages 0600 64-hex token identically across Rank 0 and Rank 1,
+    //    never logs the token secret, and deletes the staged file upon completion.
+    let (st, started) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin,
+        r#"{"tp_size":2,"model":"deepseek-v4-flash"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+    let job_id = started["job"]["id"].as_u64().unwrap();
+    let done = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "tp2 token build finish",
+        || async {
+            app.catalog
+                .ignition
+                .get_job(job_id)
+                .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
+        },
+    )
+    .await;
+    assert_eq!(
+        done.state,
+        crate::catalog::IgnitionStateKind::Succeeded,
+        "{done:?}"
+    );
+
+    let obs = std::fs::read_to_string(&obs_log).unwrap();
+    let rows: Vec<Vec<&str>> = obs.lines().map(|l| l.split('|').collect()).collect();
+    assert_eq!(
+        rows.len(),
+        2,
+        "expected rank0 + peer observations, got: {obs}"
+    );
+    let r0 = rows.iter().find(|r| r[0] == "export").expect("export row");
+    let r1 = rows.iter().find(|r| r[0] == "join").expect("join row");
+    assert_ne!(r0[1], "NONE", "expected --checkpoint-token-file on rank0");
+    assert_ne!(r1[1], "NONE", "expected --checkpoint-token-file on peer");
+    assert_eq!(r0[2], "600", "rank0 token file must be 0600");
+    assert_eq!(r1[2], "600", "peer token file must be 0600");
+    assert_eq!(r0[3].len(), 64);
+    assert!(
+        r0[3]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert_eq!(
+        r0[3], r1[3],
+        "rank0 and peer must receive the exact same token"
+    );
+    assert!(
+        !std::path::Path::new(r0[1]).exists(),
+        "token file {} must be cleaned up after completion",
+        r0[1]
+    );
+    // Token value must never appear in job logs or commands.
+    let token_val = r0[3];
+    assert!(!done.command.contains(token_val));
+    assert!(!done.log.iter().any(|line| line.contains(token_val)));
+    assert!(
+        !done
+            .ranks
+            .iter()
+            .any(|rk| rk.command.as_deref().unwrap_or("").contains(token_val))
+    );
+
+    // 2. Cancellation cleans up the staged token file.
+    let _ = std::fs::remove_file(&obs_log);
+    std::fs::write(&slow_flag, b"1").unwrap();
+    let (st, started_cancel) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin,
+        r#"{"tp_size":2,"model":"deepseek-v4-flash"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started_cancel}");
+    let cancel_job_id = started_cancel["job"]["id"].as_u64().unwrap();
+    let observed_path = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "slow tp2 ranks observe token file",
+        || async {
+            let content = std::fs::read_to_string(&obs_log).ok()?;
+            let mut lines = content.lines();
+            let first = lines.next()?;
+            let _second = lines.next()?;
+            let path = first.split('|').nth(1)?.to_owned();
+            (path != "NONE").then_some(path)
+        },
+    )
+    .await;
+    assert!(std::path::Path::new(&observed_path).exists());
+    let (st, _) = post_json(&r, "/api/catalog/ignition/cancel", &admin, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let cancelled = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "slow tp2 cancel finish",
+        || async {
+            app.catalog
+                .ignition
+                .get_job(cancel_job_id)
+                .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
+        },
+    )
+    .await;
+    assert_eq!(
+        cancelled.state,
+        crate::catalog::IgnitionStateKind::Cancelled
+    );
+    assert!(
+        !std::path::Path::new(&observed_path).exists(),
+        "token file {observed_path} must be cleaned up on cancellation"
+    );
+
+    // 3. Pre-v0.7.10 cluster (`--help` lacks `--checkpoint-token-file`): omits flag cleanly.
+    let _ = std::fs::remove_file(&obs_log);
+    let _ = std::fs::remove_file(&slow_flag);
+    std::fs::write(&legacy_flag, b"1").unwrap();
+    let (st, started_legacy) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin,
+        r#"{"tp_size":2,"model":"deepseek-v4-flash"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started_legacy}");
+    let legacy_job_id = started_legacy["job"]["id"].as_u64().unwrap();
+    let legacy_done = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "legacy tp2 finish",
+        || async {
+            app.catalog
+                .ignition
+                .get_job(legacy_job_id)
+                .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
+        },
+    )
+    .await;
+    assert_eq!(
+        legacy_done.state,
+        crate::catalog::IgnitionStateKind::Succeeded
+    );
+    let legacy_obs = std::fs::read_to_string(&obs_log).unwrap();
+    assert!(
+        legacy_obs.lines().count() == 2
+            && legacy_obs.lines().all(|l| l.ends_with("|NONE|NONE|NONE")),
+        "legacy ignition must not receive --checkpoint-token-file: {legacy_obs}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -2751,6 +3011,197 @@ RECIPE = Recipe(
     assert_eq!(ambig["ignitable"], false, "{ambig}");
     assert!(ambig["primary_match"].is_null(), "{ambig}");
     assert_eq!(ambig["matches"].as_array().unwrap().len(), 2, "{ambig}");
+
+    ta.cleanup();
+}
+
+#[tokio::test]
+async fn catalog_cores_describe_parses_reasoning_effort_legacy_null_multi_deployment_and_containment()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("cores-describe");
+    let cores_dir = dir.join("cores");
+    let local_core = cores_dir.join("qwen-local");
+    let outside_dir = dir.join("outside");
+    std::fs::create_dir_all(&local_core).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(local_core.join("model.safetensors"), b"stub").unwrap();
+    std::fs::write(outside_dir.join("secret.txt"), b"secret").unwrap();
+    let escape_link = cores_dir.join("escape-link");
+    std::os::unix::fs::symlink(&outside_dir, &escape_link).unwrap();
+
+    let fake_flare = dir.join("fake-flare-inspect.sh");
+    let local_node = crate::sys::hostname_short();
+    std::fs::write(
+        &fake_flare,
+        r#"#!/bin/sh
+if [ "$1" = "inspect" ]; then
+  core="$2"
+  shift 2
+  has_frontend=0
+  dep=""
+  prev=""
+  for a in "$@"; do
+    if [ "$a" = "--frontend" ]; then
+      has_frontend=1
+    elif [ "$prev" = "--deployment" ]; then
+      dep="$a"
+    fi
+    prev="$a"
+  done
+  case "$core" in
+    *legacy*)
+      echo '{"deployment":"gb10-tp1","deployments":["gb10-tp1"],"frontend":{"reasoning":{"parser":"deepseek_r1"},"reasoning_effort":null,"speech":null}}'
+      exit 0
+      ;;
+    *multi*)
+      if [ "$has_frontend" = "1" ] && [ -z "$dep" ]; then
+        echo "error: core has multiple deployments; pass --deployment <ID>" >&2
+        exit 2
+      fi
+      if [ "$has_frontend" = "0" ]; then
+        echo '{"deployments":["gb10-tp1","gb10-tp2"]}'
+        exit 0
+      fi
+      echo "{\"deployment\":\"$dep\",\"deployments\":[\"gb10-tp1\",\"gb10-tp2\"],\"frontend\":{\"reasoning\":{\"parser\":\"qwen3\"},\"reasoning_effort\":{\"values\":[\"low\",\"high\"],\"default_value\":\"low\"},\"speech\":null}}"
+      exit 0
+      ;;
+    *)
+      echo '{"deployment":"gb10-tp1","deployments":["gb10-tp1"],"frontend":{"reasoning":{"parser":"qwen3"},"reasoning_effort":{"values":["low","high","xhigh","max"],"default_value":"high"},"speech":{"voices":false}}}'
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta = TestApp::builder("cores-describe")
+        .dir(dir.clone())
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .scoped_key("reader", KeyScope::Read)
+        .with_config(|cfg| {
+            cfg.catalog.cores_dir = Some(cores_dir.clone());
+            cfg.topology.nodes = vec![local_node.clone()];
+        })
+        .build();
+    let read_key = ta.key("reader").to_owned();
+
+    // 1. Declared reasoning_effort + Read scope succeeds for ORG/MODEL@REV and contained path.
+    let (st, resp) = post_json(
+        &ta.router,
+        "/api/catalog/cores/describe",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next@gb10-tp1"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["core"], "nvidia/Qwen3.8-Flash-Next@gb10-tp1");
+    assert_eq!(resp["node"], local_node);
+    assert_eq!(resp["deployment"], "gb10-tp1");
+    assert_eq!(resp["deployments"], json!(["gb10-tp1"]));
+    assert_eq!(resp["reasoning"]["parser"], "qwen3");
+    assert_eq!(
+        resp["reasoning_effort"],
+        json!({"values": ["low", "high", "xhigh", "max"], "default_value": "high"})
+    );
+    assert_eq!(resp["speech"], json!({"voices": false}));
+    assert!(resp["raw"].is_object());
+
+    // Valid absolute path contained under configured `cores_dir` succeeds.
+    let (st, local_resp) = post_json(
+        &ta.router,
+        "/api/catalog/cores/describe",
+        &read_key,
+        &json!({"core": local_core.display().to_string()}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{local_resp}");
+    assert_eq!(local_resp["reasoning_effort"]["default_value"], "high");
+
+    // 2. Legacy core without reasoning_effort returns `reasoning_effort: null`.
+    let (st, legacy) = post_json(
+        &ta.router,
+        "/api/catalog/cores/describe",
+        &read_key,
+        r#"{"core":"acme/legacy-llm@gb10"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{legacy}");
+    assert!(legacy.as_object().unwrap().contains_key("reasoning_effort"));
+    assert!(legacy["reasoning_effort"].is_null());
+    assert_eq!(legacy["reasoning"]["parser"], "deepseek_r1");
+
+    // 3. Multi-deployment core auto-selects first deployment when omitted and honors explicit `--deployment`.
+    let (st, auto_multi) = post_json(
+        &ta.router,
+        "/api/catalog/cores/describe",
+        &read_key,
+        r#"{"core":"acme/multi-core@unified"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{auto_multi}");
+    assert_eq!(auto_multi["deployment"], "gb10-tp1");
+    assert_eq!(auto_multi["deployments"], json!(["gb10-tp1", "gb10-tp2"]));
+    assert_eq!(auto_multi["reasoning_effort"]["default_value"], "low");
+
+    let (st, explicit_multi) = post_json(
+        &ta.router,
+        "/api/catalog/cores/describe",
+        &read_key,
+        r#"{"core":"acme/multi-core@unified","deployment":"gb10-tp2"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{explicit_multi}");
+    assert_eq!(explicit_multi["deployment"], "gb10-tp2");
+    assert_eq!(
+        explicit_multi["deployments"],
+        json!(["gb10-tp1", "gb10-tp2"])
+    );
+
+    // 4. Path containment and strict identifier rejections return 400 Bad Request.
+    for bad_core in [
+        "/etc/passwd".to_owned(),
+        outside_dir.display().to_string(),
+        escape_link.display().to_string(),
+        format!("{}/../outside", cores_dir.display()),
+        "-flag".to_owned(),
+        "org/model;id".to_owned(),
+        "org\\model".to_owned(),
+        "relative/path/too/deep".to_owned(),
+    ] {
+        let (st, err) = post_json(
+            &ta.router,
+            "/api/catalog/cores/describe",
+            &read_key,
+            &json!({"core": bad_core}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for core {bad_core:?}, got {st} {err}"
+        );
+    }
+
+    // 5. Missing auth fails with 401.
+    let unauth = ta
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/catalog/cores/describe")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"core":"nvidia/Qwen3.8@gb10"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
     ta.cleanup();
 }
