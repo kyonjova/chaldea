@@ -97,6 +97,7 @@ fn seed_serving_group(
 }
 
 mod audio;
+mod continuations;
 mod hotswap;
 mod idle;
 mod responses;

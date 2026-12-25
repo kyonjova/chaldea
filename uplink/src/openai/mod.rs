@@ -36,6 +36,7 @@ use crate::control::{self, OperationEvent, OperationState, Refusal, StopDrain};
 use crate::prom::{ModelMetadata, format_host_header, parse_http_url};
 
 mod audio;
+mod continuations;
 mod hotswap;
 mod idle_override;
 mod models;
@@ -46,11 +47,17 @@ mod responses;
 mod tests;
 mod videos;
 
+pub use self::continuations::serve_listener;
 pub use self::hotswap::{ensure_saved_groups_fresh, run_idle_return_watchdog};
 pub use self::idle_override::{IdleUnloadOverride, MAX_IDLE_UNLOAD_MINUTES};
 pub use self::models::configured_key_count;
 
 use self::audio::{create_audio_voice, delete_audio_voice, list_audio_voices};
+use self::continuations::{
+    ContinuationRegistry, GRPC_STATUS_UNAUTHENTICATED, GRPC_STATUS_UNAVAILABLE,
+    GRPC_STATUS_UNIMPLEMENTED, grpc_error_response, is_grpc_content_type, is_grpc_request,
+    proxy_continuations_grpc,
+};
 
 use self::hotswap::{
     DormantHotswapEntry, HotswapCaller, HotswapPolicy, WakeCoordinator,
@@ -156,6 +163,8 @@ pub struct OpenAiRouterState {
     video_jobs: VideoJobRegistry,
     /// Bounded affinity map from stateful `/v1/responses` IDs to owning rank-0 endpoints.
     responses: Arc<ResponseAffinityRegistry>,
+    /// Bounded affinity map from gRPC continuation IDs to owning rank-0 endpoints.
+    continuations: Arc<ContinuationRegistry>,
     /// Single-flight per-group wake coordinator for `[openai.hotswap].wake_sleeping_groups`.
     wake_coordinator: WakeCoordinator,
     /// Single-flight on-demand hotswap slot (never locked across `.await`).
@@ -192,6 +201,7 @@ impl Default for OpenAiRouterState {
             inflight_by_group: Mutex::new(HashMap::new()),
             video_jobs: VideoJobRegistry::default(),
             responses: Arc::new(ResponseAffinityRegistry::default()),
+            continuations: Arc::new(ContinuationRegistry::default()),
             wake_coordinator: WakeCoordinator::default(),
             in_flight_swap: Arc::new(Mutex::new(None)),
             last_swap: Arc::new(Mutex::new(None)),
@@ -612,6 +622,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/videos/{id}/content", get(stream_video_content))
         .route("/tokenize", post(proxy_v1_post))
         .route("/v1/{*path}", post(proxy_v1_post))
+        .route(
+            "/flare.continuations.v1.ContinuationService/{method}",
+            post(proxy_continuations_grpc),
+        )
         .route_layer(middleware::from_fn_with_state(
             app.clone(),
             authorize_openai,
@@ -620,7 +634,13 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/health", get(health))
         .merge(protected)
-        .fallback(|| async {
+        .fallback(|headers: HeaderMap| async move {
+            if is_grpc_content_type(&headers) {
+                return grpc_error_response(
+                    GRPC_STATUS_UNIMPLEMENTED,
+                    "No such gRPC service on Chaldea OpenAI router",
+                );
+            }
             openai_error(
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
