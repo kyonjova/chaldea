@@ -871,7 +871,7 @@ fn validate_string(
             }
         }
         StringFormat::NtfyTopicUrl => {
-            return crate::notify::validate_ntfy_topic_url(raw).map_err(SettingsError::bad);
+            return crate::notify::validate_ntfy_topic_url(&value).map_err(SettingsError::bad);
         }
         StringFormat::BearerToken => {
             if crate::notify::has_bearer_prefix(&value) {

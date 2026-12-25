@@ -33,44 +33,42 @@ fn sanitize_header(s: &str) -> String {
 }
 
 /// Validate an `ntfy` topic URL: requires `http://` or `https://`, a host, no trailing slash
-/// or empty/dot segments, and a final topic segment of 1..=64 ASCII `[A-Za-z0-9_-]` characters.
+/// or empty/dot/normalized segments, and a final topic segment of 1..=64 ASCII `[A-Za-z0-9_-]`
+/// characters.
 pub fn validate_ntfy_topic_url(raw: &str) -> Result<String, String> {
-    if raw.chars().any(char::is_control) {
-        return Err(NTFY_TOPIC_URL_ERROR.to_owned());
-    }
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 512
-        || trimmed.chars().any(char::is_whitespace)
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
         || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
     {
+        return Err(NTFY_TOPIC_URL_ERROR.to_owned());
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let raw_before_query = after_scheme.split(['?', '#']).next().unwrap_or("");
+    if raw_before_query.contains('\\') {
+        return Err(NTFY_TOPIC_URL_ERROR.to_owned());
+    }
+    let Some((raw_authority, raw_path_tail)) = raw_before_query.split_once('/') else {
+        return Err(NTFY_TOPIC_URL_ERROR.to_owned());
+    };
+    if raw_authority.is_empty() || raw_path_tail.is_empty() || raw_path_tail.ends_with('/') {
         return Err(NTFY_TOPIC_URL_ERROR.to_owned());
     }
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| NTFY_TOPIC_URL_ERROR.to_owned())?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(NTFY_TOPIC_URL_ERROR.to_owned());
     }
-    // Check raw path segments before WHATWG URL normalization so `/./` and `/../` are rejected.
-    let after_scheme = trimmed
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or("");
-    let raw_before_query = after_scheme.split(['?', '#']).next().unwrap_or("");
-    let Some((_, raw_path_tail)) = raw_before_query.split_once('/') else {
-        return Err(NTFY_TOPIC_URL_ERROR.to_owned());
-    };
-    if raw_path_tail.is_empty() || raw_path_tail.ends_with('/') {
-        return Err(NTFY_TOPIC_URL_ERROR.to_owned());
-    }
-    for segment in raw_path_tail.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(NTFY_TOPIC_URL_ERROR.to_owned());
-        }
-    }
     let Some(parsed_tail) = parsed.path().strip_prefix('/') else {
         return Err(NTFY_TOPIC_URL_ERROR.to_owned());
     };
-    if parsed_tail.is_empty() || parsed_tail.ends_with('/') {
+    // Reject any path altered by WHATWG normalization (e.g. `/./`, `/../`, `/%2e%2e/`).
+    if parsed_tail != raw_path_tail {
         return Err(NTFY_TOPIC_URL_ERROR.to_owned());
     }
     let mut last_segment = "";
@@ -134,10 +132,21 @@ fn redact_token_boundary(text: &str, needle: &str) -> String {
     out
 }
 
+fn redact_secret_value(text: &str, value: &str) -> String {
+    if value.is_empty() {
+        text.to_owned()
+    } else if value.len() >= 4 {
+        text.replace(value, "<redacted>")
+    } else {
+        redact_token_boundary(text, value)
+    }
+}
+
 /// Parse and sanitize the JSON `"error"` field returned by `ntfy` on non-2xx responses.
 ///
 /// Ignores non-JSON / HTML error pages, strips control characters, collapses whitespace,
-/// redacts `raw_url`, `token`, credentials, and the topic segment, and caps at 180 characters.
+/// redacts `raw_url`, `token`, credentials, query strings/values, fragments, and the topic
+/// segment, and caps at 180 characters.
 pub fn extract_ntfy_error_detail(
     body: &[u8],
     raw_url: &str,
@@ -166,6 +175,17 @@ pub fn extract_ntfy_error_detail(
         if let Some(pw) = url.password().filter(|s| !s.is_empty()) {
             sanitized = sanitized.replace(pw, "<redacted>");
         }
+        if let Some(query) = url.query().filter(|s| !s.is_empty()) {
+            sanitized = redact_secret_value(&sanitized, query);
+        }
+        for (_, val) in url.query_pairs() {
+            if !val.is_empty() {
+                sanitized = redact_secret_value(&sanitized, val.as_ref());
+            }
+        }
+        if let Some(fragment) = url.fragment().filter(|s| !s.is_empty()) {
+            sanitized = redact_secret_value(&sanitized, fragment);
+        }
         let path = url.path();
         if path.len() > 1 {
             sanitized = sanitized.replace(path, "/<redacted>");
@@ -176,11 +196,7 @@ pub fn extract_ntfy_error_detail(
             .next()
             .filter(|s| !s.is_empty())
         {
-            if topic.len() >= 4 {
-                sanitized = sanitized.replace(topic, "<redacted>");
-            } else {
-                sanitized = redact_token_boundary(&sanitized, topic);
-            }
+            sanitized = redact_secret_value(&sanitized, topic);
         }
     }
 
@@ -527,7 +543,11 @@ mod tests {
             "https://ntfy.example.com/bad.topic!",
             "https://ntfy.example.com/bad topic",
             "ftp://ntfy.example.com/chaldea",
-            "https://ntfy.example.com/chaldea\n",
+            "https://ntfy.example.com/chal\ndea",
+            "https://ntfy.example.com/chal\x07dea",
+            "https:///ntfy.example.com/chaldea",
+            "https://ntfy.example.com/a\\..\\chaldea",
+            "https://ntfy.example.com/a/%2e%2e/chaldea",
             too_long_topic.as_str(),
         ] {
             let err = validate_ntfy_topic_url(invalid)
@@ -594,6 +614,22 @@ mod tests {
         let capped = extract_ntfy_error_detail(long_msg.as_bytes(), url, None).unwrap();
         assert!(capped.chars().count() <= 180, "{capped}");
         assert!(capped.ends_with('…'), "{capped}");
+
+        // Query strings, decoded query values, and fragments are redacted without mangling short numbers.
+        let query_url =
+            "https://ntfy.example.com/chaldea?auth=tk_query_secret&priority=1#frag_secret";
+        let echo_path_and_query =
+            br#"{"code":40301,"http":403,"error":"denied /chaldea?auth=tk_query_secret&priority=1 for tk_query_secret (code 100) #frag_secret"}"#;
+        let query_detail = extract_ntfy_error_detail(echo_path_and_query, query_url, None)
+            .expect("expected sanitized detail");
+        assert!(!query_detail.contains("tk_query_secret"), "{query_detail}");
+        assert!(
+            !query_detail.contains("auth=tk_query_secret"),
+            "{query_detail}"
+        );
+        assert!(!query_detail.contains("frag_secret"), "{query_detail}");
+        assert!(!query_detail.contains("chaldea"), "{query_detail}");
+        assert!(query_detail.contains("code 100"), "{query_detail}");
     }
 
     #[tokio::test]

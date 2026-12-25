@@ -313,6 +313,9 @@ test('normalizeSettingValue matches server-side JSON validation rules', () => {
 		'https://ntfy.example.com//chaldea',
 		'https://ntfy.example.com/ntfy/./chaldea',
 		'https://ntfy.example.com/ntfy/../chaldea',
+		'https:///ntfy.example.com/chaldea',
+		'https://ntfy.example.com/a\\..\\chaldea',
+		'https://ntfy.example.com/a/%2e%2e/chaldea',
 		'https://ntfy.example.com/bad.topic!',
 		`https://ntfy.example.com/${'a'.repeat(65)}`
 	]) {
