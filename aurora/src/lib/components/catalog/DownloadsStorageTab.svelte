@@ -212,10 +212,11 @@
 			</div>
 		</div>
 
-		<div
-			class="divide-y border-t"
-			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
-		>
+		{#if invDiag.cross_node_mismatches.length > 0 || invDiag.incomplete.length > 0 || invDiag.duplicates.length > 0}
+			<div
+				class="divide-y border-t"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+			>
 			{#each invDiag.cross_node_mismatches as m (m.core)}
 				<div
 					class="px-4 py-2.5 text-xs"
@@ -290,6 +291,7 @@
 				</div>
 			{/each}
 		</div>
+		{/if}
 	</section>
 {/if}
 
@@ -467,7 +469,7 @@
 				{:else}
 					<button
 						type="button"
-						class="inline-flex h-8 w-8 items-center justify-center rounded-md transition hover:bg-white/10"
+						class="inline-flex h-8 w-8 items-center justify-center rounded-md transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 						style="color: var(--c-subtext)"
 						title="Dismiss finished download"
 						aria-label="Dismiss finished download"

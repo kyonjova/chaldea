@@ -518,8 +518,8 @@ pub async fn describe_local_core(
             {
                 discovered_deployments = extract_deployments_list(&list_json);
                 if let Some(first_dep) = discovered_deployments
-                    .first()
-                    .filter(|d| is_valid_deployment_id(d))
+                    .iter()
+                    .find(|d| is_valid_deployment_id(d))
                     .cloned()
                 {
                     selected_deployment = Some(first_dep.clone());

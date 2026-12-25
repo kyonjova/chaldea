@@ -188,7 +188,7 @@
 						<span class="truncate pr-2 text-[11px]">{data.user.email}</span>
 						<button
 							type="button"
-							class="rounded-md p-1.5 transition hover:bg-white/10"
+							class="rounded-md p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 							onclick={logout}
 							title="Sign out"
 							aria-label="Sign out"
@@ -368,6 +368,7 @@
 				{@const Icon = item.icon}
 				<a
 					href={item.href}
+					aria-current={active ? 'page' : undefined}
 					class="flex min-h-11 min-w-14 flex-col items-center justify-center gap-0.5 rounded-xl px-1.5 py-1 text-[11px] font-medium transition"
 					style="color: {active ? 'var(--c-accent)' : 'var(--c-muted)'}"
 					onclick={() => (mobileMoreOpen = false)}

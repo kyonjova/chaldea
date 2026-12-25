@@ -664,18 +664,18 @@ fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> GroupP
 
     let raw_candidates = raw
         .get("deployment_candidates")
-        .or_else(|| raw.get("candidates"))
-        .or_else(|| raw.get("deployments"))
-        .and_then(Value::as_array);
+        .and_then(Value::as_array)
+        .or_else(|| raw.get("candidates").and_then(Value::as_array))
+        .or_else(|| raw.get("deployments").and_then(Value::as_array));
     let mut candidates = Vec::new();
     let mut selected_from_candidates = None;
     if let Some(items) = raw_candidates {
         for item in items {
             let id = item
                 .get("deployment")
-                .or_else(|| item.get("id"))
-                .or_else(|| item.get("name"))
                 .and_then(Value::as_str)
+                .or_else(|| item.get("id").and_then(Value::as_str))
+                .or_else(|| item.get("name").and_then(Value::as_str))
                 .unwrap_or("")
                 .to_owned();
             let selected = item
@@ -716,7 +716,12 @@ fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> GroupP
     let rank0 = raw
         .get("ranks")
         .and_then(Value::as_array)
-        .and_then(|ranks| ranks.first());
+        .and_then(|ranks| {
+            ranks
+                .iter()
+                .find(|r| r.get("rank").and_then(Value::as_u64) == Some(0))
+                .or_else(|| ranks.first())
+        });
     let pick_u64 = |keys: &[&str]| -> Option<u64> {
         for k in keys {
             if let Some(v) = est.get(*k).and_then(Value::as_u64) {
@@ -755,15 +760,15 @@ fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> GroupP
 
     let concurrency_reason = est
         .get("concurrency_reason")
-        .or_else(|| raw.get("concurrency_reason"))
         .and_then(Value::as_str)
+        .or_else(|| raw.get("concurrency_reason").and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let memory_class = rank0
         .and_then(|r| r.get("memory_class"))
-        .or_else(|| raw.get("memory_class"))
         .and_then(Value::as_str)
+        .or_else(|| raw.get("memory_class").and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);

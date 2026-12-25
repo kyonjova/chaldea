@@ -73,7 +73,7 @@
 			class="tabular flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t pt-3 font-mono text-xs"
 			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent); color: var(--c-text)"
 		>
-			{#each p.headline as h, idx (h)}
+			{#each p.headline as h, idx (`${idx}:${h}`)}
 				{#if idx > 0}
 					<span style="color: var(--c-muted)">·</span>
 				{/if}

@@ -42,6 +42,9 @@
 	});
 
 	let upsOnBattery = $derived(ups?.on_battery === true || ups?.low_battery === true);
+	let upsHighLoad = $derived(
+		!upsOnBattery && ups?.connection_state === 'ok' && (ups.load_pct ?? 0) >= 80
+	);
 
 	let nodeChartData = $derived.by(() => {
 		const _v = cluster.historyVersion;
@@ -95,17 +98,27 @@
 					style="
 						border-color: {upsOnBattery
 						? 'color-mix(in srgb, var(--c-crimson) 60%, transparent)'
-						: 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+						: upsHighLoad
+							? 'color-mix(in srgb, var(--c-coral) 55%, transparent)'
+							: 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
 						background: {upsOnBattery
 						? 'color-mix(in srgb, var(--c-crimson) 12%, transparent)'
 						: 'transparent'};
-						color: {upsOnBattery ? 'var(--c-crimson)' : 'var(--c-subtext)'};
+						color: {upsOnBattery
+						? 'var(--c-crimson)'
+						: upsHighLoad
+							? 'var(--c-coral)'
+							: 'var(--c-subtext)'};
 					"
 					title={`Fleet Wall Power (UPS${ups.model ? ` · ${ups.model}` : ''}) — ${ups.status_label}${ups.battery_charge != null ? ` · Battery ${ups.battery_charge}%` : ''}`}
 				>
 					<Zap
 						class="h-3.5 w-3.5 shrink-0"
-						style="color: {upsOnBattery ? 'var(--c-crimson)' : 'var(--c-muted)'}"
+						style="color: {upsOnBattery
+							? 'var(--c-crimson)'
+							: upsHighLoad
+								? 'var(--c-coral)'
+								: 'var(--c-muted)'}"
 					/>
 					{#if ups.connection_state === 'ok' && (ups.estimated_load_w != null || ups.load_pct != null)}
 						<span>

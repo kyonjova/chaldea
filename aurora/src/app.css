@@ -213,15 +213,16 @@
 		outline: 2px solid var(--c-accent);
 		outline-offset: 1px;
 	}
+}
 
-	:where(
-		input:not([type='checkbox']):not([type='radio']):not([type='range']),
-		select,
-		textarea
-	):focus-visible {
-		border-color: var(--c-accent);
-		box-shadow: 0 0 0 2px color-mix(in srgb, var(--c-accent) 45%, transparent);
-	}
+/* Override utility .outline-none / .cb-field on keyboard focus so all fields keep a single real outline. */
+:where(.outline-none, .cb-field):focus-visible {
+	outline: 2px solid var(--c-accent);
+	outline-offset: 1px;
+}
+
+:where(input, select, textarea)[aria-invalid='true']:focus-visible {
+	outline-color: var(--c-crimson);
 }
 
 .cockpit-card {
