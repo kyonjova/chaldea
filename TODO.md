@@ -31,9 +31,10 @@ browser cockpit; `chaldea top` is the terminal cockpit.
   `[[gateway_hook]]` editor, draft/saved `ntfy` test, and Save & Restart Uplink),
   dismissible/auto-expiring alert banners & `last_crash` dismissal, mobile view,
   mock mode, and Docker Compose.
-- **Verification:** **364 Rust tests** and **92 Aurora Node tests** pass
-  (`cargo fmt`, `cargo clippy -D warnings`, `svelte-check`, Vite build,
-  Prettier, release-metadata checks, and the Playwright smoke test).
+- **Verification:** **370 Rust tests** and **95 Aurora Node tests** pass
+  (`cargo fmt`, `cargo clippy -D warnings`, `svelte-check`,
+  `tsc -p tsconfig.gateway.json`, Vite build, Prettier, release-metadata
+  checks, and the Playwright smoke test).
 - **Hardware status:** core Uplink control/telemetry/TLS/cache/benchmark paths
   are verified on a 4-Spark GB10 cluster. The v1.2/v1.3 hardware paths still
   awaiting a physical Spark pass are listed in [Testing](#testing).
@@ -181,32 +182,41 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
       bar (section list, unsaved/error count badges, quick jump/filter) and
       collapsible settings drawers collapsed by default (auto-expanding on
       selection, validation errors, or search matches).
-- [ ] **Node 24 runtime and gateway TypeScript groundwork** (`aurora/Dockerfile`,
+- [x] **Node 24 runtime and gateway TypeScript groundwork** (`aurora/Dockerfile`,
       `.github/workflows/ci.yml`, `.github/workflows/release.yml`,
-      `aurora/package.json`, `aurora/tsconfig.gateway.json`): upgrade Aurora's
-      Docker, CI, and TypeScript runtime (`@types/node` `^24`) to Node 24 LTS
-      and add `tsconfig.gateway.json` (`erasableSyntaxOnly: true`,
-      `noEmit: true`) verified in `pnpm check`, preparing for native TypeScript
-      and built-in `node:sqlite` in `v1.5.0`.
-- [ ] **`x-chaldea-group` response header and `core` ID persistence**
-      (`uplink/src/openai/`, `uplink/src/metrics.rs`): verify `x-chaldea-group`
-      header coverage on all `:7979` routes and persist each saved group's
-      `core` identifier (`core: Option<String>`) alongside remembered model
-      records in `state/group-models.json` so dormant saved groups retain core
-      provenance ahead of `v1.5.0`/`v1.6.0`.
-- [ ] **`ntfy` topic-path validation and error-body diagnostics**
-      (`uplink/src/notify.rs`, `uplink/src/settings.rs`, `uplink/src/init/`):
-      require a valid single-segment topic path on `notify.ntfy_url` (rejecting
-      bare server-root URLs and trailing slashes, with a clear
-      `https://ntfy.example/topic` placeholder/help hint), guard against an
-      accidental leading `Bearer ` prefix in `notify.token`, and parse/surface
-      a sanitized summary of `ntfy`'s JSON `error` field on non-2xx responses
-      instead of discarding the response body.
-- [ ] **`rustls` 0.23.49+ crypto provider & Dependabot grouping** (`#24`,
-      `.github/dependabot.yml`): decide whether to migrate Uplink TLS from
-      `rustls::crypto::ring::default_provider` (deprecated in `rustls 0.23.49`)
-      to `aws-lc-rs` or keep `ring` explicitly; add Dependabot update `groups`
-      in `.github/dependabot.yml` so lockfile PRs don't pile up individually.
+      `aurora/package.json`, `aurora/tsconfig.gateway.json`,
+      `aurora/gateway/runtime.ts`): Aurora's Docker, CI, Release, and TypeScript
+      runtime (`@types/node` `^24`) target Node 24 LTS with
+      `tsconfig.gateway.json` (`erasableSyntaxOnly: true`, `noEmit: true`) and
+      `node:sqlite` runtime checks verified in `pnpm check`, `pnpm test`, and
+      `pnpm format:check`, preparing for native TypeScript and built-in
+      `node:sqlite` in `v1.5.0`.
+- [x] **`x-chaldea-group` response header** (`uplink/src/openai/proxy.rs`,
+      `uplink/src/openai/videos.rs`): emitted and unit-tested across all `:7979`
+      routes (chat, completions, responses, images, videos, audio/voices,
+      tokenize, and hotswap).
+- [ ] **`core` ID persistence in `state/group-models.json`**
+      (`uplink/src/metrics.rs`, `uplink/src/openai/`): persist each saved
+      group's `core` identifier (`core: Option<String>`) alongside remembered
+      model records in `state/group-models.json` so dormant saved groups retain
+      core provenance ahead of `v1.5.0`/`v1.6.0`.
+- [x] **`ntfy` topic-path validation and error-body diagnostics**
+      (`uplink/src/notify.rs`, `uplink/src/settings.rs`, `uplink/src/init/`,
+      `uplink/src/api/system.rs`, `aurora/src/lib/settingsForm.ts`,
+      `aurora/src/lib/components/system/SettingsPanel.svelte`, `docs/api.md`):
+      validates `ntfy` topic URLs (requiring a valid topic path and rejecting
+      bare server roots, trailing slashes, and empty/dot segments while
+      permitting reverse-proxy subpaths, with `https://ntfy.example/chaldea`
+      placeholders/help), rejects a leading `Bearer ` prefix on Settings/draft
+      input while defensively normalizing hand-edited tokens at runtime, and
+      parses/surfaces a sanitized, secret- and topic-redacted summary of
+      `ntfy`'s JSON `error` field on non-2xx responses.
+- [x] **`rustls` 0.23.49+ crypto provider & Dependabot grouping**
+      (`uplink/Cargo.lock`, `uplink/src/http.rs`, `uplink/src/tls.rs`,
+      `.github/dependabot.yml`): bumped `rustls` to `0.23.49` while retaining
+      the explicit `ring` provider (avoiding `aws-lc-sys` C/CMake build
+      dependencies on ARM64 Sparks and CI runners) and grouped weekly
+      Dependabot updates per ecosystem (`cargo`, `npm`, `github-actions`).
 - [ ] **Strip browser `Origin` and `Sec-Fetch-Site` on OpenAI proxy (Flare `v0.7.10` / `#1326`, breaking compatibility fix)**
       (`uplink/src/openai/proxy.rs`,
       `aurora/src/lib/components/CommandBuilderModal.svelte`, `docs/api.md`):
