@@ -74,6 +74,13 @@ pub struct OrbitRunSpec {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct BuiltFlarePlan {
+    pub args: Vec<String>,
+    pub command: String,
+    pub node: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct BuiltOrbitRun {
     pub args: Vec<String>,
     pub command: String,
@@ -570,6 +577,226 @@ fn validate_and_append_allow_origins(
         args.push(canonical);
     }
     Ok(())
+}
+
+fn validate_plan_gpus(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b',' || b == b'-')
+        || trimmed.starts_with(',')
+        || trimmed.ends_with(',')
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('-')
+    {
+        return Err(format!(
+            "invalid gpus '{trimmed}' (expected GPU indices such as 0 or 0,1)"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_and_append_placement_policy_flags(
+    spec: &OrbitRunSpec,
+    args: &mut Vec<String>,
+) -> Result<(), String> {
+    if let Some(storage) = spec.embedding_table_storage.as_deref() {
+        if !matches!(storage, "disk" | "ram") {
+            return Err(format!(
+                "invalid embedding_table_storage '{storage}' (expected 'disk' or 'ram')"
+            ));
+        }
+        args.push("--embedding-table-storage".into());
+        args.push(storage.to_owned());
+    }
+    if let Some(sz) = spec
+        .embedding_table_cache_size
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if sz.starts_with('-') || !is_safe_size_spec(sz) {
+            return Err(format!("invalid embedding_table_cache_size '{sz}'"));
+        }
+        args.push("--embedding-table-cache-size".into());
+        args.push(sz.to_owned());
+    }
+    if let Some(w) = spec.embedding_table_workers {
+        if !matches!(w, 1 | 2 | 4 | 8) {
+            return Err(format!(
+                "embedding_table_workers must be 1, 2, 4, or 8 (got {w})"
+            ));
+        }
+        args.push("--embedding-table-workers".into());
+        args.push(w.to_string());
+    }
+    match spec.embedding_table_resident_scales {
+        Some(true) => args.push("--embedding-table-resident-scales".into()),
+        Some(false) => args.push("--no-embedding-table-resident-scales".into()),
+        None => {}
+    }
+    if let Some(n) = spec.mtp_draft_tokens {
+        if n > 16 {
+            return Err(format!("mtp_draft_tokens must be 0..=16 (got {n})"));
+        }
+        args.push("--mtp-draft-tokens".into());
+        args.push(n.to_string());
+    }
+    match spec.mtp_adaptive_verification {
+        Some(true) => args.push("--mtp-adaptive-verification".into()),
+        Some(false) => args.push("--no-mtp-adaptive-verification".into()),
+        None => {}
+    }
+    if let Some(alpha) = spec.mtp_adaptive_verification_alpha {
+        if !alpha.is_finite() || alpha <= 0.0 || alpha > 10.0 {
+            return Err("mtp_adaptive_verification_alpha must be between 0 and 10".into());
+        }
+        args.push("--mtp-adaptive-verification-alpha".into());
+        args.push(format!("{alpha}"));
+    }
+    if let Some(codec) = spec.lossless_kv_compression.as_deref() {
+        if !matches!(codec, "off" | "cpu" | "gpu") {
+            return Err(format!(
+                "invalid lossless_kv_compression '{codec}' (expected 'off', 'cpu', or 'gpu')"
+            ));
+        }
+        args.push("--lossless-kv-compression".into());
+        args.push(codec.to_owned());
+    }
+    if let Some(limit) = spec
+        .memory_limit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_safe_size_spec(limit) {
+            return Err(format!("invalid memory_limit '{limit}'"));
+        }
+        args.push(format!("--memory-limit={limit}"));
+    }
+    if let Some(duration) = spec
+        .sleep_on_idle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_safe_sleep_duration(duration) {
+            return Err(format!(
+                "invalid sleep_on_idle '{duration}' (expected off or a positive duration such as 30s, 5m, or 1h)"
+            ));
+        }
+        args.push("--sleep-on-idle".into());
+        args.push(duration.to_owned());
+    }
+    if let Some(level) = spec
+        .sleep_on_idle_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let level = level.to_ascii_lowercase();
+        if !matches!(level.as_str(), "auto" | "1" | "2") {
+            return Err(format!(
+                "invalid sleep_on_idle_level '{level}' (expected auto, 1, or 2)"
+            ));
+        }
+        args.push("--sleep-on-idle-level".into());
+        args.push(level);
+    }
+    if spec.wake_on_request {
+        args.push("--wake-on-request".into());
+    }
+    validate_and_append_core_parameters(&spec.core_parameters, args)?;
+    Ok(())
+}
+
+/// Build allowlisted single-host `flare plan <CORE> --offline --json ...` arguments from an
+/// [`OrbitRunSpec`], filtering out all launch-only, peer, and trust flags.
+pub fn build_flare_plan_args(
+    spec: &OrbitRunSpec,
+    node_override: Option<&str>,
+    gpus: Option<&str>,
+) -> Result<BuiltFlarePlan, String> {
+    let raw_core = spec.core.trim();
+    if !is_safe_token(raw_core, true) {
+        return Err(format!("invalid core reference '{raw_core}'"));
+    }
+
+    let mut clean_nodes = Vec::with_capacity(spec.nodes.len());
+    for n in &spec.nodes {
+        let t = n.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !is_safe_token(t, false) {
+            return Err(format!("invalid node name '{t}'"));
+        }
+        clean_nodes.push(t.to_owned());
+    }
+    if clean_nodes.len() > 1 {
+        return Err(
+            "flare plan previews single-host deployments only; use Dry Run for multi-host Orbit placement"
+                .into(),
+        );
+    }
+
+    let override_node = node_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if !is_safe_token(s, false) {
+                return Err(format!("invalid node name '{s}'"));
+            }
+            Ok(s.to_owned())
+        })
+        .transpose()?;
+
+    let target_node = match (clean_nodes.into_iter().next(), override_node) {
+        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(&b) => {
+            return Err(format!(
+                "conflicting target nodes: node='{b}' and nodes=['{a}']"
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    // Strip any `<node>:` prefix if present (single-host `flare plan` expects a local path or repo).
+    let mut core = raw_core.to_owned();
+    if let Some((prefix, rest)) = raw_core.split_once(':')
+        && rest.starts_with('/')
+        && is_safe_token(prefix, false)
+    {
+        core = rest.to_owned();
+    }
+    if core.starts_with('/')
+        && let Ok(meta) = std::fs::metadata(&core)
+        && meta.is_dir()
+    {
+        let candidate = std::path::Path::new(&core).join("model.safetensors");
+        if candidate.is_file() {
+            core = candidate.to_string_lossy().into_owned();
+        }
+    }
+
+    let mut args = vec!["plan".to_owned(), core, "--offline".to_owned()];
+    if let Some(raw_gpus) = gpus.map(str::trim).filter(|s| !s.is_empty()) {
+        let valid_gpus = validate_plan_gpus(raw_gpus)?;
+        args.push("--gpus".to_owned());
+        args.push(valid_gpus);
+    }
+    validate_and_append_placement_policy_flags(spec, &mut args)?;
+    args.push("--json".to_owned());
+
+    let command = format!("flare {}", crate::util::shell_join(&args));
+    Ok(BuiltFlarePlan {
+        args,
+        command,
+        node: target_node,
+    })
 }
 
 /// Validate an [`OrbitRunSpec`] and assemble the exact allowlisted `flare orbit run` arguments,

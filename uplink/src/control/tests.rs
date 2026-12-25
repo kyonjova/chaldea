@@ -942,3 +942,113 @@ fn build_orbit_run_validates_deduplicates_and_emits_core_parameters() {
             .is_err()
     );
 }
+
+#[test]
+fn build_flare_plan_args_filters_launch_only_flags_and_rejects_multi_node() {
+    let spec = OrbitRunSpec {
+        core: "nvidia/Qwen3.8-Flash-Next-FP4-Local".into(),
+        nodes: vec!["spark-0".into()],
+        name: Some("qwen38".into()),
+        persistent: true,
+        dry_run: true,
+        host: Some("0.0.0.0".into()),
+        port: Some(7778),
+        served_model_name: Some("Qwen3.8".into()),
+        embedding_table_storage: Some("ram".into()),
+        embedding_table_cache_size: Some("8G".into()),
+        embedding_table_workers: Some(4),
+        embedding_table_resident_scales: Some(false),
+        mtp_draft_tokens: Some(4),
+        mtp_adaptive_verification: Some(true),
+        mtp_adaptive_verification_alpha: Some(0.5),
+        lossless_kv_compression: Some("gpu".into()),
+        memory_limit: Some("64G".into()),
+        audio_voices_dir: Some("/home/operator/voices".into()),
+        sleep_on_idle: Some("15m".into()),
+        sleep_on_idle_level: Some("auto".into()),
+        wake_on_request: true,
+        publisher_keys: Some("/etc/flare/publisher.json".into()),
+        approve_publisher: Some("acme".into()),
+        approve_key_fingerprint: Some("sha256:abcd".into()),
+        core_parameters: vec![CoreParameterSpec {
+            name: "temperature".into(),
+            value: 0.75,
+        }],
+        allow_origins: vec!["https://webui.example.com".into()],
+        extra_args: vec!["--max-concurrency".into(), "16".into()],
+        ..OrbitRunSpec::default()
+    };
+
+    let plan = build_flare_plan_args(&spec, None, Some("0")).unwrap();
+    assert_eq!(plan.node.as_deref(), Some("spark-0"));
+    assert_eq!(plan.args[0], "plan");
+    assert_eq!(plan.args[1], "nvidia/Qwen3.8-Flash-Next-FP4-Local");
+    assert!(plan.args.contains(&"--offline".to_owned()));
+    assert!(plan.args.contains(&"--json".to_owned()));
+    assert!(plan.command.contains("--gpus 0"));
+    assert!(plan.command.contains("--memory-limit=64G"));
+    assert!(plan.command.contains("--embedding-table-storage ram"));
+    assert!(plan.command.contains("--embedding-table-cache-size 8G"));
+    assert!(plan.command.contains("--embedding-table-workers 4"));
+    assert!(
+        plan.command
+            .contains("--no-embedding-table-resident-scales")
+    );
+    assert!(plan.command.contains("--mtp-draft-tokens 4"));
+    assert!(plan.command.contains("--mtp-adaptive-verification"));
+    assert!(
+        plan.command
+            .contains("--mtp-adaptive-verification-alpha 0.5")
+    );
+    assert!(plan.command.contains("--lossless-kv-compression gpu"));
+    assert!(plan.command.contains("--sleep-on-idle 15m"));
+    assert!(plan.command.contains("--sleep-on-idle-level auto"));
+    assert!(plan.command.contains("--wake-on-request"));
+    assert!(plan.command.contains("--core-parameter temperature=0.75"));
+
+    // Launch-only, peer, and trust flags must NEVER be emitted to `flare plan`.
+    for forbidden in [
+        "--persistent",
+        "--detach",
+        "--dry-run",
+        "--nodes",
+        "--cluster",
+        "--name",
+        "--host",
+        "--port",
+        "--served-model-name",
+        "--audio-voices-dir",
+        "--publisher-keys",
+        "--dangerously-accept-publisher",
+        "--dangerously-approve-key",
+        "--allow-origin",
+        "--max-concurrency",
+        "--roce-ring",
+        "--roce-chain",
+    ] {
+        assert!(
+            !plan
+                .args
+                .iter()
+                .any(|a| a == forbidden || a.starts_with(&format!("{forbidden}="))),
+            "flare plan args must not include {forbidden}: {:?}",
+            plan.args
+        );
+    }
+
+    // Multi-node requests are rejected cleanly with a message pointing to Dry Run.
+    let multi = OrbitRunSpec {
+        core: "nvidia/Qwen3.8-Flash-Next-FP4-Local".into(),
+        nodes: vec!["spark-0".into(), "spark-1".into()],
+        ..OrbitRunSpec::default()
+    };
+    let err = build_flare_plan_args(&multi, None, None).unwrap_err();
+    assert!(
+        err.contains("single-host") && err.contains("Dry Run"),
+        "unexpected multi-node error: {err}"
+    );
+
+    // Invalid `--gpus` and conflicting node selectors are rejected.
+    assert!(build_flare_plan_args(&spec, None, Some("0;rm -rf /")).is_err());
+    assert!(build_flare_plan_args(&spec, Some("spark-1"), None).is_err());
+}

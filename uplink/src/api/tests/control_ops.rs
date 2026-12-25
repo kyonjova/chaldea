@@ -1504,3 +1504,132 @@ async fn groups_endpoint_selects_sleep_state_strictly_from_selected_launch_id() 
 
     ta.cleanup();
 }
+
+#[tokio::test]
+async fn groups_plan_endpoint_enforces_read_scope_parses_plan_and_maps_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("groups-plan");
+    let mode_file = dir.join("mode.txt");
+    let argv_file = dir.join("argv.txt");
+    let fake_flare = dir.join("fake-flare-plan.sh");
+    let local_node = crate::sys::hostname_short();
+
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+               echo '{{\"cluster\":\"sparks\",\"nodes\":[{{\"name\":\"{local}\",\"reachable\":true,\"groups\":[]}},{{\"name\":\"spark-1\",\"reachable\":true,\"groups\":[]}}],\"saved\":[]}}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"plan\" ]; then\n\
+               echo \"$@\" > \"{argv}\"\n\
+               mode=$(cat \"{mode}\" 2>/dev/null || echo ok)\n\
+               if [ \"$mode\" = \"unsupported\" ]; then\n\
+                 echo \"error: unrecognized subcommand 'plan'\" >&2\n\
+                 exit 2\n\
+               fi\n\
+               if [ \"$mode\" = \"capacity\" ]; then\n\
+                 echo \"error: no deployment fits within 16.00 GiB unified budget\" >&2\n\
+                 exit 1\n\
+               fi\n\
+               cat <<'EOF'\n\
+{{\"deployment\":\"gb10-tp1-pool\",\"candidates\":[{{\"id\":\"gb10-tp1-resident\",\"selected\":false,\"reason\":\"needs 71.02 GiB > 64.00 GiB unified budget\"}},{{\"id\":\"gb10-tp1-pool\",\"selected\":true,\"reason\":\"fits within 64.00 GiB budget\"}}],\"estimates\":{{\"pool_bytes\":43698356224,\"concurrency\":32,\"device_kv_tokens\":262144,\"host_kv_tokens\":0}}}}\n\
+EOF\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            local = local_node,
+            argv = argv_file.display(),
+            mode = mode_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta = TestApp::builder("groups-plan")
+        .dir(dir.clone())
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .scoped_key("reader", KeyScope::Read)
+        .with_config(|cfg| {
+            cfg.topology.nodes = vec![local_node.clone(), "spark-1".into()];
+        })
+        .build();
+    let read_key = ta.key("reader").to_owned();
+
+    // 1. Happy path with Read-scoped key returns structured 200 JSON and strips launch-only flags.
+    std::fs::write(&mode_file, "ok").unwrap();
+    let (st, body) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local","memory_limit":"64G","persistent":true,"name":"qwen38","host":"0.0.0.0","port":7777,"allow_origins":["https://webui.example.com"],"gpus":"0"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["node"], local_node);
+    assert_eq!(body["deployment"], "gb10-tp1-pool");
+    assert_eq!(body["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(body["candidates"][1]["selected"], true);
+    assert_eq!(body["estimates"]["pool_bytes"], 43_698_356_224u64);
+    assert_eq!(body["estimates"]["concurrency"], 32);
+    assert_eq!(body["estimates"]["device_kv_tokens"], 262_144);
+    assert_eq!(body["estimates"]["host_kv_tokens"], 0);
+    assert!(body["raw"].is_object());
+    let seen_argv = std::fs::read_to_string(&argv_file).unwrap();
+    assert!(seen_argv.contains("--offline") && seen_argv.contains("--json"));
+    assert!(!seen_argv.contains("--persistent") && !seen_argv.contains("--allow-origin"));
+
+    // 2. Multi-node request rejected with 400.
+    let (st, multi_err) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local","nodes":["spark-0","spark-1"]}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{multi_err}");
+    assert!(
+        multi_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("single-host")
+    );
+
+    // 3. Capacity / pool failure maps to 422 with sanitized stderr reason.
+    std::fs::write(&mode_file, "capacity").unwrap();
+    let (st, cap_err) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local","memory_limit":"16G"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{cap_err}");
+    assert!(
+        cap_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("16.00 GiB unified budget")
+    );
+
+    // 4. Pre-v0.7.10 flare lacking `plan` subcommand maps to 501 Not Implemented.
+    std::fs::write(&mode_file, "unsupported").unwrap();
+    let (st, unsup_err) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED, "{unsup_err}");
+    assert!(
+        unsup_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("flare plan")
+    );
+
+    ta.cleanup();
+}

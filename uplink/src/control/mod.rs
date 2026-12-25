@@ -53,7 +53,8 @@ pub use self::state::Control;
 #[cfg(test)]
 use self::topology::CoreParameterSpec;
 pub use self::topology::{
-    OrbitRunSpec, build_orbit_run, compute_placements, ordered_topology_nodes, suggest_serving_port,
+    OrbitRunSpec, build_flare_plan_args, build_orbit_run, compute_placements,
+    ordered_topology_nodes, suggest_serving_port,
 };
 pub(crate) use self::topology::{is_safe_token, resolve_roce_transport};
 pub use self::types::{
