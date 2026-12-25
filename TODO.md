@@ -350,7 +350,7 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
 ### v1.5.0
 
 Ship `chaldea-gateway` — a dedicated Rust HTTP/1.1 + HTTP/2 `h2c` gRPC
-inference gateway (`:3001`, sharing `crates/chaldea-wire` in a root Cargo
+inference gateway (`:3001`, sharing `crates/chaldea-prism` in a root Cargo
 workspace with `uplink/`) with `rusqlite` WAL persistence, virtual keys,
 model-ID prefixing, request/KV-reuse logging, and Prometheus observability —
 supervised alongside SvelteKit/Node 24 Aurora (`:3000`) over a loopback admin
@@ -358,15 +358,15 @@ API while Uplink stays the stateless Spark-side router (no Uplink gateway
 database or key store), paired with advisory placement previews and HyperFlare
 `v0.7.11`/main integrations.
 
-- [ ] **Root Cargo workspace, `crates/chaldea-wire`, and `rusqlite` gateway store**
-      (`/Cargo.toml`, `crates/chaldea-wire/`, `gateway/`, `aurora/package.json`):
-      establish a root virtual Cargo workspace (`crates/chaldea-wire`, `uplink`,
+- [ ] **Root Cargo workspace, `crates/chaldea-prism`, and `rusqlite` gateway store**
+      (`/Cargo.toml`, `crates/chaldea-prism/`, `gateway/`, `aurora/package.json`):
+      establish a root virtual Cargo workspace (`crates/chaldea-prism`, `uplink`,
       `gateway`) moving `[profile.release]` (`panic = "unwind"`) to root
       `/Cargo.toml` and updating CI, Release, Dependabot, `self_update.rs`, and
       release-metadata scripts while keeping `rusqlite` out of `uplink/` Spark
       builds. Extract pure synchronous gRPC framing, generalized protobuf
       wire-field peeking, binary-safe multipart `model` scanning, and split
-      header classifiers into `crates/chaldea-wire`. Implement `chaldea-gateway`
+      header classifiers into `crates/chaldea-prism`. Implement `chaldea-gateway`
       storage using bundled `rusqlite` (`umask(0o077)` at startup, `0700` data
       dir, `0600` DB/`-wal`/`-shm` enforced before WAL, `PRAGMA auto_vacuum =
       INCREMENTAL` before `PRAGMA journal_mode = WAL`, `synchronous=NORMAL`,
@@ -465,8 +465,9 @@ database or key store), paired with advisory placement previews and HyperFlare
       atomically against fresh `ls` under `FleetLease` at execution time).
 - [ ] **Orbit `Hello` version & identity telemetry (HyperFlare `#1398`)**
       (`uplink/src/orbit.rs`): parse optional `cli_version`, `self_update`,
-      `os`, `arch`, and `instance_id` fields in `OrbitHello` for zero-SSH live
-      per-node HyperFlare version parity and agent restart detection.
+      `roce_transport`, `os`, `arch`, and `instance_id` fields in `OrbitHello`
+      for zero-SSH live per-node HyperFlare version parity, RoCE build checks,
+      and agent restart detection.
 - [ ] **Fast binary upgrades via `flare orbit update` (HyperFlare `#1398`, `#1409`)**
       (`uplink/src/flare_update/`): add an optional Release-binary channel
       alongside source builds so routine `flare` upgrades pull signed
