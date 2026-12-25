@@ -169,6 +169,8 @@ If `dsh` already points at Bifrost (and Bifrost points at `:7979/v1`), updating 
 
 Listener `:7979` accepts cleartext HTTP/2 (`h2c`) gRPC requests for `/flare.continuations.v1.ContinuationService/*` alongside HTTP/1.1 `/v1/*` traffic, allowing remote `flare code` clients to authenticate with the `[openai]` Bearer key, select models via optional `x-chaldea-model` gRPC metadata (or fall back to `active_model_alias` / the sole active text model), trigger opt-in wake-before-routing or single-flight hotswap, and maintain sticky continuation affinity across replicas.
 
+With HyperFlare `v0.7.11+`, `flare code` uses mDNS-only server discovery by default and does not connect to a remote Chaldea endpoint unless `--url https://<chaldea-host>` (or `--url http://<chaldea-host>:7979`) is passed explicitly. Passing `--url` still inherits `[server].api_key` or `[server].api_key_file` from the client's `~/.config/flare/config.toml` for Bearer authentication against `:7979`.
+
 When placing a TLS-terminating reverse proxy in front of `:7979` for `flare code`:
 
 - **End-to-end HTTP/2 (`h2c` upstream) and trailer preservation are required:** gRPC relies on HTTP/2 response trailers (`grpc-status`, `grpc-message`). Downgrading upstream connections to HTTP/1.1 strips trailers and breaks `ContinuationService` RPCs.

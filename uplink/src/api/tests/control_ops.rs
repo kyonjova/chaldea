@@ -1734,3 +1734,169 @@ async fn groups_plan_enforces_core_path_containment_and_resolves_local_dir_async
 
     ta.cleanup();
 }
+
+#[tokio::test]
+async fn groups_plan_parses_upstream_v0_7_10_deployment_candidates_ranks_and_device_pools() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("groups-plan-upstream-schema");
+    let fixture_file = dir.join("plan-output.json");
+    let argv_file = dir.join("argv.txt");
+    let fake_flare = dir.join("fake-flare-plan-upstream.sh");
+    let local_node = crate::sys::hostname_short();
+
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"plan\" ]; then\n\
+               echo \"$@\" > \"{argv}\"\n\
+               cat \"{fixture}\"\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            argv = argv_file.display(),
+            fixture = fixture_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta = TestApp::builder("groups-plan-upstream-schema")
+        .dir(dir.clone())
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .scoped_key("reader", KeyScope::Read)
+        .with_config(|cfg| {
+            cfg.topology.nodes = vec![local_node.clone()];
+        })
+        .build();
+    let read_key = ta.key("reader").to_owned();
+
+    // Case 1: Realistic HyperFlare v0.7.10+ `flare plan --offline --json` payload with
+    // `deployment_candidates` (`deployment` + `outcome`), `ranks[].estimated_cache_and_pool_bytes`,
+    // `ranks[].memory_class`, and `estimates.concurrency_reason`.
+    let upstream_payload = json!({
+        "deployment_candidates": [
+            {
+                "deployment": "gb10-tp1-resident",
+                "tensor_parallel": 1,
+                "mode": "resident",
+                "outcome": "rejected",
+                "reason": "needs 71.02 GiB > 64.00 GiB unified budget"
+            },
+            {
+                "deployment": "gb10-tp1-pool",
+                "tensor_parallel": 1,
+                "mode": "pool",
+                "outcome": "selected",
+                "reason": null
+            }
+        ],
+        "ranks": [
+            {
+                "rank": 0,
+                "memory_class": "unified",
+                "fixed_device_bytes": 24_159_191_040u64,
+                "occupied_limit_bytes": 68_719_476_736u64,
+                "estimated_cache_and_pool_bytes": 44_560_285_696u64
+            }
+        ],
+        "estimates": {
+            "concurrency": 24,
+            "concurrency_reason": "capped by KV cache budget",
+            "device_kv_tokens": 196_608,
+            "host_kv_tokens": 65_536,
+            "cache": {
+                "device_pools": [
+                    {"name": "kv_and_weight_pool", "bytes": 40_000_000_000u64}
+                ]
+            }
+        }
+    });
+    std::fs::write(
+        &fixture_file,
+        serde_json::to_string(&upstream_payload).unwrap(),
+    )
+    .unwrap();
+
+    let (st, body) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local","memory_limit":"greedy"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["deployment"], "gb10-tp1-pool", "{body}");
+    assert_eq!(body["candidates"].as_array().unwrap().len(), 2, "{body}");
+    assert_eq!(body["candidates"][0]["id"], "gb10-tp1-resident");
+    assert_eq!(body["candidates"][0]["selected"], false);
+    assert_eq!(
+        body["candidates"][0]["reason"],
+        "needs 71.02 GiB > 64.00 GiB unified budget"
+    );
+    assert_eq!(body["candidates"][1]["id"], "gb10-tp1-pool");
+    assert_eq!(body["candidates"][1]["selected"], true);
+    assert!(body["candidates"][1]["reason"].is_null());
+    assert_eq!(body["estimates"]["pool_bytes"], 44_560_285_696u64);
+    assert_eq!(body["estimates"]["concurrency"], 24);
+    assert_eq!(body["estimates"]["device_kv_tokens"], 196_608);
+    assert_eq!(body["estimates"]["host_kv_tokens"], 65_536);
+    assert_eq!(body["concurrency_reason"], "capped by KV cache budget");
+    assert_eq!(body["memory_class"], "unified");
+    let seen_argv = std::fs::read_to_string(&argv_file).unwrap();
+    assert!(seen_argv.contains("--memory-limit=greedy"), "{seen_argv}");
+
+    // Case 2: Fallback to `estimates.cache.device_pools[].bytes` when `ranks` is absent, and
+    // omit `concurrency_reason` / `memory_class` when absent.
+    let device_pool_payload = json!({
+        "deployment_candidates": [
+            {
+                "deployment": "gb10-tp1-resident",
+                "tensor_parallel": 1,
+                "mode": "resident",
+                "outcome": "selected"
+            }
+        ],
+        "estimates": {
+            "concurrency": 64,
+            "device_kv_tokens": 524_288,
+            "host_kv_tokens": 0,
+            "cache": {
+                "device_pools": [
+                    {"name": "kv_cache", "bytes": 10_737_418_240u64},
+                    {"name": "weight_pool", "bytes": 5_368_709_120u64}
+                ]
+            }
+        }
+    });
+    std::fs::write(
+        &fixture_file,
+        serde_json::to_string(&device_pool_payload).unwrap(),
+    )
+    .unwrap();
+
+    let (st, body2) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body2}");
+    assert_eq!(body2["deployment"], "gb10-tp1-resident");
+    assert_eq!(body2["estimates"]["pool_bytes"], 16_106_127_360u64);
+    assert!(
+        !body2
+            .as_object()
+            .unwrap()
+            .contains_key("concurrency_reason"),
+        "absent concurrency_reason must be omitted: {body2}"
+    );
+    assert!(
+        !body2.as_object().unwrap().contains_key("memory_class"),
+        "absent memory_class must be omitted: {body2}"
+    );
+
+    ta.cleanup();
+}

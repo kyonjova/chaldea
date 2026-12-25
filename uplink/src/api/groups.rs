@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::control::{self, LaunchResult, OrbitRunSpec, SleepLevel, StopDrain};
@@ -618,7 +618,36 @@ fn is_missing_plan_subcommand(stderr: &str) -> bool {
         || (lower.contains("unknown command") && lower.contains("plan"))
 }
 
-fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> Value {
+#[derive(Debug, Serialize)]
+struct GroupPlanCandidate {
+    id: String,
+    selected: bool,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct GroupPlanEstimates {
+    pool_bytes: Option<u64>,
+    concurrency: Option<u64>,
+    device_kv_tokens: Option<u64>,
+    host_kv_tokens: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct GroupPlanResponse {
+    node: String,
+    command: String,
+    deployment: Option<String>,
+    candidates: Vec<GroupPlanCandidate>,
+    estimates: GroupPlanEstimates,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    concurrency_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_class: Option<String>,
+    raw: Value,
+}
+
+fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> GroupPlanResponse {
     let explicit_deployment = raw
         .get("deployment")
         .and_then(|v| {
@@ -634,7 +663,8 @@ fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> Value 
         });
 
     let raw_candidates = raw
-        .get("candidates")
+        .get("deployment_candidates")
+        .or_else(|| raw.get("candidates"))
         .or_else(|| raw.get("deployments"))
         .and_then(Value::as_array);
     let mut candidates = Vec::new();
@@ -642,9 +672,9 @@ fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> Value 
     if let Some(items) = raw_candidates {
         for item in items {
             let id = item
-                .get("id")
+                .get("deployment")
+                .or_else(|| item.get("id"))
                 .or_else(|| item.get("name"))
-                .or_else(|| item.get("deployment"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
@@ -652,6 +682,11 @@ fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> Value 
                 .get("selected")
                 .or_else(|| item.get("chosen"))
                 .and_then(Value::as_bool)
+                .or_else(|| {
+                    item.get("outcome")
+                        .and_then(Value::as_str)
+                        .map(|o| o.eq_ignore_ascii_case("selected"))
+                })
                 .unwrap_or_else(|| {
                     explicit_deployment
                         .as_deref()
@@ -667,19 +702,27 @@ fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> Value 
                 .or_else(|| item.get("status"))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            candidates.push(json!({
-                "id": id,
-                "selected": selected,
-                "reason": reason,
-            }));
+            candidates.push(GroupPlanCandidate {
+                id,
+                selected,
+                reason,
+            });
         }
     }
 
     let deployment = explicit_deployment.or(selected_from_candidates);
     let est = raw.get("estimates").unwrap_or(&raw);
+    let est_cache = est.get("cache");
+    let rank0 = raw
+        .get("ranks")
+        .and_then(Value::as_array)
+        .and_then(|ranks| ranks.first());
     let pick_u64 = |keys: &[&str]| -> Option<u64> {
         for k in keys {
             if let Some(v) = est.get(*k).and_then(Value::as_u64) {
+                return Some(v);
+            }
+            if let Some(v) = est_cache.and_then(|c| c.get(*k)).and_then(Value::as_u64) {
                 return Some(v);
             }
             if let Some(v) = raw.get(*k).and_then(Value::as_u64) {
@@ -688,21 +731,60 @@ fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> Value 
         }
         None
     };
-    let estimates = json!({
-        "pool_bytes": pick_u64(&["pool_bytes", "memory_pool_bytes"]),
-        "concurrency": pick_u64(&["concurrency", "max_concurrency", "estimated_concurrency"]),
-        "device_kv_tokens": pick_u64(&["device_kv_tokens", "kv_tokens"]),
-        "host_kv_tokens": pick_u64(&["host_kv_tokens"]),
-    });
 
-    json!({
-        "node": node,
-        "command": command,
-        "deployment": deployment,
-        "candidates": candidates,
-        "estimates": estimates,
-        "raw": raw,
-    })
+    let pool_bytes_from_rank0 = rank0
+        .and_then(|r| r.get("estimated_cache_and_pool_bytes"))
+        .and_then(Value::as_u64);
+    let pool_bytes_from_device_pools = est_cache
+        .and_then(|c| c.get("device_pools"))
+        .and_then(Value::as_array)
+        .and_then(|pools| {
+            let mut total: u64 = 0;
+            let mut found = false;
+            for pool in pools {
+                if let Some(b) = pool.get("bytes").and_then(Value::as_u64) {
+                    total = total.saturating_add(b);
+                    found = true;
+                }
+            }
+            found.then_some(total)
+        });
+    let pool_bytes = pool_bytes_from_rank0
+        .or(pool_bytes_from_device_pools)
+        .or_else(|| pick_u64(&["pool_bytes", "memory_pool_bytes"]));
+
+    let concurrency_reason = est
+        .get("concurrency_reason")
+        .or_else(|| raw.get("concurrency_reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let memory_class = rank0
+        .and_then(|r| r.get("memory_class"))
+        .or_else(|| raw.get("memory_class"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let estimates = GroupPlanEstimates {
+        pool_bytes,
+        concurrency: pick_u64(&["concurrency", "max_concurrency", "estimated_concurrency"]),
+        device_kv_tokens: pick_u64(&["device_kv_tokens", "kv_tokens"]),
+        host_kv_tokens: pick_u64(&["host_kv_tokens"]),
+    };
+
+    GroupPlanResponse {
+        node,
+        command,
+        deployment,
+        candidates,
+        estimates,
+        concurrency_reason,
+        memory_class,
+        raw,
+    }
 }
 
 /// Preview single-host serving deployment selection and memory/KV estimates via offline
@@ -908,11 +990,11 @@ pub(super) async fn plan_group(
             format!("flare plan returned invalid JSON: {err}"),
         )
     })?;
-    Ok(Json(parse_flare_plan_payload(
+    Ok(Json(json!(parse_flare_plan_payload(
         target_node,
         built.command,
         raw,
-    )))
+    ))))
 }
 
 #[derive(Default, Deserialize)]

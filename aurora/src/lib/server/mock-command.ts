@@ -129,16 +129,19 @@ const MOCK_NODE_MEM_GIB = 122;
 
 function parseMemoryLimitGiB(limit: string | null | undefined): number | null {
 	const raw = (limit ?? '').trim();
-	if (!raw) return null;
+	if (!raw || /^greedy$/i.test(raw)) return null;
 	const m = SIZE_VALUE_RE.exec(raw);
 	if (!m) return null;
 	const isHeadroom = Boolean(m[1]);
 	const num = Number(m[2]);
 	if (!Number.isFinite(num) || num <= 0) return null;
-	const unit = (m[3] ?? 'g').toLowerCase();
+	const unit = (m[3] ?? '').toLowerCase();
+	if (!unit && !isHeadroom && num <= 1) {
+		return MOCK_NODE_MEM_GIB * num;
+	}
 	let gib: number;
 	if (unit.startsWith('t')) gib = num * 1024;
-	else if (unit.startsWith('g')) gib = num;
+	else if (!unit || unit.startsWith('g')) gib = num;
 	else if (unit.startsWith('m')) gib = num / 1024;
 	else if (unit.startsWith('k')) gib = num / (1024 * 1024);
 	else gib = num / GIB;
@@ -532,16 +535,45 @@ export function buildPlanPreview(
 
 	const poolBytes = Math.round((usePool ? Math.max(18, (limitGib ?? 64) - 23.3) : 46.8) * GIB);
 	const deviceKvTokens = Math.round((usePool ? 262_144 : 524_288) * kvBoost);
+	const concurrency = usePool ? 32 : 64;
+	const concurrencyReason = usePool
+		? 'capped by pooled device KV cache budget'
+		: 'capped by core default max_concurrency';
+	const memoryClass = 'unified';
 	const estimates = {
 		pool_bytes: poolBytes,
-		concurrency: usePool ? 32 : 64,
+		concurrency,
 		device_kv_tokens: deviceKvTokens,
 		host_kv_tokens: usePool ? 131_072 : 0
 	};
+	const occupiedLimitBytes = Math.round((limitGib ?? 117) * GIB);
+	const fixedDeviceBytes = Math.max(0, occupiedLimitBytes - poolBytes);
 	const raw = {
-		deployment,
-		candidates,
-		estimates
+		deployment_candidates: candidates.map((c) => ({
+			deployment: c.id,
+			tensor_parallel: 1,
+			mode: c.id.endsWith('-pool') ? 'pool' : 'resident',
+			outcome: c.selected ? 'selected' : 'rejected',
+			reason: c.reason
+		})),
+		ranks: [
+			{
+				rank: 0,
+				memory_class: memoryClass,
+				fixed_device_bytes: fixedDeviceBytes,
+				occupied_limit_bytes: occupiedLimitBytes,
+				estimated_cache_and_pool_bytes: poolBytes
+			}
+		],
+		estimates: {
+			concurrency,
+			concurrency_reason: concurrencyReason,
+			device_kv_tokens: deviceKvTokens,
+			host_kv_tokens: estimates.host_kv_tokens,
+			cache: {
+				device_pools: [{ name: 'kv_and_weight_pool', bytes: poolBytes }]
+			}
+		}
 	};
 	return {
 		node: targetNode,
@@ -549,6 +581,8 @@ export function buildPlanPreview(
 		deployment,
 		candidates,
 		estimates,
+		concurrency_reason: concurrencyReason,
+		memory_class: memoryClass,
 		raw
 	};
 }

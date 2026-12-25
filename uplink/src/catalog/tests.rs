@@ -2115,3 +2115,117 @@ fn remote_flare_cmdline_enforces_realpath_containment_before_exec() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn describe_local_core_multi_deployment_fallback_passes_unverified_and_parses_deployment_ids()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-describe-unverified-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let argv_log = dir.join("flare-argv.log");
+    let fake_flare = dir.join("fake-flare-inspect.sh");
+    // Mirrors upstream `ModelStore::inspect`: calling `flare inspect <CORE> --json` without
+    // `--unverified` or `--deployment` fails with the same `--deployment` ambiguity error, whereas
+    // `flare inspect <CORE> --unverified --json` emits the top-level `deployments[].id` array.
+    fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             if [ \"$1\" != \"inspect\" ]; then exit 1; fi\n\
+             shift 2\n\
+             has_frontend=0\n\
+             has_unverified=0\n\
+             dep=\"\"\n\
+             prev=\"\"\n\
+             for a in \"$@\"; do\n\
+               if [ \"$a\" = \"--frontend\" ]; then has_frontend=1\n\
+               elif [ \"$a\" = \"--unverified\" ]; then has_unverified=1\n\
+               elif [ \"$prev\" = \"--deployment\" ]; then dep=\"$a\"\n\
+               fi\n\
+               prev=\"$a\"\n\
+             done\n\
+             if [ \"$has_frontend\" = \"1\" ] && [ -z \"$dep\" ]; then\n\
+               echo \"error: core has multiple deployments; pass --deployment <ID>\" >&2\n\
+               exit 2\n\
+             fi\n\
+             if [ \"$has_frontend\" = \"0\" ] && [ -z \"$dep\" ]; then\n\
+               if [ \"$has_unverified\" != \"1\" ]; then\n\
+                 echo \"error: core has multiple deployments; pass --deployment <ID>\" >&2\n\
+                 exit 2\n\
+               fi\n\
+               echo '{{\"deployments\":[{{\"id\":\"gb10-tp1-resident\",\"tensor_parallel\":1}},{{\"id\":\"gb10-tp1-pool\",\"tensor_parallel\":1}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             echo \"{{\\\"deployment\\\":\\\"$dep\\\",\\\"frontend\\\":{{\\\"reasoning\\\":{{\\\"parser\\\":\\\"qwen3\\\"}},\\\"reasoning_effort\\\":{{\\\"values\\\":[\\\"low\\\",\\\"high\\\"],\\\"default_value\\\":\\\"high\\\"}},\\\"speech\\\":null}}}}\"\n\
+             exit 0\n",
+            argv_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_flare, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut keys = crate::keys::Keys::open(&dir).unwrap();
+    let _ = keys.create("ops").unwrap();
+    let mut cfg = crate::config::Config {
+        flare: fake_flare.clone(),
+        ..crate::config::Config::default()
+    };
+    cfg.topology.nodes = vec![crate::sys::hostname_short()];
+    let app = Arc::new(App::new(
+        cfg,
+        crate::flare::Flare::cli(fake_flare, None, Vec::new()),
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+
+    let resp = describe_local_core(
+        &app,
+        CoreDescribeRequest {
+            core: "acme/multi-core@unified".into(),
+            node: None,
+            deployment: None,
+        },
+    )
+    .await
+    .expect("multi-deployment fallback with --unverified should succeed");
+
+    assert_eq!(resp.deployment.as_deref(), Some("gb10-tp1-resident"));
+    assert_eq!(
+        resp.deployments,
+        vec!["gb10-tp1-resident".to_owned(), "gb10-tp1-pool".to_owned()]
+    );
+    assert_eq!(
+        resp.reasoning_effort
+            .as_ref()
+            .and_then(|r| r.default_value.as_deref()),
+        Some("high")
+    );
+
+    let logged = fs::read_to_string(&argv_log).unwrap();
+    let calls: Vec<&str> = logged.lines().collect();
+    assert_eq!(calls.len(), 3, "expected 3 flare inspect calls: {logged}");
+    assert_eq!(
+        calls[0],
+        "inspect acme/multi-core@unified --frontend --json"
+    );
+    assert_eq!(
+        calls[1],
+        "inspect acme/multi-core@unified --unverified --json"
+    );
+    assert_eq!(
+        calls[2],
+        "inspect acme/multi-core@unified --frontend --json --deployment gb10-tp1-resident"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

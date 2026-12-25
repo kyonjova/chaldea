@@ -502,8 +502,15 @@ pub async fn describe_local_core(
     {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.to_ascii_lowercase().contains("--deployment") {
-            // Multi-deployment core: query deployment list first, then inspect the first deployment.
-            let list_args = vec!["inspect".to_owned(), core.clone(), "--json".to_owned()];
+            // Multi-deployment core: query deployment list via `--unverified` first (upstream
+            // `ModelStore::inspect` requires `--unverified` to emit `deployments[].id` without
+            // failing on the same `--deployment` ambiguity), then inspect the first deployment.
+            let list_args = vec![
+                "inspect".to_owned(),
+                core.clone(),
+                "--unverified".to_owned(),
+                "--json".to_owned(),
+            ];
             let list_out =
                 run_flare_inspect_cmd(app, &target_node, run_locally, &core, &list_args).await?;
             if list_out.status.success()

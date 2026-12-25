@@ -1281,6 +1281,8 @@ test('mock POST /api/groups/plan previews single-host plans, honors memory_limit
 			device_kv_tokens: number | null;
 			host_kv_tokens: number | null;
 		};
+		concurrency_reason?: string | null;
+		memory_class?: string | null;
 		raw: Record<string, unknown>;
 	};
 	assert.equal(defaultPlan.node, 'spark-0');
@@ -1292,6 +1294,39 @@ test('mock POST /api/groups/plan previews single-host plans, honors memory_limit
 	assert.ok(defaultPlan.candidates.some((c) => c.id === 'gb10-tp1-resident' && c.selected));
 	assert.ok((defaultPlan.estimates.pool_bytes ?? 0) > 0);
 	assert.ok((defaultPlan.estimates.device_kv_tokens ?? 0) > 0);
+	assert.equal(defaultPlan.memory_class, 'unified');
+	assert.ok(
+		typeof defaultPlan.concurrency_reason === 'string' && defaultPlan.concurrency_reason.length > 0
+	);
+	assert.ok(Array.isArray(defaultPlan.raw.deployment_candidates));
+	assert.ok(Array.isArray(defaultPlan.raw.ranks));
+
+	// Supports `greedy` and fractional memory_limit values (e.g. `0.85`).
+	const greedyRes = await handleMockApi(
+		fakeEvent('POST', 'groups/plan', {
+			core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local',
+			node: 'spark-0',
+			memory_limit: 'greedy'
+		}),
+		'groups/plan'
+	);
+	assert.equal(greedyRes.status, 200);
+	const greedyPlan = (await greedyRes.json()) as typeof defaultPlan;
+	assert.equal(greedyPlan.deployment, 'gb10-tp1-resident');
+	assert.ok(greedyPlan.command.includes('--memory-limit=greedy'));
+
+	const fracRes = await handleMockApi(
+		fakeEvent('POST', 'groups/plan', {
+			core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local',
+			node: 'spark-0',
+			memory_limit: '0.85'
+		}),
+		'groups/plan'
+	);
+	assert.equal(fracRes.status, 200);
+	const fracPlan = (await fracRes.json()) as typeof defaultPlan;
+	assert.equal(fracPlan.deployment, 'gb10-tp1-resident');
+	assert.ok(fracPlan.command.includes('--memory-limit=0.85'));
 
 	// Tight memory_limit switches from resident to pool deployment with rejection reason.
 	const limitedRes = await handleMockApi(

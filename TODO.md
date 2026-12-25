@@ -43,7 +43,7 @@ browser cockpit; `chaldea top` is the terminal cockpit.
   Uplink), de-boxed single-border UI hierarchy across Overview/Models/Services/
   Catalog/System/Benchmarks, dismissible/auto-expiring alert banners &
   `last_crash` dismissal, mobile view, mock mode, and Docker Compose.
-- **Verification:** **395 Rust tests** and **108 Aurora Node tests** pass
+- **Verification:** **397 Rust tests** and **108 Aurora Node tests** pass
   (`cargo fmt`, `cargo clippy -D warnings`, `svelte-check`,
   `tsc -p tsconfig.gateway.json`, Vite build, Prettier, release-metadata
   checks, and the Playwright smoke test).
@@ -455,6 +455,19 @@ advisory placement previews in Uplink and Aurora.
       would be affected and how much memory could be reclaimed, and what is
       blocking or delaying a queued/rejected request (always rechecked
       atomically against fresh `ls` under `FleetLease` at execution time).
+- [ ] **Orbit `Hello` version & identity telemetry (HyperFlare `#1398`)**
+      (`uplink/src/orbit.rs`): parse optional `cli_version`, `self_update`,
+      `os`, `arch`, and `instance_id` fields in `OrbitHello` for zero-SSH live
+      per-node HyperFlare version parity and agent restart detection.
+- [ ] **Fast binary upgrades via `flare orbit update` (HyperFlare `#1398`, `#1409`)**
+      (`uplink/src/flare_update/`): add an optional Release-binary channel
+      alongside source builds so routine `flare` upgrades pull signed
+      `flare-linux-arm64.tgz` + `SHA256SUMS` in seconds while keeping source
+      builds for `selene`, `hyperflare-recipes`, and `main`.
+- [ ] **Published core discovery via `flare models search --json` (HyperFlare `v0.7.11`, `#1383`)**
+      (`uplink/src/catalog/`, `aurora/src/routes/catalog/`): add hardware- and
+      TP-aware Hugging Face core search in Catalog backed by
+      `flare models search --json`.
 
 ### v1.6.0
 

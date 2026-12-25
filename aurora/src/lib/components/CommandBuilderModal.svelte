@@ -884,7 +884,8 @@
 					<input
 						id="cb-mem"
 						bind:value={memoryLimit}
-						placeholder="e.g. 117G"
+						placeholder="e.g. 96G, -16G, 0.85, greedy"
+						title="Optional --memory-limit budget: absolute size (96G), headroom reserve (-16G), memory fraction (0.85), or greedy"
 						class="cb-field min-h-9 w-full px-2.5 font-mono"
 					/>
 				</div>
@@ -1229,6 +1230,22 @@
 								: '—'}
 						</dd>
 					</div>
+					{#if planPreview.memory_class}
+						<div>
+							<dt class="text-[10px] uppercase" style="color: var(--c-muted)">Memory Class</dt>
+							<dd style="color: var(--c-text)">{planPreview.memory_class}</dd>
+						</div>
+					{/if}
+					{#if planPreview.concurrency_reason}
+						<div class={planPreview.memory_class ? 'col-span-2 sm:col-span-3' : 'col-span-2 sm:col-span-4'}>
+							<dt class="text-[10px] uppercase" style="color: var(--c-muted)">
+								Concurrency Reason
+							</dt>
+							<dd class="font-sans" style="color: var(--c-subtext)">
+								{planPreview.concurrency_reason}
+							</dd>
+						</div>
+					{/if}
 				</dl>
 
 				{#if planPreview.candidates.length > 0}

@@ -1038,6 +1038,8 @@ export interface GroupPlanResponse {
 	deployment: string | null;
 	candidates: GroupPlanCandidate[];
 	estimates: GroupPlanEstimates;
+	concurrency_reason?: string | null;
+	memory_class?: string | null;
 	raw: Record<string, unknown>;
 }
 
