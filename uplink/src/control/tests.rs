@@ -178,6 +178,129 @@ fn builds_validated_flare_orbit_run_commands_with_nodes_and_persistence() {
     };
     assert!(build_orbit_run(&bad_level, None, &TopologyConfig::default()).is_err());
 
+    // Validated `allow_origins` emits repeatable `--allow-origin <origin>` and rejects invalid inputs.
+    let with_origins = OrbitRunSpec {
+        core: "org/model@gb10".into(),
+        allow_origins: vec![
+            "https://webui.example.com".into(),
+            "http://192.0.2.10:3000".into(),
+            "http://[::1]:8080".into(),
+            "https://localhost".into(),
+        ],
+        ..OrbitRunSpec::default()
+    };
+    let built_origins = build_orbit_run(&with_origins, None, &TopologyConfig::default()).unwrap();
+    assert!(
+        built_origins
+            .command
+            .contains("--allow-origin https://webui.example.com --allow-origin http://192.0.2.10:3000 --allow-origin http://[::1]:8080 --allow-origin https://localhost"),
+        "expected repeatable --allow-origin flags, got: {}",
+        built_origins.command
+    );
+
+    // Exactly 16 unique origins succeed; 17 fails.
+    let sixteen: Vec<String> = (1..=16)
+        .map(|i| format!("https://app-{i}.example.com"))
+        .collect();
+    assert!(
+        build_orbit_run(
+            &OrbitRunSpec {
+                core: "org/model@gb10".into(),
+                allow_origins: sixteen,
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &TopologyConfig::default()
+        )
+        .is_ok()
+    );
+    let seventeen: Vec<String> = (1..=17)
+        .map(|i| format!("https://app-{i}.example.com"))
+        .collect();
+    assert!(
+        build_orbit_run(
+            &OrbitRunSpec {
+                core: "org/model@gb10".into(),
+                allow_origins: seventeen,
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &TopologyConfig::default()
+        )
+        .is_err()
+    );
+
+    // Duplicates (including case differences in scheme/host) are rejected.
+    assert!(
+        build_orbit_run(
+            &OrbitRunSpec {
+                core: "org/model@gb10".into(),
+                allow_origins: vec![
+                    "https://webui.example.com".into(),
+                    "HTTPS://WEBUI.EXAMPLE.COM".into(),
+                ],
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &TopologyConfig::default()
+        )
+        .is_err()
+    );
+
+    // Invalid origins are rejected.
+    for bad_origin in [
+        "",
+        "null",
+        "*",
+        "https://*",
+        "https://*.example.com",
+        "ftp://example.com",
+        "webui.example.com",
+        "https://webui.example.com/",
+        "https://webui.example.com/api",
+        "https://webui.example.com?a=1",
+        "https://webui.example.com#frag",
+        "https://user:pass@webui.example.com",
+        "https://webui.example.com:0",
+        "https://webui.example.com:99999",
+        "https://webui.example.com:",
+        "https://webui .example.com",
+        "https://webui.example.com\n",
+        "http://::1:8080",
+        "http://[not-ipv6]:8080",
+    ] {
+        let res = build_orbit_run(
+            &OrbitRunSpec {
+                core: "org/model@gb10".into(),
+                allow_origins: vec![bad_origin.into()],
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &TopologyConfig::default(),
+        );
+        assert!(
+            res.is_err(),
+            "invalid allow_origin must be rejected: {bad_origin:?}"
+        );
+    }
+
+    // Raw `--allow-origin` in `extra_args` is blocked in favor of `allow_origins`.
+    for raw in ["--allow-origin", "--allow-origin=https://webui.example.com"] {
+        assert!(
+            build_orbit_run(
+                &OrbitRunSpec {
+                    core: "org/model@gb10".into(),
+                    extra_args: vec![raw.into()],
+                    ..OrbitRunSpec::default()
+                },
+                None,
+                &TopologyConfig::default()
+            )
+            .is_err(),
+            "expected extra_args '{raw}' to be blocked"
+        );
+    }
+
     // `persistent = true` requires a group name.
     let bad = OrbitRunSpec {
         core: "org/model@gb10".into(),

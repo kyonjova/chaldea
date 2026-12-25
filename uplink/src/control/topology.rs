@@ -64,6 +64,9 @@ pub struct OrbitRunSpec {
     /// Optional runtime core parameter overrides (`--core-parameter NAME=VALUE`).
     #[serde(default)]
     pub core_parameters: Vec<CoreParameterSpec>,
+    /// Optional browser origins allowed by Helios CORS/origin checks (`--allow-origin <origin>`).
+    #[serde(default)]
+    pub allow_origins: Vec<String>,
     /// Optional extra `flare orbit run` CLI flags (validated `--flag [value]` tokens; blocks
     /// shell metacharacters and security-sensitive overrides).
     #[serde(default)]
@@ -439,6 +442,136 @@ fn validate_and_append_core_parameters(
     Ok(())
 }
 
+fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_and_canonicalize_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed.len() > 256
+        || raw
+            .chars()
+            .any(|c| c.is_control() || (c.is_whitespace() && !matches!(c, ' ' | '\t')))
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(format!("invalid allow_origin '{raw}'"));
+    }
+    let Some((scheme, authority)) = trimmed.split_once("://") else {
+        return Err(format!(
+            "invalid allow_origin '{trimmed}' (expected http://host[:port] or https://host[:port])"
+        ));
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if !matches!(scheme_lower.as_str(), "http" | "https") {
+        return Err(format!(
+            "invalid allow_origin '{trimmed}' (scheme must be http or https)"
+        ));
+    }
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b'*' | b'\\'))
+    {
+        return Err(format!(
+            "invalid allow_origin '{trimmed}' (must not include path, query, fragment, userinfo, or wildcards)"
+        ));
+    }
+
+    let (host_canonical, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_raw, rest)) = after_open.split_once(']') else {
+            return Err(format!(
+                "invalid allow_origin '{trimmed}' (unclosed IPv6 bracket)"
+            ));
+        };
+        if ipv6_raw.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!(
+                "invalid allow_origin '{trimmed}' (invalid bracketed IPv6 host)"
+            ));
+        }
+        let port = if rest.is_empty() {
+            None
+        } else if let Some(p) = rest.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(format!("invalid allow_origin '{trimmed}'"));
+        };
+        (format!("[{}]", ipv6_raw.to_ascii_lowercase()), port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(format!("invalid allow_origin '{trimmed}'"));
+        }
+        let (host, port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let host_ok = host.parse::<std::net::Ipv4Addr>().is_ok() || is_valid_hostname(host);
+        if !host_ok {
+            return Err(format!(
+                "invalid allow_origin '{trimmed}' (invalid hostname or IPv4 address)"
+            ));
+        }
+        (host.to_ascii_lowercase(), port)
+    };
+
+    let port_suffix = if let Some(port_raw) = port_opt {
+        if port_raw.is_empty() || !port_raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid port in allow_origin '{trimmed}'"));
+        }
+        let port: u16 = port_raw
+            .parse()
+            .map_err(|_| format!("invalid port in allow_origin '{trimmed}'"))?;
+        if port == 0 {
+            return Err(format!(
+                "port must be 1..=65535 in allow_origin '{trimmed}'"
+            ));
+        }
+        format!(":{port}")
+    } else {
+        String::new()
+    };
+
+    Ok(format!("{scheme_lower}://{host_canonical}{port_suffix}"))
+}
+
+fn validate_and_append_allow_origins(
+    origins: &[String],
+    args: &mut Vec<String>,
+) -> Result<(), String> {
+    if origins.len() > 16 {
+        return Err("too many allow_origins (max 16 entries)".into());
+    }
+    let mut seen = std::collections::BTreeSet::<String>::new();
+    for raw in origins {
+        let canonical = validate_and_canonicalize_origin(raw)?;
+        if !seen.insert(canonical.clone()) {
+            return Err(format!("duplicate allow_origin '{canonical}'"));
+        }
+        args.push("--allow-origin".into());
+        args.push(canonical);
+    }
+    Ok(())
+}
+
 /// Validate an [`OrbitRunSpec`] and assemble the exact allowlisted `flare orbit run` arguments,
 /// applying `[topology]` RoCE transport rules and shared-mount `<rank0>:` prefixing.
 pub fn build_orbit_run(
@@ -756,6 +889,7 @@ pub fn build_orbit_run(
     }
 
     validate_and_append_core_parameters(&spec.core_parameters, &mut args)?;
+    validate_and_append_allow_origins(&spec.allow_origins, &mut args)?;
     validate_and_append_extra_args(&spec.extra_args, &mut args)?;
 
     let command = format!("flare orbit run {}", args.join(" "));
@@ -786,6 +920,7 @@ fn validate_and_append_extra_args(extra: &[String], args: &mut Vec<String>) -> R
         "--dangerously-accept-publisher",
         "--dangerously-approve-key",
         "--core-parameter",
+        "--allow-origin",
         "--orbit-file",
         "--key-file",
         "--config",
