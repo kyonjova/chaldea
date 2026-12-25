@@ -416,6 +416,58 @@ export function buildSettingsChanges(
 	return { changes, errors, changedCount: Object.keys(changes).length };
 }
 
+export const NTFY_TOPIC_URL_ERROR =
+	'ntfy topic URL must include a topic path (for example https://ntfy.example/chaldea) with no trailing slash';
+export const BEARER_PREFIX_ERROR =
+	"ntfy bearer token must be the raw token without a leading 'Bearer ' prefix";
+
+export function hasBearerPrefix(raw: string): boolean {
+	return /^bearer\s/i.test(raw.trimStart());
+}
+
+export function validateNtfyTopicUrl(raw: string): string | null {
+	if ([...raw].some((char) => /\p{Cc}/u.test(char))) return NTFY_TOPIC_URL_ERROR;
+	const trimmed = raw.trim();
+	if (
+		!trimmed ||
+		new TextEncoder().encode(trimmed).length > 512 ||
+		/\s/.test(trimmed) ||
+		(!trimmed.startsWith('http://') && !trimmed.startsWith('https://'))
+	) {
+		return NTFY_TOPIC_URL_ERROR;
+	}
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		return NTFY_TOPIC_URL_ERROR;
+	}
+	if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+		return NTFY_TOPIC_URL_ERROR;
+	}
+	// Check raw path segments before WHATWG URL normalization so `/./` and `/../` are rejected.
+	const schemeIdx = trimmed.indexOf('://');
+	const afterScheme = schemeIdx >= 0 ? trimmed.slice(schemeIdx + 3) : '';
+	const rawBeforeQuery = afterScheme.split(/[?#]/, 1)[0] ?? '';
+	const slashIdx = rawBeforeQuery.indexOf('/');
+	if (slashIdx < 0) return NTFY_TOPIC_URL_ERROR;
+	const rawTail = rawBeforeQuery.slice(slashIdx + 1);
+	if (!rawTail || rawTail.endsWith('/')) return NTFY_TOPIC_URL_ERROR;
+	for (const segment of rawTail.split('/')) {
+		if (!segment || segment === '.' || segment === '..') return NTFY_TOPIC_URL_ERROR;
+	}
+	if (!parsed.pathname.startsWith('/')) return NTFY_TOPIC_URL_ERROR;
+	const parsedTail = parsed.pathname.slice(1);
+	if (!parsedTail || parsedTail.endsWith('/')) return NTFY_TOPIC_URL_ERROR;
+	const segments = parsedTail.split('/');
+	for (const segment of segments) {
+		if (!segment || segment === '.' || segment === '..') return NTFY_TOPIC_URL_ERROR;
+	}
+	const topic = segments[segments.length - 1] ?? '';
+	if (!/^[A-Za-z0-9_-]{1,64}$/.test(topic)) return NTFY_TOPIC_URL_ERROR;
+	return null;
+}
+
 function validateStringFormat(field: SettingsFieldView, value: string): string | null {
 	if (isInvalidSettingText(value)) {
 		return `${field.label} must be at most 512 characters without control characters`;
@@ -433,6 +485,10 @@ function validateStringFormat(field: SettingsFieldView, value: string): string |
 			return /^https?:\/\/\S+$/.test(value)
 				? null
 				: `${field.label} must be an http:// or https:// URL without whitespace`;
+		case 'ntfy_topic_url':
+			return validateNtfyTopicUrl(value);
+		case 'bearer_token':
+			return hasBearerPrefix(value) ? BEARER_PREFIX_ERROR : null;
 		case 'absolute_path':
 			return value.startsWith('/') && !value.split('/').includes('..') && !value.includes('\0')
 				? null

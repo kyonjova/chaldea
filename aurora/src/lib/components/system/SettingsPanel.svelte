@@ -296,6 +296,21 @@
 		return source;
 	}
 
+	function secretPlaceholder(field: SettingsFieldView): string {
+		if (field.configured) {
+			if (field.format === 'ntfy_topic_url') {
+				return 'write-only; leave blank to keep (https://ntfy.example/chaldea)';
+			}
+			if (field.format === 'bearer_token') {
+				return 'write-only; leave blank to keep (raw token, no Bearer prefix)';
+			}
+			return 'write-only; leave blank to keep';
+		}
+		if (field.format === 'ntfy_topic_url') return 'https://ntfy.example/chaldea';
+		if (field.format === 'bearer_token') return 'raw token without Bearer prefix';
+		return 'not configured';
+	}
+
 	async function testNotification(explicitSource?: 'runtime') {
 		testingNotify = true;
 		error = null;
@@ -601,9 +616,7 @@
 											type="password"
 											autocomplete="off"
 											value={String(draft[field.key] ?? '')}
-											placeholder={field.configured
-												? 'write-only; leave blank to keep'
-												: 'not configured'}
+											placeholder={secretPlaceholder(field)}
 											class="min-h-9 min-w-0 flex-1 rounded-lg border px-2.5 font-mono text-xs outline-none"
 											style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
 											oninput={(event) => {

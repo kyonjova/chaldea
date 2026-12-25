@@ -643,15 +643,19 @@ test('mock POST /api/settings/notify/test supports draft, saved, and runtime sou
 	assert.equal(draftBody.source, 'draft');
 	assert.equal(draftBody.ntfy_url, 'https://198.51.100.50/<redacted>');
 
-	// Invalid draft URL rejected with 400.
-	const badUrl = await handleMockApi(
-		fakeEvent('POST', 'settings/notify/test', {
-			source: 'draft',
-			ntfy_url: 'ftp://198.51.100.50/topic'
-		}),
-		'settings/notify/test'
-	);
-	assert.equal(badUrl.status, 400);
+	// Invalid draft URL (bad scheme, bare host, trailing slash) and Bearer-prefixed token rejected with 400.
+	for (const badPayload of [
+		{ source: 'draft', ntfy_url: 'ftp://198.51.100.50/topic' },
+		{ source: 'draft', ntfy_url: 'https://198.51.100.50' },
+		{ source: 'draft', ntfy_url: 'https://198.51.100.50/topic/' },
+		{ source: 'draft', token: 'Bearer tk_prefixed' }
+	]) {
+		const badRes = await handleMockApi(
+			fakeEvent('POST', 'settings/notify/test', badPayload),
+			'settings/notify/test'
+		);
+		assert.equal(badRes.status, 400, JSON.stringify(badPayload));
+	}
 
 	// Clearing URL in draft returns 404.
 	const clearedDraft = await handleMockApi(

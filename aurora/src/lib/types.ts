@@ -659,6 +659,14 @@ export interface SettingsTableColumn {
 	default?: string | null;
 }
 
+export type SettingsStringFormat =
+	| 'hhmm'
+	| 'ups_name'
+	| 'url'
+	| 'ntfy_topic_url'
+	| 'bearer_token'
+	| 'absolute_path';
+
 export interface SettingsFieldView {
 	key: string;
 	label: string;
@@ -669,7 +677,7 @@ export interface SettingsFieldView {
 	min?: number;
 	max?: number;
 	options?: string[];
-	format?: string;
+	format?: SettingsStringFormat;
 	columns?: SettingsTableColumn[];
 	max_items?: number;
 	secret?: boolean;

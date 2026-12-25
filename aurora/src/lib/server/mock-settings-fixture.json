@@ -35,8 +35,8 @@
 			"fields": [
 				{
 					"configured": false,
-					"format": "url",
-					"help": "Write-only ntfy target URL; leave unchanged to keep, or clear to disable alerts.",
+					"format": "ntfy_topic_url",
+					"help": "Write-only ntfy topic URL including the topic path (for example https://ntfy.example/chaldea); leave unchanged to keep, or clear to disable alerts.",
 					"key": "notify.ntfy_url",
 					"kind": "secret",
 					"label": "ntfy topic URL",
@@ -46,7 +46,8 @@
 				},
 				{
 					"configured": false,
-					"help": "Write-only ntfy access token; never returned by the API.",
+					"format": "bearer_token",
+					"help": "Write-only raw ntfy access token without a leading 'Bearer ' prefix; never returned by the API.",
 					"key": "notify.token",
 					"kind": "secret",
 					"label": "ntfy bearer token",

@@ -50,7 +50,13 @@ import {
 	initialConfiguredSettingKeys,
 	redactSecretUrl
 } from './mock-settings.ts';
-import { normalizeSettingValue, type GatewayHookWriteRow } from '../settingsForm.ts';
+import {
+	BEARER_PREFIX_ERROR,
+	hasBearerPrefix,
+	normalizeSettingValue,
+	validateNtfyTopicUrl,
+	type GatewayHookWriteRow
+} from '../settingsForm.ts';
 import auroraPackage from '../../../package.json' with { type: 'json' };
 import { buildCommandPreview } from './mock-command.ts';
 import { simulateMockJob, sleepCancelable } from './mock-simulation.ts';
@@ -2412,6 +2418,10 @@ class MockCluster {
 					if (typeof rawBody.token !== 'string') {
 						return jsonRes({ error: 'token must be a string' }, 400);
 					}
+					const trimmedToken = rawBody.token.trim();
+					if (trimmedToken && hasBearerPrefix(trimmedToken)) {
+						return jsonRes({ error: BEARER_PREFIX_ERROR }, 400);
+					}
 				}
 			}
 
@@ -2422,23 +2432,9 @@ class MockCluster {
 				);
 			}
 			const trimmedUrl = targetUrl.trim();
-			let validUrl = false;
-			if (
-				(trimmedUrl.startsWith('http://') || trimmedUrl.startsWith('https://')) &&
-				!/\s/.test(trimmedUrl) &&
-				trimmedUrl.length <= 512
-			) {
-				try {
-					validUrl = Boolean(new URL(trimmedUrl).hostname);
-				} catch {
-					validUrl = false;
-				}
-			}
-			if (!validUrl) {
-				return jsonRes(
-					{ error: 'ntfy_url must be an http:// or https:// URL without whitespace' },
-					400
-				);
+			const urlError = validateNtfyTopicUrl(trimmedUrl);
+			if (urlError) {
+				return jsonRes({ error: urlError }, 400);
 			}
 
 			const title =
