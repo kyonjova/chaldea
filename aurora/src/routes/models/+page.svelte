@@ -1003,7 +1003,7 @@
 								<span class="truncate" style="color: var(--c-subtext)">{g.model}</span>
 							{/if}
 							<span style="color: var(--c-muted)">·</span>
-							<span class="shrink-0 font-mono text-[11px]" style="color: var(--c-muted)">
+							<span class="tabular shrink-0 font-mono text-[11px]" style="color: var(--c-muted)">
 								TP{g.nodes.length}
 							</span>
 						</div>
@@ -1236,7 +1236,10 @@
 									</button>
 								{:else if deletingIn}
 									<div class="flex w-full items-center justify-between gap-2 sm:w-auto">
-										<span class="font-mono text-xs font-semibold" style="color: var(--c-crimson)">
+										<span
+											class="tabular font-mono text-xs font-semibold"
+											style="color: var(--c-crimson)"
+										>
 											Removing in {deletingIn}s…
 										</span>
 										<button

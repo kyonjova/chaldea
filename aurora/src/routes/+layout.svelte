@@ -357,7 +357,7 @@
 
 			<!-- Page Content -->
 			<main
-				class="main-with-logs min-w-0 flex-1 overflow-x-hidden p-3 pb-24 sm:p-5 md:pb-6"
+				class="main-with-logs min-w-0 flex-1 overflow-x-clip p-3 pb-24 sm:p-5 md:pb-6"
 				style="--logs-w: {cluster.logsOpen ? `${cluster.logsDesktopWidth}px` : '0px'}"
 			>
 				{@render children()}

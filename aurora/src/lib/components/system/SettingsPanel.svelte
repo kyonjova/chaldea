@@ -515,7 +515,9 @@
 					<option value="">Jump to section…</option>
 					{#each nav.visibleGroups as group (group.id)}
 						<option value={group.id}>
-							{group.name} ({group.totalCount}){group.errorCount > 0
+							{group.name} ({nav.isFiltered
+								? group.matchedCount
+								: group.totalCount}){group.errorCount > 0
 								? ` · ${group.errorCount} err`
 								: group.changedCount > 0
 									? ` · ${group.changedCount} edited`
@@ -529,9 +531,10 @@
 				<button
 					type="button"
 					class="settings-link-btn shrink-0"
-					onclick={() => (nav.allExpanded ? handleCollapseAll() : handleExpandAll())}
+					disabled={nav.isFiltered || (!nav.canExpandAll && !nav.canCollapseAll)}
+					onclick={() => (nav.canExpandAll ? handleExpandAll() : handleCollapseAll())}
 				>
-					{nav.allExpanded ? 'Collapse all' : 'Expand all'}
+					{nav.canExpandAll ? 'Expand all' : 'Collapse all'}
 				</button>
 			</div>
 		</div>
@@ -541,7 +544,10 @@
 	<div class="mt-3 grid grid-cols-1 gap-6 md:grid-cols-[220px_minmax(0,1fr)]">
 		<!-- Left sticky TOC (desktop) -->
 		<aside class="hidden md:block">
-			<nav aria-label="Settings sections" class="sticky top-4 space-y-3">
+			<nav
+				aria-label="Settings sections"
+				class="sticky top-[4.5rem] max-h-[calc(100dvh-5.5rem)] space-y-3 overflow-y-auto"
+			>
 				<div class="relative flex items-center">
 					<Search
 						class="pointer-events-none absolute left-2.5 h-3.5 w-3.5"
@@ -627,7 +633,7 @@
 						<button
 							type="button"
 							class="settings-link-btn"
-							disabled={nav.allExpanded}
+							disabled={!nav.canExpandAll}
 							onclick={handleExpandAll}
 						>
 							Expand all
@@ -636,7 +642,7 @@
 						<button
 							type="button"
 							class="settings-link-btn"
-							disabled={!nav.anyExpanded}
+							disabled={!nav.canCollapseAll}
 							onclick={handleCollapseAll}
 						>
 							Collapse all
@@ -650,7 +656,7 @@
 		<div class="min-w-0">
 			<!-- Sticky compact action strip directly on canvas -->
 			<div
-				class="settings-action-bar sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 py-2.5"
+				class="settings-action-bar sticky top-14 z-10 flex flex-wrap items-center justify-between gap-2 py-2.5"
 			>
 				<div class="tabular flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
 					{#if hasErrors}
@@ -839,7 +845,7 @@
 					<div class="mt-1">
 						{#each nav.visibleGroups as group (group.id)}
 							{@const lockedOpen = group.autoExpandedByError || group.autoExpandedByFilter}
-							<section id={group.id} class="settings-drawer scroll-mt-16">
+							<section id={group.id} class="settings-drawer scroll-mt-28">
 								<div class="flex items-center justify-between gap-2">
 									<button
 										type="button"
@@ -848,7 +854,9 @@
 										aria-controls={`${group.id}-panel`}
 										title={group.autoExpandedByError
 											? 'Expanded because this section has validation errors'
-											: undefined}
+											: group.autoExpandedByFilter
+												? 'Expanded while filter is active'
+												: undefined}
 										onclick={() => handleDrawerToggle(group.id, lockedOpen)}
 									>
 										<ChevronRight
@@ -1004,8 +1012,11 @@
 																		type="checkbox"
 																		checked={Boolean(clearSecrets[field.key])}
 																		class="accent-[var(--c-crimson)]"
-																		onchange={(event) =>
-																			(clearSecrets[field.key] = event.currentTarget.checked)}
+																		onchange={(event) => {
+																			const checked = event.currentTarget.checked;
+																			clearSecrets[field.key] = checked;
+																			if (checked) draft[field.key] = '';
+																		}}
 																	/>
 																	Clear
 																</label>
@@ -1419,13 +1430,16 @@
 
 						<!-- Read-only / Config-file-only collapsible section -->
 						{#if readonlyMatchesFilter}
-							<section id={READONLY_SECTION_ID} class="settings-drawer scroll-mt-16">
+							<section id={READONLY_SECTION_ID} class="settings-drawer scroll-mt-28">
 								<div class="flex items-center justify-between gap-2">
 									<button
 										type="button"
 										class="settings-drawer-trigger flex min-w-0 flex-1 items-center gap-2.5 py-3 text-left"
 										aria-expanded={readonlyExpanded}
 										aria-controls={`${READONLY_SECTION_ID}-panel`}
+										title={nav.isFiltered && readonlyMatchesFilter
+											? 'Expanded while filter is active'
+											: undefined}
 										onclick={() =>
 											handleDrawerToggle(
 												READONLY_SECTION_ID,
@@ -1517,10 +1531,10 @@
 													Command gateway hooks
 												</dt>
 												<dd class="space-y-1.5 text-xs">
-													{#each readonlyCommandHooks as hook (hook.name)}
+													{#each readonlyCommandHooks as hook, index (`${index}:${hook.name}`)}
 														<div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
 															<span class="font-semibold" style="color: var(--c-text)">
-																{hook.name}
+																{hook.name || `command-${index + 1}`}
 															</span>
 															<span class="font-mono text-[11px]" style="color: var(--c-muted)">
 																{hook.enabled ? 'enabled' : 'disabled'}

@@ -26,6 +26,8 @@ export interface SettingsNavState {
 	totalMatchedFields: number;
 	allExpanded: boolean;
 	anyExpanded: boolean;
+	canExpandAll: boolean;
+	canCollapseAll: boolean;
 }
 
 export interface BuildSettingsNavOptions {
@@ -317,6 +319,18 @@ export function buildSettingsNavState(options: BuildSettingsNavOptions): Setting
 	const extraExpandedCount = extraGroupIds.filter((id) => expandedGroups.has(id)).length;
 	const totalTrackable = groupStates.length + extraGroupIds.length;
 	const totalExpanded = groupStates.filter((group) => group.isExpanded).length + extraExpandedCount;
+	const collapsibleManualCount =
+		groupStates.filter((group) => !group.autoExpandedByError && expandedGroups.has(group.id))
+			.length + extraExpandedCount;
+
+	// While a filter query is active, every matching visible section is already auto-expanded
+	// and locked open; expand/collapse-all controls must not silently mutate hidden sections.
+	const allExpanded = isFiltered
+		? visibleGroups.length > 0
+		: totalTrackable > 0 && totalExpanded === totalTrackable;
+	const anyExpanded = isFiltered ? visibleGroups.length > 0 : totalExpanded > 0;
+	const canExpandAll = !isFiltered && totalTrackable > 0 && totalExpanded < totalTrackable;
+	const canCollapseAll = !isFiltered && collapsibleManualCount > 0;
 
 	return {
 		query: trimmedQuery,
@@ -324,7 +338,9 @@ export function buildSettingsNavState(options: BuildSettingsNavOptions): Setting
 		groups: groupStates,
 		visibleGroups,
 		totalMatchedFields,
-		allExpanded: totalTrackable > 0 && totalExpanded === totalTrackable,
-		anyExpanded: totalExpanded > 0
+		allExpanded,
+		anyExpanded,
+		canExpandAll,
+		canCollapseAll
 	};
 }

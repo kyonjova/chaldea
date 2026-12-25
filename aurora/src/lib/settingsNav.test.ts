@@ -347,4 +347,49 @@ test('multi-token queries narrow to matching fields and readonly section matcher
 		extraGroupIds: [READONLY_SECTION_ID]
 	});
 	assert.equal(state.allExpanded, true);
+	assert.equal(state.canExpandAll, false);
+	assert.equal(state.canCollapseAll, true);
+});
+
+test('canExpandAll and canCollapseAll reflect filter and error-locked drawer states', () => {
+	const groups = sampleGroups();
+	const generalId = settingsGroupId('General');
+
+	// While filtered, matching groups are auto-expanded and locked open: neither bulk action applies.
+	const filtered = buildSettingsNavState({
+		groups,
+		expandedGroups: createDefaultExpandedGroups(),
+		query: 'max_body_bytes',
+		changes: {},
+		errors: {},
+		extraGroupIds: [READONLY_SECTION_ID]
+	});
+	assert.equal(filtered.allExpanded, true);
+	assert.equal(filtered.canExpandAll, false);
+	assert.equal(filtered.canCollapseAll, false);
+
+	// When only an error-locked group is open, Collapse all has no collapsible manual drawers.
+	const errorOnly = buildSettingsNavState({
+		groups,
+		expandedGroups: createDefaultExpandedGroups(),
+		query: '',
+		changes: {},
+		errors: { 'openai.max_body_bytes': 'Too small' },
+		extraGroupIds: [READONLY_SECTION_ID]
+	});
+	assert.equal(errorOnly.anyExpanded, true);
+	assert.equal(errorOnly.canExpandAll, true);
+	assert.equal(errorOnly.canCollapseAll, false);
+
+	// Opening an unlocked group enables Collapse all again.
+	const errorPlusManual = buildSettingsNavState({
+		groups,
+		expandedGroups: expandGroup(createDefaultExpandedGroups(), generalId),
+		query: '',
+		changes: {},
+		errors: { 'openai.max_body_bytes': 'Too small' },
+		extraGroupIds: [READONLY_SECTION_ID]
+	});
+	assert.equal(errorPlusManual.canExpandAll, true);
+	assert.equal(errorPlusManual.canCollapseAll, true);
 });

@@ -359,7 +359,7 @@
 				{#if isRunning}
 					<button
 						type="button"
-						class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3.5 text-xs font-semibold transition hover:bg-white/5"
+						class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3.5 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 						style="border-color: var(--c-crimson); color: var(--c-crimson)"
 						onclick={cancelBenchmark}
 					>

@@ -876,7 +876,7 @@
 				type="button"
 				disabled={deleting || deletePreviewLoading || Boolean(deletePreviewError)}
 				class="min-h-9 rounded-lg px-4 text-xs font-semibold disabled:opacity-45"
-				style="background: var(--c-crimson); color: #fff"
+				style="background: var(--c-crimson); color: var(--c-bg)"
 				onclick={confirmDelete}
 			>
 				{deleting ? 'Deleting…' : 'Confirm Delete'}

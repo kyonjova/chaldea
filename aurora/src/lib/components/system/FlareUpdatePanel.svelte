@@ -557,7 +557,7 @@
 			{:else}
 				<button
 					type="button"
-					class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 font-semibold transition hover:bg-white/5 disabled:opacity-45"
+					class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] disabled:opacity-45"
 					style="border-color: var(--c-cyan); color: var(--c-cyan)"
 					disabled={flareUpdateBusy ||
 						maintActive ||
@@ -930,7 +930,7 @@
 				class="flex flex-wrap items-center justify-between gap-2 text-[11px]"
 				style="color: var(--c-muted)"
 			>
-				<span class="font-semibold uppercase">
+				<span class="tabular font-semibold uppercase">
 					Job #{flareUpdateJob.id} Logs
 					{#if flareUpdateJob.target.pinned_core_sha}
 						· pinned core <code class="font-mono">

@@ -43,7 +43,7 @@ browser cockpit; `chaldea top` is the terminal cockpit.
   Uplink), de-boxed single-border UI hierarchy across Overview/Models/Services/
   Catalog/System/Benchmarks, dismissible/auto-expiring alert banners &
   `last_crash` dismissal, mobile view, mock mode, and Docker Compose.
-- **Verification:** **395 Rust tests** and **107 Aurora Node tests** pass
+- **Verification:** **395 Rust tests** and **108 Aurora Node tests** pass
   (`cargo fmt`, `cargo clippy -D warnings`, `svelte-check`,
   `tsc -p tsconfig.gateway.json`, Vite build, Prettier, release-metadata
   checks, and the Playwright smoke test).

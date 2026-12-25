@@ -1236,12 +1236,12 @@
 						<div class="text-[10px] font-semibold uppercase" style="color: var(--c-muted)">
 							Candidate Deployments
 						</div>
-						<ul
-							class="divide-y font-mono text-[11px]"
-							style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
-						>
+						<ul class="divide-y font-mono text-[11px]">
 							{#each planPreview.candidates as cand, idx (`${cand.id}-${idx}`)}
-								<li class="flex flex-wrap items-baseline justify-between gap-2 py-1">
+								<li
+									class="flex flex-wrap items-baseline justify-between gap-2 py-1"
+									style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
+								>
 									<span
 										class="font-semibold"
 										style="color: {cand.selected ? 'var(--c-ok)' : 'var(--c-muted)'}"
