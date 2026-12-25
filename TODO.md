@@ -38,10 +38,12 @@ browser cockpit; `chaldea top` is the terminal cockpit.
   wake-before-routing visibility), Services, Benchmarks (`timings` view &
   artifact downloads), Catalog (including offline local core **Inspect** for
   `reasoning_effort`, deployments, and speech metadata), System (Settings with
-  webhook `[[gateway_hook]]` editor, draft/saved `ntfy` test, and Save &
-  Restart Uplink), dismissible/auto-expiring alert banners & `last_crash`
-  dismissal, mobile view, mock mode, and Docker Compose.
-- **Verification:** **395 Rust tests** and **99 Aurora Node tests** pass
+  Settings with left-side TOC navigation, collapsed-by-default drawers, webhook
+  `[[gateway_hook]]` editor, draft/saved `ntfy` test, and Save & Restart
+  Uplink), de-boxed single-border UI hierarchy across Overview/Models/Services/
+  Catalog/System/Benchmarks, dismissible/auto-expiring alert banners &
+  `last_crash` dismissal, mobile view, mock mode, and Docker Compose.
+- **Verification:** **395 Rust tests** and **107 Aurora Node tests** pass
   (`cargo fmt`, `cargo clippy -D warnings`, `svelte-check`,
   `tsc -p tsconfig.gateway.json`, Vite build, Prettier, release-metadata
   checks, and the Playwright smoke test).
@@ -172,26 +174,37 @@ UI visual declutter, Settings navigation overhaul, HyperFlare `v0.7.9`/`v0.7.10`
 compatibility and planning features, protected-group scheduling guards, and
 Node 24 / infrastructure groundwork for the Aurora inference gateway.
 
-- [ ] **Aurora UI visual declutter (80-20 hierarchy pass)**
+- [x] **Aurora UI visual declutter (80-20 hierarchy pass)**
       (`aurora/src/lib/components/FlareHeroCard.svelte`,
+      `aurora/src/lib/components/NodeCard.svelte`,
       `aurora/src/routes/models/+page.svelte`,
       `aurora/src/routes/services/+page.svelte`,
       `aurora/src/lib/components/CommandBuilderModal.svelte`,
       `aurora/src/lib/components/system/SettingsPanel.svelte`,
       `aurora/src/lib/components/system/FlareUpdatePanel.svelte`,
-      `aurora/src/routes/catalog/+page.svelte`): eliminate nested rounded
+      `aurora/src/lib/components/system/DoctorToolsPanel.svelte`,
+      `aurora/src/lib/components/system/QuietHoursPanel.svelte`,
+      `aurora/src/lib/components/system/FleetMaintTab.svelte`,
+      `aurora/src/routes/system/+page.svelte`,
+      `aurora/src/routes/catalog/+page.svelte`,
+      `aurora/src/lib/components/catalog/`,
+      `aurora/src/routes/benchmarks/+page.svelte`): eliminated nested rounded
       rectangles and colorful pill clutter while preserving every metric,
-      control, and information hierarchy across all 9 Corona themes—cap card
+      control, and information hierarchy across all 9 Corona themes—capped card
       nesting at one outer container with hairline dividers/whitespace/
-      typography inside, replace decorative colored badge clusters with quiet
-      inline metadata (`·`-separated tabular text), and reserve saturated color
-      strictly for live status indicators and primary actions.
-- [ ] **Aurora Settings navigation and collapsible drawers**
-      (`aurora/src/lib/components/system/SettingsPanel.svelte`): replace the
-      long expanded settings wall with a left-side table-of-contents browsing
-      bar (section list, unsaved/error count badges, quick jump/filter) and
-      collapsible settings drawers collapsed by default (auto-expanding on
-      selection, validation errors, or search matches).
+      typography inside, replaced decorative colored badge clusters with quiet
+      inline metadata (`·`-separated tabular text), flattened canvas tab bars
+      and router strips, and reserved saturated color strictly for live status
+      indicators and primary actions.
+- [x] **Aurora Settings navigation and collapsible drawers**
+      (`aurora/src/lib/settingsNav.ts`, `aurora/src/lib/settingsNav.test.ts`,
+      `aurora/src/lib/components/system/SettingsPanel.svelte`,
+      `aurora/e2e/smoke.mjs`): replaced the long expanded settings wall with a
+      sticky left-side table-of-contents browsing bar (section list, unsaved/
+      error count indicators, quick filter, expand/collapse all, mobile jump
+      bar) and hairline-separated collapsible settings drawers collapsed by
+      default (auto-expanding on selection, validation errors, or search
+      matches).
 - [x] **Node 24 runtime and gateway TypeScript groundwork** (`aurora/Dockerfile`,
       `.github/workflows/ci.yml`, `.github/workflows/release.yml`,
       `aurora/package.json`, `aurora/tsconfig.gateway.json`,
