@@ -37,6 +37,7 @@
 	}
 
 	let described = $state<Record<string, DescribeEntry>>({});
+	const describeSeq = new Map<string, number>();
 
 	function variantKey(repository: string, revision: string): string {
 		return `${repository}@${revision}`;
@@ -56,14 +57,18 @@
 	async function describeVariant(repository: string, v: CoreBranchVariant, deployment?: string) {
 		const key = variantKey(repository, v.revision);
 		if (!deployment && described[key] && !described[key].loading) {
+			describeSeq.set(key, (describeSeq.get(key) ?? 0) + 1);
 			const next = { ...described };
 			delete next[key];
 			described = next;
 			return;
 		}
+		const seq = (describeSeq.get(key) ?? 0) + 1;
+		describeSeq.set(key, seq);
+		const prevData = described[key]?.data ?? null;
 		described = {
 			...described,
-			[key]: { loading: true, data: described[key]?.data ?? null, error: null }
+			[key]: { loading: true, data: prevData, error: null }
 		};
 		const node =
 			v.local_status === 'not_downloaded' && v.cached_on_nodes?.length
@@ -78,6 +83,7 @@
 			},
 			{ fallbackError: 'Offline core inspection failed' }
 		);
+		if (describeSeq.get(key) !== seq) return;
 		if (!res.ok) {
 			described = {
 				...described,
@@ -85,9 +91,22 @@
 			};
 			return;
 		}
+		const latestPrev = described[key]?.data ?? prevData;
+		let mergedDeployments = res.data.deployments;
+		if (mergedDeployments.length <= 1 && (latestPrev?.deployments.length ?? 0) > 1) {
+			const combined = [...latestPrev!.deployments];
+			for (const dep of [res.data.deployment, ...mergedDeployments]) {
+				if (dep && !combined.includes(dep)) combined.push(dep);
+			}
+			mergedDeployments = combined;
+		}
 		described = {
 			...described,
-			[key]: { loading: false, data: res.data, error: null }
+			[key]: {
+				loading: false,
+				data: { ...res.data, deployments: mergedDeployments },
+				error: null
+			}
 		};
 	}
 </script>

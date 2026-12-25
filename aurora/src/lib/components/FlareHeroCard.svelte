@@ -69,9 +69,7 @@
 			.filter(Boolean);
 	});
 	let acceptsImage = $derived(inputModalities.includes('image'));
-	let acceptsVideo = $derived(
-		inputModalities.includes('video') || Boolean(detail?.model?.supports_video_input)
-	);
+	let acceptsVideo = $derived(inputModalities.includes('video'));
 	let outputModalities = $derived.by(() => {
 		const raw = detail?.model?.output_modalities ?? [];
 		if (raw.length > 0) return raw.map((m) => m.trim().toLowerCase()).filter(Boolean);

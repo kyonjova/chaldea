@@ -369,8 +369,7 @@
 	}
 
 	function modelAcceptsVideo(name: string): boolean {
-		const model = liveStats(name)?.detail?.model;
-		return Boolean(model?.supports_video_input) || modelInputModalities(name).includes('video');
+		return modelInputModalities(name).includes('video');
 	}
 
 	function modelAcceptsImage(name: string): boolean {

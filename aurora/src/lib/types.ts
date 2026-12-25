@@ -194,7 +194,6 @@ export interface FlareDetail {
 		default_video_size?: string | null;
 		default_video_seconds?: string | null;
 		video_i2v?: boolean;
-		supports_video_input?: boolean;
 		steps?: DiffusionSteps | null;
 	};
 	max_concurrency?: number | null;

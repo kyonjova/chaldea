@@ -23,7 +23,20 @@ const BLOCKED_EXTRA_FLAGS = new Set([
 ]);
 
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.-]+$/;
-const SIZE_SPEC_RE = /^(\d+(?:\.\d+)?)([kmgt]?i?b?)?$/i;
+const SIZE_VALUE_RE = /^(-)?(\d+(?:\.\d+)?)([kmgt]?i?b?)?$/i;
+
+function isSafeSizeSpec(raw: string): boolean {
+	const trimmed = raw.trim();
+	const rest = trimmed.startsWith('-') ? trimmed.slice(1) : trimmed;
+	return rest.length > 0 && rest.length <= 32 && /^[A-Za-z0-9.]+$/.test(rest);
+}
+
+function isSafeSleepDuration(raw: string): boolean {
+	const trimmed = raw.trim();
+	if (/^off$/i.test(trimmed)) return true;
+	const match = /^(\d+)([smh]?)$/i.exec(trimmed);
+	return Boolean(match && match[1].length <= 9 && Number(match[1]) > 0);
+}
 
 function isValidHostname(host: string): boolean {
 	if (!host || host.length > 253) return false;
@@ -112,19 +125,24 @@ export function validateAndCanonicalizeOrigin(raw: string): { ok: true; value: s
 	return { ok: true, value: `${scheme}://${hostCanonical}${portSuffix}` };
 }
 
+const MOCK_NODE_MEM_GIB = 122;
+
 function parseMemoryLimitGiB(limit: string | null | undefined): number | null {
 	const raw = (limit ?? '').trim();
 	if (!raw) return null;
-	const m = SIZE_SPEC_RE.exec(raw);
+	const m = SIZE_VALUE_RE.exec(raw);
 	if (!m) return null;
-	const num = Number(m[1]);
+	const isHeadroom = Boolean(m[1]);
+	const num = Number(m[2]);
 	if (!Number.isFinite(num) || num <= 0) return null;
-	const unit = (m[2] ?? 'g').toLowerCase();
-	if (unit.startsWith('t')) return num * 1024;
-	if (unit.startsWith('g')) return num;
-	if (unit.startsWith('m')) return num / 1024;
-	if (unit.startsWith('k')) return num / (1024 * 1024);
-	return num / GIB;
+	const unit = (m[3] ?? 'g').toLowerCase();
+	let gib: number;
+	if (unit.startsWith('t')) gib = num * 1024;
+	else if (unit.startsWith('g')) gib = num;
+	else if (unit.startsWith('m')) gib = num / 1024;
+	else if (unit.startsWith('k')) gib = num / (1024 * 1024);
+	else gib = num / GIB;
+	return isHeadroom ? Math.max(0, MOCK_NODE_MEM_GIB - gib) : gib;
 }
 
 function formatF32(narrowed: number): string {
@@ -374,15 +392,53 @@ export function buildPlanPreview(
 		args.push('--embedding-table-storage', req.embedding_table_storage);
 	}
 	if (req.embedding_table_cache_size?.trim()) {
-		args.push('--embedding-table-cache-size', req.embedding_table_cache_size.trim());
+		const sz = req.embedding_table_cache_size.trim();
+		if (sz.startsWith('-') || !isSafeSizeSpec(sz)) {
+			return { error: `invalid embedding_table_cache_size '${sz}'`, status: 400 };
+		}
+		args.push('--embedding-table-cache-size', sz);
 	}
 	if (req.embedding_table_workers != null) {
+		if (![1, 2, 4, 8].includes(req.embedding_table_workers)) {
+			return {
+				error: `embedding_table_workers must be 1, 2, 4, or 8 (got ${req.embedding_table_workers})`,
+				status: 400
+			};
+		}
 		args.push('--embedding-table-workers', String(req.embedding_table_workers));
 	}
 	if (req.embedding_table_resident_scales === true) {
 		args.push('--embedding-table-resident-scales');
 	} else if (req.embedding_table_resident_scales === false) {
 		args.push('--no-embedding-table-resident-scales');
+	}
+	if (req.mtp_draft_tokens != null) {
+		if (
+			!Number.isInteger(req.mtp_draft_tokens) ||
+			req.mtp_draft_tokens < 0 ||
+			req.mtp_draft_tokens > 16
+		) {
+			return {
+				error: `mtp_draft_tokens must be 0..=16 (got ${req.mtp_draft_tokens})`,
+				status: 400
+			};
+		}
+		args.push('--mtp-draft-tokens', String(req.mtp_draft_tokens));
+	}
+	if (req.mtp_adaptive_verification === true) {
+		args.push('--mtp-adaptive-verification');
+	} else if (req.mtp_adaptive_verification === false) {
+		args.push('--no-mtp-adaptive-verification');
+	}
+	if (req.mtp_adaptive_verification_alpha != null) {
+		const alpha = req.mtp_adaptive_verification_alpha;
+		if (typeof alpha !== 'number' || !Number.isFinite(alpha) || alpha <= 0 || alpha > 10) {
+			return {
+				error: 'mtp_adaptive_verification_alpha must be between 0 and 10',
+				status: 400
+			};
+		}
+		args.push('--mtp-adaptive-verification-alpha', String(alpha));
 	}
 	if (req.lossless_kv_compression) {
 		if (!['off', 'cpu', 'gpu'].includes(req.lossless_kv_compression)) {
@@ -395,16 +451,30 @@ export function buildPlanPreview(
 	}
 	if (req.memory_limit?.trim()) {
 		const limit = req.memory_limit.trim();
-		if (!SIZE_SPEC_RE.test(limit)) {
+		if (!isSafeSizeSpec(limit)) {
 			return { error: `invalid memory_limit '${limit}'`, status: 400 };
 		}
 		args.push(`--memory-limit=${limit}`);
 	}
 	if (req.sleep_on_idle?.trim()) {
-		args.push('--sleep-on-idle', req.sleep_on_idle.trim());
+		const duration = req.sleep_on_idle.trim();
+		if (!isSafeSleepDuration(duration)) {
+			return {
+				error: `invalid sleep_on_idle '${duration}' (expected off or a positive duration such as 30s, 5m, or 1h)`,
+				status: 400
+			};
+		}
+		args.push('--sleep-on-idle', duration);
 	}
 	if (req.sleep_on_idle_level?.trim()) {
-		args.push('--sleep-on-idle-level', req.sleep_on_idle_level.trim().toLowerCase());
+		const level = req.sleep_on_idle_level.trim().toLowerCase();
+		if (!['auto', '1', '2'].includes(level)) {
+			return {
+				error: `invalid sleep_on_idle_level '${level}' (expected auto, 1, or 2)`,
+				status: 400
+			};
+		}
+		args.push('--sleep-on-idle-level', level);
 	}
 	if (req.wake_on_request) {
 		args.push('--wake-on-request');

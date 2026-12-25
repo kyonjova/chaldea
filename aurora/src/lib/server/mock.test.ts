@@ -1311,6 +1311,67 @@ test('mock POST /api/groups/plan previews single-host plans, honors memory_limit
 	const rejectedResident = limitedPlan.candidates.find((c) => c.id === 'gb10-tp1-resident');
 	assert.ok(rejectedResident && rejectedResident.selected === false);
 	assert.ok(rejectedResident.reason && rejectedResident.reason.includes('64'));
+
+	// Negative headroom memory_limit (e.g. "-20G") and MTP flags mirror Uplink topology.rs.
+	const headroomRes = await handleMockApi(
+		fakeEvent('POST', 'groups/plan', {
+			core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local',
+			node: 'spark-0',
+			memory_limit: '-20G',
+			mtp_draft_tokens: 4,
+			mtp_adaptive_verification: false,
+			mtp_adaptive_verification_alpha: 1.5,
+			embedding_table_storage: 'disk',
+			embedding_table_cache_size: '32G',
+			embedding_table_workers: 4,
+			sleep_on_idle: '30m',
+			sleep_on_idle_level: 'auto'
+		}),
+		'groups/plan'
+	);
+	assert.equal(headroomRes.status, 200);
+	const headroomPlan = (await headroomRes.json()) as typeof defaultPlan;
+	assert.equal(headroomPlan.deployment, 'gb10-tp1-resident');
+	assert.ok(headroomPlan.command.includes('--memory-limit=-20G'));
+	assert.ok(headroomPlan.command.includes('--mtp-draft-tokens 4'));
+	assert.ok(headroomPlan.command.includes('--no-mtp-adaptive-verification'));
+	assert.ok(headroomPlan.command.includes('--mtp-adaptive-verification-alpha 1.5'));
+	assert.ok(headroomPlan.command.includes('--embedding-table-workers 4'));
+	assert.ok(headroomPlan.command.includes('--sleep-on-idle 30m'));
+
+	// Large negative headroom leaves <72 GiB budget and switches to pool deployment.
+	const tightHeadroomRes = await handleMockApi(
+		fakeEvent('POST', 'groups/plan', {
+			core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local',
+			node: 'spark-0',
+			memory_limit: '-60G',
+			mtp_adaptive_verification: true
+		}),
+		'groups/plan'
+	);
+	assert.equal(tightHeadroomRes.status, 200);
+	const tightHeadroomPlan = (await tightHeadroomRes.json()) as typeof defaultPlan;
+	assert.equal(tightHeadroomPlan.deployment, 'gb10-tp1-pool');
+	assert.ok(tightHeadroomPlan.command.includes('--mtp-adaptive-verification'));
+
+	// Invalid policy flags rejected with 400 matching Uplink validation.
+	for (const badPayload of [
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', sleep_on_idle: '0m' },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', sleep_on_idle: 'bogus' },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', sleep_on_idle_level: '3' },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', embedding_table_workers: 3 },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', embedding_table_cache_size: '-16G' },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', mtp_draft_tokens: 17 },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', mtp_adaptive_verification_alpha: 0 },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', mtp_adaptive_verification_alpha: 11 }
+	]) {
+		const res = await handleMockApi(fakeEvent('POST', 'groups/plan', badPayload), 'groups/plan');
+		assert.equal(
+			res.status,
+			400,
+			`expected invalid plan payload ${JSON.stringify(badPayload)} to fail`
+		);
+	}
 });
 
 test('mock POST /api/catalog/cores/describe validates core and returns reasoning_effort metadata', async () => {

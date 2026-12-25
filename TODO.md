@@ -41,7 +41,7 @@ browser cockpit; `chaldea top` is the terminal cockpit.
   webhook `[[gateway_hook]]` editor, draft/saved `ntfy` test, and Save &
   Restart Uplink), dismissible/auto-expiring alert banners & `last_crash`
   dismissal, mobile view, mock mode, and Docker Compose.
-- **Verification:** **390 Rust tests** and **99 Aurora Node tests** pass
+- **Verification:** **395 Rust tests** and **99 Aurora Node tests** pass
   (`cargo fmt`, `cargo clippy -D warnings`, `svelte-check`,
   `tsc -p tsconfig.gateway.json`, Vite build, Prettier, release-metadata
   checks, and the Playwright smoke test).
@@ -241,57 +241,60 @@ Node 24 / infrastructure groundwork for the Aurora inference gateway.
       `--allow-origin` in Command Builder for direct Helios access.
 - [x] **Multi-host Ignition rendezvous authentication (Flare `v0.7.10` / `#1324`, breaking compatibility fix)**
       (`uplink/src/catalog/ignition.rs`, `uplink/src/catalog/ignition_runner.rs`,
-      `uplink/src/init/doctor.rs`, `docs/operations.md`): Multi-host Ignition
+      `docs/operations.md`): Multi-host Ignition
       `v0.7.10` bumped `PROTOCOL` `6 -> 7` (requiring matching Ignition versions
       across all participating hosts) and requires a mode-`0600` >= 32-byte
       shared token file (`--checkpoint-token-file` / `[preparation]
       checkpoint_token_file`, default `~/.config/flare/agent.token`) on Rank 0
       and every peer before admitting `ignition export --ranks N --rendezvous
-      ...` and `ignition join ...`. Generate an ephemeral 32-byte `0600` token
-      per multi-node Ignition build, stage it atomically (`0600`) on Rank 0 and
-      peer hosts with guaranteed cleanup on completion/cancel/drop, pass
-      `--checkpoint-token-file <path>` to both `ignition export` and
-      `ignition join` (matching `flare orbit prepare`), and add unit/fixture
-      tests.
+      ...` and `ignition join ...`. Generates an ephemeral 32-byte `0600` token
+      per multi-node Ignition build, stages it atomically (`0600`) on Rank 0 and
+      peer hosts over SSH `stdin` with guaranteed cleanup on completion/cancel/
+      drop, passes `--checkpoint-token-file <path>` to both `ignition export`
+      and `ignition join` (matching `flare orbit prepare`), and omits the flag
+      when `--help` lacks it on older installations.
 - [x] **`flare plan` single-host serving-plan preview (Flare `v0.7.10` / `#1348`)**
-      (`uplink/src/api/`, `uplink/src/control/`,
+      (`uplink/src/api/groups.rs`, `uplink/src/control/topology.rs`,
       `aurora/src/lib/components/CommandBuilderModal.svelte`,
-      `aurora/src/lib/components/catalog/CoresTab.svelte`,
-      `aurora/src/lib/server/mock.ts`, `docs/api.md`): add a Read-scoped
-      `POST /api/groups/plan` (or `/api/catalog/cores/plan`) endpoint wrapping
+      `aurora/src/lib/server/mock.ts`, `docs/api.md`): Read-scoped
+      `POST /api/groups/plan` endpoint wrapping
       `flare plan CORE --offline --json` with validated Command Builder
       placement, memory, and policy flags (rejecting launch-only/peer flags and
-      leaving trust stores, downloads, and listeners untouched), and add a
-      **Preview Plan** action in Aurora's Command Builder (and/or Catalog Cores)
+      leaving trust stores, downloads, and listeners untouched), paired with a
+      single-host **Preview Plan** action in Aurora's Command Builder
       displaying the chosen deployment, rejected candidates with reasons,
-      per-rank pool bytes, estimated concurrency, and device KV token budget
-      before launch (clearly scoped to single-host previews).
+      per-rank pool bytes, estimated concurrency, and device/host KV token
+      budgets before launch.
 - [x] **Native `video_url` input capability and badges (Flare `v0.7.9` / `#1316`)**
-      (`uplink/src/prom.rs`, `uplink/src/openai/models.rs`, `uplink/src/tui/`,
-      `aurora/src/lib/types.ts`, `aurora/src/routes/models/`,
-      `aurora/src/lib/server/mock.ts`, `docs/api.md`): add
+      (`uplink/src/prom.rs`, `uplink/src/openai/models.rs`,
+      `uplink/src/tui/render/flare.rs`, `aurora/src/lib/types.ts`,
+      `aurora/src/lib/components/FlareHeroCard.svelte`,
+      `aurora/src/routes/models/+page.svelte`,
+      `aurora/src/lib/server/mock.ts`, `docs/api.md`):
       `ModelMetadata::accepts_video()` alongside `accepts_image()` for cores
       declaring `input_modalities` containing `"video"` (keeping video input
       strictly distinct from `/v1/videos` generation via `produces_video()`),
-      expose `supports_video_input` / `video_input` in `/v1/model/info` and
-      `GET /api/metrics`, and display a `Video-In` badge in Aurora model cards
-      and `chaldea top` (existing `32 MiB` `openai.max_body_bytes` default
-      already matches Helios).
+      exposes `supports_video_input` on `/v1/model/info` and `input_modalities`
+      on `GET /api/metrics`, and displays a quiet `Video-In` indicator in Aurora
+      model cards/hero and `chaldea top` (existing `32 MiB`
+      `openai.max_body_bytes` default matches Helios).
 - [x] **Core metadata & `reasoning_effort` vocabulary inspection (Flare `v0.7.9` / `#1336`)**
-      (`uplink/src/catalog/`, `uplink/src/api/`,
+      (`uplink/src/catalog/mod.rs`, `uplink/src/catalog/types.rs`,
+      `uplink/src/api/cores.rs`,
       `aurora/src/lib/components/catalog/CoresTab.svelte`,
-      `aurora/src/lib/server/mock.ts`, `docs/api.md`): add read-only local core
-      metadata inspection wrapping `flare core describe` / `flare inspect` so
-      Catalog Cores (and Command Builder) can display declared `reasoning_effort`
-      values and default level alongside core capabilities for cores that declare
-      them (OpenAI `/v1/models` remains unchanged and arbitrary
-      `reasoning_effort` already passes through `:7979` verbatim).
-- [x] **Multi-host and diffusion VMM GPU sleep/wake docs & qualification refresh (Flare `v0.7.9` / `#1268`, `#1314`)**
-      (`docs/`, `TODO.md`): update docs and checklists that still describe
-      multi-host `Execution.async_transfers` or pure-diffusion `--sleep-on-idle`
-      / `--wake-on-request` as unsupported (Uplink `control/ops.rs` and Command
-      Builder already permit them while keeping Level 1 blocked on unified
-      memory), and qualify both paths on 4-Spark hardware.
+      `aurora/src/lib/server/mock.ts`, `docs/api.md`): Read-scoped
+      `POST /api/catalog/cores/describe` endpoint wrapping offline
+      `flare inspect CORE --frontend --json` so Catalog Cores displays declared
+      `reasoning_effort` values and default level alongside reasoning parser,
+      deployments, and speech metadata (OpenAI `/v1/models` remains unchanged
+      and arbitrary `reasoning_effort` passes through `:7979` verbatim).
+- [x] **Multi-host and diffusion VMM GPU sleep/wake docs refresh (Flare `v0.7.9` / `#1268`, `#1314`)**
+      (`docs/`, `TODO.md`): updated docs and checklists that previously
+      described multi-host `Execution.async_transfers` or pure-diffusion
+      `--sleep-on-idle` / `--wake-on-request` as unsupported (Uplink
+      `control/ops.rs` and Command Builder permit them while keeping Level 1
+      blocked on unified memory); 4-Spark hardware qualification remains
+      tracked as open under [4-Spark Hardware Qualification (open)](#4-spark-hardware-qualification-open).
 - [x] **Uplink `:7979` HTTP/2 gRPC Continuations (`flare.continuations.v1` for `flare code`, Flare `v0.7.9` / `#1294`, `#1336`, `v0.7.10` / `#1358`)**
       (`uplink/Cargo.toml`, `uplink/src/main.rs`, `uplink/src/openai/`):
       multiplex HTTP/1.1 and HTTP/2 (`h2c`) gRPC

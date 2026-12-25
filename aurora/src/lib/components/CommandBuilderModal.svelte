@@ -1158,7 +1158,7 @@
 									class="divide-y font-mono text-[11px]"
 									style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
 								>
-									{#each planPreview.candidates as cand (cand.id)}
+									{#each planPreview.candidates as cand, idx (`${cand.id}-${idx}`)}
 										<li class="flex flex-wrap items-baseline justify-between gap-2 py-1">
 											<span
 												class="font-semibold"
