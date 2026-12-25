@@ -3014,3 +3014,194 @@ RECIPE = Recipe(
 
     ta.cleanup();
 }
+
+#[tokio::test]
+async fn catalog_cores_describe_parses_reasoning_effort_legacy_null_multi_deployment_and_containment()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("cores-describe");
+    let cores_dir = dir.join("cores");
+    let local_core = cores_dir.join("qwen-local");
+    let outside_dir = dir.join("outside");
+    std::fs::create_dir_all(&local_core).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(local_core.join("model.safetensors"), b"stub").unwrap();
+    std::fs::write(outside_dir.join("secret.txt"), b"secret").unwrap();
+    let escape_link = cores_dir.join("escape-link");
+    std::os::unix::fs::symlink(&outside_dir, &escape_link).unwrap();
+
+    let fake_flare = dir.join("fake-flare-inspect.sh");
+    let local_node = crate::sys::hostname_short();
+    std::fs::write(
+        &fake_flare,
+        r#"#!/bin/sh
+if [ "$1" = "inspect" ]; then
+  core="$2"
+  shift 2
+  has_frontend=0
+  dep=""
+  prev=""
+  for a in "$@"; do
+    if [ "$a" = "--frontend" ]; then
+      has_frontend=1
+    elif [ "$prev" = "--deployment" ]; then
+      dep="$a"
+    fi
+    prev="$a"
+  done
+  case "$core" in
+    *legacy*)
+      echo '{"deployment":"gb10-tp1","deployments":["gb10-tp1"],"frontend":{"reasoning":{"parser":"deepseek_r1"},"reasoning_effort":null,"speech":null}}'
+      exit 0
+      ;;
+    *multi*)
+      if [ "$has_frontend" = "1" ] && [ -z "$dep" ]; then
+        echo "error: core has multiple deployments; pass --deployment <ID>" >&2
+        exit 2
+      fi
+      if [ "$has_frontend" = "0" ]; then
+        echo '{"deployments":["gb10-tp1","gb10-tp2"]}'
+        exit 0
+      fi
+      echo "{\"deployment\":\"$dep\",\"deployments\":[\"gb10-tp1\",\"gb10-tp2\"],\"frontend\":{\"reasoning\":{\"parser\":\"qwen3\"},\"reasoning_effort\":{\"values\":[\"low\",\"high\"],\"default_value\":\"low\"},\"speech\":null}}"
+      exit 0
+      ;;
+    *)
+      echo '{"deployment":"gb10-tp1","deployments":["gb10-tp1"],"frontend":{"reasoning":{"parser":"qwen3"},"reasoning_effort":{"values":["low","high","xhigh","max"],"default_value":"high"},"speech":{"voices":false}}}'
+      exit 0
+      ;;
+  esac
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta = TestApp::builder("cores-describe")
+        .dir(dir.clone())
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .scoped_key("reader", KeyScope::Read)
+        .with_config(|cfg| {
+            cfg.catalog.cores_dir = Some(cores_dir.clone());
+            cfg.topology.nodes = vec![local_node.clone()];
+        })
+        .build();
+    let read_key = ta.key("reader").to_owned();
+
+    // 1. Declared reasoning_effort + Read scope succeeds for ORG/MODEL@REV and contained path.
+    let (st, resp) = post_json(
+        &ta.router,
+        "/api/catalog/cores/describe",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next@gb10-tp1"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(resp["core"], "nvidia/Qwen3.8-Flash-Next@gb10-tp1");
+    assert_eq!(resp["node"], local_node);
+    assert_eq!(resp["deployment"], "gb10-tp1");
+    assert_eq!(resp["deployments"], json!(["gb10-tp1"]));
+    assert_eq!(resp["reasoning"]["parser"], "qwen3");
+    assert_eq!(
+        resp["reasoning_effort"],
+        json!({"values": ["low", "high", "xhigh", "max"], "default_value": "high"})
+    );
+    assert_eq!(resp["speech"], json!({"voices": false}));
+    assert!(resp["raw"].is_object());
+
+    // Valid absolute path contained under configured `cores_dir` succeeds.
+    let (st, local_resp) = post_json(
+        &ta.router,
+        "/api/catalog/cores/describe",
+        &read_key,
+        &json!({"core": local_core.display().to_string()}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{local_resp}");
+    assert_eq!(local_resp["reasoning_effort"]["default_value"], "high");
+
+    // 2. Legacy core without reasoning_effort returns `reasoning_effort: null`.
+    let (st, legacy) = post_json(
+        &ta.router,
+        "/api/catalog/cores/describe",
+        &read_key,
+        r#"{"core":"acme/legacy-llm@gb10"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{legacy}");
+    assert!(legacy.as_object().unwrap().contains_key("reasoning_effort"));
+    assert!(legacy["reasoning_effort"].is_null());
+    assert_eq!(legacy["reasoning"]["parser"], "deepseek_r1");
+
+    // 3. Multi-deployment core auto-selects first deployment when omitted and honors explicit `--deployment`.
+    let (st, auto_multi) = post_json(
+        &ta.router,
+        "/api/catalog/cores/describe",
+        &read_key,
+        r#"{"core":"acme/multi-core@unified"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{auto_multi}");
+    assert_eq!(auto_multi["deployment"], "gb10-tp1");
+    assert_eq!(auto_multi["deployments"], json!(["gb10-tp1", "gb10-tp2"]));
+    assert_eq!(auto_multi["reasoning_effort"]["default_value"], "low");
+
+    let (st, explicit_multi) = post_json(
+        &ta.router,
+        "/api/catalog/cores/describe",
+        &read_key,
+        r#"{"core":"acme/multi-core@unified","deployment":"gb10-tp2"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{explicit_multi}");
+    assert_eq!(explicit_multi["deployment"], "gb10-tp2");
+    assert_eq!(
+        explicit_multi["deployments"],
+        json!(["gb10-tp1", "gb10-tp2"])
+    );
+
+    // 4. Path containment and strict identifier rejections return 400 Bad Request.
+    for bad_core in [
+        "/etc/passwd".to_owned(),
+        outside_dir.display().to_string(),
+        escape_link.display().to_string(),
+        format!("{}/../outside", cores_dir.display()),
+        "-flag".to_owned(),
+        "org/model;id".to_owned(),
+        "org\\model".to_owned(),
+        "relative/path/too/deep".to_owned(),
+    ] {
+        let (st, err) = post_json(
+            &ta.router,
+            "/api/catalog/cores/describe",
+            &read_key,
+            &json!({"core": bad_core}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for core {bad_core:?}, got {st} {err}"
+        );
+    }
+
+    // 5. Missing auth fails with 401.
+    let unauth = ta
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/catalog/cores/describe")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"core":"nvidia/Qwen3.8@gb10"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    ta.cleanup();
+}

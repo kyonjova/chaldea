@@ -88,6 +88,15 @@ pub(super) async fn inspect_catalog_core(
     Ok(Json(catalog::inspect_hf_core_repo(&app, &query.url).await?))
 }
 
+pub(super) async fn describe_catalog_core(
+    State(app): State<Arc<App>>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let req: catalog::CoreDescribeRequest = required_body(&bytes)?;
+    let resp = catalog::describe_local_core(&app, req).await?;
+    Ok(Json(json!(resp)))
+}
+
 pub(super) async fn validate_ignition(
     State(app): State<Arc<App>>,
     bytes: axum::body::Bytes,

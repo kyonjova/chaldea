@@ -461,8 +461,8 @@ async fn api_key_scopes_and_expiry_enforce_least_privilege() {
 fn every_registered_route_has_explicit_scope_classification() {
     assert_eq!(
         PROTECTED_ROUTES.len(),
-        104,
-        "expected 104 protected (method, path) pairs in api::PROTECTED_ROUTES, got {}",
+        105,
+        "expected 105 protected (method, path) pairs in api::PROTECTED_ROUTES, got {}",
         PROTECTED_ROUTES.len()
     );
     let mut seen = std::collections::HashSet::new();
@@ -489,7 +489,7 @@ fn every_registered_route_has_explicit_scope_classification() {
             KeyScope::Admin => admin_n += 1,
         }
     }
-    assert_eq!((read_n, ctrl_n, admin_n), (46, 25, 33));
+    assert_eq!((read_n, ctrl_n, admin_n), (47, 25, 33));
     // Unclassified routes and mismatched methods fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),
