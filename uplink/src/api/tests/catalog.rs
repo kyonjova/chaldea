@@ -2135,6 +2135,9 @@ async fn ignition_multinode_tp2_orchestration_and_fail_fast_rank_cancellation() 
         &fake_ignition,
         format!(
             "#!/bin/sh\n\
+             if [ \"$2\" = \"--help\" ]; then\n\
+               exit 0\n\
+             fi\n\
              echo \"$@\" >> \"{log}\"\n\
              if [ \"$1\" = \"join\" ] && [ -f \"{fail}\" ]; then\n\
                echo \"peer join exploded\" >&2\n\
@@ -2260,6 +2263,263 @@ async fn ignition_multinode_tp2_orchestration_and_fail_fast_rank_cancellation() 
             .unwrap_or("")
             .contains("rank 1 (spark-3)"),
         "{failed:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ignition_multinode_stages_0600_checkpoint_token_and_cleans_up_on_finish_cancel_and_legacy()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-ignition-token-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state_dir = dir.join("state");
+    let models_dir = dir.join("models");
+    let obs_log = dir.join("obs.log");
+    let slow_flag = dir.join("slow.flag");
+    let legacy_flag = dir.join("legacy.flag");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    let local_node = crate::sys::hostname_short();
+
+    let fake_flare = dir.join("fake-flare.sh");
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+               echo '{{\"cluster\":\"sparks\",\"nodes\":[{{\"name\":\"{local}\",\"reachable\":true,\"groups\":[]}},{{\"name\":\"spark-1\",\"reachable\":true,\"groups\":[]}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            local = local_node,
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Fake ignition supporting `export --help` capability advertisement, recording token file
+    // path, octal mode, and contents for both `export` (rank 0) and `join` (peer).
+    let fake_ignition = dir.join("fake-ignition-token.sh");
+    std::fs::write(
+        &fake_ignition,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"export\" ] && [ \"$2\" = \"--help\" ]; then\n\
+               if [ -f \"{legacy}\" ]; then\n\
+                 echo \"usage: ignition export [--ranks N] [--rendezvous ADDR:PORT]\"\n\
+               else\n\
+                 echo \"usage: ignition export [--ranks N] [--rendezvous ADDR:PORT] [--checkpoint-token-file PATH]\"\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             role=\"$1\"\n\
+             tok_path=\"\"\n\
+             prev=\"\"\n\
+             for a in \"$@\"; do\n\
+               if [ \"$prev\" = \"--checkpoint-token-file\" ]; then\n\
+                 tok_path=\"$a\"\n\
+                 break\n\
+               fi\n\
+               prev=\"$a\"\n\
+             done\n\
+             if [ -n \"$tok_path\" ]; then\n\
+               mode=$(stat -c '%a' \"$tok_path\" 2>/dev/null || echo missing)\n\
+               val=$(cat \"$tok_path\" 2>/dev/null || echo missing)\n\
+               echo \"$role|$tok_path|$mode|$val\" >> \"{obs}\"\n\
+             else\n\
+               echo \"$role|NONE|NONE|NONE\" >> \"{obs}\"\n\
+             fi\n\
+             if [ -f \"{slow}\" ]; then\n\
+               sleep 30\n\
+             fi\n\
+             exit 0\n",
+            obs = obs_log.display(),
+            slow = slow_flag.display(),
+            legacy = legacy_flag.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ignition, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta = TestApp::builder("ignition-token")
+        .dir(state_dir.clone())
+        .state_dir(state_dir.clone())
+        .scoped_key("admin", KeyScope::Admin)
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .with_config(|cfg| {
+            cfg.catalog.models_dir = models_dir.clone();
+            cfg.topology.kind = crate::config::TopologyKind::Ring;
+            cfg.topology.nodes = vec![local_node.clone(), "spark-1".into()];
+        })
+        .build();
+    ta.app
+        .catalog
+        .ignition
+        .set_bin_override_for_test(fake_ignition);
+    let (app, r) = (ta.app.clone(), ta.router.clone());
+    let admin = ta.key("admin").to_owned();
+
+    // 1. v0.7.10+ cluster: stages 0600 64-hex token identically across Rank 0 and Rank 1,
+    //    never logs the token secret, and deletes the staged file upon completion.
+    let (st, started) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin,
+        r#"{"tp_size":2,"model":"deepseek-v4-flash"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+    let job_id = started["job"]["id"].as_u64().unwrap();
+    let done = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "tp2 token build finish",
+        || async {
+            app.catalog
+                .ignition
+                .get_job(job_id)
+                .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
+        },
+    )
+    .await;
+    assert_eq!(
+        done.state,
+        crate::catalog::IgnitionStateKind::Succeeded,
+        "{done:?}"
+    );
+
+    let obs = std::fs::read_to_string(&obs_log).unwrap();
+    let rows: Vec<Vec<&str>> = obs.lines().map(|l| l.split('|').collect()).collect();
+    assert_eq!(
+        rows.len(),
+        2,
+        "expected rank0 + peer observations, got: {obs}"
+    );
+    let r0 = rows.iter().find(|r| r[0] == "export").expect("export row");
+    let r1 = rows.iter().find(|r| r[0] == "join").expect("join row");
+    assert_ne!(r0[1], "NONE", "expected --checkpoint-token-file on rank0");
+    assert_ne!(r1[1], "NONE", "expected --checkpoint-token-file on peer");
+    assert_eq!(r0[2], "600", "rank0 token file must be 0600");
+    assert_eq!(r1[2], "600", "peer token file must be 0600");
+    assert_eq!(r0[3].len(), 64);
+    assert!(
+        r0[3]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert_eq!(
+        r0[3], r1[3],
+        "rank0 and peer must receive the exact same token"
+    );
+    assert!(
+        !std::path::Path::new(r0[1]).exists(),
+        "token file {} must be cleaned up after completion",
+        r0[1]
+    );
+    // Token value must never appear in job logs or commands.
+    let token_val = r0[3];
+    assert!(!done.command.contains(token_val));
+    assert!(!done.log.iter().any(|line| line.contains(token_val)));
+    assert!(
+        !done
+            .ranks
+            .iter()
+            .any(|rk| rk.command.as_deref().unwrap_or("").contains(token_val))
+    );
+
+    // 2. Cancellation cleans up the staged token file.
+    let _ = std::fs::remove_file(&obs_log);
+    std::fs::write(&slow_flag, b"1").unwrap();
+    let (st, started_cancel) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin,
+        r#"{"tp_size":2,"model":"deepseek-v4-flash"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started_cancel}");
+    let cancel_job_id = started_cancel["job"]["id"].as_u64().unwrap();
+    let observed_path = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "slow tp2 ranks observe token file",
+        || async {
+            let content = std::fs::read_to_string(&obs_log).ok()?;
+            let mut lines = content.lines();
+            let first = lines.next()?;
+            let _second = lines.next()?;
+            let path = first.split('|').nth(1)?.to_owned();
+            (path != "NONE").then_some(path)
+        },
+    )
+    .await;
+    assert!(std::path::Path::new(&observed_path).exists());
+    let (st, _) = post_json(&r, "/api/catalog/ignition/cancel", &admin, "{}").await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let cancelled = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "slow tp2 cancel finish",
+        || async {
+            app.catalog
+                .ignition
+                .get_job(cancel_job_id)
+                .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
+        },
+    )
+    .await;
+    assert_eq!(
+        cancelled.state,
+        crate::catalog::IgnitionStateKind::Cancelled
+    );
+    assert!(
+        !std::path::Path::new(&observed_path).exists(),
+        "token file {observed_path} must be cleaned up on cancellation"
+    );
+
+    // 3. Pre-v0.7.10 cluster (`--help` lacks `--checkpoint-token-file`): omits flag cleanly.
+    let _ = std::fs::remove_file(&obs_log);
+    let _ = std::fs::remove_file(&slow_flag);
+    std::fs::write(&legacy_flag, b"1").unwrap();
+    let (st, started_legacy) = post_json(
+        &r,
+        "/api/catalog/ignition/build",
+        &admin,
+        r#"{"tp_size":2,"model":"deepseek-v4-flash"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started_legacy}");
+    let legacy_job_id = started_legacy["job"]["id"].as_u64().unwrap();
+    let legacy_done = wait_for(
+        Duration::from_secs(5),
+        DEFAULT_POLL_INTERVAL,
+        "legacy tp2 finish",
+        || async {
+            app.catalog
+                .ignition
+                .get_job(legacy_job_id)
+                .filter(|j| j.state != crate::catalog::IgnitionStateKind::Running)
+        },
+    )
+    .await;
+    assert_eq!(
+        legacy_done.state,
+        crate::catalog::IgnitionStateKind::Succeeded
+    );
+    let legacy_obs = std::fs::read_to_string(&obs_log).unwrap();
+    assert!(
+        legacy_obs.lines().count() == 2
+            && legacy_obs.lines().all(|l| l.ends_with("|NONE|NONE|NONE")),
+        "legacy ignition must not receive --checkpoint-token-file: {legacy_obs}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

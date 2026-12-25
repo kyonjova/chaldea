@@ -16,8 +16,10 @@ use tokio::sync::{Semaphore, broadcast, watch};
 
 use super::ignition::{
     BuiltPeerCommand, IgnitionCommandSpec, IgnitionKind, MultiNodeLaunchArgs,
-    build_ignition_command, build_ignition_rank0_and_peer_commands, collect_node_candidates,
-    is_models_dir_shared, resolve_rank0_rendezvous_host, validate_ignition_model_arg,
+    append_checkpoint_token_to_export_args, build_ignition_command,
+    build_ignition_rank0_and_peer_commands, collect_node_candidates,
+    insert_checkpoint_token_in_join_args, is_models_dir_shared, resolve_rank0_rendezvous_host,
+    validate_checkpoint_token_path, validate_ignition_model_arg,
 };
 use super::*;
 
@@ -27,6 +29,8 @@ const IGNITION_HELP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_IGNITION_HELP_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_HELP_PROBES: usize = 2;
 const MULTI_NODE_RANK0_HEADSTART: Duration = Duration::from_millis(500);
+const TOKEN_STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+const TOKEN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const BASE_RENDEZVOUS_PORT: u16 = 29500;
 const RENDEZVOUS_PORT_SPAN: u16 = 100;
 
@@ -1253,6 +1257,7 @@ pub async fn start_ignition_build(
             nodes: &target_nodes,
             rendezvous: rdv,
             roce_flag: roce_flag.as_deref(),
+            checkpoint_token_file: None,
         });
         let built =
             build_ignition_rank0_and_peer_commands(&req.spec, Some(&models_dir), multi_args)
@@ -1434,14 +1439,357 @@ async fn run_ignition_job(
     }
 }
 
+// ---- Ephemeral Multi-Host Checkpoint Token Staging & Cleanup -----------------------------------
+
+fn generate_checkpoint_token_hex() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("cannot generate checkpoint token: {e}"))?;
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn stage_local_checkpoint_token(
+    state_dir: &Path,
+    job_id: u64,
+    token: &str,
+) -> Result<PathBuf, String> {
+    let dir = state_dir.join("ignition").join("tokens");
+    crate::config::ensure_private_dir_0700(&dir)
+        .map_err(|e| format!("cannot create Ignition token directory: {e}"))?;
+    let path = dir.join(format!("job-{job_id}.token"));
+    crate::config::write_atomic_bytes_0600(&path, token.as_bytes())
+        .map_err(|e| format!("cannot write local checkpoint token file: {e}"))?;
+    Ok(path)
+}
+
+fn build_remote_token_stage_cmdline(job_id: u64) -> String {
+    const SCRIPT: &str = r#"umask 077 && dir="${XDG_RUNTIME_DIR:-/tmp}/chaldea-ignition" && mkdir -p "$dir" && chmod 700 "$dir" && f="$dir/job-$1.token" && cat > "$f" && chmod 600 "$f" && printf '%s\n' "$f""#;
+    let argv = vec![
+        "bash".to_owned(),
+        "-lc".to_owned(),
+        SCRIPT.to_owned(),
+        "_".to_owned(),
+        job_id.to_string(),
+    ];
+    crate::util::shell_join(&argv)
+}
+
+fn build_remote_token_cleanup_cmdline(remote_path: &str) -> String {
+    const SCRIPT: &str = r#"rm -f -- "$1""#;
+    let argv = vec![
+        "bash".to_owned(),
+        "-lc".to_owned(),
+        SCRIPT.to_owned(),
+        "_".to_owned(),
+        remote_path.to_owned(),
+    ];
+    crate::util::shell_join(&argv)
+}
+
+#[derive(Default)]
+struct StagedCheckpointTokens {
+    local_path: Option<PathBuf>,
+    remote_paths: Vec<(String, String)>,
+}
+
+impl StagedCheckpointTokens {
+    #[cfg(test)]
+    fn from_local_for_test(path: PathBuf) -> Self {
+        Self {
+            local_path: Some(path),
+            remote_paths: Vec::new(),
+        }
+    }
+
+    async fn cleanup(&mut self, app: &App) {
+        if let Some(path) = self.local_path.take() {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        let remotes = std::mem::take(&mut self.remote_paths);
+        if remotes.is_empty() {
+            return;
+        }
+        let orbit_cfg = app.config.effective_orbit_config().map(Path::to_path_buf);
+        let orbit_addrs = tokio::task::spawn_blocking(move || {
+            crate::ssh::load_orbit_addresses(orbit_cfg.as_deref())
+        })
+        .await
+        .unwrap_or_default();
+        for (node, remote_path) in remotes {
+            let targets = crate::ssh::candidate_targets(&node, &app.config.ssh, &orbit_addrs);
+            let rm_cmd = build_remote_token_cleanup_cmdline(&remote_path);
+            for target in targets {
+                let cmd = crate::ssh::build_peer_ssh_command(&target, &rm_cmd, 5, false);
+                if let Ok(crate::proc_runner::BoundedOutcome::Exited(out)) =
+                    crate::proc_runner::run_bounded_output(cmd, TOKEN_CLEANUP_TIMEOUT, 4096).await
+                    && out.status.success()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StagedCheckpointTokens {
+    fn drop(&mut self) {
+        if let Some(path) = self.local_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn probe_checkpoint_token_support(
+    app: &App,
+    rank0_node: &str,
+    rank0_is_controller: bool,
+    kind: IgnitionKind,
+    cancel_rx: &mut watch::Receiver<Option<String>>,
+) -> Result<bool, String> {
+    let args = vec!["export".to_owned(), "--help".to_owned()];
+    let collected = Arc::new(Mutex::new(String::new()));
+    let sink = collected.clone();
+    let outcome = run_on_spark(
+        app,
+        rank0_node,
+        rank0_is_controller,
+        kind,
+        &args,
+        IGNITION_HELP_TIMEOUT,
+        false,
+        Some(cancel_rx),
+        move |line| {
+            let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_IGNITION_HELP_BYTES {
+                return;
+            }
+            if !guard.is_empty() {
+                guard.push('\n');
+            }
+            let remaining = MAX_IGNITION_HELP_BYTES.saturating_sub(guard.len());
+            if line.len() <= remaining {
+                guard.push_str(&line);
+            }
+        },
+    )
+    .await;
+    match outcome {
+        SparkRunOutcome::Succeeded => Ok(collected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains("--checkpoint-token-file")),
+        SparkRunOutcome::Cancelled(by) => Err(by),
+        SparkRunOutcome::Failed(_) => Ok(false),
+    }
+}
+
+async fn stage_remote_checkpoint_token(
+    app: &App,
+    node: &str,
+    job_id: u64,
+    token: &str,
+    orbit_addrs: &HashMap<String, String>,
+) -> Result<String, String> {
+    let targets = crate::ssh::candidate_targets(node, &app.config.ssh, orbit_addrs);
+    let stage_cmdline = build_remote_token_stage_cmdline(job_id);
+    let mut last_err = format!("cannot stage checkpoint token on peer '{node}' over SSH");
+    for (idx, target) in targets.iter().enumerate() {
+        let cmd = crate::ssh::build_peer_ssh_stdin_command(target, &stage_cmdline, 10);
+        match crate::proc_runner::run_bounded_output_with_stdin(
+            cmd,
+            token.as_bytes(),
+            TOKEN_STAGE_TIMEOUT,
+            4096,
+        )
+        .await
+        {
+            Ok(crate::proc_runner::BoundedOutcome::Exited(out)) if out.status.success() => {
+                let raw_path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                let validated = validate_checkpoint_token_path(&raw_path).map_err(|_| {
+                    format!("peer '{node}' returned an invalid staged checkpoint token path")
+                })?;
+                return Ok(validated);
+            }
+            Ok(crate::proc_runner::BoundedOutcome::Exited(out)) => {
+                if out.status.code() == Some(255) && idx + 1 < targets.len() {
+                    last_err = format!("SSH transport to {target} failed while staging token");
+                    continue;
+                }
+                return Err(format!(
+                    "staging checkpoint token on peer '{node}' failed with status {}",
+                    out.status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "signal".into())
+                ));
+            }
+            Ok(crate::proc_runner::BoundedOutcome::TimedOut) => {
+                return Err(format!(
+                    "staging checkpoint token on peer '{node}' timed out after {}s",
+                    TOKEN_STAGE_TIMEOUT.as_secs()
+                ));
+            }
+            Err(crate::proc_runner::RunError::Spawn(msg)) if idx + 1 < targets.len() => {
+                last_err = format!("cannot spawn ssh to {target}: {msg}");
+                continue;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot stage checkpoint token on peer '{node}': {err}"
+                ));
+            }
+        }
+    }
+    Err(last_err)
+}
+
 async fn run_multi_node_ranks(
     app: &Arc<App>,
     job: &IgnitionJob,
-    peers: Vec<BuiltPeerCommand>,
+    mut peers: Vec<BuiltPeerCommand>,
     timeout: Duration,
     mut ext_cancel_rx: watch::Receiver<Option<String>>,
 ) -> (IgnitionStateKind, Option<String>) {
     let job_id = job.id;
+    let mut rank0_args = job.args.clone();
+    let mut staged_tokens = StagedCheckpointTokens::default();
+
+    // Probe Rank 0 Ignition CLI for `--checkpoint-token-file` support (Protocol 7 / v0.7.10+).
+    // Pre-v0.7.10 clusters omit `--checkpoint-token-file` cleanly without breaking builds.
+    let supports_checkpoint_token = match probe_checkpoint_token_support(
+        app,
+        &job.node,
+        job.is_controller,
+        job.kind,
+        &mut ext_cancel_rx,
+    )
+    .await
+    {
+        Ok(supported) => supported,
+        Err(by) => {
+            app.catalog
+                .ignition
+                .push_line(job_id, format!("[chaldea] cancelled by {by}"));
+            return (
+                IgnitionStateKind::Cancelled,
+                Some(format!("cancelled by {by}")),
+            );
+        }
+    };
+    if supports_checkpoint_token {
+        let token = match generate_checkpoint_token_hex() {
+            Ok(t) => t,
+            Err(err) => {
+                app.catalog
+                    .ignition
+                    .push_line(job_id, format!("[chaldea] {err}"));
+                return (IgnitionStateKind::Failed, Some(err));
+            }
+        };
+        let test_override = app.catalog.ignition.test_bin_override().is_some();
+        let any_remote = (!job.is_controller && !test_override)
+            || peers
+                .iter()
+                .any(|p| !crate::sys::is_local_node(&p.node) && !test_override);
+        let orbit_addrs = if any_remote {
+            let orbit_cfg = app.config.effective_orbit_config().map(Path::to_path_buf);
+            tokio::task::spawn_blocking(move || {
+                crate::ssh::load_orbit_addresses(orbit_cfg.as_deref())
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+
+        let mut local_token_path_str: Option<String> = None;
+        let mut ensure_local = || -> Result<String, String> {
+            if let Some(ref existing) = local_token_path_str {
+                return Ok(existing.clone());
+            }
+            let p = stage_local_checkpoint_token(&app.state_directory, job_id, &token)?;
+            let s = p.to_string_lossy().into_owned();
+            let valid = validate_checkpoint_token_path(&s)?;
+            staged_tokens.local_path = Some(p);
+            local_token_path_str = Some(valid.clone());
+            Ok(valid)
+        };
+
+        let r0_token_res = if job.is_controller || test_override {
+            ensure_local()
+        } else {
+            match stage_remote_checkpoint_token(app, &job.node, job_id, &token, &orbit_addrs).await
+            {
+                Ok(p) => {
+                    staged_tokens
+                        .remote_paths
+                        .push((job.node.clone(), p.clone()));
+                    Ok(p)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        let r0_token_path = match r0_token_res {
+            Ok(p) => p,
+            Err(err) => {
+                staged_tokens.cleanup(app).await;
+                app.catalog
+                    .ignition
+                    .push_line(job_id, format!("[chaldea] {err}"));
+                return (IgnitionStateKind::Failed, Some(err));
+            }
+        };
+        if let Err(err) = append_checkpoint_token_to_export_args(&mut rank0_args, &r0_token_path) {
+            staged_tokens.cleanup(app).await;
+            return (IgnitionStateKind::Failed, Some(err));
+        }
+
+        for peer in &mut peers {
+            let peer_local = crate::sys::is_local_node(&peer.node) || test_override;
+            let p_token_res = if peer_local {
+                ensure_local()
+            } else {
+                match stage_remote_checkpoint_token(app, &peer.node, job_id, &token, &orbit_addrs)
+                    .await
+                {
+                    Ok(p) => {
+                        staged_tokens
+                            .remote_paths
+                            .push((peer.node.clone(), p.clone()));
+                        Ok(p)
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            let p_token_path = match p_token_res {
+                Ok(p) => p,
+                Err(err) => {
+                    staged_tokens.cleanup(app).await;
+                    app.catalog
+                        .ignition
+                        .push_line(job_id, format!("[chaldea] {err}"));
+                    return (IgnitionStateKind::Failed, Some(err));
+                }
+            };
+            if let Err(err) = insert_checkpoint_token_in_join_args(&mut peer.args, &p_token_path) {
+                staged_tokens.cleanup(app).await;
+                return (IgnitionStateKind::Failed, Some(err));
+            }
+        }
+
+        app.catalog.ignition.push_line(
+            job_id,
+            format!(
+                "[chaldea] staged ephemeral checkpoint token file (0600) across {} ranks",
+                peers.len() + 1
+            ),
+        );
+    }
+
     let (abort_tx, abort_rx) = watch::channel::<Option<String>>(None);
     let operator_cancelled = Arc::new(Mutex::new(None::<String>));
 
@@ -1468,7 +1816,7 @@ async fn run_multi_node_ranks(
     {
         let app_r0 = app.clone();
         let node_r0 = job.node.clone();
-        let args_r0 = job.args.clone();
+        let args_r0 = rank0_args;
         let kind = job.kind;
         let is_ctrl = job.is_controller;
         let mut rx_r0 = abort_rx.clone();
@@ -1597,6 +1945,7 @@ async fn run_multi_node_ranks(
         }
     }
     cancel_bridge.abort();
+    staged_tokens.cleanup(app).await;
 
     if let Some(by) = operator_cancelled
         .lock()
@@ -1701,6 +2050,58 @@ mod tests {
         let mode = std::fs::metadata(&new_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "ignition-jobs.json must stay private 0600");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_token_generation_remote_scripts_and_drop_cleanup() {
+        let tok1 = generate_checkpoint_token_hex().unwrap();
+        let tok2 = generate_checkpoint_token_hex().unwrap();
+        assert_eq!(tok1.len(), 64);
+        assert!(tok1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(tok1, tok2);
+
+        let stage_cmd = build_remote_token_stage_cmdline(42);
+        assert!(stage_cmd.starts_with("bash -lc "));
+        assert!(stage_cmd.contains("umask 077"));
+        assert!(stage_cmd.contains("chmod 600"));
+        assert!(stage_cmd.contains("cat >"));
+        assert!(stage_cmd.ends_with(" _ 42"));
+
+        let evil_path = "/tmp/chaldea-ignition/job-42.token";
+        let rm_cmd = build_remote_token_cleanup_cmdline(evil_path);
+        assert!(rm_cmd.starts_with("bash -lc "));
+        let (script_part, positional_part) = rm_cmd.split_once(" _ ").unwrap();
+        assert!(!script_part.contains(evil_path));
+        assert!(positional_part.contains(evil_path));
+
+        // Dropping `StagedCheckpointTokens` removes the local token file synchronously.
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-ign-tok-drop-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let token_path = stage_local_checkpoint_token(&dir, 9, &tok1).unwrap();
+        assert!(token_path.is_file());
+        let dir_mode = std::fs::metadata(token_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&token_path).unwrap(), tok1);
+
+        {
+            let _guard = StagedCheckpointTokens::from_local_for_test(token_path.clone());
+        }
+        assert!(
+            !token_path.exists(),
+            "local checkpoint token file must be deleted on Drop"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
