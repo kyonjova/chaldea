@@ -56,6 +56,22 @@
 	let sleeping = $derived(Boolean(group?.sleeping));
 	let busyRequests = $derived((latest?.active ?? 0) + (latest?.pending ?? 0));
 	let sleepLevel = $derived(group?.sleep_level ?? null);
+	let inputModalities = $derived.by(() => {
+		const raw = detail?.model?.input_modalities ?? [];
+		if (raw.length > 0) return raw.map((m) => m.trim().toLowerCase()).filter(Boolean);
+		const arrow = detail?.model?.modality ?? '';
+		const arrowIdx = arrow.indexOf('->');
+		if (arrowIdx <= 0) return [];
+		return arrow
+			.slice(0, arrowIdx)
+			.split('+')
+			.map((m) => m.trim().toLowerCase())
+			.filter(Boolean);
+	});
+	let acceptsImage = $derived(inputModalities.includes('image'));
+	let acceptsVideo = $derived(
+		inputModalities.includes('video') || Boolean(detail?.model?.supports_video_input)
+	);
 	let outputModalities = $derived.by(() => {
 		const raw = detail?.model?.output_modalities ?? [];
 		if (raw.length > 0) return raw.map((m) => m.trim().toLowerCase()).filter(Boolean);
@@ -166,6 +182,24 @@
 					{/if}
 					{#if detail?.model?.image_editing && !isPureVideo}
 						<StatusBadge tone="ok" size="xs" mono>Edit</StatusBadge>
+					{/if}
+					{#if !isPureDiffusion && acceptsImage}
+						<span
+							class="font-mono text-[11px]"
+							style="color: var(--c-subtext)"
+							title="Accepts image inputs (Vision)"
+						>
+							· Vision
+						</span>
+					{/if}
+					{#if acceptsVideo}
+						<span
+							class="font-mono text-[11px]"
+							style="color: var(--c-cyan)"
+							title="Accepts video_url inputs in multimodal chat requests"
+						>
+							· Video-In
+						</span>
 					{/if}
 					{#if detail?.model?.default_video_size}
 						<span

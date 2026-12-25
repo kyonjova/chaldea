@@ -194,6 +194,7 @@ export interface FlareDetail {
 		default_video_size?: string | null;
 		default_video_seconds?: string | null;
 		video_i2v?: boolean;
+		supports_video_input?: boolean;
 		steps?: DiffusionSteps | null;
 	};
 	max_concurrency?: number | null;
@@ -489,6 +490,24 @@ export interface GatewayHookStatus {
 	last_error?: string | null;
 	deliveries: number;
 	failures: number;
+}
+
+export interface OpenAiModelInfo {
+	mode: string;
+	supported_endpoints: string[];
+	supports_vision: boolean;
+	supports_video_input?: boolean;
+	chaldea_status?: string;
+	max_input_tokens?: number;
+	supported_sizes?: string[];
+	default_size?: string;
+	supported_video_sizes?: string[];
+	default_video_size?: string;
+}
+
+export interface OpenAiModelInfoEntry {
+	model_name: string;
+	model_info: OpenAiModelInfo;
 }
 
 export interface OpenAiRouteEntry {
@@ -987,7 +1006,62 @@ export interface OrbitRunSpec {
 	approve_publisher?: string | null;
 	approve_key_fingerprint?: string | null;
 	core_parameters?: CoreParameterSpec[];
+	allow_origins?: string[];
 	extra_args?: string[];
+}
+
+export interface GroupPlanRequest
+	extends Omit<OrbitRunSpec, 'nodes' | 'persistent' | 'dry_run' | 'read_in_place'> {
+	nodes?: string[];
+	node?: string | null;
+	gpus?: string | null;
+	persistent?: boolean;
+	dry_run?: boolean;
+	read_in_place?: boolean;
+}
+
+export interface GroupPlanCandidate {
+	id: string;
+	selected: boolean;
+	reason: string | null;
+}
+
+export interface GroupPlanEstimates {
+	pool_bytes: number | null;
+	concurrency: number | null;
+	device_kv_tokens: number | null;
+	host_kv_tokens: number | null;
+}
+
+export interface GroupPlanResponse {
+	node: string;
+	command: string;
+	deployment: string | null;
+	candidates: GroupPlanCandidate[];
+	estimates: GroupPlanEstimates;
+	raw: Record<string, unknown>;
+}
+
+export interface CoreDescribeRequest {
+	core: string;
+	node?: string | null;
+	deployment?: string | null;
+}
+
+export interface ReasoningEffortSpec {
+	values: string[];
+	default_value: string | null;
+}
+
+export interface CoreDescribeResponse {
+	core: string;
+	node: string;
+	deployment: string | null;
+	deployments: string[];
+	reasoning: Record<string, unknown> | null;
+	reasoning_effort: ReasoningEffortSpec | null;
+	speech: Record<string, unknown> | null;
+	raw: Record<string, unknown>;
 }
 
 export interface CoreModalityInfo {

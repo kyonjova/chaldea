@@ -1,10 +1,19 @@
 <script lang="ts">
-	import { ArrowUpCircle, Download, ExternalLink, Search, Trash2 } from '@lucide/svelte';
+	import {
+		ArrowUpCircle,
+		ChevronUp,
+		Download,
+		ExternalLink,
+		Info,
+		Search,
+		Trash2
+	} from '@lucide/svelte';
+	import { apiPost } from '$lib/api';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { coreCardTone, coreLocalStatusLabel, corePrimaryAction } from '$lib/coreStatus';
 	import { fmtBytes } from '$lib/format';
 	import { hfRepoUrl } from '$lib/hf';
-	import type { CoreCatalogResponse } from '$lib/types';
+	import type { CoreBranchVariant, CoreCatalogResponse, CoreDescribeResponse } from '$lib/types';
 	import type { DownloadRequest } from './CoreInspectorCard.svelte';
 
 	let {
@@ -20,6 +29,67 @@
 		onDownload: (payload: DownloadRequest) => void | Promise<void>;
 		onDelete: (target: { dir_name: string; target: 'models' | 'cores'; label: string }) => void;
 	} = $props();
+
+	interface DescribeEntry {
+		loading: boolean;
+		data: CoreDescribeResponse | null;
+		error: string | null;
+	}
+
+	let described = $state<Record<string, DescribeEntry>>({});
+
+	function variantKey(repository: string, revision: string): string {
+		return `${repository}@${revision}`;
+	}
+
+	function isLocallyInspectable(v: CoreBranchVariant): boolean {
+		return v.local_status !== 'not_downloaded' || (v.cached_on_nodes?.length ?? 0) > 0;
+	}
+
+	function formatMetadataRecord(rec: Record<string, unknown>): string {
+		return Object.entries(rec)
+			.filter(([, val]) => val !== null && val !== undefined && val !== '')
+			.map(([k, val]) => `${k}: ${Array.isArray(val) ? val.join(', ') : String(val)}`)
+			.join(' · ');
+	}
+
+	async function describeVariant(repository: string, v: CoreBranchVariant, deployment?: string) {
+		const key = variantKey(repository, v.revision);
+		if (!deployment && described[key] && !described[key].loading) {
+			const next = { ...described };
+			delete next[key];
+			described = next;
+			return;
+		}
+		described = {
+			...described,
+			[key]: { loading: true, data: described[key]?.data ?? null, error: null }
+		};
+		const node =
+			v.local_status === 'not_downloaded' && v.cached_on_nodes?.length
+				? v.cached_on_nodes[0]
+				: undefined;
+		const res = await apiPost<CoreDescribeResponse>(
+			'/api/catalog/cores/describe',
+			{
+				core: `${repository}@${v.revision}`,
+				...(node ? { node } : {}),
+				...(deployment ? { deployment } : {})
+			},
+			{ fallbackError: 'Offline core inspection failed' }
+		);
+		if (!res.ok) {
+			described = {
+				...described,
+				[key]: { loading: false, data: described[key]?.data ?? null, error: res.error }
+			};
+			return;
+		}
+		described = {
+			...described,
+			[key]: { loading: false, data: res.data, error: null }
+		};
+	}
 </script>
 
 <!-- TAB 1: FLARE Cores -->
@@ -89,6 +159,9 @@
 				{#each repo.variants as v (v.revision)}
 					{@const tone = coreCardTone(v)}
 					{@const primaryAction = corePrimaryAction(v)}
+					{@const dKey = variantKey(repo.repository, v.revision)}
+					{@const descState = described[dKey]}
+					{@const canDescribe = isLocallyInspectable(v)}
 					<div
 						class="flex min-w-0 flex-col justify-between gap-2 overflow-hidden rounded-xl border p-3 text-xs"
 						style="
@@ -178,6 +251,26 @@
 									{isUpdate ? 'Update' : isRedownload ? 'Re-download' : 'Download'}
 								</button>
 							{/if}
+							{#if canDescribe}
+								<button
+									type="button"
+									class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium transition hover:bg-white/5 disabled:opacity-50"
+									style="border-color: var(--c-border); color: {descState
+										? 'var(--c-accent)'
+										: 'var(--c-cyan)'}"
+									disabled={descState?.loading}
+									title="Run offline flare inspect --frontend --json to inspect reasoning_effort, deployments, and speech metadata"
+									onclick={() => void describeVariant(repo.repository, v)}
+								>
+									{#if descState && !descState.loading}
+										<ChevronUp class="h-3 w-3" />
+										Hide
+									{:else}
+										<Info class="h-3 w-3" />
+										{descState?.loading ? 'Inspecting…' : 'Inspect'}
+									{/if}
+								</button>
+							{/if}
 							{#if v.local_status !== 'not_downloaded'}
 								<button
 									type="button"
@@ -195,6 +288,91 @@
 								</button>
 							{/if}
 						</div>
+
+						{#if descState}
+							<div
+								class="mt-1 space-y-2 border-t pt-2.5 text-[11px]"
+								style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
+							>
+								{#if descState.error}
+									<p class="font-mono" style="color: var(--c-crimson)">{descState.error}</p>
+								{:else if descState.loading && !descState.data}
+									<p style="color: var(--c-muted)">Running offline core inspection…</p>
+								{:else if descState.data}
+									{@const info = descState.data}
+									<div class="flex flex-wrap items-center justify-between gap-2">
+										<span class="font-mono" style="color: var(--c-muted)">
+											Node: <strong style="color: var(--c-subtext)">{info.node}</strong>
+										</span>
+										{#if info.deployments.length > 1}
+											<label class="inline-flex items-center gap-1.5" style="color: var(--c-muted)">
+												<span>Deployment</span>
+												<select
+													class="rounded border px-1.5 py-0.5 font-mono text-[11px] outline-none"
+													style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
+													value={info.deployment ?? info.deployments[0]}
+													disabled={descState.loading}
+													onchange={(e) =>
+														void describeVariant(
+															repo.repository,
+															v,
+															(e.currentTarget as HTMLSelectElement).value
+														)}
+												>
+													{#each info.deployments as dep (dep)}
+														<option value={dep}>{dep}</option>
+													{/each}
+												</select>
+											</label>
+										{:else if info.deployment}
+											<span class="font-mono" style="color: var(--c-subtext)">
+												{info.deployment}
+											</span>
+										{/if}
+									</div>
+
+									<div class="space-y-1">
+										<div class="text-[10px] font-semibold uppercase" style="color: var(--c-muted)">
+											Reasoning Effort
+										</div>
+										{#if info.reasoning_effort && info.reasoning_effort.values.length > 0}
+											<div class="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono">
+												{#each info.reasoning_effort.values as val (val)}
+													{@const isDefault = info.reasoning_effort.default_value === val}
+													<span
+														class="border-b pb-0.5"
+														style="
+															border-color: {isDefault ? 'var(--c-accent)' : 'transparent'};
+															color: {isDefault ? 'var(--c-accent)' : 'var(--c-text)'};
+															font-weight: {isDefault ? 600 : 400};
+														"
+													>
+														{val}{#if isDefault}
+															<span style="color: var(--c-muted)"> (default)</span>{/if}
+													</span>
+												{/each}
+											</div>
+										{:else}
+											<p style="color: var(--c-muted)">No reasoning_effort vocabulary declared.</p>
+										{/if}
+									</div>
+
+									{#if info.reasoning}
+										<div class="font-mono" style="color: var(--c-subtext)">
+											<span style="color: var(--c-muted)">Reasoning:</span>
+											{formatMetadataRecord(info.reasoning)}
+										</div>
+									{/if}
+
+									{#if info.speech}
+										<div class="font-mono" style="color: var(--c-subtext)">
+											<span style="color: var(--c-muted)">Speech:</span>
+											{formatMetadataRecord(info.speech)}
+										</div>
+									{/if}
+								{/if}
+							</div>
+						{/if}
 					</div>
 				{/each}
 			</div>

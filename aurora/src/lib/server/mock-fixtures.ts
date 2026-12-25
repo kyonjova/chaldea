@@ -117,6 +117,7 @@ export interface MockGroupDef {
 	baseGenTps: number;
 	basePrefillTps: number;
 	modality?: string;
+	inputModalities?: string[];
 	outputModalities?: string[];
 }
 
@@ -147,7 +148,10 @@ export const GROUP_DEFS: MockGroupDef[] = [
 		kvTotalTokens: 2_097_152,
 		maxModelLen: 131_072,
 		baseGenTps: 92.4,
-		basePrefillTps: 2840
+		basePrefillTps: 2840,
+		modality: 'text+image+video->text',
+		inputModalities: ['text', 'image', 'video'],
+		outputModalities: ['text']
 	},
 	{
 		name: 'glm53f-tp2',

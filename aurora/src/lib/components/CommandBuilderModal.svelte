@@ -19,13 +19,15 @@
 	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
 	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import ModalShell from '$lib/components/ModalShell.svelte';
-	import { fmtBytes } from '$lib/format';
+	import { fmtBytes, fmtTokens } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		BuiltOrbitRun,
 		CoreInspectResponse,
 		CoreParameterSpec,
 		CoreTrustInfo,
+		GroupPlanRequest,
+		GroupPlanResponse,
 		OrbitRunSpec,
 		PlacementsResponse,
 		StorageInventoryResponse
@@ -74,6 +76,7 @@
 	let sleepOnIdle = $state<string>('');
 	let sleepOnIdleLevel = $state<'auto' | '1' | '2'>('auto');
 	let wakeOnRequest = $state(false);
+	let allowOriginsText = $state('');
 
 	interface CoreParamRow {
 		id: number;
@@ -100,10 +103,13 @@
 
 	let placements = $state<PlacementsResponse | null>(null);
 	let preview = $state<BuiltOrbitRun | null>(null);
+	let planPreview = $state<GroupPlanResponse | null>(null);
 	let dryRunOutput = $state<string | null>(null);
 	let error = $state<string | null>(null);
 	let busy = $state(false);
+	let planning = $state(false);
 	let portTouched = $state(false);
+	let isSingleHost = $derived(selectedNodes.length <= 1);
 
 	let allNodes = $derived(cluster.sortedNodes.map(([n]) => n));
 	let nodeCount = $derived(cluster.sortedNodes.length);
@@ -159,6 +165,7 @@
 			sleepOnIdle = '';
 			sleepOnIdleLevel = 'auto';
 			wakeOnRequest = false;
+			allowOriginsText = '';
 			coreParams = [];
 			showCustomFlags = false;
 			customFlagsText = '';
@@ -166,6 +173,7 @@
 			verifiedNote = null;
 			dryRunOutput = null;
 			preview = null;
+			planPreview = null;
 			port = 7777;
 			portTouched = false;
 			void loadDownloadedCores();
@@ -372,6 +380,13 @@
 		return { params, error: null };
 	}
 
+	function parseAllowOrigins(): string[] {
+		return allowOriginsText
+			.split(/[\n,]+/)
+			.map((s) => s.trim())
+			.filter(Boolean);
+	}
+
 	function buildSpec(dryRun: boolean, coreParameters: CoreParameterSpec[]): OrbitRunSpec {
 		const extraArgs = showCustomFlags
 			? customFlagsText
@@ -379,6 +394,7 @@
 					.split(/\s+/)
 					.filter(Boolean)
 			: [];
+		const allowOrigins = parseAllowOrigins();
 		return {
 			core: core.trim(),
 			nodes: selectedNodes,
@@ -404,8 +420,46 @@
 			approve_key_fingerprint:
 				activeTrust?.needs_approval && approveThirdParty ? (activeTrust.fingerprint ?? null) : null,
 			...(coreParameters.length > 0 ? { core_parameters: coreParameters } : {}),
+			...(allowOrigins.length > 0 ? { allow_origins: allowOrigins } : {}),
 			extra_args: extraArgs
 		};
+	}
+
+	async function previewPlan() {
+		error = null;
+		planPreview = null;
+		if (!core.trim()) {
+			error = 'Select a downloaded core or enter a valid path / HF repo';
+			return;
+		}
+		if (selectedNodes.length > 1) {
+			error =
+				'flare plan previews single-host deployments only; select 1 node or use Dry Run for multi-host Orbit placement';
+			return;
+		}
+		const collected = collectCoreParameters();
+		if (collected.error) {
+			error = collected.error;
+			return;
+		}
+		planning = true;
+		try {
+			const spec = buildSpec(true, collected.params);
+			const req: GroupPlanRequest = {
+				...spec,
+				...(selectedNodes.length === 1 ? { node: selectedNodes[0] } : {})
+			};
+			const res = await apiPost<GroupPlanResponse>('/api/groups/plan', req, {
+				fallbackError: 'Serving plan preview failed'
+			});
+			if (!res.ok) {
+				error = res.error;
+				return;
+			}
+			planPreview = res.data;
+		} finally {
+			planning = false;
+		}
 	}
 
 	async function previewCommand() {
@@ -818,7 +872,7 @@
 							id="cb-sleep-idle"
 							bind:value={sleepOnIdle}
 							placeholder="off / 30s / 5m / 1h (optional)"
-							title="Optional Helios server idle sleep duration (off or a positive duration). Supported on LLM cores; pure-diffusion runtimes reject this flag."
+							title="Optional Helios server idle sleep duration (off or a positive duration such as 30s, 5m, or 1h)."
 							class="min-h-9 w-full rounded-lg border px-2.5 font-mono outline-none"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>
@@ -883,6 +937,22 @@
 							</label>
 						</div>
 					{/if}
+				</div>
+
+				<!-- Allowed Browser Origins (--allow-origin) -->
+				<div>
+					<label class="mb-1 block" style="color: var(--c-muted)" for="cb-allow-origins">
+						Allowed Origins <span class="font-mono text-[10px]">(--allow-origin)</span>
+					</label>
+					<textarea
+						id="cb-allow-origins"
+						bind:value={allowOriginsText}
+						rows="2"
+						placeholder="https://webui.example.com, http://192.0.2.10:3000 (optional; comma or newline separated)"
+						title="Optional browser origins allowed by direct Helios CORS/origin checks (http:// or https:// host[:port], max 16; not needed when routing through Uplink :7979)"
+						class="w-full rounded-lg border px-2.5 py-2 font-mono text-xs outline-none"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+					></textarea>
 				</div>
 
 				<!-- Core Parameters (--core-parameter) -->
@@ -1014,6 +1084,105 @@
 					</div>
 				{/if}
 
+				<!-- Serving Plan Preview (single-host flare plan) -->
+				{#if planPreview}
+					<div
+						class="space-y-2.5 border-t pt-3"
+						style="border-color: color-mix(in srgb, var(--c-border) 50%, transparent)"
+					>
+						<div class="flex flex-wrap items-center justify-between gap-2">
+							<div class="flex flex-wrap items-center gap-2">
+								<span class="font-semibold" style="color: var(--c-accent)">
+									Serving Plan ({planPreview.node})
+								</span>
+								{#if planPreview.deployment}
+									<span class="font-mono text-[11px] font-semibold" style="color: var(--c-ok)">
+										{planPreview.deployment}
+									</span>
+								{/if}
+							</div>
+							<button
+								type="button"
+								class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] hover:bg-white/10"
+								style="color: var(--c-subtext)"
+								onclick={() =>
+									planPreview &&
+									cluster.copyText(planPreview.command, 'Copied flare plan command')}
+							>
+								<Copy class="h-3 w-3" /> Copy
+							</button>
+						</div>
+
+						<div
+							class="tabular grid grid-cols-2 gap-x-4 gap-y-1.5 border-y py-2 font-mono text-[11px] sm:grid-cols-4"
+							style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+						>
+							<div>
+								<div class="text-[10px] uppercase" style="color: var(--c-muted)">Pool Bytes</div>
+								<div style="color: var(--c-text)">
+									{planPreview.estimates.pool_bytes != null
+										? fmtBytes(planPreview.estimates.pool_bytes, 1)
+										: '—'}
+								</div>
+							</div>
+							<div>
+								<div class="text-[10px] uppercase" style="color: var(--c-muted)">Concurrency</div>
+								<div style="color: var(--c-text)">
+									{planPreview.estimates.concurrency ?? '—'}
+								</div>
+							</div>
+							<div>
+								<div class="text-[10px] uppercase" style="color: var(--c-muted)">Device KV</div>
+								<div style="color: var(--c-text)">
+									{planPreview.estimates.device_kv_tokens != null
+										? `${fmtTokens(planPreview.estimates.device_kv_tokens)} tok`
+										: '—'}
+								</div>
+							</div>
+							<div>
+								<div class="text-[10px] uppercase" style="color: var(--c-muted)">Host KV</div>
+								<div style="color: var(--c-text)">
+									{planPreview.estimates.host_kv_tokens != null
+										? `${fmtTokens(planPreview.estimates.host_kv_tokens)} tok`
+										: '—'}
+								</div>
+							</div>
+						</div>
+
+						{#if planPreview.candidates.length > 0}
+							<div class="space-y-1">
+								<div class="text-[10px] font-semibold uppercase" style="color: var(--c-muted)">
+									Candidate Deployments
+								</div>
+								<ul
+									class="divide-y font-mono text-[11px]"
+									style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
+								>
+									{#each planPreview.candidates as cand (cand.id)}
+										<li class="flex flex-wrap items-baseline justify-between gap-2 py-1">
+											<span
+												class="font-semibold"
+												style="color: {cand.selected ? 'var(--c-ok)' : 'var(--c-muted)'}"
+											>
+												{cand.selected ? '✓' : '×'} {cand.id}
+											</span>
+											{#if cand.reason}
+												<span class="text-right" style="color: var(--c-subtext)">
+													{cand.reason}
+												</span>
+											{/if}
+										</li>
+									{/each}
+								</ul>
+							</div>
+						{/if}
+
+						<pre
+							class="overflow-x-auto font-mono text-[11px] whitespace-pre-wrap break-all"
+							style="color: var(--c-muted)">{planPreview.command}</pre>
+					</div>
+				{/if}
+
 				{#if dryRunOutput}
 					<div class="rounded-xl border p-3 font-mono text-[11px]" style="background: var(--c-bg); border-color: var(--c-ok); color: var(--c-ok)">
 						{dryRunOutput}
@@ -1031,9 +1200,21 @@
 			>
 				<button
 					type="button"
+					class="min-h-10 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5 disabled:opacity-45"
+					style="border-color: var(--c-border); color: var(--c-subtext)"
+					disabled={busy || planning || !isSingleHost}
+					title={isSingleHost
+						? 'Run offline single-host flare plan to preview deployment choice, pool bytes, concurrency, and KV tokens'
+						: 'Single-host only — select 1 node to preview flare plan (use Dry Run for multi-host Orbit placement)'}
+					onclick={previewPlan}
+				>
+					{planning ? 'Planning…' : 'Preview Plan'}
+				</button>
+				<button
+					type="button"
 					class="min-h-10 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5"
 					style="border-color: var(--c-border); color: var(--c-subtext)"
-					disabled={busy}
+					disabled={busy || planning}
 					onclick={previewCommand}
 				>
 					Preview Cmd

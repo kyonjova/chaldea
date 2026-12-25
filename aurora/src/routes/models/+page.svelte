@@ -353,6 +353,33 @@
 		return cluster.sample?.groups[name] ?? null;
 	}
 
+	function modelInputModalities(name: string): string[] {
+		const model = liveStats(name)?.detail?.model;
+		if (!model) return [];
+		const raw = model.input_modalities ?? [];
+		if (raw.length > 0) return raw.map((m) => m.trim().toLowerCase()).filter(Boolean);
+		const arrow = model.modality ?? '';
+		const arrowIdx = arrow.indexOf('->');
+		if (arrowIdx <= 0) return [];
+		return arrow
+			.slice(0, arrowIdx)
+			.split('+')
+			.map((m) => m.trim().toLowerCase())
+			.filter(Boolean);
+	}
+
+	function modelAcceptsVideo(name: string): boolean {
+		const model = liveStats(name)?.detail?.model;
+		return Boolean(model?.supports_video_input) || modelInputModalities(name).includes('video');
+	}
+
+	function modelAcceptsImage(name: string): boolean {
+		const model = liveStats(name)?.detail?.model;
+		const out = model?.output_modalities ?? [];
+		const pureDiffusion = (out.includes('image') || out.includes('video')) && !out.includes('text');
+		return !pureDiffusion && modelInputModalities(name).includes('image');
+	}
+
 	function hasOverlap(g: SavedGroup): boolean {
 		return cluster.groups.some(
 			(other) =>
@@ -1080,8 +1107,30 @@
 								</div>
 
 								{#if g.model}
-									<div class="truncate text-sm font-medium" style="color: var(--c-subtext)">
-										{g.model}
+									{@const hasVision = isRunning && modelAcceptsImage(g.name)}
+									{@const hasVideoIn = isRunning && modelAcceptsVideo(g.name)}
+									<div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+										<span class="truncate text-sm font-medium" style="color: var(--c-subtext)">
+											{g.model}
+										</span>
+										{#if hasVision}
+											<span
+												class="font-mono text-[11px]"
+												style="color: var(--c-muted)"
+												title="Accepts image inputs (Vision)"
+											>
+												Vision
+											</span>
+										{/if}
+										{#if hasVideoIn}
+											<span
+												class="font-mono text-[11px]"
+												style="color: var(--c-cyan)"
+												title="Accepts video_url inputs in multimodal chat requests"
+											>
+												Video-In
+											</span>
+										{/if}
 									</div>
 								{/if}
 
