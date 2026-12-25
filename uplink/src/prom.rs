@@ -177,6 +177,11 @@ impl ModelMetadata {
         self.effective_inputs().iter().any(|m| m == "image")
     }
 
+    /// True when the core accepts native video inputs (`video_url` content parts).
+    pub fn accepts_video(&self) -> bool {
+        self.effective_inputs().iter().any(|m| m == "video")
+    }
+
     /// Pure-video diffusion core (zero-KV): produces video without text or still images.
     pub fn is_pure_video(&self) -> bool {
         self.produces_video() && !self.produces_text() && !self.produces_image()
@@ -2503,5 +2508,51 @@ flare_time_to_first_token_seconds_bucket{le=\"+Inf\"} 10
         // Extreme finite span whose subtraction overflows to Inf must return None, not Some(Inf/NaN).
         let huge = vec![(-f64::MAX, 1), (f64::MAX, 2), (f64::INFINITY, 2)];
         assert_eq!(histogram_quantile(&huge, 0.75), None);
+    }
+
+    #[test]
+    fn accepts_video_distinguishes_video_input_vlm_from_video_generation() {
+        let vlm_json = r#"{
+            "data": [{
+                "id": "Qwen3-VL-32B",
+                "max_model_len": 131072,
+                "architecture": {
+                    "modality": "text+image+video->text",
+                    "input_modalities": ["text", "image", "video"],
+                    "output_modalities": ["text"]
+                }
+            }]
+        }"#;
+        let vlm = parse_models_json(vlm_json);
+        assert!(vlm.accepts_video());
+        assert!(vlm.accepts_image());
+        assert!(vlm.produces_text());
+        assert!(!vlm.produces_video());
+        assert!(!vlm.is_pure_video());
+        assert!(!vlm.produces_media());
+        assert_eq!(vlm.litellm_mode(), "chat");
+        assert!(!vlm.supported_endpoints().contains(&"/v1/videos"));
+
+        // Modality-arrow-only fallback without explicit input_modalities also works.
+        let arrow_only = ModelMetadata {
+            id: "Qwen3-VL-Arrow".into(),
+            modality: Some("text+image+video->text".into()),
+            ..ModelMetadata::default()
+        };
+        assert!(arrow_only.accepts_video());
+        assert!(arrow_only.accepts_image());
+        assert!(!arrow_only.produces_video());
+
+        // Video generation diffusion model produces video, does NOT accept video input.
+        let t2v = ModelMetadata {
+            id: "LTX-2.3".into(),
+            modality: Some("text->video".into()),
+            input_modalities: vec!["text".into()],
+            output_modalities: vec!["video".into()],
+            ..ModelMetadata::default()
+        };
+        assert!(!t2v.accepts_video());
+        assert!(t2v.produces_video());
+        assert_eq!(t2v.litellm_mode(), "video_generation");
     }
 }

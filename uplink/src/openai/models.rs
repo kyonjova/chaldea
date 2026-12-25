@@ -356,10 +356,12 @@ fn build_model_info_from_meta(
         ],
     };
     let supports_vision = meta.is_some_and(ModelMetadata::accepts_image);
+    let supports_video_input = meta.is_some_and(ModelMetadata::accepts_video);
     let mut info = serde_json::Map::new();
     info.insert("mode".into(), json!(mode));
     info.insert("supported_endpoints".into(), json!(supported_endpoints));
     info.insert("supports_vision".into(), json!(supports_vision));
+    info.insert("supports_video_input".into(), json!(supports_video_input));
     if let Some(st) = status {
         info.insert("chaldea_status".into(), json!(st));
     }

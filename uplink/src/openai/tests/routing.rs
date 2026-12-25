@@ -1884,3 +1884,123 @@ async fn strips_browser_origin_and_sec_fetch_headers_across_v1_endpoints() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn model_info_exposes_supports_video_input_without_video_generation_confusion() {
+    let oa_cfg = OpenAiRouterConfig {
+        enabled: true,
+        require_auth: false,
+        ..OpenAiRouterConfig::default()
+    };
+    let (app, dir) = make_test_app("video-input-info", oa_cfg);
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_002_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![
+                make_sample_group("vlm-grp", "vlm-grp-1", "Qwen3-VL-32B", 0, 0),
+                make_sample_group("vid-grp", "vid-grp-1", "LTX-2.3", 0, 0),
+                make_sample_group("llm-grp", "llm-grp-1", "Text-LLM", 0, 0),
+            ],
+        }],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "vlm-grp",
+        "vlm-grp-1",
+        FlareDetail {
+            url: "http://127.0.0.1:7777".into(),
+            model: ModelMetadata {
+                id: "Qwen3-VL-32B".into(),
+                max_model_len: Some(131_072),
+                modality: Some("text+image+video->text".into()),
+                input_modalities: vec!["text".into(), "image".into(), "video".into()],
+                output_modalities: vec!["text".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "vid-grp",
+        "vid-grp-1",
+        FlareDetail {
+            url: "http://127.0.0.1:7778".into(),
+            model: ModelMetadata {
+                id: "LTX-2.3".into(),
+                modality: Some("text->video".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["video".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "llm-grp",
+        "llm-grp-1",
+        FlareDetail {
+            url: "http://127.0.0.1:7779".into(),
+            model: ModelMetadata {
+                id: "Text-LLM".into(),
+                max_model_len: Some(65_536),
+                modality: Some("text->text".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["text".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let resp = router(app)
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/model/info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let entries = body["data"].as_array().unwrap();
+    let find = |name: &str| {
+        entries
+            .iter()
+            .find(|e| e["model_name"] == name)
+            .expect("model entry")
+    };
+
+    let vlm = find("Qwen3-VL-32B");
+    assert_eq!(vlm["model_info"]["mode"], "chat");
+    assert_eq!(vlm["model_info"]["supports_vision"], true);
+    assert_eq!(vlm["model_info"]["supports_video_input"], true);
+    assert!(
+        !vlm["model_info"]["supported_endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "/v1/videos")
+    );
+
+    let vid = find("LTX-2.3");
+    assert_eq!(vid["model_info"]["mode"], "video_generation");
+    assert_eq!(vid["model_info"]["supports_video_input"], false);
+
+    let llm = find("Text-LLM");
+    assert_eq!(llm["model_info"]["mode"], "chat");
+    assert_eq!(llm["model_info"]["supports_vision"], false);
+    assert_eq!(llm["model_info"]["supports_video_input"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
