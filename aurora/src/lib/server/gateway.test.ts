@@ -47,10 +47,18 @@ test('gateway bridge returns clean standby and degraded responses without leakin
 	const origMock = process.env.AURORA_MOCK;
 	const origUrl = process.env.CHALDEA_GATEWAY_ADMIN_URL;
 	const origToken = process.env.CHALDEA_GATEWAY_ADMIN_TOKEN;
+	const origPrefix = process.env.CHALDEA_GATEWAY_MODEL_PREFIX;
+	const origLegacyPrefix = process.env.AURORA_GATEWAY_MODEL_PREFIX;
+	const origRetention = process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS;
+	const origLegacyRetention = process.env.AURORA_GATEWAY_REQUEST_RETENTION_DAYS;
 	try {
 		delete process.env.AURORA_MOCK;
 		delete process.env.CHALDEA_GATEWAY_ADMIN_URL;
 		delete process.env.CHALDEA_GATEWAY_ADMIN_TOKEN;
+		delete process.env.CHALDEA_GATEWAY_MODEL_PREFIX;
+		process.env.AURORA_GATEWAY_MODEL_PREFIX = 'fleet/';
+		delete process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS;
+		process.env.AURORA_GATEWAY_REQUEST_RETENTION_DAYS = '0';
 		setBridge({
 			mode: 'standby',
 			adminUrl: null,
@@ -70,6 +78,8 @@ test('gateway bridge returns clean standby and degraded responses without leakin
 		assert.equal(standbyBody.state, 'standby');
 		assert.equal(standbyBody.listen_addr, null);
 		assert.equal(standbyBody.active_keys, 0);
+		assert.equal(standbyBody.model_prefix, 'fleet/');
+		assert.equal(standbyBody.retention_days, 0);
 
 		const standbyKeys = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/keys'), 'keys');
 		assert.equal(standbyKeys.status, 503);
@@ -104,6 +114,14 @@ test('gateway bridge returns clean standby and degraded responses without leakin
 		else process.env.CHALDEA_GATEWAY_ADMIN_URL = origUrl;
 		if (origToken === undefined) delete process.env.CHALDEA_GATEWAY_ADMIN_TOKEN;
 		else process.env.CHALDEA_GATEWAY_ADMIN_TOKEN = origToken;
+		if (origPrefix === undefined) delete process.env.CHALDEA_GATEWAY_MODEL_PREFIX;
+		else process.env.CHALDEA_GATEWAY_MODEL_PREFIX = origPrefix;
+		if (origLegacyPrefix === undefined) delete process.env.AURORA_GATEWAY_MODEL_PREFIX;
+		else process.env.AURORA_GATEWAY_MODEL_PREFIX = origLegacyPrefix;
+		if (origRetention === undefined) delete process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS;
+		else process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS = origRetention;
+		if (origLegacyRetention === undefined) delete process.env.AURORA_GATEWAY_REQUEST_RETENTION_DAYS;
+		else process.env.AURORA_GATEWAY_REQUEST_RETENTION_DAYS = origLegacyRetention;
 	}
 });
 
@@ -228,7 +246,7 @@ test('AURORA_MOCK=1 gateway simulator supports full key CRUD, rotate, revoke, re
 		for (const key of keysPayload.keys) {
 			assert.equal('secret' in key, false);
 			assert.equal('secret_hash' in key, false);
-			assert.ok(key.key_prefix.startsWith('sk-chaldea-vk_'));
+			assert.equal(key.key_prefix, `sk-chaldea-vk_${key.id}`);
 		}
 
 		// Create key (validation + 201)

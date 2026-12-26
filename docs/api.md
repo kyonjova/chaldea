@@ -560,3 +560,23 @@ Response (`201 Created`):
     [openai.hotswap.model_map]
     z-image = "z-image-turbo"
     ```
+
+### Aurora Inference Gateway (`chaldea-gateway`, `:3001`) & Management API (`/api/inference/*`)
+
+When Aurora runs with `UPLINK_INFERENCE_URL` and `UPLINK_INFERENCE_KEY` configured, it supervises `chaldea-gateway` on port `3001` and exposes session-authenticated management routes on port `3000` (forwarded to the gateway's loopback admin listener with `X-Chaldea-Admin-Token`):
+
+| Route (Aurora `:3000`, session auth) | Method | Description |
+|---|---|---|
+| `/api/inference/status` | `GET` | Returns `GatewayStatus` (`state: "running" \| "standby" \| "degraded"`, `listen_addr`, `model_prefix`, `active_streams`, `active_keys`, `total_keys`, `log_dropped_total`, `store_errors_total`, `parse_fallbacks_total`, `retention_days`, `uptime_secs`, plus optional `last_error` and `restart_count`). Returns `200 OK` even in `standby` or `degraded` states. |
+| `/api/inference/keys` | `GET` / `POST` | `GET` returns `{ keys: VirtualKeyRecord[] }` with full `key_prefix` (`sk-chaldea-vk_<12-char-id>`, never exposing secret hashes). `POST` with `{ name, notes? }` (`name` 1..=80 chars) mints a key (`201 Created`) and returns `{ key, secret }` once. |
+| `/api/inference/keys/{id}` | `PATCH` / `DELETE` | `PATCH` updates `name`, `notes`, or `enabled` (`409` if revoked). `DELETE` permanently revokes the key (`enabled = false`, sets `revoked_at_ms`). |
+| `/api/inference/keys/{id}/rotate` | `POST` | Replaces the key's secret hash in place (`409` if revoked), invalidating the prior secret immediately and returning `{ key, secret }` once. |
+| `/api/inference/requests` | `GET` | Paginated request log query (`{ requests: GatewayRequestLog[], next_cursor }`). Query parameters: `limit` (`1..=200`, default `50`), `cursor` (`<started_at_ms>:<id>`), `key_id`, `model` (matches `COALESCE(NULLIF(served_model,''), NULLIF(requested_model,''), '_unknown')`), `protocol` (`openai`, `anthropic`, `responses`, `continuations`, `media`, `tokenize`), `endpoint`, `status` (`100..=599`), `errors_only` (`true` matches `status >= 400 OR error_code IS NOT NULL`, including HTTP-200 gRPC failures), `from_ms`, `to_ms`. |
+| `/api/inference/usage` | `GET` | Aggregated totals, hourly `buckets`, `top_models`, and `top_keys` (`GatewayUsageSummary`). Query parameters: `from_ms` (floored to the containing UTC hour bucket), `to_ms`, `key_id`, `model` (`_unknown` for null-model rows), `cluster_id`. `top_models` and `top_keys` sort by `requests DESC, total_tokens DESC, model/key_id ASC`. |
+
+**Public Inference Listener (`chaldea-gateway`, `:3001`, dual HTTP/1.1 + HTTP/2 `h2c`):**
+- `GET /health` — unauthenticated listener liveness (`200 OK`). Distinct from Aurora's `GET :3000/api/aurora/health`.
+- `GET /metrics` — optional Prometheus `0.0.4` exposition enabled when `CHALDEA_GATEWAY_METRICS_TOKEN` is configured (`Authorization: Bearer <token>`; `404` when unconfigured). Keep internal-only; never proxy publicly.
+- `GET /v1/models`, `/v1/models/{*id}`, `/models`, `/models/{*id}`, `/v1/model/info`, `/model/info` — virtual-key authenticated (`Authorization: Bearer sk-chaldea-vk_...` or `x-api-key`), optionally prepending `CHALDEA_GATEWAY_MODEL_PREFIX`.
+- `POST /tokenize`, `POST /v1/tokenize`, `POST /v1/*` (OpenAI, Anthropic `/v1/messages*`, stateful `/v1/responses*`, `/v1/images/*`, `/v1/audio/*`, async `/v1/videos*` including `Range`/`206`), and HTTP/2 (`h2c`) gRPC `/flare.continuations.v1.ContinuationService/*` — authenticated by `sk-chaldea-vk_...`, stripping `CHALDEA_GATEWAY_MODEL_PREFIX` and browser `Origin`/`Sec-Fetch-*` headers, forwarding upstream to `UPLINK_INFERENCE_URL` with `UPLINK_INFERENCE_KEY`, and recording asynchronous request/token/KV-cache telemetry without buffering streams.
+- All `/api/*` and unrecognized paths on `:3001` return `404` and are never logged to SQLite.

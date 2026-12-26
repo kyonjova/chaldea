@@ -11,7 +11,10 @@ import type {
 	FlareParityReport,
 	FlareUpdateSnapshot,
 	GatewayHookSettingRow,
+	GatewayRequestsPage,
+	GatewayStatus,
 	GatewayStatusResponse,
+	GatewayUsageSummary,
 	GroupPlanResponse,
 	GroupsResponse,
 	HealthResponse,
@@ -27,10 +30,13 @@ import type {
 	SettingsView,
 	StorageInventoryResponse,
 	ToolStatus,
-	UplinkUpsStatus
+	UplinkUpsStatus,
+	VirtualKeyRecord,
+	VirtualKeySecretResponse
 } from '../types.ts';
 import settingsFixture from './mock-settings-fixture.json' with { type: 'json' };
 import { handleMockApi, resetMockForTests, setMockCrashForTests } from './mock.ts';
+import { handleMockGatewayApi } from './mock-gateway.ts';
 
 test.beforeEach(() => resetMockForTests());
 
@@ -915,4 +921,188 @@ test('contract: mock parses request bodies once without cloning and cleans up un
 		group: 'ds41f'
 	});
 	assert.equal(disc2.disconnected, 0);
+});
+
+test('contract: /api/inference/{status,keys,requests,usage} matches chaldea-gateway Rust wire types and invariants', async () => {
+	const origPrefix = process.env.CHALDEA_GATEWAY_MODEL_PREFIX;
+	const origLegacyPrefix = process.env.AURORA_GATEWAY_MODEL_PREFIX;
+	const origRetention = process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS;
+	const origLegacyRetention = process.env.AURORA_GATEWAY_REQUEST_RETENTION_DAYS;
+
+	try {
+		delete process.env.CHALDEA_GATEWAY_MODEL_PREFIX;
+		process.env.AURORA_GATEWAY_MODEL_PREFIX = 'spark/';
+		delete process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS;
+		process.env.AURORA_GATEWAY_REQUEST_RETENTION_DAYS = '0';
+
+		// 1. GET /api/inference/status (including AURORA_GATEWAY_* fallbacks and 0 retention)
+		const statusRes = await handleMockGatewayApi(fakeEvent('GET', 'inference/status'), 'status');
+		assert.equal(statusRes.status, 200);
+		const status = (await statusRes.json()) as GatewayStatus;
+		assert.equal(status.state, 'running');
+		assert.equal(typeof status.listen_addr, 'string');
+		assert.equal(status.model_prefix, 'spark/');
+		assert.equal(status.retention_days, 0);
+		assert.equal(typeof status.active_streams, 'number');
+		assert.equal(typeof status.active_keys, 'number');
+		assert.equal(typeof status.total_keys, 'number');
+		assert.equal(typeof status.log_dropped_total, 'number');
+		assert.equal(typeof status.store_errors_total, 'number');
+		assert.equal(typeof status.parse_fallbacks_total, 'number');
+		assert.equal(typeof status.uptime_secs, 'number');
+
+		// 2. GET & POST /api/inference/keys: full `sk-chaldea-vk_${id}` prefix with 12-char ID (no `...`)
+		const keysRes = await handleMockGatewayApi(fakeEvent('GET', 'inference/keys'), 'keys');
+		assert.equal(keysRes.status, 200);
+		const keysDoc = (await keysRes.json()) as { keys: VirtualKeyRecord[] };
+		assert.ok(Array.isArray(keysDoc.keys) && keysDoc.keys.length >= 3);
+		for (const k of keysDoc.keys) {
+			assert.equal(k.id.length, 12, `key id '${k.id}' must be 12 base64url chars`);
+			assert.equal(k.key_prefix, `sk-chaldea-vk_${k.id}`);
+			assert.equal(k.key_prefix.includes('...'), false);
+			assert.equal(typeof k.name, 'string');
+			assert.equal(typeof k.enabled, 'boolean');
+			assert.equal(typeof k.notes, 'string');
+			assert.equal(typeof k.created_at_ms, 'number');
+			assert.equal(typeof k.updated_at_ms, 'number');
+		}
+
+		const createdRes = await handleMockGatewayApi(
+			fakeEvent('POST', 'inference/keys', { name: 'contract-key', notes: 'contract' }),
+			'keys'
+		);
+		assert.equal(createdRes.status, 201);
+		const created = (await createdRes.json()) as VirtualKeySecretResponse;
+		assert.equal(created.key.id.length, 12);
+		assert.equal(created.key.key_prefix, `sk-chaldea-vk_${created.key.id}`);
+		assert.ok(created.secret.startsWith(`${created.key.key_prefix}_`));
+
+		// 3. GET /api/inference/requests: shape, `_unknown` model filter, and HTTP-200 gRPC error visibility
+		const reqsRes = await handleMockGatewayApi(fakeEvent('GET', 'inference/requests'), 'requests');
+		assert.equal(reqsRes.status, 200);
+		const reqsPage = (await reqsRes.json()) as GatewayRequestsPage;
+		assert.ok(Array.isArray(reqsPage.requests) && reqsPage.requests.length > 0);
+		for (const r of reqsPage.requests) {
+			assert.equal(typeof r.id, 'number');
+			assert.equal(typeof r.request_id, 'string');
+			assert.equal(typeof r.cluster_id, 'string');
+			assert.equal(typeof r.started_at_ms, 'number');
+			assert.equal(typeof r.ended_at_ms, 'number');
+			assert.equal(typeof r.duration_ms, 'number');
+			assert.equal(typeof r.key_id, 'string');
+			assert.equal(typeof r.endpoint, 'string');
+			assert.equal(typeof r.protocol, 'string');
+			assert.equal(typeof r.streaming, 'boolean');
+			assert.equal(typeof r.status, 'number');
+			assert.equal(typeof r.bytes_in, 'number');
+			assert.equal(typeof r.bytes_out, 'number');
+		}
+
+		const unknownModelReqsRes = await handleMockGatewayApi(
+			fakeEvent('GET', 'inference/requests?model=_unknown'),
+			'requests'
+		);
+		assert.equal(unknownModelReqsRes.status, 200);
+		const unknownModelReqs = (await unknownModelReqsRes.json()) as GatewayRequestsPage;
+		assert.ok(unknownModelReqs.requests.length >= 1, '?model=_unknown must match null-model rows');
+		for (const r of unknownModelReqs.requests) {
+			assert.equal(r.served_model, null);
+			assert.equal(r.requested_model, null);
+		}
+
+		const errorsOnlyRes = await handleMockGatewayApi(
+			fakeEvent('GET', 'inference/requests?errors_only=true'),
+			'requests'
+		);
+		assert.equal(errorsOnlyRes.status, 200);
+		const errorsOnly = (await errorsOnlyRes.json()) as GatewayRequestsPage;
+		assert.ok(
+			errorsOnly.requests.some((r) => r.status === 200 && r.error_code !== null),
+			'errors_only must include HTTP-200 gRPC error rows with non-null error_code'
+		);
+
+		// 4. GET /api/inference/usage: `_unknown` sentinel, sort order (requests DESC, total_tokens DESC, id ASC),
+		//    and from_ms hour-bucket flooring.
+		const usageRes = await handleMockGatewayApi(fakeEvent('GET', 'inference/usage'), 'usage');
+		assert.equal(usageRes.status, 200);
+		const usage = (await usageRes.json()) as GatewayUsageSummary;
+		assert.equal(typeof usage.from_ms, 'number');
+		assert.equal(typeof usage.to_ms, 'number');
+		assert.ok(usage.totals.requests > 0);
+		assert.ok(usage.buckets.length > 0);
+		assert.ok(
+			usage.top_models.some((m) => m.model === '_unknown'),
+			'usage.top_models must use _unknown sentinel for null-model rows'
+		);
+		assert.equal(
+			usage.top_models.some((m) => m.model === 'unknown'),
+			false,
+			'usage.top_models must not emit unprefixed unknown sentinel'
+		);
+
+		for (let i = 1; i < usage.top_models.length; i += 1) {
+			const prev = usage.top_models[i - 1];
+			const cur = usage.top_models[i];
+			assert.ok(
+				prev.requests > cur.requests ||
+					(prev.requests === cur.requests && prev.total_tokens > cur.total_tokens) ||
+					(prev.requests === cur.requests &&
+						prev.total_tokens === cur.total_tokens &&
+						prev.model <= cur.model),
+				`top_models sort order violated between ${prev.model} and ${cur.model}`
+			);
+		}
+
+		for (let i = 1; i < usage.top_keys.length; i += 1) {
+			const prev = usage.top_keys[i - 1];
+			const cur = usage.top_keys[i];
+			assert.ok(
+				prev.requests > cur.requests ||
+					(prev.requests === cur.requests && prev.total_tokens > cur.total_tokens) ||
+					(prev.requests === cur.requests &&
+						prev.total_tokens === cur.total_tokens &&
+						prev.key_id <= cur.key_id),
+				`top_keys sort order violated between ${prev.key_id} and ${cur.key_id}`
+			);
+			assert.equal(cur.key_prefix, `sk-chaldea-vk_${cur.key_id}`);
+		}
+
+		// Hour-bucket floor check: querying from_ms slightly after the latest row's started_at_ms
+		// within the same hour still includes that hour bucket (matching Rust usage_hourly semantics).
+		const latestRow = reqsPage.requests[0];
+		const latestBucket = Math.floor(latestRow.started_at_ms / 3_600_000) * 3_600_000;
+		const floorFromMs = latestRow.started_at_ms + 1_000;
+		const floorToMs = Math.max(floorFromMs + 1_000, Date.now());
+		const flooredRes = await handleMockGatewayApi(
+			fakeEvent('GET', `inference/usage?from_ms=${floorFromMs}&to_ms=${floorToMs}`),
+			'usage'
+		);
+		assert.equal(flooredRes.status, 200);
+		const flooredUsage = (await flooredRes.json()) as GatewayUsageSummary;
+		assert.ok(
+			flooredUsage.buckets.some((b) => b.hour_bucket_ms === latestBucket),
+			'usage query must floor from_ms to hour_bucket_ms matching Rust store/logs.rs'
+		);
+
+		const unknownUsageRes = await handleMockGatewayApi(
+			fakeEvent('GET', 'inference/usage?model=_unknown'),
+			'usage'
+		);
+		assert.equal(unknownUsageRes.status, 200);
+		const unknownUsage = (await unknownUsageRes.json()) as GatewayUsageSummary;
+		assert.ok(unknownUsage.totals.requests >= 1);
+		assert.deepEqual(
+			unknownUsage.top_models.map((m) => m.model),
+			['_unknown']
+		);
+	} finally {
+		if (origPrefix === undefined) delete process.env.CHALDEA_GATEWAY_MODEL_PREFIX;
+		else process.env.CHALDEA_GATEWAY_MODEL_PREFIX = origPrefix;
+		if (origLegacyPrefix === undefined) delete process.env.AURORA_GATEWAY_MODEL_PREFIX;
+		else process.env.AURORA_GATEWAY_MODEL_PREFIX = origLegacyPrefix;
+		if (origRetention === undefined) delete process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS;
+		else process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS = origRetention;
+		if (origLegacyRetention === undefined) delete process.env.AURORA_GATEWAY_REQUEST_RETENTION_DAYS;
+		else process.env.AURORA_GATEWAY_REQUEST_RETENTION_DAYS = origLegacyRetention;
+	}
 });

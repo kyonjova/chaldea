@@ -67,11 +67,25 @@ function readBridgeStatePerRequest(): GatewayBridgeState {
 	};
 }
 
+function lookupEnvTrimmed(primary: string, fallback: string): string {
+	const p = process.env[primary]?.trim();
+	if (p) return p;
+	const f = process.env[fallback]?.trim();
+	return f ?? '';
+}
+
+function configuredModelPrefix(): string {
+	return lookupEnvTrimmed('CHALDEA_GATEWAY_MODEL_PREFIX', 'AURORA_GATEWAY_MODEL_PREFIX');
+}
+
 function configuredRetentionDays(): number {
-	const raw = process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS?.trim() ?? '';
+	const raw = lookupEnvTrimmed(
+		'CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS',
+		'AURORA_GATEWAY_REQUEST_RETENTION_DAYS'
+	);
 	if (/^\d+$/.test(raw)) {
 		const parsed = Number.parseInt(raw, 10);
-		if (parsed >= 1 && parsed <= 3650) return parsed;
+		if (parsed >= 0 && parsed <= 4_294_967_295) return parsed;
 	}
 	return 30;
 }
@@ -84,7 +98,7 @@ function buildOfflineStatus(
 	return {
 		state,
 		listen_addr: null,
-		model_prefix: process.env.CHALDEA_GATEWAY_MODEL_PREFIX?.trim() ?? '',
+		model_prefix: configuredModelPrefix(),
 		active_streams: 0,
 		active_keys: 0,
 		total_keys: 0,

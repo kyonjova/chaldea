@@ -12,6 +12,7 @@ the full reference specs when you need every field or endpoint.
 | [Models, Preview Plan & Ignition](models-and-ignition.md) | Download and inspect FLARE cores (`Specs` and `reasoning_effort`), preview memory budgets with `Preview Plan`, manage NVMe vs. NFS storage, and run single- or multi-node Ignition builds |
 | [Alerts, Quiet Hours & UPS Protection](alerts-quiet-hours-ups.md) | Wire `ntfy` push notifications (with live test), configure off-hours Quiet Hours, and set up NUT UPS auto-shutdown plus Aurora remote fleet wake |
 | [Fleet Maintenance, Services & Backups](fleet-maintenance.md) | Run safe OS/firmware upgrades, atomic Fleet HyperFlare Updates, auxiliary services/ComfyUI, and validated `chaldea backup` / `restore` |
+| [Upgrading from v1.3 to v1.5](upgrading-v1.3-to-v1.5.md) | Migrate `v1.3.x`/`v1.4.0` clusters to `v1.5.0`: root Cargo workspace paths, Node 24 + `server.ts`, `:3001` gateway env vars & virtual keys, reverse-proxy cutover, and HyperFlare `v0.7.11` features |
 
 ## Reference Documentation
 

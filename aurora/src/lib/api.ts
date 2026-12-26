@@ -117,6 +117,14 @@ export function apiPost<T = Record<string, unknown>>(
 	return apiRequest<T>(url, { ...opts, method: 'POST', body });
 }
 
+export function apiPatch<T = Record<string, unknown>>(
+	url: string,
+	body?: unknown,
+	opts: Omit<ApiRequestOptions, 'method' | 'body'> = {}
+): Promise<ApiResult<T>> {
+	return apiRequest<T>(url, { ...opts, method: 'PATCH', body });
+}
+
 export function apiDelete<T = Record<string, unknown>>(
 	url: string,
 	opts: Omit<ApiRequestOptions, 'method' | 'body'> = {}

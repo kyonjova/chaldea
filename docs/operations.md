@@ -160,7 +160,8 @@ chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem ~/.config/ch
   chaldea restart
   # Copy the new ~/.config/chaldea/tls/ca.pem to remote clients / Aurora host
   ```
-- **Offline backup & validated restore (mode `0600` `.tar.gz`):**
+- **Controller-side offline backup & validated restore (`spark-0`, mode `0600` `.tar.gz`):**
+  Backs up Uplink configuration and state on the Orbit controller (`~/.config/chaldea/` and `~/.local/state/chaldea/`). This archive does **not** include Aurora's auth store or `chaldea-gateway` virtual keys/request logs on the Aurora host.
   ```sh
   # Back up ~/.config/chaldea/ (uplink.toml, keys.toml, top.key, tls/*.pem)
   # plus persisted config-like state JSONs (services, quiet-hours, flare-update, group-models):
@@ -176,6 +177,27 @@ chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem ~/.config/ch
   chaldea restore ~/chaldea-backup.tar.gz --force
   chaldea doctor
   ```
+
+- **Aurora-host inference gateway backup & restore (`chaldea-gateway backup`):**
+  Backs up virtual keys (`gateway.db`), request logs & hourly usage rollups (`gateway-logs.db`), and gateway admin audit logs (`gateway-audit.jsonl`) on the Aurora host (`AURORA_DATA_DIR`, `/data` inside the Aurora container). Uses SQLite's online backup API (`rusqlite::backup::Backup`), runs `PRAGMA integrity_check` on every snapshot, enforces mode `0700`/`0600`, and writes a SHA-256 `manifest.json`.
+  ```sh
+  # Online backup while Aurora & chaldea-gateway continue serving (Docker Compose example):
+  docker compose exec aurora chaldea-gateway backup \
+    --data-dir /data \
+    --out /backups/gateway-$(date +%Y%m%d-%H%M%S)
+
+  # Virtual keys and audit log only (omit gateway-logs.db for compact backups):
+  docker compose exec aurora chaldea-gateway backup \
+    --data-dir /data \
+    --out /backups/gateway-keys-only \
+    --no-logs
+  ```
+  `--out` must not reside inside `--data-dir`. To restore a gateway snapshot onto an Aurora host:
+  1. Stop Aurora (`docker compose down`) so `chaldea-gateway` closes its SQLite handles cleanly.
+  2. Verify every file listed in `manifest.json` matches its recorded SHA-256 checksum.
+  3. Copy `gateway.db`, `gateway-logs.db` (if present), and `gateway-audit.jsonl` (if present) into the Aurora data directory with mode `0600` inside a `0700` directory, and remove any stale `gateway.db-wal`, `gateway.db-shm`, `gateway-logs.db-wal`, or `gateway-logs.db-shm` sidecars from the target directory before starting.
+  4. Start Aurora (`docker compose up -d`) and verify `GET /api/inference/status` and **Gateway → Virtual Keys** in the UI.
+  *(Also back up `${AURORA_DATA_DIR}/auth.json` and optional `${AURORA_DATA_DIR}/power.json` separately with mode `0600` to preserve Aurora web login credentials and webhook power targets.)*
 
 ---
 

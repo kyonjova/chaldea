@@ -9,8 +9,7 @@ with all 9 Corona flight-deck color palettes and full desktop + mobile PWA suppo
 ```bash
 pnpm install
 pnpm dev:mock
-# Desktop: http://localhost:5173
-# Mobile viewport preview: http://localhost:5173/mobile
+# Open http://localhost:5173
 ```
 
 On first visit, Aurora opens `/setup` to register your single admin email and password
@@ -65,7 +64,9 @@ Flare-update log auto-hide using the mock server.
    docker compose up -d --build
    ```
 5. In **Nginx Proxy Manager** (or Caddy/Traefik):
-   - Forward your HTTPS domain to `http://<docker-host>:3000` (or your configured `AURORA_PORT`).
+   - Forward your HTTPS domain `/` and `/api/*` to `http://<docker-host>:3000` (or your configured `AURORA_PORT`).
+   - When using the built-in inference gateway (`UPLINK_INFERENCE_URL` + `UPLINK_INFERENCE_KEY`), route `/v1/*`, `/tokenize`, `/v1/tokenize`, `/models*`, `/model/info`, and HTTP/2 (`h2c` / `grpc_pass`) `/flare.continuations.v1.ContinuationService/*` to `127.0.0.1:3001` (`AURORA_INFERENCE_PORT`), keeping `:3001/metrics` internal-only. See [`docs/gateways.md`](../docs/gateways.md#2-aurora-inference-gateway-3001--reverse-proxy-split-routing) for full Caddy and Nginx templates.
+   - Manage virtual keys (`sk-chaldea-vk_...`), request logs, and KV prefix-reuse analytics in Aurora's **Gateway** page (`/gateway`).
    - Aurora sets `X-Accel-Buffering: no` and `Cache-Control: no-cache, no-transform` on all
      Server-Sent Event streams (`/api/*/stream`, `/api/*/logs`) so live telemetry, logs,
      downloads, benchmarks, and fleet maintenance stream without proxy buffering.
@@ -94,9 +95,17 @@ See [`.env.example`](.env.example) for a complete, ready-to-copy template.
 | `HOST_HEADER` | *(empty)* | Set `x-forwarded-host` **only** behind a trusted reverse proxy; leave empty for direct LAN HTTP |
 | `ADDRESS_HEADER` | *(empty)* | Set `x-forwarded-for` (with `XFF_DEPTH=1`) **only** when behind a trusted reverse proxy so login rate limiting keys on client IPs; leave empty for direct container access |
 | `XFF_DEPTH` | `1` | Number of trusted reverse-proxy hops when `ADDRESS_HEADER=x-forwarded-for` |
-| `AURORA_DATA_DIR` | `.data` (`/data` in Docker) | Persistent directory for `auth.json`, size-rotated `auth-audit.jsonl`, and optional `power.json` webhook config (mode `0600`) |
+| `AURORA_DATA_DIR` | `.data` (`/data` in Docker) | Persistent directory for `auth.json`, size-rotated `auth-audit.jsonl`, `gateway.db`, `gateway-logs.db`, `gateway-audit.jsonl`, and optional `power.json` webhook config (mode `0600`) |
 | `AURORA_DISABLE_AUTH` | `false` | Set `true` to disable built-in login behind external SSO/Tailscale |
-| `AURORA_MOCK` | *(empty)* | Set `1` for built-in 4-Spark GB10 simulator mode |
+| `AURORA_MOCK` | *(empty)* | Set `1` for built-in 4-Spark GB10 simulator mode (including simulated `/gateway` virtual keys & logs) |
+| `AURORA_INFERENCE_BIND` | `127.0.0.1` | Host bind address for the `:3001` inference gateway port mapping in `docker-compose.yml` |
+| `AURORA_INFERENCE_PORT` | `3001` | Host port mapped to container port `3001` for `chaldea-gateway` |
+| `UPLINK_INFERENCE_URL` | *(empty — standby)* | Upstream Uplink `:7979` inference URL (e.g. `https://192.0.2.10:7979`). Leaving this empty keeps `chaldea-gateway` in standby mode |
+| `UPLINK_INFERENCE_KEY` | *(empty)* | Dedicated inference-only Bearer key from `uplink.env` (must differ from `UPLINK_API_KEY`) |
+| `CHALDEA_GATEWAY_MODEL_PREFIX` | *(empty)* | Optional model ID prefix exposed by `:3001` (e.g. `spark/`); also accepts legacy `AURORA_GATEWAY_MODEL_PREFIX` |
+| `CHALDEA_GATEWAY_METRICS_TOKEN` | *(empty — disabled)* | Optional Bearer token enabling Prometheus scraping at internal `GET :3001/metrics` |
+| `CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS` | `30` | Request log retention window in days (`0` disables pruning); also accepts legacy `AURORA_GATEWAY_REQUEST_RETENTION_DAYS` |
+| `CHALDEA_GATEWAY_MAX_BODY_BYTES` | `33554432` | Max buffered HTTP request body size in bytes (`32 MiB`) on `:3001` |
 | `AURORA_NUT_HOST` | *(empty — disabled)* | Optional NUT `upsd` host IP (e.g. Raspberry Pi) for offline UPS status, **Wake Fleet**, and **Graceful Power-Cycle** |
 | `AURORA_NUT_PORT` | `3493` | NUT `upsd` TCP port |
 | `AURORA_NUT_UPS` | `cyberpower` | NUT UPS identifier (from `ups.conf`) |

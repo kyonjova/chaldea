@@ -20,7 +20,9 @@
 		specs,
 		height = 210,
 		yMin,
-		yMax
+		yMax,
+		timeFormat = fmtTs,
+		emptyLabel = 'Waiting for telemetry samples…'
 	}: {
 		title: string;
 		subtitle?: string;
@@ -30,6 +32,8 @@
 		height?: number;
 		yMin?: number;
 		yMax?: number;
+		timeFormat?: (ms: number) => string;
+		emptyLabel?: string;
 	} = $props();
 
 	let container = $state<HTMLDivElement | null>(null);
@@ -75,7 +79,7 @@
 		hover = {
 			leftPx: boxLeft,
 			topPx: clampTop,
-			time: fmtTs(timestamps[idx]),
+			time: timeFormat(timestamps[idx]),
 			rows
 		};
 	}
@@ -250,7 +254,7 @@
 				class="absolute inset-0 flex items-center justify-center text-xs"
 				style="color: var(--c-muted)"
 			>
-				Waiting for telemetry samples…
+				{emptyLabel}
 			</div>
 		{/if}
 		{#if hasData && hover}

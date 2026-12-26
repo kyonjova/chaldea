@@ -25,6 +25,39 @@ interface MockKeyState {
 	record: VirtualKeyRecord;
 }
 
+function lookupEnvTrimmed(primary: string, fallback: string): string {
+	const p = process.env[primary]?.trim();
+	if (p) return p;
+	const f = process.env[fallback]?.trim();
+	return f ?? '';
+}
+
+function configuredModelPrefix(): string {
+	return lookupEnvTrimmed('CHALDEA_GATEWAY_MODEL_PREFIX', 'AURORA_GATEWAY_MODEL_PREFIX');
+}
+
+function configuredRetentionDays(): number {
+	const raw = lookupEnvTrimmed(
+		'CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS',
+		'AURORA_GATEWAY_REQUEST_RETENTION_DAYS'
+	);
+	if (/^\d+$/.test(raw)) {
+		const parsed = Number.parseInt(raw, 10);
+		if (parsed >= 0 && parsed <= 4_294_967_295) return parsed;
+	}
+	return 30;
+}
+
+function effectiveModel(row: Pick<GatewayRequestLog, 'served_model' | 'requested_model'>): string {
+	if (row.served_model && row.served_model.length > 0) return row.served_model;
+	if (row.requested_model && row.requested_model.length > 0) return row.requested_model;
+	return '_unknown';
+}
+
+function compareAscii(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function mintKeyId(): string {
 	return crypto.randomBytes(9).toString('base64url');
 }
@@ -34,7 +67,7 @@ function mintKeySecret(id: string): { secret: string; prefix: string } {
 	const secret = `${VIRTUAL_KEY_PREFIX}${id}_${raw}`;
 	return {
 		secret,
-		prefix: `${VIRTUAL_KEY_PREFIX}${id.slice(0, 6)}...`
+		prefix: `${VIRTUAL_KEY_PREFIX}${id}`
 	};
 }
 
@@ -95,7 +128,7 @@ class MockGateway {
 		const kWorkstation: VirtualKeyRecord = {
 			id: 'opencode01AB',
 			name: 'opencode-workstation',
-			key_prefix: 'sk-chaldea-vk_openco...',
+			key_prefix: 'sk-chaldea-vk_opencode01AB',
 			enabled: true,
 			notes: 'Primary coding workstation (OpenAI + Anthropic + gRPC continuations)',
 			created_at_ms: now - 14 * DAY_MS,
@@ -107,7 +140,7 @@ class MockGateway {
 		const kClaudeCi: VirtualKeyRecord = {
 			id: 'claudeci02CD',
 			name: 'claude-code-ci',
-			key_prefix: 'sk-chaldea-vk_claude...',
+			key_prefix: 'sk-chaldea-vk_claudeci02CD',
 			enabled: true,
 			notes: 'Automated PR review & eval harness',
 			created_at_ms: now - 9 * DAY_MS,
@@ -119,7 +152,7 @@ class MockGateway {
 		const kLegacy: VirtualKeyRecord = {
 			id: 'legacy03EFGH',
 			name: 'legacy-bench',
-			key_prefix: 'sk-chaldea-vk_legacy...',
+			key_prefix: 'sk-chaldea-vk_legacy03EFGH',
 			enabled: false,
 			notes: 'Retired benchmark client',
 			created_at_ms: now - 30 * DAY_MS,
@@ -350,6 +383,33 @@ class MockGateway {
 				bytes_out: 168,
 				media_kind: null,
 				media_meta_json: null
+			},
+			{
+				request_id: 'req_mock_108',
+				cluster_id: 'default',
+				started_at_ms: now - 5_400_000,
+				ended_at_ms: now - 5_399_910,
+				duration_ms: 90,
+				ttft_ms: null,
+				key_id: kWorkstation.id,
+				key_name_snapshot: kWorkstation.name,
+				endpoint: '/flare.continuations.v1.ContinuationService/GetContinuation',
+				protocol: 'continuations',
+				requested_model: null,
+				served_model: null,
+				chaldea_group: null,
+				streaming: false,
+				status: 200,
+				error_code: 'grpc_5',
+				prompt_tokens: null,
+				completion_tokens: null,
+				total_tokens: null,
+				cached_tokens: null,
+				reasoning_tokens: null,
+				bytes_in: 128,
+				bytes_out: 0,
+				media_kind: null,
+				media_meta_json: null
 			}
 		];
 
@@ -366,14 +426,14 @@ class MockGateway {
 		return {
 			state: 'running',
 			listen_addr: '0.0.0.0:3001',
-			model_prefix: process.env.CHALDEA_GATEWAY_MODEL_PREFIX?.trim() ?? '',
+			model_prefix: configuredModelPrefix(),
 			active_streams: 1,
 			active_keys: activeKeys,
 			total_keys: this.keys.size,
 			log_dropped_total: 0,
 			store_errors_total: 0,
 			parse_fallbacks_total: 0,
-			retention_days: 30,
+			retention_days: configuredRetentionDays(),
 			uptime_secs: Math.max(1, Math.floor((Date.now() - this.startedAt) / 1000))
 		};
 	}
@@ -536,7 +596,7 @@ class MockGateway {
 		const filtered = this.logs
 			.filter((row) => {
 				if (keyId && row.key_id !== keyId) return false;
-				if (model && row.served_model !== model && row.requested_model !== model) return false;
+				if (model && effectiveModel(row) !== model) return false;
 				if (protocol && row.protocol !== protocol) return false;
 				if (endpoint && row.endpoint !== endpoint) return false;
 				if (statusParsed.value !== null && row.status !== statusParsed.value) return false;
@@ -602,19 +662,23 @@ class MockGateway {
 		const modelsMap = new Map<string, GatewayUsageByModel>();
 		const keysMap = new Map<string, GatewayUsageByKey>();
 
+		const fromBucketMs = Math.floor(fromMs / HOUR_MS) * HOUR_MS;
+
 		for (const row of this.logs) {
-			if (row.started_at_ms < fromMs || row.started_at_ms > toMs) continue;
+			const hourBucketMs = Math.floor(row.started_at_ms / HOUR_MS) * HOUR_MS;
+			if (hourBucketMs < fromBucketMs || hourBucketMs > toMs) continue;
 			if (keyId && row.key_id !== keyId) continue;
-			const rowModel = row.served_model ?? row.requested_model ?? 'unknown';
-			if (model && row.served_model !== model && row.requested_model !== model) continue;
+			const rowModel = effectiveModel(row);
+			if (model && rowModel !== model) continue;
 			if (clusterId && row.cluster_id !== clusterId) continue;
 
 			const isError = row.status >= 400 || row.error_code !== null ? 1 : 0;
-			const prompt = row.prompt_tokens ?? 0;
-			const completion = row.completion_tokens ?? 0;
-			const cached = row.cached_tokens ?? 0;
-			const reasoning = row.reasoning_tokens ?? 0;
-			const total = row.total_tokens ?? prompt + completion;
+			const prompt = Math.max(0, row.prompt_tokens ?? 0);
+			const completion = Math.max(0, row.completion_tokens ?? 0);
+			const cached = Math.max(0, row.cached_tokens ?? 0);
+			const reasoning = Math.max(0, row.reasoning_tokens ?? 0);
+			const total = Math.max(0, row.total_tokens ?? 0);
+			const duration = Math.max(0, row.duration_ms);
 
 			totals.requests += 1;
 			totals.errors += isError;
@@ -625,13 +689,12 @@ class MockGateway {
 			totals.total_tokens += total;
 			totals.bytes_in += row.bytes_in;
 			totals.bytes_out += row.bytes_out;
-			totals.duration_sum_ms += row.duration_ms;
+			totals.duration_sum_ms += duration;
 			if (row.ttft_ms !== null) {
-				totals.ttft_sum_ms += row.ttft_ms;
+				totals.ttft_sum_ms += Math.max(0, row.ttft_ms);
 				totals.ttft_count += 1;
 			}
 
-			const hourBucketMs = Math.floor(row.started_at_ms / HOUR_MS) * HOUR_MS;
 			let bucket = bucketsMap.get(hourBucketMs);
 			if (!bucket) {
 				bucket = {
@@ -660,9 +723,9 @@ class MockGateway {
 			bucket.total_tokens += total;
 			bucket.bytes_in += row.bytes_in;
 			bucket.bytes_out += row.bytes_out;
-			bucket.duration_sum_ms += row.duration_ms;
+			bucket.duration_sum_ms += duration;
 			if (row.ttft_ms !== null) {
-				bucket.ttft_sum_ms += row.ttft_ms;
+				bucket.ttft_sum_ms += Math.max(0, row.ttft_ms);
 				bucket.ttft_count += 1;
 			}
 
@@ -684,7 +747,7 @@ class MockGateway {
 			byModel.total_tokens += total;
 			byModel.cached_tokens += cached;
 			byModel.bytes_out += row.bytes_out;
-			byModel.duration_sum_ms += row.duration_ms;
+			byModel.duration_sum_ms += duration;
 
 			let byKey = keysMap.get(row.key_id);
 			if (!byKey) {
@@ -707,7 +770,7 @@ class MockGateway {
 			byKey.total_tokens += total;
 			byKey.cached_tokens += cached;
 			byKey.bytes_out += row.bytes_out;
-			byKey.duration_sum_ms += row.duration_ms;
+			byKey.duration_sum_ms += duration;
 		}
 
 		const summary: GatewayUsageSummary = {
@@ -716,10 +779,20 @@ class MockGateway {
 			totals,
 			buckets: [...bucketsMap.values()].sort((a, b) => a.hour_bucket_ms - b.hour_bucket_ms),
 			top_models: [...modelsMap.values()]
-				.sort((a, b) => b.total_tokens - a.total_tokens || b.requests - a.requests)
+				.sort(
+					(a, b) =>
+						b.requests - a.requests ||
+						b.total_tokens - a.total_tokens ||
+						compareAscii(a.model, b.model)
+				)
 				.slice(0, TOP_BREAKDOWN_LIMIT),
 			top_keys: [...keysMap.values()]
-				.sort((a, b) => b.total_tokens - a.total_tokens || b.requests - a.requests)
+				.sort(
+					(a, b) =>
+						b.requests - a.requests ||
+						b.total_tokens - a.total_tokens ||
+						compareAscii(a.key_id, b.key_id)
+				)
 				.slice(0, TOP_BREAKDOWN_LIMIT)
 		};
 		return jsonRes(summary, 200);
