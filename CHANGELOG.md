@@ -9,6 +9,103 @@ Release-specific upgrade notices and short highlights live under
 matching `docs/release-notes/<tag>.md` file into the GitHub Release body when a
 tag is published.
 
+## [1.4.0] - 2026-12-26
+
+### Added
+
+- **Uplink `:7979` HTTP/2 (`h2c`) gRPC Continuations (`flare.continuations.v1`):**
+  multiplexes HTTP/1.1 `/v1/*` and HTTP/2 cleartext (`h2c`) gRPC
+  `ContinuationService` (`GetCapabilities`, `CreateContinuation`,
+  `GetContinuation`, `DeleteContinuation`, streaming `Append`, and
+  bidirectional `Session`) onto `:7979` via `hyper-util` `server-auto` with
+  opaque 5-byte gRPC frame pass-through and minimal protobuf wire-tag peeking
+  (zero `protoc` dependency), `x-chaldea-model` metadata routing (falling back
+  to `active_model_alias` or the sole active text group), a bounded TTL-evicted
+  `ContinuationRegistry` pinning follow-up calls to the owning rank-0 replica,
+  `ActiveStreamGuard`/`InflightGuard` protection across open streams,
+  `x-chaldea-group` response metadata, and HTTP/2 concurrency (`256`), header
+  (`64 KiB`), and initial-read (`30s`) limits.
+- **Single-host `flare plan` serving-plan preview (`POST /api/groups/plan`):**
+  Read-scoped endpoint wrapping offline `flare plan CORE --offline --json` with
+  local and remote path-containment enforcement, parsing upstream
+  `deployment_candidates`, `ranks[].estimated_cache_and_pool_bytes`,
+  `estimates.cache.device_pools`, `memory_class`, and `concurrency_reason`,
+  paired with Aurora Command Builder's **Preview Plan** panel and
+  `--memory-limit` hints (`96G`, `-16G`, `0.85`, `greedy`).
+- **Offline core metadata & `reasoning_effort` inspection (`POST /api/catalog/cores/describe`):**
+  Read-scoped endpoint wrapping offline `flare inspect CORE --frontend --json`
+  with local/remote path containment and `--unverified` multi-deployment
+  fallback discovery, exposed via the **Specs** action in Aurora Catalog Cores
+  to display declared `reasoning_effort` levels, default level, deployments,
+  reasoning parser, and speech metadata without loading weights into VRAM.
+- **Native `video_url` input capability (`Video-In`):** `ModelMetadata::accepts_video()`
+  exposes `supports_video_input` on `/v1/model/info` and `input_modalities` on
+  `GET /api/metrics`, displaying quiet `Video-In` indicators in Aurora
+  Overview/Models and `chaldea top` distinct from `/v1/videos` generation.
+- **Aurora Settings left-side TOC & collapsed-by-default drawers:** replaces the
+  expanded Settings scroll wall with a sticky left-side section TOC
+  (`Filter settings…`, unsaved/error indicators, `Expand all`/`Collapse all`,
+  mobile search + section jump bar) and hairline-separated collapsible drawers
+  collapsed by default that auto-expand on selection, validation errors, or
+  search matches.
+- **Saved-group `core` provenance in `state/group-models.json`:** persists
+  `core: Option<String>` alongside remembered model records so dormant saved
+  groups retain core provenance across restarts.
+- **Operator setup guides (`docs/guides/`):** step-by-step walkthroughs for
+  Getting Started, Inference Clients & remote `flare code`, Models / Preview
+  Plan / Ignition, Alerts / Quiet Hours / UPS, and Fleet Maintenance / Services
+  / Backups, linked directly from `README.md`.
+- **Aurora sidebar changelog link and global keyboard focus outlines:** the
+  sidebar version badge opens `CHANGELOG.md` on `main` in a new tab while
+  keeping its version-mismatch highlight and tooltip; global `:focus-visible`
+  outlines cover links, buttons, and form controls (with crimson focus cues for
+  `aria-invalid="true"` fields).
+
+### Changed
+
+- **Aurora 80-20 UI visual declutter across all routes:** eliminates nested
+  rounded rectangles and decorative pill clusters across Overview
+  (`FlareHeroCard`, `NodeCard`, header action bar), Models (flat canvas OpenAI
+  Router strip, hidden disabled gateway hooks, single-border group cards, flat
+  `CommandBuilderModal`), Services, Catalog (`CoresTab`, `RecipesTab`,
+  `DownloadsStorageTab`, `CoreInspectorCard`, `IgnitionValidatorCard`,
+  `IgniteSlotCard`), System (underline tabs, scoped Fleet Liveness Strip,
+  `SettingsPanel`, `FlareUpdatePanel`, `DoctorToolsPanel`, `QuietHoursPanel`,
+  `FleetMaintTab`, `StandalonePowerCard`, `PowerUpsPanel`, `AuditConfigPanel`),
+  Benchmarks (`BenchmarkReportView`), `PaginationBar`, `UPlotChart` empty
+  state, and sticky desktop sidebar (`+layout.svelte`), preserving all metrics,
+  controls, and 9-theme Corona parity.
+- **Node 24 LTS runtime & Dependabot grouping:** upgraded Aurora Docker, CI,
+  Release, and `@types/node` to Node 24 LTS, bumped `rustls` to `0.23.49` with
+  explicit `ring` provider (avoiding `aws-lc-sys` C/CMake dependencies on ARM64
+  Sparks), and grouped weekly Dependabot updates per ecosystem in
+  `.github/dependabot.yml`.
+- **HyperFlare `v0.7.9`/`v0.7.10`/`v0.7.11` documentation refresh:** updated
+  multi-host/diffusion VMM GPU sleep/wake docs, `flare code --url` mDNS-only
+  discovery notes, post-`v0.7.11` chat-template mark patch notes, and
+  `[updates] auto = false` guidance for `install.sh`-managed Sparks.
+
+### Fixed
+
+- **HyperFlare `v0.7.10` browser `Origin` / `Sec-Fetch-*` compatibility:**
+  strips `origin` and `sec-fetch-*` headers on `:7979` before forwarding HTTP
+  requests to LAN Helios (preventing fail-closed `403 Forbidden` responses for
+  browser-based OpenAI clients), and adds validated `--allow-origin` support in
+  Command Builder for direct Helios access.
+- **Multi-host Ignition `PROTOCOL 7` rendezvous authentication:** generates an
+  ephemeral 32-byte mode-`0600` checkpoint token per multi-node Ignition build,
+  stages it via private `mktemp` (`0700` dir / `0600` file) over SSH `stdin` on
+  Rank 0 and peer Sparks with guaranteed cleanup on completion/cancel/drop, and
+  passes `--checkpoint-token-file` when supported by the installed `ignition`
+  binary.
+- **`ntfy` topic-path & Bearer-prefix validation and error diagnostics:**
+  rejects bare server roots, trailing slashes, and leading `Bearer ` prefixes
+  in Settings/draft input (while normalizing hand-edited tokens at runtime),
+  and parses/surfaces a sanitized, secret- and topic-redacted summary of
+  `ntfy`'s JSON `error` field on non-2xx responses.
+- **Rust 1.101 Clippy compatibility:** resolved `clippy::unnecessary_lazy_evaluations`
+  on float-division `.then(...)` calls in `uplink/src/bench/report.rs`.
+
 ## [1.3.0] - 2026-12-21
 
 ### Added

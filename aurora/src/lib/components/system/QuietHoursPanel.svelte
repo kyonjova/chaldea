@@ -229,7 +229,7 @@
 </script>
 
 		<!-- TAB 2: Scheduled Quiet Hours (Off-Hours Unload & Optional Auto-Resume) -->
-		<section class="cockpit-card space-y-4 p-4">
+		<section class="cockpit-card space-y-3.5 p-4">
 			<div class="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
 				<div class="space-y-1.5">
 					<div class="flex flex-wrap items-center gap-2">
@@ -247,7 +247,7 @@
 										: qhStatus.config.enabled
 											? { tone: 'ok' as const, label: 'Scheduled' }
 											: { tone: 'muted' as const, label: 'Disabled' }}
-							<StatusBadge tone={qhBadge.tone} size="md" mono>
+							<StatusBadge tone={qhBadge.tone} size="xs" mono>
 								{qhBadge.label}
 							</StatusBadge>
 						{/if}
@@ -256,27 +256,24 @@
 						Automatically drains and stops running models &amp; AI services during off-hours to free unified RAM and lower Spark idle power draw.
 					</p>
 					{#if qhStatus}
-						<div class="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px]" style="color: var(--c-subtext)">
+						<div class="tabular flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px]" style="color: var(--c-subtext)">
 							<span class="inline-flex items-center gap-1">
 								<Clock class="h-3 w-3" style="color: var(--c-muted)" />
 								Host clock: {qhStatus.local_time}
 							</span>
 							{#if qhStatus.next_window_label}
-								<span>Next window: <strong style="color: var(--c-text)">{qhStatus.next_window_label}</strong></span>
+								<span>· Next window: <strong style="color: var(--c-text)">{qhStatus.next_window_label}</strong></span>
 							{/if}
 						</div>
 					{/if}
 				</div>
 
-				<div class="flex flex-wrap items-center gap-2">
+				<div class="flex flex-wrap items-center gap-3">
 					{#if qhStatus?.config.enabled || qhStatus?.snoozed}
 						<button
 							type="button"
-							class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
-							style="
-								border-color: {qhStatus?.snoozed ? 'var(--c-amber)' : 'var(--c-border)'};
-								color: {qhStatus?.snoozed ? 'var(--c-amber)' : 'var(--c-text)'};
-							"
+							class="inline-flex min-h-8 items-center gap-1.5 text-xs font-semibold transition hover:underline disabled:opacity-45"
+							style="color: {qhStatus?.snoozed ? 'var(--c-amber)' : 'var(--c-subtext)'}"
 							disabled={qhActionBusy}
 							onclick={toggleQuietHoursSnooze}
 						>
@@ -301,8 +298,8 @@
 
 			<!-- Explicit runtime-only safety callout -->
 			<div
-				class="flex items-start gap-2.5 rounded-xl border p-3 text-xs"
-				style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-cyan) 35%, transparent)"
+				class="flex items-start gap-2.5 border-t pt-3 text-xs"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 			>
 				<ShieldCheck class="mt-0.5 h-4 w-4 shrink-0" style="color: var(--c-cyan)" />
 				<div style="color: var(--c-subtext)">
@@ -334,10 +331,10 @@
 				<div class="space-y-2">
 					<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
 						<span class="font-medium" style="color: var(--c-subtext)">Active Days (window start day)</span>
-						<div class="flex gap-1 text-[11px]">
+						<div class="flex gap-3 text-[11px]">
 							<button
 								type="button"
-								class="rounded-md px-2 py-0.5 transition hover:bg-white/5"
+								class="transition hover:underline"
 								style="color: var(--c-muted)"
 								onclick={() => setQhDayPreset('everyday')}
 							>
@@ -345,7 +342,7 @@
 							</button>
 							<button
 								type="button"
-								class="rounded-md px-2 py-0.5 transition hover:bg-white/5"
+								class="transition hover:underline"
 								style="color: var(--c-muted)"
 								onclick={() => setQhDayPreset('weekdays')}
 							>
@@ -353,7 +350,7 @@
 							</button>
 							<button
 								type="button"
-								class="rounded-md px-2 py-0.5 transition hover:bg-white/5"
+								class="transition hover:underline"
 								style="color: var(--c-muted)"
 								onclick={() => setQhDayPreset('weekends')}
 							>
@@ -361,15 +358,18 @@
 							</button>
 						</div>
 					</div>
-					<div class="grid grid-cols-7 gap-1.5">
+					<div
+						class="grid grid-cols-7 divide-x overflow-hidden rounded-md border"
+						style="border-color: color-mix(in srgb, var(--c-border) 60%, transparent)"
+					>
 						{#each WEEKDAYS as day (day.id)}
 							{@const active = qhDraft.days.includes(day.id)}
 							<button
 								type="button"
-								class="min-h-9 rounded-lg border text-xs font-semibold transition"
+								class="min-h-9 text-xs font-semibold transition"
 								style="
+									border-color: color-mix(in srgb, var(--c-border) 45%, transparent);
 									background: {active ? 'color-mix(in srgb, var(--c-accent) 18%, var(--c-bg))' : 'var(--c-bg)'};
-									border-color: {active ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 50%, transparent)'};
 									color: {active ? 'var(--c-accent)' : 'var(--c-muted)'};
 								"
 								onclick={() => toggleQhDay(day.id)}
@@ -387,7 +387,7 @@
 						<input
 							type="time"
 							bind:value={qhDraft.start_time}
-							class="w-full rounded-xl border px-3 py-2 font-mono text-xs"
+							class="w-full rounded-md border px-2.5 py-2 font-mono text-xs"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>
 					</label>
@@ -396,7 +396,7 @@
 						<input
 							type="time"
 							bind:value={qhDraft.end_time}
-							class="w-full rounded-xl border px-3 py-2 font-mono text-xs"
+							class="w-full rounded-md border px-2.5 py-2 font-mono text-xs"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>
 					</label>
@@ -453,7 +453,7 @@
 								min={5}
 								max={1800}
 								bind:value={qhDraft.drain_timeout_seconds}
-								class="w-full rounded-xl border px-3 py-1.5 font-mono text-xs"
+								class="tabular w-full rounded-md border px-2.5 py-1.5 font-mono text-xs"
 								style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 							/>
 						</label>
@@ -476,7 +476,7 @@
 
 			<!-- Auto-Resume & Last Activity -->
 			<section class="cockpit-card flex flex-col justify-between space-y-4 p-4">
-				<div class="space-y-4">
+				<div class="space-y-3">
 					<div class="flex items-center gap-2">
 						<Sunrise class="h-4 w-4" style="color: var(--c-amber)" />
 						<span class="text-xs font-bold tracking-wider uppercase" style="color: var(--c-accent)">
@@ -484,7 +484,10 @@
 						</span>
 					</div>
 
-					<div class="space-y-2 text-xs">
+					<div
+						class="divide-y border-y text-xs"
+						style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+					>
 						{#each [
 							{
 								id: 'none' as QuietHoursResumeMode,
@@ -505,11 +508,8 @@
 							{@const selected = qhDraft.resume_mode === opt.id}
 							<button
 								type="button"
-								class="flex w-full items-start gap-2.5 rounded-xl border p-3 text-left transition"
-								style="
-									background: {selected ? 'color-mix(in srgb, var(--c-accent) 10%, var(--c-bg))' : 'var(--c-bg)'};
-									border-color: {selected ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 45%, transparent)'};
-								"
+								class="flex w-full items-start gap-2.5 py-2.5 text-left transition"
+								style="border-color: color-mix(in srgb, var(--c-border) 28%, transparent)"
 								onclick={() => setQhResumeMode(opt.id)}
 							>
 								<span
@@ -521,7 +521,12 @@
 									{/if}
 								</span>
 								<div>
-									<div class="font-semibold" style="color: var(--c-text)">{opt.title}</div>
+									<div
+										class="font-semibold"
+										style="color: {selected ? 'var(--c-accent)' : 'var(--c-text)'}"
+									>
+										{opt.title}
+									</div>
 									<div class="mt-0.5 text-[11px]" style="color: var(--c-muted)">{opt.desc}</div>
 								</div>
 							</button>
@@ -529,7 +534,10 @@
 					</div>
 
 					{#if qhDraft.resume_mode === 'saved_groups'}
-						<div class="space-y-2 rounded-xl border p-3" style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)">
+						<div
+							class="ml-2 space-y-2 border-l-2 pl-3"
+							style="border-color: color-mix(in srgb, var(--c-cyan) 50%, transparent)"
+						>
 							<div class="text-xs font-semibold" style="color: var(--c-subtext)">
 								Select Saved Group(s) to Start at {qhDraft.end_time}
 							</div>
@@ -538,16 +546,10 @@
 									No saved groups found yet. Save a group in Models first.
 								</p>
 							{:else}
-								<div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+								<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
 									{#each qhAvailableGroups as grp (grp.name)}
 										{@const checked = qhDraft.resume_groups.includes(grp.name)}
-										<label
-											class="flex cursor-pointer items-start gap-2 rounded-lg border p-2 text-xs transition select-none"
-											style="
-												background: {checked ? 'color-mix(in srgb, var(--c-cyan) 12%, var(--c-surface))' : 'var(--c-surface)'};
-												border-color: {checked ? 'var(--c-cyan)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
-											"
-										>
+										<label class="flex cursor-pointer items-start gap-2 py-0.5 text-xs select-none">
 											<input
 												type="checkbox"
 												checked={checked}
@@ -555,7 +557,12 @@
 												class="mt-0.5 accent-[var(--c-cyan)]"
 											/>
 											<div class="min-w-0">
-												<div class="truncate font-mono font-semibold" style="color: var(--c-text)">{grp.name}</div>
+												<div
+													class="truncate font-mono font-semibold"
+													style="color: {checked ? 'var(--c-cyan)' : 'var(--c-text)'}"
+												>
+													{grp.name}
+												</div>
 												{#if grp.model}
 													<div class="truncate text-[10px]" style="color: var(--c-muted)">{grp.model}</div>
 												{/if}
@@ -597,12 +604,12 @@
 								Saved in Uplink state
 							{/if}
 						</div>
-						<div class="flex items-center gap-2">
+						<div class="flex items-center gap-3">
 							{#if qhDirty && qhStatus}
 								<button
 									type="button"
-									class="min-h-9 rounded-xl border px-3 text-xs font-medium"
-									style="border-color: var(--c-border); color: var(--c-muted)"
+									class="min-h-9 px-2 text-xs font-medium transition hover:underline"
+									style="color: var(--c-muted)"
 									onclick={() => qhStatus && syncQhDraft(qhStatus)}
 								>
 									Reset
@@ -610,7 +617,7 @@
 							{/if}
 							<button
 								type="button"
-								class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
+								class="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
 								style="background: var(--c-accent); color: var(--c-bg)"
 								disabled={qhSaving || qhDraft.start_time === qhDraft.end_time}
 								onclick={saveQuietHours}
@@ -622,7 +629,10 @@
 					</div>
 
 					{#if qhStatus && (qhStatus.last_event || qhStatus.last_unloaded_at || qhStatus.last_resumed_at || qhStatus.last_error)}
-						<div class="space-y-1 rounded-xl p-3 font-mono text-[11px]" style="background: var(--c-bg); color: var(--c-subtext)">
+						<div
+							class="tabular space-y-1 border-t pt-2.5 font-mono text-[11px]"
+							style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent); color: var(--c-subtext)"
+						>
 							{#if qhStatus.last_event}
 								<div><span style="color: var(--c-muted)">Last event:</span> {qhStatus.last_event}</div>
 							{/if}

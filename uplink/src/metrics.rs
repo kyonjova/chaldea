@@ -117,6 +117,8 @@ struct GroupHistory {
 pub struct PersistedGroupModel {
     pub model_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<crate::prom::ModelMetadata>,
     #[serde(default)]
     pub updated_at: u64,
@@ -610,12 +612,14 @@ fn ups_series(points: &[UpsPoint]) -> Value {
 }
 
 impl Inner {
-    /// Update `persisted_models` for `group` when `model_id` or `meta` carries new information.
-    /// Returns `true` when the on-disk `state/group-models.json` snapshot should be rewritten.
+    /// Update `persisted_models` for `group` when `model_id`, `core`, or `meta` carries new
+    /// information. Returns `true` when the on-disk `state/group-models.json` snapshot should be
+    /// rewritten.
     fn record_persisted_model(
         &mut self,
         group: &str,
         model_id: &str,
+        core: Option<&str>,
         meta: Option<&crate::prom::ModelMetadata>,
         now_ms: u64,
     ) -> bool {
@@ -624,12 +628,19 @@ impl Inner {
         if group.is_empty() || model_id.is_empty() {
             return false;
         }
+        let clean_core = core.map(str::trim).filter(|s| !s.is_empty());
         if let Some(existing) = self.persisted_models.get(group)
             && existing.model_id == model_id
+            && (clean_core.is_none() || existing.core.as_deref() == clean_core)
             && (meta.is_none() || existing.metadata.as_ref() == meta)
         {
             return false;
         }
+        let next_core = clean_core.map(str::to_owned).or_else(|| {
+            self.persisted_models
+                .get(group)
+                .and_then(|p| p.core.clone())
+        });
         let next_meta = match (meta, self.persisted_models.get(group)) {
             (Some(m), _) => Some(m.clone()),
             (None, Some(prev)) if prev.model_id == model_id => prev.metadata.clone(),
@@ -639,6 +650,7 @@ impl Inner {
             group.to_owned(),
             PersistedGroupModel {
                 model_id: model_id.to_owned(),
+                core: next_core,
                 metadata: next_meta,
                 updated_at: now_ms,
             },
@@ -800,7 +812,7 @@ impl Inner {
             }
         }
         for (group_name, model_id) in observed_models {
-            if self.record_persisted_model(&group_name, &model_id, None, now_ms) {
+            if self.record_persisted_model(&group_name, &model_id, None, None, now_ms) {
                 registry_changed = true;
             }
         }
@@ -1134,9 +1146,17 @@ impl Store {
             inner.saved_groups_at = Some(Instant::now());
             let mut changed = false;
             for g in saved {
-                if let Some(model) = g.model.as_deref()
-                    && inner.record_persisted_model(&g.name, model, None, now_ms)
+                let core = Some(g.core.as_str()).filter(|s| !s.trim().is_empty());
+                if let Some(model) = g.model.as_deref() {
+                    if inner.record_persisted_model(&g.name, model, core, None, now_ms) {
+                        changed = true;
+                    }
+                } else if let Some(core_id) = core.map(str::trim)
+                    && let Some(existing) = inner.persisted_models.get_mut(g.name.trim())
+                    && existing.core.as_deref() != Some(core_id)
                 {
+                    existing.core = Some(core_id.to_owned());
+                    existing.updated_at = now_ms;
                     changed = true;
                 }
             }
@@ -1729,7 +1749,7 @@ impl Store {
                 group.detail = Some(detail);
             }
             if let Some(meta) = updated_meta {
-                inner.record_persisted_model(name, &meta.id, Some(&meta), now_ms)
+                inner.record_persisted_model(name, &meta.id, None, Some(&meta), now_ms)
             } else {
                 false
             }
@@ -2476,6 +2496,151 @@ pub(crate) mod tests {
         let corrupt = Store::new();
         corrupt.attach_model_registry(&dir);
         assert!(corrupt.persisted_models_snapshot().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_group_models_records_core_id_and_loads_legacy_files_without_core() {
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-metrics-core-id-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy `group-models.json` lacking `"core"` loads cleanly with `core: None`.
+        let legacy_json = json!({
+            "schema_version": 1,
+            "groups": {
+                "legacy": {
+                    "model_id": "Legacy-LLM",
+                    "updated_at": 1000
+                }
+            }
+        });
+        std::fs::write(
+            dir.join("group-models.json"),
+            serde_json::to_string(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let store = Store::new();
+        store.attach_model_registry(&dir);
+        let initial = store.persisted_models_snapshot();
+        assert_eq!(initial["legacy"].model_id, "Legacy-LLM");
+        assert_eq!(initial["legacy"].core, None);
+
+        // 2. `set_saved_groups` populates `core` both for a dormant entry without `Saved::model`
+        //    and for a saved group carrying both `model` and `core`.
+        store.set_saved_groups(&[
+            Saved {
+                name: "legacy".into(),
+                core: "nvidia/Legacy-LLM@gb10".into(),
+                state: "stopped".into(),
+                model: None,
+                url: None,
+                nodes: vec!["spark-0".into()],
+            },
+            Saved {
+                name: "qwen38".into(),
+                core: "nvidia/Qwen3.8-Flash-Next@gb10-tp2".into(),
+                state: "running".into(),
+                model: Some("Qwen3.8-Flash-Next".into()),
+                url: Some("http://spark-0:7777".into()),
+                nodes: vec!["spark-0".into(), "spark-1".into()],
+            },
+            Saved {
+                name: "nocore".into(),
+                core: String::new(),
+                state: "stopped".into(),
+                model: Some("NoCore-Model".into()),
+                url: None,
+                nodes: vec!["spark-0".into()],
+            },
+        ]);
+
+        // 3. Subsequent `set_group_detail` enriches metadata without clobbering persisted `core`.
+        store.ingest(&Sample {
+            cluster: "spark".into(),
+            at: 20_000,
+            nodes: vec![crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: Vec::new(),
+                groups: vec![SampleGroup {
+                    id: "launch-qwen".into(),
+                    name: "qwen38".into(),
+                    rank: 0,
+                    running: true,
+                    sleeping: false,
+                    sleep_level: None,
+                    exit: None,
+                    uptime_seconds: 5,
+                    metrics_at: Some(20_000),
+                    metrics: Some(Counters::default()),
+                    model: Some("Qwen3.8-Flash-Next".into()),
+                }],
+            }],
+        });
+        store.set_group_detail(
+            "qwen38",
+            "launch-qwen",
+            FlareDetail {
+                model: crate::prom::ModelMetadata {
+                    id: "Qwen3.8-Flash-Next".into(),
+                    max_model_len: Some(131_072),
+                    ..Default::default()
+                },
+                ..FlareDetail::default()
+            },
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("group-models.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "group-models.json must be mode 0600");
+        }
+
+        // Verify `core: None` is omitted from serialized JSON (`skip_serializing_if`).
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("group-models.json")).unwrap())
+                .unwrap();
+        assert!(
+            !on_disk["groups"]["nocore"]
+                .as_object()
+                .unwrap()
+                .contains_key("core"),
+            "core: None must be omitted from group-models.json: {on_disk}"
+        );
+
+        // 4. Fresh Store after restart recovers persisted `core` IDs and metadata intact.
+        let restarted = Store::new();
+        restarted.attach_model_registry(&dir);
+        let reloaded = restarted.persisted_models_snapshot();
+        assert_eq!(
+            reloaded["legacy"].core.as_deref(),
+            Some("nvidia/Legacy-LLM@gb10")
+        );
+        assert_eq!(
+            reloaded["qwen38"].core.as_deref(),
+            Some("nvidia/Qwen3.8-Flash-Next@gb10-tp2")
+        );
+        assert_eq!(
+            reloaded["qwen38"]
+                .metadata
+                .as_ref()
+                .and_then(|m| m.max_model_len),
+            Some(131_072)
+        );
+        assert_eq!(reloaded["nocore"].core, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

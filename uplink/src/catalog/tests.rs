@@ -1988,3 +1988,244 @@ exit 1
     assert!(text.contains("spark-1: 397.7 MiB (417000000 B)"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn remote_flare_cmdline_enforces_realpath_containment_before_exec() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-remote-realpath-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let bin_dir = dir.join("bin");
+    let root_dir = dir.join("cores");
+    let outside_dir = dir.join("outside");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&root_dir).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let inside_file = root_dir.join("good.safetensors");
+    fs::write(&inside_file, b"ok").unwrap();
+    let outside_file = outside_dir.join("secret.safetensors");
+    fs::write(&outside_file, b"secret").unwrap();
+    let escape_link = root_dir.join("escape.safetensors");
+    std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+
+    let flare_called = dir.join("flare.called");
+    let stub_flare = bin_dir.join("flare");
+    fs::write(
+        &stub_flare,
+        format!(
+            "#!/bin/sh\necho \"$@\" > \"{}\"\necho '{{\"ok\":true}}'\n",
+            flare_called.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&stub_flare, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let roots = vec![root_dir.clone()];
+
+    // 1. Symlink inside allowed root pointing outside MUST fail closed before exec'ing `flare`.
+    let args_escape = vec![
+        "inspect".to_owned(),
+        escape_link.display().to_string(),
+        "--frontend".to_owned(),
+        "--json".to_owned(),
+    ];
+    let cmd_escape = build_remote_flare_cmdline_with_containment(
+        &args_escape,
+        Some(&escape_link.display().to_string()),
+        &roots,
+    );
+    assert!(cmd_escape.contains("realpath -e --"));
+    let (script_part, _) = cmd_escape.split_once(" _ ").unwrap();
+    assert!(!script_part.contains(&escape_link.display().to_string()));
+    assert!(
+        script_part.find("realpath -e --").unwrap() < script_part.find("exec \"$BIN\"").unwrap()
+    );
+
+    let out_escape = std::process::Command::new("sh")
+        .args(["-c", &cmd_escape])
+        .env("HOME", &dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_escape.status.code(),
+        Some(40),
+        "expected exit 40 on symlink escape, stderr: {}",
+        String::from_utf8_lossy(&out_escape.stderr)
+    );
+    assert!(
+        !flare_called.exists(),
+        "flare binary must NOT be executed when remote symlink escapes allowed root"
+    );
+
+    // 2. Contained real file passes `realpath -e --` check and executes `flare`.
+    let args_ok = vec![
+        "plan".to_owned(),
+        inside_file.display().to_string(),
+        "--offline".to_owned(),
+        "--json".to_owned(),
+    ];
+    let cmd_ok = build_remote_flare_cmdline_with_containment(
+        &args_ok,
+        Some(&inside_file.display().to_string()),
+        &roots,
+    );
+    let out_ok = std::process::Command::new("sh")
+        .args(["-c", &cmd_ok])
+        .env("HOME", &dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "expected contained file to succeed, stderr: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert!(flare_called.exists());
+    let _ = fs::remove_file(&flare_called);
+
+    // 3. Repo reference (core_path = None) skips realpath check and executes `flare`.
+    let args_repo = vec![
+        "inspect".to_owned(),
+        "nvidia/Qwen3.8@gb10".to_owned(),
+        "--frontend".to_owned(),
+        "--json".to_owned(),
+    ];
+    let cmd_repo = build_remote_flare_cmdline_with_containment(&args_repo, None, &roots);
+    let out_repo = std::process::Command::new("sh")
+        .args(["-c", &cmd_repo])
+        .env("HOME", &dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .output()
+        .unwrap();
+    assert!(
+        out_repo.status.success(),
+        "expected repo ref to succeed, stderr: {}",
+        String::from_utf8_lossy(&out_repo.stderr)
+    );
+    assert!(flare_called.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn describe_local_core_multi_deployment_fallback_passes_unverified_and_parses_deployment_ids()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-describe-unverified-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let argv_log = dir.join("flare-argv.log");
+    let fake_flare = dir.join("fake-flare-inspect.sh");
+    // Mirrors upstream `ModelStore::inspect`: calling `flare inspect <CORE> --json` without
+    // `--unverified` or `--deployment` fails with the same `--deployment` ambiguity error, whereas
+    // `flare inspect <CORE> --unverified --json` emits the top-level `deployments[].id` array.
+    fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             if [ \"$1\" != \"inspect\" ]; then exit 1; fi\n\
+             shift 2\n\
+             has_frontend=0\n\
+             has_unverified=0\n\
+             dep=\"\"\n\
+             prev=\"\"\n\
+             for a in \"$@\"; do\n\
+               if [ \"$a\" = \"--frontend\" ]; then has_frontend=1\n\
+               elif [ \"$a\" = \"--unverified\" ]; then has_unverified=1\n\
+               elif [ \"$prev\" = \"--deployment\" ]; then dep=\"$a\"\n\
+               fi\n\
+               prev=\"$a\"\n\
+             done\n\
+             if [ \"$has_frontend\" = \"1\" ] && [ -z \"$dep\" ]; then\n\
+               echo \"error: core has multiple deployments; pass --deployment <ID>\" >&2\n\
+               exit 2\n\
+             fi\n\
+             if [ \"$has_frontend\" = \"0\" ] && [ -z \"$dep\" ]; then\n\
+               if [ \"$has_unverified\" != \"1\" ]; then\n\
+                 echo \"error: core has multiple deployments; pass --deployment <ID>\" >&2\n\
+                 exit 2\n\
+               fi\n\
+               echo '{{\"deployments\":[{{\"id\":\"gb10-tp1-resident\",\"tensor_parallel\":1}},{{\"id\":\"gb10-tp1-pool\",\"tensor_parallel\":1}}]}}'\n\
+               exit 0\n\
+             fi\n\
+             echo \"{{\\\"deployment\\\":\\\"$dep\\\",\\\"frontend\\\":{{\\\"reasoning\\\":{{\\\"parser\\\":\\\"qwen3\\\"}},\\\"reasoning_effort\\\":{{\\\"values\\\":[\\\"low\\\",\\\"high\\\"],\\\"default_value\\\":\\\"high\\\"}},\\\"speech\\\":null}}}}\"\n\
+             exit 0\n",
+            argv_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_flare, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut keys = crate::keys::Keys::open(&dir).unwrap();
+    let _ = keys.create("ops").unwrap();
+    let mut cfg = crate::config::Config {
+        flare: fake_flare.clone(),
+        ..crate::config::Config::default()
+    };
+    cfg.topology.nodes = vec![crate::sys::hostname_short()];
+    let app = Arc::new(App::new(
+        cfg,
+        crate::flare::Flare::cli(fake_flare, None, Vec::new()),
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+
+    let resp = describe_local_core(
+        &app,
+        CoreDescribeRequest {
+            core: "acme/multi-core@unified".into(),
+            node: None,
+            deployment: None,
+        },
+    )
+    .await
+    .expect("multi-deployment fallback with --unverified should succeed");
+
+    assert_eq!(resp.deployment.as_deref(), Some("gb10-tp1-resident"));
+    assert_eq!(
+        resp.deployments,
+        vec!["gb10-tp1-resident".to_owned(), "gb10-tp1-pool".to_owned()]
+    );
+    assert_eq!(
+        resp.reasoning_effort
+            .as_ref()
+            .and_then(|r| r.default_value.as_deref()),
+        Some("high")
+    );
+
+    let logged = fs::read_to_string(&argv_log).unwrap();
+    let calls: Vec<&str> = logged.lines().collect();
+    assert_eq!(calls.len(), 3, "expected 3 flare inspect calls: {logged}");
+    assert_eq!(
+        calls[0],
+        "inspect acme/multi-core@unified --frontend --json"
+    );
+    assert_eq!(
+        calls[1],
+        "inspect acme/multi-core@unified --unverified --json"
+    );
+    assert_eq!(
+        calls[2],
+        "inspect acme/multi-core@unified --frontend --json --deployment gb10-tp1-resident"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

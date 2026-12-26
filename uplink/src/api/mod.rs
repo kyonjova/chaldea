@@ -861,8 +861,9 @@ define_protected_routes! {
     "/api/gateway/idle-unload" => { POST: system::set_idle_unload => Admin },
     "/api/groups" => { GET: groups::groups => Read },
     "/api/groups/crash/dismiss" => { POST: groups::dismiss_crash => Control },
-    // Pure dry-run preview builder (zero side effects).
+    // Pure dry-run preview builders (zero side effects).
     "/api/groups/build-command" => { POST: groups::build_group_command => Read },
+    "/api/groups/plan" => { POST: groups::plan_group => Read },
     "/api/groups/launch" => { POST: groups::launch_group => Admin },
     "/api/groups/{name}" => { DELETE: groups::remove_group => Admin },
     "/api/groups/{name}/start" => { POST: groups::start_group => Control },
@@ -915,6 +916,7 @@ define_protected_routes! {
     "/api/catalog/recipes" => { GET: cores::get_catalog_recipes => Read },
     "/api/catalog/cores" => { GET: cores::get_catalog_cores => Read },
     "/api/catalog/cores/inspect" => { GET: cores::inspect_catalog_core => Read },
+    "/api/catalog/cores/describe" => { POST: cores::describe_catalog_core => Read },
     "/api/catalog/ignition" => { GET: cores::get_ignition => Read },
     "/api/catalog/ignition/validate" => { POST: cores::validate_ignition => Read },
     "/api/catalog/ignition/help" => { GET: cores::get_ignition_help => Read },

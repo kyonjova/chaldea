@@ -37,7 +37,7 @@
 </script>
 
 <section
-	class="cockpit-card flex min-w-0 flex-col gap-3 overflow-hidden p-3.5 sm:p-4"
+	class="cockpit-card flex min-w-0 flex-col gap-2.5 overflow-hidden p-3.5 sm:p-4"
 	style="border-color: {!node.reachable
 		? 'var(--c-crimson)'
 		: rdma.warn
@@ -47,7 +47,15 @@
 	<!-- Header -->
 	<div class="flex items-center justify-between gap-2">
 		<div class="flex min-w-0 items-center gap-2">
-			<span class="text-sm font-bold" style="color: var(--c-accent)">»</span>
+			<span
+				class="h-2 w-2 shrink-0 rounded-full"
+				style="background: {!node.reachable
+					? 'var(--c-crimson)'
+					: rdma.warn
+						? 'var(--c-amber)'
+						: 'var(--c-ok)'}"
+				title={!node.reachable ? 'Offline' : rdma.warn ? 'RDMA warning' : 'Online'}
+			></span>
 			<h3 class="truncate text-sm font-bold tracking-wide" style="color: var(--c-text)">
 				{name}
 			</h3>
@@ -58,34 +66,30 @@
 			{/if}
 		</div>
 
-		<div class="flex shrink-0 items-center gap-1.5 text-[11px] font-medium">
+		<div class="tabular flex shrink-0 items-center gap-1.5 font-mono text-[11px]">
 			{#if rdmaLinks.length > 0}
 				<span
-					class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 tabular"
-					style="
-						background: {rdma.warn
-						? 'color-mix(in srgb, var(--c-amber) 18%, transparent)'
-						: 'var(--c-surface-alt)'};
-						color: {rdma.warn ? 'var(--c-amber)' : 'var(--c-ok)'};
-					"
+					class="inline-flex items-center gap-1 font-medium"
+					style="color: {rdma.warn ? 'var(--c-amber)' : 'var(--c-subtext)'}"
 					title={rdmaLinks.map(formatRdmaLinkTooltip).join('\n')}
 				>
-					<Network class="h-3 w-3" />
+					<Network class="h-3 w-3" style="color: {rdma.warn ? 'var(--c-amber)' : 'var(--c-ok)'}" />
 					{rdma.active}/{rdma.total}×{rdmaLinks[0]?.rate_gbps ?? 200}G{rdma.badgeSuffix}
 				</span>
 			{/if}
 			{#if gpu?.pstate}
-				<span
-					class="rounded-full px-2 py-0.5 font-mono text-[11px]"
-					style="background: var(--c-surface-alt); color: var(--c-cyan)"
-				>
-					{gpu.pstate}
-				</span>
+				{#if rdmaLinks.length > 0}
+					<span style="color: var(--c-muted)">·</span>
+				{/if}
+				<span style="color: var(--c-muted)">{gpu.pstate}</span>
 			{/if}
 			{#if !node.reachable}
+				{#if rdmaLinks.length > 0 || gpu?.pstate}
+					<span style="color: var(--c-muted)">·</span>
+				{/if}
 				<span
-					class="inline-flex items-center gap-1 rounded-full px-2 py-0.5"
-					style="background: color-mix(in srgb, var(--c-crimson) 20%, transparent); color: var(--c-crimson)"
+					class="inline-flex items-center gap-1 font-semibold"
+					style="color: var(--c-crimson)"
 				>
 					<AlertTriangle class="h-3 w-3" /> Offline
 				</span>
@@ -94,17 +98,20 @@
 	</div>
 
 	<!-- Metric Bars -->
-	<div class="space-y-2 text-xs">
+	<dl
+		class="space-y-2 border-t pt-2.5 text-xs"
+		style="border-color: color-mix(in srgb, var(--c-border) 28%, transparent)"
+	>
 		<!-- GPU Row: % · SM/Max MHz · GPU Temp -->
 		<div class="grid grid-cols-[2.4rem_1fr_auto] items-center gap-2.5">
-			<span class="font-mono font-semibold" style="color: var(--c-subtext)">GPU</span>
-			<div class="cockpit-track h-2.5 overflow-hidden rounded-full">
+			<dt class="font-mono font-semibold" style="color: var(--c-subtext)">GPU</dt>
+			<dd class="h-1.5 overflow-hidden" style="background: var(--c-bg)">
 				<div
-					class="h-full rounded-full transition-[width] duration-300"
+					class="h-full transition-[width] duration-300"
 					style="width: {gpuPct}%; background: {rampUsage(theme, gpuPct)}"
 				></div>
-			</div>
-			<div class="tabular flex items-center gap-2 font-mono text-[11.5px]">
+			</dd>
+			<dd class="tabular flex items-center gap-2 font-mono text-[11.5px]">
 				<span class="w-8 text-right font-semibold" style="color: {rampUsage(theme, gpuPct)}">
 					{gpuPct}%
 				</span>
@@ -118,19 +125,19 @@
 						{Math.round(gpuTemp)}°C
 					</span>
 				{/if}
-			</div>
+			</dd>
 		</div>
 
 		<!-- CPU Row: % · CPU Temp -->
 		<div class="grid grid-cols-[2.4rem_1fr_auto] items-center gap-2.5">
-			<span class="font-mono font-semibold" style="color: var(--c-subtext)">CPU</span>
-			<div class="cockpit-track h-2.5 overflow-hidden rounded-full">
+			<dt class="font-mono font-semibold" style="color: var(--c-subtext)">CPU</dt>
+			<dd class="h-1.5 overflow-hidden" style="background: var(--c-bg)">
 				<div
-					class="h-full rounded-full transition-[width] duration-300"
+					class="h-full transition-[width] duration-300"
 					style="width: {cpuPct}%; background: {rampUsage(theme, cpuPct)}"
 				></div>
-			</div>
-			<div class="tabular flex items-center gap-2 font-mono text-[11.5px]">
+			</dd>
+			<dd class="tabular flex items-center gap-2 font-mono text-[11.5px]">
 				<span class="w-8 text-right font-semibold" style="color: {rampUsage(theme, cpuPct)}">
 					{cpuPct}%
 				</span>
@@ -139,33 +146,33 @@
 						{Math.round(cpuTemp)}°C
 					</span>
 				{/if}
-			</div>
+			</dd>
 		</div>
 
 		<!-- RAM Row -->
 		<div class="grid grid-cols-[2.4rem_1fr_auto] items-center gap-2.5">
-			<span class="font-mono font-semibold" style="color: var(--c-subtext)">RAM</span>
-			<div class="cockpit-track h-2.5 overflow-hidden rounded-full">
+			<dt class="font-mono font-semibold" style="color: var(--c-subtext)">RAM</dt>
+			<dd class="h-1.5 overflow-hidden" style="background: var(--c-bg)">
 				<div
-					class="h-full rounded-full transition-[width] duration-300"
+					class="h-full transition-[width] duration-300"
 					style="width: {memPct}%; background: {rampUsage(theme, memPct)}"
 				></div>
-			</div>
-			<div class="tabular flex items-center gap-2 font-mono text-[11.5px]">
+			</dd>
+			<dd class="tabular flex items-center gap-2 font-mono text-[11.5px]">
 				<span class="w-8 text-right font-semibold" style="color: {rampUsage(theme, memPct)}">
 					{memPct}%
 				</span>
 				<span style="color: var(--c-subtext)">
 					{fmtGib(memUsed, 0)}/{fmtGib(memTotal, 0)}
 				</span>
-			</div>
+			</dd>
 		</div>
-	</div>
+	</dl>
 
 	<!-- Footer: Processes, Services, Disk Free & Throttle warnings -->
 	<div
 		class="flex flex-wrap items-center justify-between gap-2 border-t pt-2 font-mono text-[11px]"
-		style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
+		style="border-color: color-mix(in srgb, var(--c-border) 28%, transparent)"
 	>
 		<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
 			{#if gpu?.procs && gpu.procs.length > 0}
@@ -185,19 +192,16 @@
 
 			{#each services as svc (svc.id)}
 				<span class="inline-flex items-center gap-1" style="color: var(--c-muted)">
-					<span
-						class="h-1.5 w-1.5 rounded-full"
-						style="background: {svc.state === 'ready' ? 'var(--c-ok)' : 'var(--c-border)'}"
-					></span>
+					<span style="color: {svc.state === 'ready' ? 'var(--c-ok)' : 'var(--c-border)'}">•</span>
 					{svc.id}
 				</span>
 			{/each}
 		</div>
 
-		<div class="flex items-center gap-2">
+		<div class="flex items-center gap-2.5">
 			{#if node.disk_free != null}
 				<span
-					class="inline-flex items-center gap-1 tabular"
+					class="tabular inline-flex items-center gap-1"
 					style="color: var(--c-muted)"
 					title="Free disk space"
 				>
@@ -206,10 +210,7 @@
 				</span>
 			{/if}
 			{#if activeThrottle.length > 0}
-				<span
-					class="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
-					style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)"
-				>
+				<span class="text-[10.5px] font-semibold uppercase" style="color: var(--c-amber)">
 					!{activeThrottle[0]}
 				</span>
 			{/if}

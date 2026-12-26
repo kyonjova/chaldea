@@ -37,6 +37,16 @@
 		'settings'
 	];
 
+	let categoryCounts = $derived.by(() => {
+		const counts: Record<string, number> = { all: auditEntries.length };
+		for (const entry of auditEntries) {
+			if (entry.category) {
+				counts[entry.category] = (counts[entry.category] ?? 0) + 1;
+			}
+		}
+		return counts;
+	});
+
 	let filteredAudit = $derived(
 		auditCategory === 'all'
 			? auditEntries
@@ -79,39 +89,45 @@
 </script>
 
 		<!-- TAB 3: Live Audit Timeline & Redacted Config -->
-		<section class="cockpit-card space-y-3 p-4">
-			<div class="flex flex-wrap items-center justify-between gap-2">
+		<section class="cockpit-card overflow-hidden">
+			<div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
 				<div class="flex items-center gap-2 text-xs font-bold uppercase" style="color: var(--c-accent)">
 					<History class="h-4 w-4" />
 					Live Activity &amp; Audit Timeline
 				</div>
-				<div class="flex flex-wrap gap-1">
-					{#each auditCategories as cat (cat)}
-						<button
-							type="button"
-							class="rounded-lg px-2.5 py-1 text-[11px] font-medium capitalize transition"
-							style="
-								background: {auditCategory === cat ? 'var(--c-surface-alt)' : 'var(--c-bg)'};
-								color: {auditCategory === cat ? 'var(--c-accent)' : 'var(--c-muted)'};
-							"
-							onclick={() => (auditCategory = cat)}
-						>
-							{cat}
-						</button>
-					{/each}
-				</div>
+				<label class="inline-flex items-center gap-2 text-[11px]" style="color: var(--c-muted)">
+					<span>Category</span>
+					<select
+						bind:value={auditCategory}
+						aria-label="Filter audit category"
+						class="tabular min-h-8 rounded-md border px-2 py-1 font-mono text-xs outline-none"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+					>
+						{#each auditCategories as cat (cat)}
+							<option value={cat}>
+								{cat === 'all' ? 'All categories' : cat} ({categoryCounts[cat] ?? 0})
+							</option>
+						{/each}
+					</select>
+				</label>
 			</div>
 
-			<div class="divide-y rounded-xl" style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 30%, transparent)">
+			<div
+				class="divide-y border-t"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+			>
 				{#if filteredAudit.length === 0}
 					<p class="p-6 text-center text-xs" style="color: var(--c-muted)">No audit entries in this category.</p>
 				{:else}
 					{#each filteredAudit as entry, idx (idx)}
-						<div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 font-mono text-xs">
-							<div class="flex flex-wrap items-center gap-2">
+						<div
+							class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 font-mono text-xs"
+							style="border-color: color-mix(in srgb, var(--c-border) 25%, transparent)"
+						>
+							<div class="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
 								<span class="tabular text-[11px]" style="color: var(--c-muted)">{fmtTs(entry.at)}</span>
 								{#if entry.category}
-									<span class="cockpit-pill px-2 py-0.5 text-[10px]" style="color: var(--c-cyan)">{entry.category}</span>
+									<span class="text-[11px]" style="color: var(--c-cyan)">{entry.category}</span>
 								{/if}
 								<span class="font-semibold" style="color: var(--c-text)">
 									{entry.kind || entry.event || 'action'}

@@ -1518,4 +1518,77 @@ mod tests {
         assert!(plain.contains("parked 2"), "missing parked count: {plain}");
         assert!(plain.contains("rej 3"), "missing rejections count: {plain}");
     }
+
+    #[test]
+    fn flare_card_renders_video_in_badge_for_video_input_vlm() {
+        let mut st = demo_state();
+        let payload = json!({
+            "cluster": "sparks",
+            "groups": {
+                "glm53f": {
+                    "launch": "qwenvl-20261203T220000Z-6014",
+                    "model": "Qwen3-VL-32B",
+                    "running": true,
+                    "serving": true,
+                    "latest": {
+                        "prefill_tps": 900.0,
+                        "generation_tps": 52.0,
+                        "active": 1,
+                        "pending": 0,
+                        "completed": 10,
+                        "failed": 0,
+                        "kv_total_tokens": 500_000,
+                        "kv_free_tokens": 300_000,
+                        "kv_cached_tokens": 100_000
+                    },
+                    "detail": {
+                        "url": "http://spark-0:7777",
+                        "model": {
+                            "id": "Qwen3-VL-32B",
+                            "max_model_len": 131_072,
+                            "modality": "text+image+video->text",
+                            "input_modalities": ["text", "image", "video"],
+                            "output_modalities": ["text"]
+                        },
+                        "max_concurrency": 8,
+                        "cancelled": 0,
+                        "tps_1m": 50.0,
+                        "checkpoints": 4,
+                        "host_cache_mem_bytes": 0,
+                        "host_cache_disk_bytes": 0,
+                        "host_cache_in_bps": 0.0,
+                        "host_cache_out_bps": 0.0,
+                        "mtp_depths": [],
+                        "draft_rounds": 0,
+                        "graphs": []
+                    }
+                }
+            }
+        });
+        st.apply_live(&payload);
+        let theme = find_theme("obsidian").unwrap();
+        let ctx = RenderCtx {
+            theme,
+            caps: CapStyle::Round,
+            state: &st,
+            logs: None,
+            modal: None,
+            toast: None,
+            paused: false,
+            now_s: 10.0,
+        };
+        let frame = render_frame(&ctx, 140, 34)
+            .replace("\x1b[H", "")
+            .replace("\x1b[J", "");
+        let plain = strip_ansi(&frame);
+        assert!(plain.contains("Vision"), "missing Vision marker: {plain}");
+        assert!(
+            plain.contains("Video-In"),
+            "missing Video-In marker: {plain}"
+        );
+        assert!(
+            !plain.contains("[VIDEO]"),
+            "video-input VLM must not display video-generation [VIDEO] badge: {plain}"
+        );
+    }
 }

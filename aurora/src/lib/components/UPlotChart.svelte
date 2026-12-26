@@ -183,6 +183,11 @@
 		};
 	});
 
+	let hasData = $derived.by(() => {
+		void cluster.historyVersion;
+		return timestamps.length >= 2;
+	});
+
 	let specSig = $derived(
 		specs
 			.map((s) => `${s.label}:${s.color}:${s.fill ?? ''}:${s.unit ?? ''}:${s.width ?? 2}`)
@@ -198,7 +203,16 @@
 		const h = height;
 		const yLo = yMin;
 		const yHi = yMax;
+		const ready = hasData;
 		void specSig;
+		if (!ready) {
+			untrack(() => {
+				plot?.destroy();
+				plot = null;
+				hover = null;
+			});
+			return;
+		}
 		if (ctor && el && themeName && h > 0) {
 			untrack(() => buildPlot(yLo, yHi));
 		}
@@ -207,6 +221,7 @@
 	// Fast Canvas redraw on 1 Hz data updates (including in-place mutated GroupSeries via historyVersion).
 	$effect(() => {
 		void cluster.historyVersion;
+		if (!hasData) return;
 		const data = toAlignedData();
 		if (plot) {
 			plot.setData(data);
@@ -224,8 +239,21 @@
 		{/if}
 	</div>
 	<div class="relative w-full">
-		<div bind:this={container} class="w-full overflow-hidden"></div>
-		{#if hover}
+		<div
+			bind:this={container}
+			class="w-full overflow-hidden"
+			class:invisible={!hasData}
+			style={!hasData ? `height: ${height}px` : undefined}
+		></div>
+		{#if !hasData}
+			<div
+				class="absolute inset-0 flex items-center justify-center text-xs"
+				style="color: var(--c-muted)"
+			>
+				Waiting for telemetry samples…
+			</div>
+		{/if}
+		{#if hasData && hover}
 			<div
 				class="pointer-events-none absolute z-20 w-[170px] rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] shadow-lg backdrop-blur-sm"
 				style="

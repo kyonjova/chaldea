@@ -53,7 +53,8 @@ pub enum StringFormat {
     Any,
     HhMm,
     UpsName,
-    Url,
+    NtfyTopicUrl,
+    BearerToken,
     AbsolutePath,
 }
 
@@ -246,18 +247,18 @@ const FIELDS: &[SettingsField] = &[
         key: "notify.ntfy_url",
         group: "Notifications",
         label: "ntfy topic URL",
-        help: "Write-only ntfy target URL; leave unchanged to keep, or clear to disable alerts.",
+        help: "Write-only ntfy topic URL including the topic path (for example https://ntfy.example/chaldea); leave unchanged to keep, or clear to disable alerts.",
         kind: SettingsKind::Secret {
-            format: StringFormat::Url,
+            format: StringFormat::NtfyTopicUrl,
         },
     },
     SettingsField {
         key: "notify.token",
         group: "Notifications",
         label: "ntfy bearer token",
-        help: "Write-only ntfy access token; never returned by the API.",
+        help: "Write-only raw ntfy access token without a leading 'Bearer ' prefix; never returned by the API.",
         kind: SettingsKind::Secret {
-            format: StringFormat::Any,
+            format: StringFormat::BearerToken,
         },
     },
     SettingsField {
@@ -826,7 +827,8 @@ fn string_format_name(format: StringFormat) -> Option<&'static str> {
         StringFormat::Any => None,
         StringFormat::HhMm => Some("hhmm"),
         StringFormat::UpsName => Some("ups_name"),
-        StringFormat::Url => Some("url"),
+        StringFormat::NtfyTopicUrl => Some("ntfy_topic_url"),
+        StringFormat::BearerToken => Some("bearer_token"),
         StringFormat::AbsolutePath => Some("absolute_path"),
     }
 }
@@ -868,14 +870,12 @@ fn validate_string(
                 )));
             }
         }
-        StringFormat::Url => {
-            if !(value.starts_with("http://") || value.starts_with("https://"))
-                || value.chars().any(char::is_whitespace)
-            {
-                return Err(SettingsError::bad(format!(
-                    "{} must be an http:// or https:// URL without whitespace",
-                    field.label
-                )));
+        StringFormat::NtfyTopicUrl => {
+            return crate::notify::validate_ntfy_topic_url(&value).map_err(SettingsError::bad);
+        }
+        StringFormat::BearerToken => {
+            if crate::notify::has_bearer_prefix(&value) {
+                return Err(SettingsError::bad(crate::notify::BEARER_PREFIX_ERROR));
             }
         }
         StringFormat::AbsolutePath => {
@@ -2728,6 +2728,83 @@ Authorization = "SECONDARY_AUTH_ENV"
                 .map(String::as_str),
             Some("SECONDARY_AUTH_ENV")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_settings_reject_bare_urls_trailing_slashes_and_bearer_prefix() {
+        let dir = temp_dir("notify-validation");
+        let path = dir.join("uplink.toml");
+        std::fs::write(&path, "schema_version = 1\n").unwrap();
+
+        for bad_url in [
+            "https://ntfy.example.com",
+            "https://ntfy.example.com/",
+            "https://ntfy.example.com/chaldea/",
+            "https://ntfy.example.com//chaldea",
+            "https://ntfy.example.com/bad.topic!",
+        ] {
+            let err = update_settings(
+                &dir,
+                &BTreeMap::from([("notify.ntfy_url".to_owned(), json!(bad_url))]),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, SettingsErrorKind::BadRequest, "{bad_url}: {err}");
+            assert!(
+                err.message.contains("topic path"),
+                "{bad_url}: {}",
+                err.message
+            );
+        }
+
+        for bad_token in ["Bearer tk_123", "bearer tk_123", "  BEARER   tk_123"] {
+            let err = update_settings(
+                &dir,
+                &BTreeMap::from([("notify.token".to_owned(), json!(bad_token))]),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.kind,
+                SettingsErrorKind::BadRequest,
+                "{bad_token}: {err}"
+            );
+            assert!(
+                err.message.contains("without a leading 'Bearer ' prefix"),
+                "{bad_token}: {}",
+                err.message
+            );
+        }
+
+        // Valid reverse-proxy topic path and raw token succeed, and view reports formats.
+        let ok = update_settings(
+            &dir,
+            &BTreeMap::from([
+                (
+                    "notify.ntfy_url".to_owned(),
+                    json!("https://proxy.example.com/ntfy/chaldea"),
+                ),
+                ("notify.token".to_owned(), json!("tk_raw_valid")),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(ok.changed_keys, vec!["notify.ntfy_url", "notify.token"]);
+
+        let view = read_settings(&dir).unwrap();
+        let notify_group = view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"] == "Notifications")
+            .unwrap();
+        let fields = notify_group["fields"].as_array().unwrap();
+        let url_field = fields
+            .iter()
+            .find(|f| f["key"] == "notify.ntfy_url")
+            .unwrap();
+        let token_field = fields.iter().find(|f| f["key"] == "notify.token").unwrap();
+        assert_eq!(url_field["format"], "ntfy_topic_url");
+        assert_eq!(token_field["format"], "bearer_token");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

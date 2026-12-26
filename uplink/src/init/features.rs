@@ -540,7 +540,7 @@ fn configure_notify(
         .or(opts.notify_url.as_deref())
         .unwrap_or("");
     let url = prompt_line(
-        "  ntfy topic URL (blank leaves notifications unchanged/disabled)",
+        "  ntfy topic URL (e.g. https://ntfy.example/chaldea; blank leaves notifications unchanged/disabled)",
         default_url,
     )?;
     let url = url.trim();
@@ -548,17 +548,24 @@ fn configure_notify(
         println!("  Notifications left disabled (no ntfy_url).");
         return Ok(false);
     }
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("ntfy topic URL must start with http:// or https://".into());
-    }
+    let url = crate::notify::validate_ntfy_topic_url(url)?;
     let env_path = config_dir.join("uplink.env");
     let has_env_token = crate::cli::parse_uplink_env_file(&env_path)
         .entries
         .iter()
         .any(|(key, value)| key == NTFY_TOKEN_ENV && !value.is_empty());
-    if let Some(token) = prompt_secret("  ntfy Bearer token", has_env_token)? {
-        crate::cli::upsert_env_file(&env_path, NTFY_TOKEN_ENV, &token, true)?;
-        println!("  Wrote {NTFY_TOKEN_ENV} to {}.", env_path.display());
+    if let Some(raw_token) = prompt_secret(
+        "  ntfy Bearer token (raw token, without 'Bearer ' prefix)",
+        has_env_token,
+    )? {
+        if crate::notify::has_bearer_prefix(&raw_token) {
+            println!("  Stripped redundant 'Bearer ' prefix from ntfy token.");
+        }
+        let token = crate::notify::normalize_bearer_token(&raw_token);
+        if !token.is_empty() {
+            crate::cli::upsert_env_file(&env_path, NTFY_TOKEN_ENV, token, true)?;
+            println!("  Wrote {NTFY_TOKEN_ENV} to {}.", env_path.display());
+        }
     }
     let defaults = vec![
         format!("ntfy_url = {url}; token env = {NTFY_TOKEN_ENV} (stored in uplink.env)"),
@@ -1109,19 +1116,16 @@ fn configure_retention(existing_cfg: &Config, table: &mut toml::Table) -> Result
 
 /// Non-interactive upgrade compatibility: write `[notify]` with the supplied URL and defaults.
 pub(super) fn apply_notify_url(url: &str, table: &mut toml::Table) -> Result<bool, Failure> {
-    let url = url.trim();
-    if url.is_empty() {
+    if url.trim().is_empty() {
         return Ok(false);
     }
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err("ntfy topic URL must start with http:// or https://".into());
-    }
+    let url = crate::notify::validate_ntfy_topic_url(url)?;
     let notify = NotifyConfig {
-        ntfy_url: Some(url.to_owned()),
+        ntfy_url: Some(url.clone()),
         ..NotifyConfig::default()
     };
     let mut out = toml::Table::new();
-    out.insert("ntfy_url".into(), toml::Value::String(url.to_owned()));
+    out.insert("ntfy_url".into(), toml::Value::String(url));
     for (key, value) in [
         ("on_start_failure", notify.on_start_failure),
         ("on_unexpected_exit", notify.on_unexpected_exit),
@@ -1334,5 +1338,15 @@ mod tests {
         assert_eq!(*captured.lock().unwrap(), vec!["Bearer fresh-file-token"]);
         assert_eq!(*captured2.lock().unwrap(), vec!["Bearer fresh-file-token"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_notify_url_validates_topic_path() {
+        let mut table = toml::Table::new();
+        assert!(apply_notify_url("https://ntfy.example.com", &mut table).is_err());
+        assert!(apply_notify_url("https://ntfy.example.com/chaldea/", &mut table).is_err());
+        assert!(!table.contains_key("notify"));
+        assert!(apply_notify_url("https://proxy.example.com/ntfy/chaldea", &mut table).unwrap());
+        assert!(table.contains_key("notify"));
     }
 }

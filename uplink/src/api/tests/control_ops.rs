@@ -1504,3 +1504,399 @@ async fn groups_endpoint_selects_sleep_state_strictly_from_selected_launch_id() 
 
     ta.cleanup();
 }
+
+#[tokio::test]
+async fn groups_plan_endpoint_enforces_read_scope_parses_plan_and_maps_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("groups-plan");
+    let mode_file = dir.join("mode.txt");
+    let argv_file = dir.join("argv.txt");
+    let fake_flare = dir.join("fake-flare-plan.sh");
+    let local_node = crate::sys::hostname_short();
+
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+               echo '{{\"cluster\":\"sparks\",\"nodes\":[{{\"name\":\"{local}\",\"reachable\":true,\"groups\":[]}},{{\"name\":\"spark-1\",\"reachable\":true,\"groups\":[]}}],\"saved\":[]}}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"plan\" ]; then\n\
+               echo \"$@\" > \"{argv}\"\n\
+               mode=$(cat \"{mode}\" 2>/dev/null || echo ok)\n\
+               if [ \"$mode\" = \"unsupported\" ]; then\n\
+                 echo \"error: unrecognized subcommand 'plan'\" >&2\n\
+                 exit 2\n\
+               fi\n\
+               if [ \"$mode\" = \"capacity\" ]; then\n\
+                 echo \"error: no deployment fits within 16.00 GiB unified budget\" >&2\n\
+                 exit 1\n\
+               fi\n\
+               cat <<'EOF'\n\
+{{\"deployment\":\"gb10-tp1-pool\",\"candidates\":[{{\"id\":\"gb10-tp1-resident\",\"selected\":false,\"reason\":\"needs 71.02 GiB > 64.00 GiB unified budget\"}},{{\"id\":\"gb10-tp1-pool\",\"selected\":true,\"reason\":\"fits within 64.00 GiB budget\"}}],\"estimates\":{{\"pool_bytes\":43698356224,\"concurrency\":32,\"device_kv_tokens\":262144,\"host_kv_tokens\":0}}}}\n\
+EOF\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            local = local_node,
+            argv = argv_file.display(),
+            mode = mode_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta = TestApp::builder("groups-plan")
+        .dir(dir.clone())
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .scoped_key("reader", KeyScope::Read)
+        .with_config(|cfg| {
+            cfg.topology.nodes = vec![local_node.clone(), "spark-1".into()];
+        })
+        .build();
+    let read_key = ta.key("reader").to_owned();
+
+    // 1. Happy path with Read-scoped key returns structured 200 JSON and strips launch-only flags.
+    std::fs::write(&mode_file, "ok").unwrap();
+    let (st, body) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local","memory_limit":"64G","persistent":true,"name":"qwen38","host":"0.0.0.0","port":7777,"allow_origins":["https://webui.example.com"],"gpus":"0"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["node"], local_node);
+    assert_eq!(body["deployment"], "gb10-tp1-pool");
+    assert_eq!(body["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(body["candidates"][1]["selected"], true);
+    assert_eq!(body["estimates"]["pool_bytes"], 43_698_356_224u64);
+    assert_eq!(body["estimates"]["concurrency"], 32);
+    assert_eq!(body["estimates"]["device_kv_tokens"], 262_144);
+    assert_eq!(body["estimates"]["host_kv_tokens"], 0);
+    assert!(body["raw"].is_object());
+    let seen_argv = std::fs::read_to_string(&argv_file).unwrap();
+    assert!(seen_argv.contains("--offline") && seen_argv.contains("--json"));
+    assert!(!seen_argv.contains("--persistent") && !seen_argv.contains("--allow-origin"));
+
+    // 2. Multi-node request rejected with 400.
+    let (st, multi_err) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local","nodes":["spark-0","spark-1"]}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{multi_err}");
+    assert!(
+        multi_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("single-host")
+    );
+
+    // 3. Capacity / pool failure maps to 422 with sanitized stderr reason.
+    std::fs::write(&mode_file, "capacity").unwrap();
+    let (st, cap_err) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local","memory_limit":"16G"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{cap_err}");
+    assert!(
+        cap_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("16.00 GiB unified budget")
+    );
+
+    // 4. Pre-v0.7.10 flare lacking `plan` subcommand maps to 501 Not Implemented.
+    std::fs::write(&mode_file, "unsupported").unwrap();
+    let (st, unsup_err) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED, "{unsup_err}");
+    assert!(
+        unsup_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("flare plan")
+    );
+
+    ta.cleanup();
+}
+
+#[tokio::test]
+async fn groups_plan_enforces_core_path_containment_and_resolves_local_dir_async() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("groups-plan-contain");
+    let cores_dir = dir.join("cores");
+    let local_core_dir = cores_dir.join("qwen-local");
+    let outside_dir = dir.join("outside");
+    std::fs::create_dir_all(&local_core_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(local_core_dir.join("model.safetensors"), b"stub").unwrap();
+    std::fs::write(outside_dir.join("secret.safetensors"), b"secret").unwrap();
+    let escape_link = cores_dir.join("escape-link");
+    std::os::unix::fs::symlink(&outside_dir, &escape_link).unwrap();
+
+    let argv_file = dir.join("argv.txt");
+    let fake_flare = dir.join("fake-flare-plan-contain.sh");
+    let local_node = crate::sys::hostname_short();
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"plan\" ]; then\n\
+               echo \"$@\" > \"{argv}\"\n\
+               echo '{{\"deployment\":\"gb10-tp1\",\"candidates\":[],\"estimates\":{{}}}}'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            argv = argv_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta = TestApp::builder("groups-plan-contain")
+        .dir(dir.clone())
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .scoped_key("reader", KeyScope::Read)
+        .with_config(|cfg| {
+            cfg.catalog.cores_dir = Some(cores_dir.clone());
+            cfg.topology.nodes = vec![local_node.clone(), "spark-1".into()];
+        })
+        .build();
+    let read_key = ta.key("reader").to_owned();
+
+    // 1. Arbitrary local or peer-prefixed paths outside allowed storage roots fail closed with 400.
+    for bad_core in [
+        "/etc/shadow".to_owned(),
+        "spark-1:/etc/shadow".to_owned(),
+        outside_dir.display().to_string(),
+        format!("spark-1:{}", outside_dir.display()),
+        escape_link.display().to_string(),
+        format!("{}/../outside", cores_dir.display()),
+        "relative/path/too/deep".to_owned(),
+    ] {
+        let (st, err) = post_json(
+            &ta.router,
+            "/api/groups/plan",
+            &read_key,
+            &json!({"core": bad_core}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for core {bad_core:?}, got {st} {err}"
+        );
+    }
+    // Also reject peer-targeted `/etc/shadow` before attempting SSH.
+    let (st, peer_err) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"/etc/shadow","node":"spark-1"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{peer_err}");
+
+    // 2. Contained local core directory resolves asynchronously to `model.safetensors` on local runs.
+    let (st, ok_body) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        &json!({"core": local_core_dir.display().to_string()}).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_body}");
+    let seen_argv = std::fs::read_to_string(&argv_file).unwrap();
+    assert!(
+        seen_argv.contains(
+            &local_core_dir
+                .join("model.safetensors")
+                .display()
+                .to_string()
+        ),
+        "expected async local dir resolution to model.safetensors, got: {seen_argv}"
+    );
+
+    ta.cleanup();
+}
+
+#[tokio::test]
+async fn groups_plan_parses_upstream_v0_7_10_deployment_candidates_ranks_and_device_pools() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("groups-plan-upstream-schema");
+    let fixture_file = dir.join("plan-output.json");
+    let argv_file = dir.join("argv.txt");
+    let fake_flare = dir.join("fake-flare-plan-upstream.sh");
+    let local_node = crate::sys::hostname_short();
+
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"plan\" ]; then\n\
+               echo \"$@\" > \"{argv}\"\n\
+               cat \"{fixture}\"\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            argv = argv_file.display(),
+            fixture = fixture_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta = TestApp::builder("groups-plan-upstream-schema")
+        .dir(dir.clone())
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .scoped_key("reader", KeyScope::Read)
+        .with_config(|cfg| {
+            cfg.topology.nodes = vec![local_node.clone()];
+        })
+        .build();
+    let read_key = ta.key("reader").to_owned();
+
+    // Case 1: Realistic HyperFlare v0.7.10+ `flare plan --offline --json` payload with
+    // `deployment_candidates` (`deployment` + `outcome`), `ranks[].estimated_cache_and_pool_bytes`,
+    // `ranks[].memory_class`, and `estimates.concurrency_reason`.
+    let upstream_payload = json!({
+        "deployment_candidates": [
+            {
+                "deployment": "gb10-tp1-resident",
+                "tensor_parallel": 1,
+                "mode": "resident",
+                "outcome": "rejected",
+                "reason": "needs 71.02 GiB > 64.00 GiB unified budget"
+            },
+            {
+                "deployment": "gb10-tp1-pool",
+                "tensor_parallel": 1,
+                "mode": "pool",
+                "outcome": "selected",
+                "reason": null
+            }
+        ],
+        "ranks": [
+            {
+                "rank": 0,
+                "memory_class": "unified",
+                "fixed_device_bytes": 24_159_191_040u64,
+                "occupied_limit_bytes": 68_719_476_736u64,
+                "estimated_cache_and_pool_bytes": 44_560_285_696u64
+            }
+        ],
+        "estimates": {
+            "concurrency": 24,
+            "concurrency_reason": "capped by KV cache budget",
+            "device_kv_tokens": 196_608,
+            "host_kv_tokens": 65_536,
+            "cache": {
+                "device_pools": [
+                    {"name": "kv_and_weight_pool", "bytes": 40_000_000_000u64}
+                ]
+            }
+        }
+    });
+    std::fs::write(
+        &fixture_file,
+        serde_json::to_string(&upstream_payload).unwrap(),
+    )
+    .unwrap();
+
+    let (st, body) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local","memory_limit":"greedy"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["deployment"], "gb10-tp1-pool", "{body}");
+    assert_eq!(body["candidates"].as_array().unwrap().len(), 2, "{body}");
+    assert_eq!(body["candidates"][0]["id"], "gb10-tp1-resident");
+    assert_eq!(body["candidates"][0]["selected"], false);
+    assert_eq!(
+        body["candidates"][0]["reason"],
+        "needs 71.02 GiB > 64.00 GiB unified budget"
+    );
+    assert_eq!(body["candidates"][1]["id"], "gb10-tp1-pool");
+    assert_eq!(body["candidates"][1]["selected"], true);
+    assert!(body["candidates"][1]["reason"].is_null());
+    assert_eq!(body["estimates"]["pool_bytes"], 44_560_285_696u64);
+    assert_eq!(body["estimates"]["concurrency"], 24);
+    assert_eq!(body["estimates"]["device_kv_tokens"], 196_608);
+    assert_eq!(body["estimates"]["host_kv_tokens"], 65_536);
+    assert_eq!(body["concurrency_reason"], "capped by KV cache budget");
+    assert_eq!(body["memory_class"], "unified");
+    let seen_argv = std::fs::read_to_string(&argv_file).unwrap();
+    assert!(seen_argv.contains("--memory-limit=greedy"), "{seen_argv}");
+
+    // Case 2: Fallback to `estimates.cache.device_pools[].bytes` when `ranks` is absent, and
+    // omit `concurrency_reason` / `memory_class` when absent.
+    let device_pool_payload = json!({
+        "deployment_candidates": [
+            {
+                "deployment": "gb10-tp1-resident",
+                "tensor_parallel": 1,
+                "mode": "resident",
+                "outcome": "selected"
+            }
+        ],
+        "estimates": {
+            "concurrency": 64,
+            "device_kv_tokens": 524_288,
+            "host_kv_tokens": 0,
+            "cache": {
+                "device_pools": [
+                    {"name": "kv_cache", "bytes": 10_737_418_240u64},
+                    {"name": "weight_pool", "bytes": 5_368_709_120u64}
+                ]
+            }
+        }
+    });
+    std::fs::write(
+        &fixture_file,
+        serde_json::to_string(&device_pool_payload).unwrap(),
+    )
+    .unwrap();
+
+    let (st, body2) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body2}");
+    assert_eq!(body2["deployment"], "gb10-tp1-resident");
+    assert_eq!(body2["estimates"]["pool_bytes"], 16_106_127_360u64);
+    assert!(
+        !body2
+            .as_object()
+            .unwrap()
+            .contains_key("concurrency_reason"),
+        "absent concurrency_reason must be omitted: {body2}"
+    );
+    assert!(
+        !body2.as_object().unwrap().contains_key("memory_class"),
+        "absent memory_class must be omitted: {body2}"
+    );
+
+    ta.cleanup();
+}

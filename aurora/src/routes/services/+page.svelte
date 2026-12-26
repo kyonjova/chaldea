@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount, untrack } from 'svelte';
 	import {
-		Boxes,
 		ExternalLink,
 		Layers,
 		Play,
@@ -17,7 +16,6 @@
 	import { apiDelete, apiPost, fetchJsonOrNull } from '$lib/api';
 	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import ModalShell from '$lib/components/ModalShell.svelte';
-	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { CreateServiceRequest, ServiceStatus } from '$lib/types';
 
@@ -274,7 +272,7 @@
 		<div class="flex flex-wrap items-center gap-2">
 			<button
 				type="button"
-				class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110"
+				class="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold transition hover:brightness-110"
 				style="background: var(--c-accent); color: var(--c-bg)"
 				onclick={() => {
 					addError = null;
@@ -287,8 +285,8 @@
 
 			<button
 				type="button"
-				class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
-				style="border-color: var(--c-border); color: var(--c-subtext)"
+				class="inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs font-medium transition hover:underline disabled:opacity-45"
+				style="color: var(--c-subtext)"
 				disabled={refreshing}
 				onclick={() => fetchServices(true)}
 			>
@@ -303,14 +301,26 @@
 		<div class="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
 			<div class="space-y-1">
 				<div class="flex flex-wrap items-center gap-2">
-					<span class="inline-flex items-center gap-1.5 text-xs font-bold tracking-wider uppercase" style="color: var(--c-accent)">
+					<span
+						class="inline-flex items-center gap-1.5 text-xs font-bold tracking-wider uppercase"
+						style="color: var(--c-accent)"
+					>
 						<Layers class="h-3.5 w-3.5" />
 						Full Stack (Flare + ComfyUI)
 					</span>
 					{#if comfyState}
-						<StatusBadge tone={comfyState.state === 'ready' ? 'ok' : 'muted'}>
+						<span
+							class="inline-flex items-center gap-1.5 font-mono text-[11px]"
+							style="color: {comfyState.state === 'ready' ? 'var(--c-ok)' : 'var(--c-muted)'}"
+						>
+							<span
+								class="h-1.5 w-1.5 rounded-full"
+								style="background: {comfyState.state === 'ready'
+									? 'var(--c-ok)'
+									: 'var(--c-border)'}"
+							></span>
 							ComfyUI: {comfyState.state}{comfyState.busy ? ` (${comfyState.running} active)` : ''}
-						</StatusBadge>
+						</span>
 					{/if}
 				</div>
 				<p class="text-xs" style="color: var(--c-muted)">
@@ -321,7 +331,7 @@
 			<div class="flex flex-wrap items-center gap-2">
 				{#if cluster.groups.length > 0}
 					<select
-						class="min-h-10 rounded-xl border px-3 text-xs font-medium outline-none sm:min-h-9"
+						class="min-h-9 rounded-md border px-2.5 text-xs font-medium outline-none"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						bind:value={fullGroup}
 						aria-label="Full stack target group"
@@ -334,8 +344,8 @@
 
 				<button
 					type="button"
-					class="inline-flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45 sm:min-h-9 sm:flex-none"
-					style="background: var(--c-accent); color: var(--c-bg)"
+					class="inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs font-semibold transition hover:underline disabled:opacity-45"
+					style="color: var(--c-accent)"
 					disabled={opRunning || actionId !== null}
 					onclick={() => runFullAction('start')}
 				>
@@ -345,19 +355,19 @@
 
 				<button
 					type="button"
-					class="inline-flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5 disabled:opacity-45 sm:min-h-9 sm:flex-none"
-					style="border-color: var(--c-border); color: var(--c-text)"
+					class="inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs font-medium transition hover:underline disabled:opacity-45"
+					style="color: var(--c-cyan)"
 					disabled={opRunning || actionId !== null}
 					onclick={() => runFullAction('restart')}
 				>
-					<RotateCw class="h-3.5 w-3.5" style="color: var(--c-cyan)" />
+					<RotateCw class="h-3.5 w-3.5" />
 					Restart
 				</button>
 
 				<button
 					type="button"
-					class="inline-flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45 sm:min-h-9 sm:flex-none"
-					style="border-color: var(--c-crimson); color: var(--c-crimson)"
+					class="inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs font-semibold transition hover:underline disabled:opacity-45"
+					style="color: var(--c-crimson)"
 					disabled={opRunning || actionId !== null}
 					onclick={() => runFullAction('stop')}
 				>
@@ -368,91 +378,112 @@
 		</div>
 	</section>
 
-	<!-- Filter, Search & Sort Bar -->
-	<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-		<div class="flex flex-wrap items-center gap-1.5">
+	<!-- Canvas-first Filter, Search & Sort Toolbar -->
+	<div
+		class="flex flex-wrap items-center justify-between gap-3 border-b pb-2.5 text-xs"
+		style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+	>
+		<div class="flex flex-wrap items-center gap-x-4 gap-y-1.5">
 			{#if nodeNames.length > 1}
-				<button
-					type="button"
-					class="rounded-full px-3 py-1 font-medium transition"
-					style="
-						background: {nodeFilter === 'all' ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
-						color: {nodeFilter === 'all' ? 'var(--c-accent)' : 'var(--c-muted)'};
-						border: 1px solid {nodeFilter === 'all' ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
-					"
-					onclick={() => (nodeFilter = 'all')}
-				>
-					All Nodes ({liveServices.length})
-				</button>
-				{#each nodeNames as n (n)}
-					{@const count = liveServices.filter((s) => (s.node || 'controller') === n).length}
+				<div class="flex flex-wrap items-center gap-2.5">
 					<button
 						type="button"
-						class="rounded-full px-3 py-1 font-mono font-medium transition"
+						class="border-b-2 pb-1 font-medium transition"
 						style="
-							background: {nodeFilter === n ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
-							color: {nodeFilter === n ? 'var(--c-accent)' : 'var(--c-muted)'};
-							border: 1px solid {nodeFilter === n ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+							border-color: {nodeFilter === 'all' ? 'var(--c-accent)' : 'transparent'};
+							color: {nodeFilter === 'all' ? 'var(--c-accent)' : 'var(--c-muted)'};
 						"
-						onclick={() => (nodeFilter = n)}
+						onclick={() => (nodeFilter = 'all')}
 					>
-						{n} ({count})
+						All Nodes <span class="tabular">({liveServices.length})</span>
+					</button>
+					{#each nodeNames as n (n)}
+						{@const count = liveServices.filter((s) => (s.node || 'controller') === n).length}
+						<button
+							type="button"
+							class="border-b-2 pb-1 font-mono font-medium transition"
+							style="
+								border-color: {nodeFilter === n ? 'var(--c-accent)' : 'transparent'};
+								color: {nodeFilter === n ? 'var(--c-accent)' : 'var(--c-muted)'};
+							"
+							onclick={() => (nodeFilter = n)}
+						>
+							{n} <span class="tabular">({count})</span>
+						</button>
+					{/each}
+				</div>
+				<span
+					class="hidden h-3.5 w-px sm:inline-block"
+					style="background: color-mix(in srgb, var(--c-border) 50%, transparent)"
+					aria-hidden="true"
+				></span>
+			{/if}
+
+			<div class="flex flex-wrap items-center gap-2.5">
+				{#each [
+					{ id: 'all', label: 'All States' },
+					{ id: 'ready', label: 'Ready' },
+					{ id: 'stopped', label: 'Stopped' }
+				] as st (st.id)}
+					<button
+						type="button"
+						class="pb-1 transition"
+						style="
+							color: {stateFilter === st.id ? 'var(--c-text)' : 'var(--c-muted)'};
+							font-weight: {stateFilter === st.id ? 600 : 400};
+						"
+						onclick={() => (stateFilter = st.id as typeof stateFilter)}
+					>
+						{st.label}
 					</button>
 				{/each}
-			{/if}
-			{#each [
-				{ id: 'all', label: 'All States' },
-				{ id: 'ready', label: 'Ready' },
-				{ id: 'stopped', label: 'Stopped' }
-			] as st (st.id)}
-				<button
-					type="button"
-					class="rounded-full px-2.5 py-1 font-medium transition"
-					style="
-						background: {stateFilter === st.id ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
-						color: {stateFilter === st.id ? 'var(--c-cyan)' : 'var(--c-muted)'};
-						border: 1px solid {stateFilter === st.id ? 'var(--c-cyan)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
-					"
-					onclick={() => (stateFilter = st.id as typeof stateFilter)}
-				>
-					{st.label}
-				</button>
-			{/each}
-			{#each [
-				{ id: 'all', label: 'All Kinds' },
-				{ id: 'comfy', label: 'Comfy' },
-				{ id: 'http', label: 'HTTP' },
-				{ id: 'tcp', label: 'TCP' }
-			] as kd (kd.id)}
-				<button
-					type="button"
-					class="rounded-full px-2.5 py-1 font-mono font-medium transition"
-					style="
-						background: {kindFilter === kd.id ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
-						color: {kindFilter === kd.id ? 'var(--c-violet)' : 'var(--c-muted)'};
-						border: 1px solid {kindFilter === kd.id ? 'var(--c-violet)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
-					"
-					onclick={() => (kindFilter = kd.id as typeof kindFilter)}
-				>
-					{kd.label}
-				</button>
-			{/each}
+			</div>
+
+			<span
+				class="hidden h-3.5 w-px sm:inline-block"
+				style="background: color-mix(in srgb, var(--c-border) 50%, transparent)"
+				aria-hidden="true"
+			></span>
+
+			<div class="flex flex-wrap items-center gap-2.5 font-mono">
+				{#each [
+					{ id: 'all', label: 'All Kinds' },
+					{ id: 'comfy', label: 'Comfy' },
+					{ id: 'http', label: 'HTTP' },
+					{ id: 'tcp', label: 'TCP' }
+				] as kd (kd.id)}
+					<button
+						type="button"
+						class="pb-1 transition"
+						style="
+							color: {kindFilter === kd.id ? 'var(--c-text)' : 'var(--c-muted)'};
+							font-weight: {kindFilter === kd.id ? 600 : 400};
+						"
+						onclick={() => (kindFilter = kd.id as typeof kindFilter)}
+					>
+						{kd.label}
+					</button>
+				{/each}
+			</div>
 		</div>
 
 		<div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
 			<div class="relative flex-1 sm:w-52 sm:flex-none">
-				<Search class="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2" style="color: var(--c-muted)" />
+				<Search
+					class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2"
+					style="color: var(--c-muted)"
+				/>
 				<input
 					bind:value={serviceSearch}
 					placeholder="Search services…"
-					class="min-h-8 w-full rounded-xl border pr-3 pl-8 text-xs outline-none"
+					class="min-h-8 w-full rounded-md border pr-2.5 pl-8 text-xs outline-none"
 					style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</div>
 			<select
 				bind:value={serviceSort}
 				aria-label="Sort services"
-				class="min-h-8 rounded-xl border px-2.5 text-xs outline-none"
+				class="min-h-8 rounded-md border px-2 text-xs outline-none"
 				style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
 			>
 				<option value="state">Sort: State</option>
@@ -478,164 +509,143 @@
 	{:else}
 		<div class="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-2">
 			{#each groupedByNode as [nodeName, list] (nodeName)}
-				<section class="cockpit-card flex min-w-0 flex-col gap-3 overflow-hidden p-3.5 sm:p-4">
-					<div class="flex items-center justify-between border-b pb-2" style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)">
-						<div class="flex items-center gap-2">
-							<Boxes class="h-4 w-4" style="color: var(--c-accent)" />
-							<h2 class="font-mono text-sm font-bold" style="color: var(--c-text)">{nodeName}</h2>
-						</div>
-						<span class="text-xs" style="color: var(--c-muted)">
+				<section class="cockpit-card flex min-w-0 flex-col overflow-hidden">
+					<div
+						class="flex items-center justify-between border-b px-4 py-2.5"
+						style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+					>
+						<h2 class="font-mono text-sm font-bold" style="color: var(--c-text)">{nodeName}</h2>
+						<span class="tabular font-mono text-xs" style="color: var(--c-muted)">
 							{list.filter((s) => s.state === 'ready').length}/{list.length} ready
 						</span>
 					</div>
 
-					<div class="space-y-2.5">
+					<div
+						class="divide-y"
+						style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
+					>
 						{#each list as svc (svc.id)}
 							{@const ready = svc.state === 'ready'}
 							{@const isMonitor = svc.driver === 'monitor'}
+							{@const metaParts = [
+								svc.driver,
+								svc.kind === 'tcp' ? 'tcp' : null,
+								svc.source === 'dynamic' ? 'dynamic' : null,
+								svc.stop_on_quiet_hours === false ? 'quiet-exempt' : null
+							].filter(Boolean)}
 							<div
-								class="rounded-xl border p-3"
-								style="
-									background: var(--c-bg);
-									border-color: {ready
-									? 'color-mix(in srgb, var(--c-ok) 45%, transparent)'
-									: 'color-mix(in srgb, var(--c-border) 35%, transparent)'};
-								"
+								class="flex flex-col justify-between gap-2 px-4 py-3 sm:flex-row sm:items-start"
+								style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
 							>
-								<div class="flex flex-col justify-between gap-2.5 sm:flex-row sm:items-start">
-									<div class="min-w-0 space-y-1">
-										<div class="flex flex-wrap items-center gap-2">
-											<span
-												class="h-2 w-2 shrink-0 rounded-full"
-												style="background: {ready ? 'var(--c-ok)' : 'var(--c-border)'}"
-											></span>
-											<span class="text-sm font-semibold" style="color: var(--c-text)">{svc.name}</span>
-											<span class="cockpit-pill px-2 py-0.5 font-mono text-[10px] uppercase" style="color: var(--c-subtext)">
-												{svc.driver}
+								<div class="min-w-0 flex-1 space-y-1">
+									<div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+										<span
+											class="h-2 w-2 shrink-0 rounded-full"
+											style="background: {ready ? 'var(--c-ok)' : 'var(--c-border)'}"
+											title={svc.state}
+										></span>
+										<span class="text-sm font-semibold" style="color: var(--c-text)">
+											{svc.name}
+										</span>
+										<span class="font-mono text-[11px]" style="color: var(--c-muted)">
+											{metaParts.join(' · ')}
+										</span>
+										{#if ready && svc.latency_ms != null}
+											<span class="tabular font-mono text-[11px]" style="color: var(--c-ok)">
+												· {svc.latency_ms}ms{svc.http_status ? ` (${svc.http_status})` : ''}
 											</span>
-											{#if svc.kind === 'tcp'}
-												<span class="cockpit-pill px-2 py-0.5 font-mono text-[10px] uppercase" style="color: var(--c-subtext)">
-													tcp
-												</span>
-											{/if}
-											{#if svc.source === 'dynamic'}
-												<span
-													class="rounded-full px-2 py-0.5 text-[10px] font-medium"
-													style="background: color-mix(in srgb, var(--c-cyan) 18%, transparent); color: var(--c-cyan)"
-												>
-													dynamic
-												</span>
-											{/if}
-											{#if svc.stop_on_quiet_hours === false}
-												<span
-													class="cockpit-pill px-2 py-0.5 font-mono text-[10px]"
-													style="color: var(--c-muted)"
-													title="Exempt from Quiet Hours automatic service unload"
-												>
-													quiet-exempt
-												</span>
-											{/if}
-											{#if ready && svc.latency_ms != null}
-												<span class="tabular font-mono text-[11px]" style="color: var(--c-ok)">
-													{svc.latency_ms}ms{svc.http_status ? ` · ${svc.http_status}` : ''}
-												</span>
-											{/if}
-										</div>
-
-										{#if svc.url}
-											{#if /^https?:\/\//i.test(svc.url)}
-												<a
-													href={svc.url}
-													target="_blank"
-													rel="noreferrer"
-													class="inline-flex max-w-full items-center gap-1 truncate font-mono text-[11px] hover:underline"
-													style="color: var(--c-muted)"
-												>
-													<span class="truncate">{svc.url}</span>
-													<ExternalLink class="h-3 w-3 shrink-0" />
-												</a>
-											{:else}
-												<span
-													class="inline-flex max-w-full items-center truncate font-mono text-[11px]"
-													style="color: var(--c-muted)"
-												>
-													{svc.url}
-												</span>
-											{/if}
-										{/if}
-
-										{#if svc.busy || (svc.running ?? 0) > 0 || (svc.pending ?? 0) > 0}
-											<div class="font-mono text-[11px]" style="color: var(--c-amber)">
-												Queue: {svc.running ?? 0} running · {svc.pending ?? 0} pending
-											</div>
-										{/if}
-
-										{#if svc.models && svc.models.length > 0}
-											<div class="flex flex-wrap gap-1 pt-0.5">
-												{#each svc.models as m (m)}
-													<span class="rounded px-1.5 py-0.5 font-mono text-[10px]" style="background: var(--c-surface); color: var(--c-subtext)">
-														{m}
-													</span>
-												{/each}
-											</div>
-										{/if}
-
-										{#if svc.last_error}
-											<div class="text-[11px]" style="color: var(--c-crimson)">{svc.last_error}</div>
 										{/if}
 									</div>
 
-									<div class="flex flex-wrap items-center gap-1.5 sm:shrink-0">
-										{#if !isMonitor}
-											{#if ready}
-												<button
-													type="button"
-													class="inline-flex min-h-9 items-center gap-1 rounded-lg border px-2.5 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
-													style="border-color: var(--c-crimson); color: var(--c-crimson)"
-													disabled={opRunning || actionId === svc.id}
-													onclick={() => controlService(svc, 'stop')}
-												>
-													<Square class="h-3 w-3" />
-													Stop
-												</button>
-											{:else}
-												<button
-													type="button"
-													class="inline-flex min-h-9 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
-													style="background: var(--c-accent); color: var(--c-bg)"
-													disabled={opRunning || actionId === svc.id}
-													onclick={() => controlService(svc, 'start')}
-												>
-													<Play class="h-3 w-3" />
-													Start
-												</button>
-											{/if}
+									{#if svc.url}
+										{#if /^https?:\/\//i.test(svc.url)}
+											<a
+												href={svc.url}
+												target="_blank"
+												rel="noreferrer"
+												class="inline-flex max-w-full items-center gap-1 truncate font-mono text-[11px] hover:underline"
+												style="color: var(--c-subtext)"
+											>
+												<span class="truncate">{svc.url}</span>
+												<ExternalLink class="h-3 w-3 shrink-0 opacity-70" />
+											</a>
+										{:else}
+											<span
+												class="inline-flex max-w-full items-center truncate font-mono text-[11px]"
+												style="color: var(--c-subtext)"
+											>
+												{svc.url}
+											</span>
 										{/if}
+									{/if}
 
-										<button
-											type="button"
-											class="inline-flex min-h-9 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition hover:bg-white/5"
-											style="border-color: var(--c-border); color: var(--c-subtext)"
-											onclick={() => cluster.openServiceLogs(svc.id)}
-										>
-											<Terminal class="h-3 w-3" />
-											Logs
-										</button>
+									{#if svc.busy || (svc.running ?? 0) > 0 || (svc.pending ?? 0) > 0}
+										<div class="tabular font-mono text-[11px]" style="color: var(--c-amber)">
+											Queue: {svc.running ?? 0} running · {svc.pending ?? 0} pending
+										</div>
+									{/if}
 
-										{#if svc.source === 'dynamic'}
+									{#if svc.models && svc.models.length > 0}
+										<div class="truncate font-mono text-[11px]" style="color: var(--c-muted)">
+											Models: <span style="color: var(--c-subtext)">{svc.models.join(' · ')}</span>
+										</div>
+									{/if}
+
+									{#if svc.last_error}
+										<div class="text-[11px]" style="color: var(--c-crimson)">{svc.last_error}</div>
+									{/if}
+								</div>
+
+								<div class="flex flex-wrap items-center gap-3 pt-0.5 text-xs sm:shrink-0 sm:pt-0">
+									{#if !isMonitor}
+										{#if ready}
 											<button
 												type="button"
-												class="inline-flex min-h-9 items-center rounded-lg border p-2 transition hover:bg-white/5 disabled:opacity-45"
-												style="border-color: color-mix(in srgb, var(--c-crimson) 50%, transparent); color: var(--c-crimson)"
-												disabled={actionId === svc.id}
-												onclick={() => deleteService(svc)}
-												title="Remove dynamic service"
-												aria-label="Remove {svc.name}"
+												class="inline-flex min-h-8 items-center gap-1 font-semibold transition hover:underline disabled:opacity-45"
+												style="color: var(--c-crimson)"
+												disabled={opRunning || actionId === svc.id}
+												onclick={() => controlService(svc, 'stop')}
 											>
-												<Trash2 class="h-3.5 w-3.5" />
+												<Square class="h-3 w-3" />
+												Stop
+											</button>
+										{:else}
+											<button
+												type="button"
+												class="inline-flex min-h-8 items-center gap-1 font-semibold transition hover:underline disabled:opacity-45"
+												style="color: var(--c-accent)"
+												disabled={opRunning || actionId === svc.id}
+												onclick={() => controlService(svc, 'start')}
+											>
+												<Play class="h-3 w-3" />
+												Start
 											</button>
 										{/if}
-									</div>
+									{/if}
+
+									<button
+										type="button"
+										class="inline-flex min-h-8 items-center gap-1 font-medium transition hover:underline"
+										style="color: var(--c-subtext)"
+										onclick={() => cluster.openServiceLogs(svc.id)}
+									>
+										<Terminal class="h-3 w-3" />
+										Logs
+									</button>
+
+									{#if svc.source === 'dynamic'}
+										<button
+											type="button"
+											class="inline-flex min-h-8 items-center p-1 transition hover:opacity-80 disabled:opacity-45"
+											style="color: var(--c-crimson)"
+											disabled={actionId === svc.id}
+											onclick={() => deleteService(svc)}
+											title="Remove dynamic service"
+											aria-label="Remove {svc.name}"
+										>
+											<Trash2 class="h-3.5 w-3.5" />
+										</button>
+									{/if}
 								</div>
 							</div>
 						{/each}
@@ -654,180 +664,214 @@
 	ariaLabel="Register Service"
 	panelClass="flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-lg"
 >
-			<div
-				class="flex items-center justify-between border-b px-4 py-3"
-				style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
-			>
-				<h2 class="text-sm font-semibold tracking-wide uppercase">Register Auxiliary Service</h2>
-				<button
-					type="button"
-					class="rounded-lg p-1.5 transition hover:bg-white/10"
-					onclick={() => (addOpen = false)}
-					aria-label="Close"
-				>
-					<X class="h-4 w-4" />
-				</button>
+	<div
+		class="flex items-center justify-between border-b px-4 py-3"
+		style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
+	>
+		<h2 class="text-sm font-semibold tracking-wide uppercase">Register Auxiliary Service</h2>
+		<button
+			type="button"
+			class="p-1.5 transition hover:opacity-75"
+			onclick={() => (addOpen = false)}
+			aria-label="Close"
+		>
+			<X class="h-4 w-4" />
+		</button>
+	</div>
+
+	<form class="space-y-3 overflow-y-auto p-4 text-xs" onsubmit={submitNewService}>
+		<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+			<div>
+				<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-id">
+					Service ID *
+				</label>
+				<input
+					id="svc-id"
+					required
+					bind:value={formId}
+					placeholder="nemotron-embed"
+					class="min-h-9 w-full rounded-md border px-3 text-sm outline-none"
+					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+				/>
 			</div>
+			<div>
+				<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-name">
+					Display Name
+				</label>
+				<input
+					id="svc-name"
+					bind:value={formName}
+					placeholder="Nemotron Embed"
+					class="min-h-9 w-full rounded-md border px-3 text-sm outline-none"
+					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+				/>
+			</div>
+		</div>
 
-			<form class="space-y-3 overflow-y-auto p-4 text-xs" onsubmit={submitNewService}>
-				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+		<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+			<div>
+				<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-driver">
+					Driver
+				</label>
+				<select
+					id="svc-driver"
+					bind:value={formDriver}
+					class="min-h-9 w-full rounded-md border px-2.5 text-sm outline-none"
+					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+				>
+					<option value="monitor">monitor (read-only)</option>
+					<option value="docker">docker</option>
+					<option value="systemd">systemd (user)</option>
+				</select>
+			</div>
+			<div>
+				<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-kind">
+					Kind
+				</label>
+				<select
+					id="svc-kind"
+					bind:value={formKind}
+					class="min-h-9 w-full rounded-md border px-2.5 text-sm outline-none"
+					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+				>
+					<option value="http">HTTP / OpenAI</option>
+					<option value="comfy">ComfyUI</option>
+					<option value="tcp">TCP port</option>
+				</select>
+			</div>
+			<div>
+				<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-node">
+					Node
+				</label>
+				<select
+					id="svc-node"
+					bind:value={formNode}
+					class="min-h-9 w-full rounded-md border px-2.5 text-sm outline-none"
+					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+				>
+					{#each nodeNames as n (n)}
+						<option value={n}>{n}</option>
+					{/each}
+				</select>
+			</div>
+		</div>
+
+		<div>
+			<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-url">
+				{formKind === 'tcp'
+					? 'TCP Endpoint (tcp://host:port) *'
+					: 'Endpoint URL (http:// or https://) *'}
+			</label>
+			<input
+				id="svc-url"
+				required
+				bind:value={formUrl}
+				placeholder={formKind === 'tcp'
+					? 'tcp://127.0.0.1:6768'
+					: 'http://192.0.2.10:8010 or https://127.0.0.1:7575'}
+				class="min-h-9 w-full rounded-md border px-3 font-mono text-sm outline-none"
+				style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+			/>
+		</div>
+
+		{#if formKind !== 'tcp' || formDriver === 'docker' || formDriver === 'systemd'}
+			<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+				{#if formKind !== 'tcp'}
 					<div>
-						<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-id">Service ID *</label>
+						<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-hp">
+							Health Path
+						</label>
 						<input
-							id="svc-id"
+							id="svc-hp"
+							bind:value={formHealthPath}
+							placeholder="/health"
+							class="min-h-9 w-full rounded-md border px-3 font-mono text-sm outline-none"
+							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+						/>
+					</div>
+				{/if}
+
+				{#if formDriver === 'docker'}
+					<div>
+						<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-ctr">
+							Container Name
+						</label>
+						<input
+							id="svc-ctr"
 							required
-							bind:value={formId}
-							placeholder="nemotron-embed"
-							class="min-h-10 w-full rounded-xl border px-3 text-sm outline-none"
+							bind:value={formContainer}
+							placeholder="my-container"
+							class="min-h-9 w-full rounded-md border px-3 font-mono text-sm outline-none"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>
 					</div>
+				{:else if formDriver === 'systemd'}
 					<div>
-						<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-name">Display Name</label>
+						<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-unit">
+							User Unit
+						</label>
 						<input
-							id="svc-name"
-							bind:value={formName}
-							placeholder="Nemotron Embed"
-							class="min-h-10 w-full rounded-xl border px-3 text-sm outline-none"
+							id="svc-unit"
+							required
+							bind:value={formUnit}
+							placeholder="my-service.service"
+							class="min-h-9 w-full rounded-md border px-3 font-mono text-sm outline-none"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>
 					</div>
-				</div>
-
-				<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-					<div>
-						<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-driver">Driver</label>
-						<select
-							id="svc-driver"
-							bind:value={formDriver}
-							class="min-h-10 w-full rounded-xl border px-2.5 text-sm outline-none"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-						>
-							<option value="monitor">monitor (read-only)</option>
-							<option value="docker">docker</option>
-							<option value="systemd">systemd (user)</option>
-						</select>
-					</div>
-					<div>
-						<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-kind">Kind</label>
-						<select
-							id="svc-kind"
-							bind:value={formKind}
-							class="min-h-10 w-full rounded-xl border px-2.5 text-sm outline-none"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-						>
-							<option value="http">HTTP / OpenAI</option>
-							<option value="comfy">ComfyUI</option>
-							<option value="tcp">TCP port</option>
-						</select>
-					</div>
-					<div>
-						<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-node">Node</label>
-						<select
-							id="svc-node"
-							bind:value={formNode}
-							class="min-h-10 w-full rounded-xl border px-2.5 text-sm outline-none"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-						>
-							{#each nodeNames as n (n)}
-								<option value={n}>{n}</option>
-							{/each}
-						</select>
-					</div>
-				</div>
-
-				<div>
-					<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-url">
-						{formKind === 'tcp'
-							? 'TCP Endpoint (tcp://host:port) *'
-							: 'Endpoint URL (http:// or https://) *'}
-					</label>
-					<input
-						id="svc-url"
-						required
-						bind:value={formUrl}
-						placeholder={formKind === 'tcp'
-							? 'tcp://127.0.0.1:6768'
-							: 'http://192.0.2.10:8010 or https://127.0.0.1:7575'}
-						class="min-h-10 w-full rounded-xl border px-3 font-mono text-sm outline-none"
-						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-					/>
-				</div>
-
-				{#if formKind !== 'tcp' || formDriver === 'docker' || formDriver === 'systemd'}
-					<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-						{#if formKind !== 'tcp'}
-							<div>
-								<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-hp">Health Path</label>
-								<input
-									id="svc-hp"
-									bind:value={formHealthPath}
-									placeholder="/health"
-									class="min-h-10 w-full rounded-xl border px-3 font-mono text-sm outline-none"
-									style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-								/>
-							</div>
-						{/if}
-
-						{#if formDriver === 'docker'}
-							<div>
-								<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-ctr">Container Name</label>
-								<input
-									id="svc-ctr"
-									required
-									bind:value={formContainer}
-									placeholder="my-container"
-									class="min-h-10 w-full rounded-xl border px-3 font-mono text-sm outline-none"
-									style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-								/>
-							</div>
-						{:else if formDriver === 'systemd'}
-							<div>
-								<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="svc-unit">User Unit</label>
-								<input
-									id="svc-unit"
-									required
-									bind:value={formUnit}
-									placeholder="my-service.service"
-									class="min-h-10 w-full rounded-xl border px-3 font-mono text-sm outline-none"
-									style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-								/>
-							</div>
-						{/if}
-					</div>
 				{/if}
+			</div>
+		{/if}
 
-				<label class="flex cursor-pointer items-center gap-2 pt-1 select-none" style="color: var(--c-subtext)">
-					<input type="checkbox" bind:checked={formWarnOverlap} class="accent-[var(--c-accent)]" />
-					<span>Warn when Flare launches on the same node (shared GPU memory)</span>
-				</label>
+		<div
+			class="space-y-2 border-t pt-3"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
+			<label
+				class="flex cursor-pointer items-center gap-2 select-none"
+				style="color: var(--c-subtext)"
+			>
+				<input type="checkbox" bind:checked={formWarnOverlap} class="accent-[var(--c-accent)]" />
+				<span>Warn when Flare launches on the same node (shared GPU memory)</span>
+			</label>
 
-				<label class="flex cursor-pointer items-center gap-2 select-none" style="color: var(--c-subtext)">
-					<input type="checkbox" bind:checked={formStopOnQuietHours} class="accent-[var(--c-accent)]" />
-					<span>Stop during Quiet Hours</span>
-				</label>
+			<label
+				class="flex cursor-pointer items-center gap-2 select-none"
+				style="color: var(--c-subtext)"
+			>
+				<input
+					type="checkbox"
+					bind:checked={formStopOnQuietHours}
+					class="accent-[var(--c-accent)]"
+				/>
+				<span>Stop during Quiet Hours</span>
+			</label>
+		</div>
 
-				{#if addError}
-					<AlertBanner tone="error" message={addError} ondismiss={() => (addError = null)} />
-				{/if}
+		{#if addError}
+			<AlertBanner tone="error" message={addError} ondismiss={() => (addError = null)} />
+		{/if}
 
-				<div class="pb-safe flex justify-end gap-2 pt-2">
-					<button
-						type="button"
-						class="min-h-10 rounded-xl border px-4 text-xs font-medium transition hover:bg-white/5"
-						style="border-color: var(--c-border); color: var(--c-subtext)"
-						onclick={() => (addOpen = false)}
-					>
-						Cancel
-					</button>
-					<button
-						type="submit"
-						disabled={addBusy}
-						class="min-h-10 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-50"
-						style="background: var(--c-accent); color: var(--c-bg)"
-					>
-						{addBusy ? 'Registering…' : 'Register Service'}
-					</button>
-				</div>
-			</form>
+		<div
+			class="pb-safe flex justify-end gap-3 border-t pt-3"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
+			<button
+				type="button"
+				class="min-h-9 px-3 text-xs font-medium transition hover:underline"
+				style="color: var(--c-subtext)"
+				onclick={() => (addOpen = false)}
+			>
+				Cancel
+			</button>
+			<button
+				type="submit"
+				disabled={addBusy}
+				class="min-h-9 rounded-lg px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-50"
+				style="background: var(--c-accent); color: var(--c-bg)"
+			>
+				{addBusy ? 'Registering…' : 'Register Service'}
+			</button>
+		</div>
+	</form>
 </ModalShell>

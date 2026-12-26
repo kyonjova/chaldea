@@ -560,8 +560,8 @@
 
 		<button
 			type="button"
-			class="inline-flex min-h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition hover:bg-white/5"
-			style="border-color: var(--c-border); color: var(--c-subtext)"
+			class="inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs font-medium transition hover:underline"
+			style="color: var(--c-subtext)"
 			onclick={() => loadAll(true)}
 		>
 			<RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
@@ -571,39 +571,48 @@
 
 	<CoreInspectorCard bind:this={inspector} {allClusterNodes} onDownload={startDownload} />
 
-	<!-- Tabs + Search -->
-	<div class="flex flex-wrap items-center justify-between gap-2">
-		<div class="flex items-center gap-1 rounded-xl p-1 text-xs" style="background: var(--c-surface)">
+	<!-- Canvas-first Underline Tabs + Search -->
+	<div
+		class="flex flex-col justify-between gap-2.5 border-b sm:flex-row sm:items-end"
+		style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+	>
+		<div class="flex items-center gap-3.5 overflow-x-auto text-xs sm:gap-5" role="tablist" aria-label="Catalog sections">
 			<button
 				type="button"
-				class="rounded-lg px-3 py-1.5 font-semibold transition"
+				role="tab"
+				aria-selected={tab === 'cores'}
+				class="-mb-px shrink-0 border-b-2 pb-2.5 pt-1 font-semibold transition"
 				style="
-					background: {tab === 'cores' ? 'var(--c-surface-alt)' : 'transparent'};
+					border-color: {tab === 'cores' ? 'var(--c-accent)' : 'transparent'};
 					color: {tab === 'cores' ? 'var(--c-accent)' : 'var(--c-muted)'};
 				"
 				onclick={() => (tab = 'cores')}
 			>
-				FLARE Cores ({coresData?.repos?.length ?? 0})
+				FLARE Cores <span class="tabular">({coresData?.repos?.length ?? 0})</span>
 			</button>
 			<button
 				type="button"
-				class="flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold transition"
+				role="tab"
+				aria-selected={tab === 'recipes'}
+				class="-mb-px inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-semibold transition"
 				style="
-					background: {tab === 'recipes' ? 'var(--c-surface-alt)' : 'transparent'};
+					border-color: {tab === 'recipes' ? 'var(--c-accent)' : 'transparent'};
 					color: {tab === 'recipes' ? 'var(--c-accent)' : 'var(--c-muted)'};
 				"
 				onclick={() => (tab = 'recipes')}
 			>
-				<span>Ignition Recipes ({recipesData?.recipes?.length ?? 0})</span>
+				<span>Ignition Recipes <span class="tabular">({recipesData?.recipes?.length ?? 0})</span></span>
 				{#if ignRunning}
 					<span class="h-2 w-2 animate-pulse rounded-full" style="background: var(--c-amber)"></span>
 				{/if}
 			</button>
 			<button
 				type="button"
-				class="flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold transition"
+				role="tab"
+				aria-selected={tab === 'downloads'}
+				class="-mb-px inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-semibold transition"
 				style="
-					background: {tab === 'downloads' ? 'var(--c-surface-alt)' : 'transparent'};
+					border-color: {tab === 'downloads' ? 'var(--c-accent)' : 'transparent'};
 					color: {tab === 'downloads' ? 'var(--c-accent)' : 'var(--c-muted)'};
 				"
 				onclick={() => (tab = 'downloads')}
@@ -616,12 +625,15 @@
 		</div>
 
 		{#if tab !== 'downloads'}
-			<div class="relative w-full sm:w-64">
-				<Search class="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2" style="color: var(--c-muted)" />
+			<div class="relative mb-2 w-full sm:w-64">
+				<Search
+					class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2"
+					style="color: var(--c-muted)"
+				/>
 				<input
 					bind:value={search}
 					placeholder="Filter {tab}…"
-					class="min-h-9 w-full rounded-xl border pr-3 pl-8 text-xs outline-none"
+					class="min-h-8 w-full rounded-md border pr-2.5 pl-8 text-xs outline-none"
 					style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</div>
@@ -630,7 +642,7 @@
 
 	{#if tab === 'cores'}
 		<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-			<div class="flex flex-wrap items-center gap-1.5">
+			<div class="flex flex-wrap items-center gap-3">
 				{#each [
 					{ id: 'all', label: 'All Cores' },
 					{ id: 'matches', label: `Matches ${coresData?.cluster_platform ?? 'Cluster'}` },
@@ -639,11 +651,11 @@
 				] as chip (chip.id)}
 					<button
 						type="button"
-						class="rounded-full px-3 py-1 font-medium transition"
+						class="border-b pb-0.5 transition"
 						style="
-							background: {coreFilter === chip.id ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
+							border-color: {coreFilter === chip.id ? 'var(--c-accent)' : 'transparent'};
 							color: {coreFilter === chip.id ? 'var(--c-accent)' : 'var(--c-muted)'};
-							border: 1px solid {coreFilter === chip.id ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+							font-weight: {coreFilter === chip.id ? 600 : 400};
 						"
 						onclick={() => (coreFilter = chip.id as typeof coreFilter)}
 					>
@@ -654,7 +666,7 @@
 			<select
 				bind:value={coreSort}
 				aria-label="Sort FLARE cores"
-				class="min-h-8 rounded-xl border px-2.5 text-xs outline-none"
+				class="min-h-8 rounded-md border px-2 text-xs outline-none"
 				style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
 			>
 				<option value="default">Sort: Catalog Order</option>
@@ -685,11 +697,11 @@
 	{:else if tab === 'recipes'}
 		{#if ignRunning}
 			<div
-				class="cockpit-card flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
-				style="border-color: color-mix(in srgb, var(--c-amber) 45%, transparent)"
+				class="flex flex-wrap items-center justify-between gap-2 border-y border-l-2 py-2 pl-3 text-xs"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent); border-left-color: var(--c-amber)"
 			>
 				<div class="flex flex-wrap items-center gap-2">
-					<Flame class="h-4 w-4 animate-pulse" style="color: var(--c-amber)" />
+					<Flame class="h-4 w-4 shrink-0 animate-pulse" style="color: var(--c-amber)" />
 					<span style="color: var(--c-text)">
 						{#if activeIgns.length === 1}
 							Ignition TP{activeIgns[0].tp_size ?? 1} build <strong>#{activeIgns[0].id}</strong> running
@@ -706,8 +718,8 @@
 				</div>
 				<button
 					type="button"
-					class="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition hover:bg-white/5"
-					style="border-color: var(--c-border); color: var(--c-cyan)"
+					class="text-xs font-semibold transition hover:underline"
+					style="color: var(--c-cyan)"
 					onclick={openActiveIgnition}
 				>
 					Open Ignition Workspace
@@ -716,7 +728,7 @@
 		{/if}
 		<IgnitionValidatorCard onIgniteValidated={openIgniteForValidated} />
 		<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-			<div class="flex flex-wrap items-center gap-1.5">
+			<div class="flex flex-wrap items-center gap-3">
 				{#each [
 					{ id: 'all', label: 'All Recipes' },
 					{ id: 'downloaded', label: 'Downloaded' },
@@ -726,11 +738,11 @@
 				] as chip (chip.id)}
 					<button
 						type="button"
-						class="rounded-full px-3 py-1 font-medium transition"
+						class="border-b pb-0.5 transition"
 						style="
-							background: {recipeFilter === chip.id ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
+							border-color: {recipeFilter === chip.id ? 'var(--c-accent)' : 'transparent'};
 							color: {recipeFilter === chip.id ? 'var(--c-accent)' : 'var(--c-muted)'};
-							border: 1px solid {recipeFilter === chip.id ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+							font-weight: {recipeFilter === chip.id ? 600 : 400};
 						"
 						onclick={() => (recipeFilter = chip.id as typeof recipeFilter)}
 					>
@@ -741,7 +753,7 @@
 			<select
 				bind:value={recipeSort}
 				aria-label="Sort Ignition recipes"
-				class="min-h-8 rounded-xl border px-2.5 text-xs outline-none"
+				class="min-h-8 rounded-md border px-2 text-xs outline-none"
 				style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
 			>
 				<option value="name">Sort: Name (A–Z)</option>
@@ -796,75 +808,80 @@
 		ariaLabel={`Delete ${deleteTarget.label}`}
 		panelClass="p-5 sm:max-w-lg"
 	>
-			<h2 class="text-base font-bold" style="color: var(--c-text)">Delete {deleteTarget.label}?</h2>
-			<p class="mt-2 text-xs leading-relaxed" style="color: var(--c-subtext)">
-				This permanently removes <code class="font-mono">{deleteTarget.dir_name}</code> from
-				<code class="font-mono">{deleteTarget.target === 'cores' ? 'cores_dir' : 'models_dir'}</code>.
-			</p>
+		<h2 class="text-base font-bold" style="color: var(--c-text)">Delete {deleteTarget.label}?</h2>
+		<p class="mt-2 text-xs leading-relaxed" style="color: var(--c-subtext)">
+			This permanently removes <code class="font-mono">{deleteTarget.dir_name}</code> from
+			<code class="font-mono">{deleteTarget.target === 'cores' ? 'cores_dir' : 'models_dir'}</code>.
+		</p>
 
-			{#if deletePreviewLoading}
-				<div class="mt-3 rounded-xl border p-3 font-mono text-[11px]" style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-muted)">
-					Running dry-run preview…
-				</div>
-			{:else if deletePreviewError}
-				<div
-					class="mt-3 rounded-xl border p-3 text-xs"
-					style="background: color-mix(in srgb, var(--c-crimson) 10%, var(--c-bg)); border-color: color-mix(in srgb, var(--c-crimson) 45%, transparent); color: var(--c-crimson)"
-				>
-					Blocked: {deletePreviewError}
-				</div>
-			{:else if deletePreview}
-				<div
-					class="mt-3 space-y-2 rounded-xl border p-3 font-mono text-[11px]"
-					style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 50%, transparent)"
-				>
-					<div class="flex flex-wrap items-center justify-between gap-2">
-						<span style="color: var(--c-muted)">Dry-run preview</span>
-						<span class="font-semibold" style="color: var(--c-ok)">
-							Frees {fmtBytes(deletePreview.would_free_bytes, 1)} ({deletePreview.file_count} file{deletePreview.file_count === 1 ? '' : 's'})
-						</span>
-					</div>
-					<div class="break-all" style="color: var(--c-text)">{deletePreview.path}</div>
-					{#if deletePreview.fingerprint}
-						<div style="color: var(--c-muted)">fp:{deletePreview.fingerprint.slice(0, 16)}</div>
-					{/if}
-					{#if deletePreview.sample_files.length > 0}
-						<div class="flex flex-wrap gap-1 pt-0.5">
-							{#each deletePreview.sample_files as f (f)}
-								<span class="cockpit-pill px-1.5 py-0.5 text-[10px]" style="color: var(--c-subtext)">{f}</span>
-							{/each}
-						</div>
-					{/if}
-					{#if deletePreview.warnings.length > 0}
-						<div
-							class="rounded-lg border px-2.5 py-1.5 font-sans text-[11px]"
-							style="background: color-mix(in srgb, var(--c-amber) 10%, transparent); border-color: color-mix(in srgb, var(--c-amber) 40%, transparent); color: var(--c-amber)"
-						>
-							{deletePreview.warnings.join(' · ')}
-						</div>
-					{/if}
-				</div>
-			{/if}
-
-			<div class="pb-safe mt-5 flex justify-end gap-2">
-				<button
-					type="button"
-					class="min-h-10 rounded-xl border px-4 text-xs font-medium"
-					style="border-color: var(--c-border); color: var(--c-subtext)"
-					onclick={closeDeleteModal}
-				>
-					Cancel
-				</button>
-				<button
-					type="button"
-					disabled={deleting || deletePreviewLoading || Boolean(deletePreviewError)}
-					class="min-h-10 rounded-xl px-4 text-xs font-semibold disabled:opacity-45"
-					style="background: var(--c-crimson); color: #fff"
-					onclick={confirmDelete}
-				>
-					{deleting ? 'Deleting…' : 'Confirm Delete'}
-				</button>
+		{#if deletePreviewLoading}
+			<div
+				class="mt-3 border-t pt-3 font-mono text-[11px]"
+				style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent); color: var(--c-muted)"
+			>
+				Running dry-run preview…
 			</div>
+		{:else if deletePreviewError}
+			<div
+				class="mt-3 border-l-2 py-1 pl-3 text-xs"
+				style="border-color: var(--c-crimson); color: var(--c-crimson)"
+			>
+				Blocked: {deletePreviewError}
+			</div>
+		{:else if deletePreview}
+			<div
+				class="mt-3 space-y-2 border-t pt-3 font-mono text-[11px]"
+				style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+			>
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<span style="color: var(--c-muted)">Dry-run preview</span>
+					<span class="tabular font-semibold" style="color: var(--c-ok)">
+						Frees {fmtBytes(deletePreview.would_free_bytes, 1)} ({deletePreview.file_count} file{deletePreview.file_count === 1 ? '' : 's'})
+					</span>
+				</div>
+				<div class="break-all" style="color: var(--c-text)">{deletePreview.path}</div>
+				{#if deletePreview.fingerprint}
+					<div style="color: var(--c-muted)">fp:{deletePreview.fingerprint.slice(0, 16)}</div>
+				{/if}
+				{#if deletePreview.sample_files.length > 0}
+					<div class="text-[10px]" style="color: var(--c-subtext)">
+						<span style="color: var(--c-muted)">Files:</span>
+						{deletePreview.sample_files.join(' · ')}
+					</div>
+				{/if}
+				{#if deletePreview.warnings.length > 0}
+					<div
+						class="border-l-2 py-0.5 pl-2.5 font-sans text-[11px]"
+						style="border-color: var(--c-amber); color: var(--c-amber)"
+					>
+						{deletePreview.warnings.join(' · ')}
+					</div>
+				{/if}
+			</div>
+		{/if}
+
+		<div
+			class="pb-safe mt-5 flex justify-end gap-3 border-t pt-3"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
+			<button
+				type="button"
+				class="min-h-9 px-3 text-xs font-medium transition hover:underline"
+				style="color: var(--c-subtext)"
+				onclick={closeDeleteModal}
+			>
+				Cancel
+			</button>
+			<button
+				type="button"
+				disabled={deleting || deletePreviewLoading || Boolean(deletePreviewError)}
+				class="min-h-9 rounded-lg px-4 text-xs font-semibold disabled:opacity-45"
+				style="background: var(--c-crimson); color: var(--c-bg)"
+				onclick={confirmDelete}
+			>
+				{deleting ? 'Deleting…' : 'Confirm Delete'}
+			</button>
+		</div>
 	</ModalShell>
 {/if}
 
@@ -877,98 +894,105 @@
 		ariaLabel={`Relocate ${relocateTarget.dir_name}`}
 		panelClass="p-5 sm:max-w-lg"
 	>
-			<h2 class="text-base font-bold" style="color: var(--c-text)">
-				{relocateTarget.destination === 'cold_storage'
-					? `Archive ${relocateTarget.dir_name} to NFS?`
-					: `Move ${relocateTarget.dir_name} to ${relocateTarget.target_node}?`}
-			</h2>
-			<p class="mt-2 text-xs leading-relaxed" style="color: var(--c-subtext)">
-				{relocateTarget.delete_source
-					? 'Transfers the core directory and removes the rank-0 source copy after verification.'
-					: 'Copies the core directory while keeping the rank-0 source copy intact.'}
-			</p>
+		<h2 class="text-base font-bold" style="color: var(--c-text)">
+			{relocateTarget.destination === 'cold_storage'
+				? `Archive ${relocateTarget.dir_name} to NFS?`
+				: `Move ${relocateTarget.dir_name} to ${relocateTarget.target_node}?`}
+		</h2>
+		<p class="mt-2 text-xs leading-relaxed" style="color: var(--c-subtext)">
+			{relocateTarget.delete_source
+				? 'Transfers the core directory and removes the rank-0 source copy after verification.'
+				: 'Copies the core directory while keeping the rank-0 source copy intact.'}
+		</p>
 
-			{#if relocatePreviewLoading}
-				<div class="mt-3 rounded-xl border p-3 font-mono text-[11px]" style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-muted)">
-					Running dry-run preview…
-				</div>
-			{:else if relocatePreviewError}
-				<div
-					class="mt-3 rounded-xl border p-3 text-xs"
-					style="background: color-mix(in srgb, var(--c-crimson) 10%, var(--c-bg)); border-color: color-mix(in srgb, var(--c-crimson) 45%, transparent); color: var(--c-crimson)"
-				>
-					Blocked: {relocatePreviewError}
-				</div>
-			{:else if relocatePreview}
-				<div
-					class="mt-3 space-y-2 rounded-xl border p-3 font-mono text-[11px]"
-					style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 50%, transparent)"
-				>
-					<div class="flex flex-wrap items-center justify-between gap-2">
-						<span style="color: var(--c-muted)">Dry-run preview</span>
-						<span class="font-semibold" style="color: var(--c-cyan)">
-							Transfer {fmtBytes(relocatePreview.transfer_bytes, 1)} ({relocatePreview.file_count} file{relocatePreview.file_count === 1 ? '' : 's'})
-						</span>
-					</div>
-					<div class="break-all" style="color: var(--c-subtext)">
-						From: <span style="color: var(--c-text)">{relocatePreview.source_path}</span>
-					</div>
-					<div class="break-all" style="color: var(--c-subtext)">
-						To: <span style="color: var(--c-text)">{relocatePreview.dest_path ?? relocatePreview.new_core_ref}</span>
-					</div>
-					{#if relocatePreview.would_free_source_bytes > 0}
-						<div style="color: var(--c-ok)">
-							Frees on rank-0: {fmtBytes(relocatePreview.would_free_source_bytes, 1)}
-						</div>
-					{/if}
-					{#if relocatePreview.dest_free_bytes != null}
-						<div style="color: var(--c-muted)">
-							Destination free space: {fmtBytes(relocatePreview.dest_free_bytes, 1)}
-						</div>
-					{/if}
-					{#if (relocatePreview.commands?.length ?? 0) > 0}
-						<div class="space-y-1 pt-1">
-							{#each relocatePreview.commands ?? [] as cmd, i (i)}
-								<div class="rounded-lg px-2 py-1 text-[10px] break-all" style="background: var(--c-surface-alt); color: var(--c-subtext)">
-									$ {cmd}
-								</div>
-							{/each}
-						</div>
-					{/if}
-					{#if (relocatePreview.warnings?.length ?? 0) > 0}
-						<div
-							class="rounded-lg border px-2.5 py-1.5 font-sans text-[11px]"
-							style="background: color-mix(in srgb, var(--c-amber) 10%, transparent); border-color: color-mix(in srgb, var(--c-amber) 40%, transparent); color: var(--c-amber)"
-						>
-							{(relocatePreview.warnings ?? []).join(' · ')}
-						</div>
-					{/if}
-				</div>
-			{/if}
-
-			<div class="pb-safe mt-5 flex justify-end gap-2">
-				<button
-					type="button"
-					class="min-h-10 rounded-xl border px-4 text-xs font-medium"
-					style="border-color: var(--c-border); color: var(--c-subtext)"
-					onclick={closeRelocateModal}
-				>
-					Cancel
-				</button>
-				<button
-					type="button"
-					disabled={relocatingDir !== null || relocatePreviewLoading || Boolean(relocatePreviewError)}
-					class="min-h-10 rounded-xl px-4 text-xs font-semibold disabled:opacity-45"
-					style="background: var(--c-accent); color: var(--c-bg)"
-					onclick={confirmRelocate}
-				>
-					{relocatingDir !== null
-						? 'Transferring…'
-						: relocateTarget.destination === 'cold_storage'
-							? 'Confirm Archive'
-							: 'Confirm Move'}
-				</button>
+		{#if relocatePreviewLoading}
+			<div
+				class="mt-3 border-t pt-3 font-mono text-[11px]"
+				style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent); color: var(--c-muted)"
+			>
+				Running dry-run preview…
 			</div>
+		{:else if relocatePreviewError}
+			<div
+				class="mt-3 border-l-2 py-1 pl-3 text-xs"
+				style="border-color: var(--c-crimson); color: var(--c-crimson)"
+			>
+				Blocked: {relocatePreviewError}
+			</div>
+		{:else if relocatePreview}
+			<div
+				class="mt-3 space-y-2 border-t pt-3 font-mono text-[11px]"
+				style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+			>
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<span style="color: var(--c-muted)">Dry-run preview</span>
+					<span class="tabular font-semibold" style="color: var(--c-cyan)">
+						Transfer {fmtBytes(relocatePreview.transfer_bytes, 1)} ({relocatePreview.file_count} file{relocatePreview.file_count === 1 ? '' : 's'})
+					</span>
+				</div>
+				<div class="break-all" style="color: var(--c-subtext)">
+					From: <span style="color: var(--c-text)">{relocatePreview.source_path}</span>
+				</div>
+				<div class="break-all" style="color: var(--c-subtext)">
+					To: <span style="color: var(--c-text)">{relocatePreview.dest_path ?? relocatePreview.new_core_ref}</span>
+				</div>
+				{#if relocatePreview.would_free_source_bytes > 0}
+					<div class="tabular" style="color: var(--c-ok)">
+						Frees on rank-0: {fmtBytes(relocatePreview.would_free_source_bytes, 1)}
+					</div>
+				{/if}
+				{#if relocatePreview.dest_free_bytes != null}
+					<div class="tabular" style="color: var(--c-muted)">
+						Destination free space: {fmtBytes(relocatePreview.dest_free_bytes, 1)}
+					</div>
+				{/if}
+				{#if (relocatePreview.commands?.length ?? 0) > 0}
+					<div
+						class="space-y-1 border-t pt-2 text-[10px]"
+						style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent); color: var(--c-subtext)"
+					>
+						{#each relocatePreview.commands ?? [] as cmd, i (i)}
+							<div class="break-all">$ {cmd}</div>
+						{/each}
+					</div>
+				{/if}
+				{#if (relocatePreview.warnings?.length ?? 0) > 0}
+					<div
+						class="border-l-2 py-0.5 pl-2.5 font-sans text-[11px]"
+						style="border-color: var(--c-amber); color: var(--c-amber)"
+					>
+						{(relocatePreview.warnings ?? []).join(' · ')}
+					</div>
+				{/if}
+			</div>
+		{/if}
+
+		<div
+			class="pb-safe mt-5 flex justify-end gap-3 border-t pt-3"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
+			<button
+				type="button"
+				class="min-h-9 px-3 text-xs font-medium transition hover:underline"
+				style="color: var(--c-subtext)"
+				onclick={closeRelocateModal}
+			>
+				Cancel
+			</button>
+			<button
+				type="button"
+				disabled={relocatingDir !== null || relocatePreviewLoading || Boolean(relocatePreviewError)}
+				class="min-h-9 rounded-lg px-4 text-xs font-semibold disabled:opacity-45"
+				style="background: var(--c-accent); color: var(--c-bg)"
+				onclick={confirmRelocate}
+			>
+				{relocatingDir !== null
+					? 'Transferring…'
+					: relocateTarget.destination === 'cold_storage'
+						? 'Confirm Archive'
+						: 'Confirm Move'}
+			</button>
+		</div>
 	</ModalShell>
 {/if}
 

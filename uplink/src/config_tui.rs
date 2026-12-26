@@ -225,15 +225,23 @@ pub fn set_config_key(table: &mut toml::Table, key: &str, raw_value: &str) -> Re
 
         // [notify]
         "notify.ntfy_url" => {
-            if !is_clear_sentinel(trimmed)
-                && !trimmed.starts_with("http://")
-                && !trimmed.starts_with("https://")
-            {
-                return Err("notify.ntfy_url must start with http:// or https:// (or pass 'none' to clear)".into());
+            if is_clear_sentinel(trimmed) {
+                set_optional_string(table, Some("notify"), "ntfy_url", "none")
+            } else {
+                let validated = crate::notify::validate_ntfy_topic_url(trimmed)?;
+                set_optional_string(table, Some("notify"), "ntfy_url", &validated)
             }
-            set_optional_string(table, Some("notify"), "ntfy_url", trimmed)
         }
-        "notify.token" => set_optional_string(table, Some("notify"), "token", trimmed),
+        "notify.token" => {
+            if is_clear_sentinel(trimmed) {
+                set_optional_string(table, Some("notify"), "token", "none")
+            } else {
+                if crate::notify::has_bearer_prefix(trimmed) {
+                    return Err(crate::notify::BEARER_PREFIX_ERROR.into());
+                }
+                set_optional_string(table, Some("notify"), "token", trimmed)
+            }
+        }
         "notify.token_env" => {
             if is_clear_sentinel(trimmed) {
                 set_optional_string(table, Some("notify"), "token_env", "none")
@@ -1278,7 +1286,10 @@ fn edit_notify_menu(doc: &mut ConfigDoc) -> Result<(), Failure> {
                 cursor = 1;
                 println!();
                 let is_set = n.token.as_deref().is_some_and(|t| !t.trim().is_empty());
-                if let Some(val) = prompt_secret_keep("ntfy Bearer token", is_set)? {
+                if let Some(val) = prompt_secret_keep(
+                    "ntfy Bearer token (raw token, without 'Bearer ' prefix)",
+                    is_set,
+                )? {
                     if let Err(e) = set_config_key(&mut doc.table, "notify.token", &val) {
                         pause_message(&format!("{RED}Error: {e}{RESET}"));
                     } else {
@@ -2149,6 +2160,41 @@ url = "http://127.0.0.1:7676"
         assert!(set_config_key(&mut table, "orbit_backend", "grpc").is_err());
         assert!(set_config_key(&mut table, "ssh.interval_seconds", "0").is_err());
         assert!(set_config_key(&mut table, "nonexistent.key", "1").is_err());
+    }
+
+    #[test]
+    fn set_config_key_validates_ntfy_topic_url_and_bearer_token_prefix() {
+        let mut table = toml::Table::new();
+        for bad_url in [
+            "https://ntfy.example.com",
+            "https://ntfy.example.com/",
+            "https://ntfy.example.com/chaldea/",
+            "https:///ntfy.example.com/chaldea",
+            "https://ntfy.example.com/a/%2e%2e/chaldea",
+        ] {
+            let err = set_config_key(&mut table, "notify.ntfy_url", bad_url)
+                .expect_err(&format!("expected error for {bad_url}"));
+            assert!(err.to_string().contains("topic path"), "{bad_url}: {err}");
+        }
+        for bad_tok in ["Bearer tk_123", "bearer tk_123", "  BEARER   tk_123"] {
+            let err = set_config_key(&mut table, "notify.token", bad_tok)
+                .expect_err(&format!("expected error for {bad_tok}"));
+            assert!(
+                err.to_string()
+                    .contains("without a leading 'Bearer ' prefix"),
+                "{bad_tok}: {err}"
+            );
+        }
+
+        set_config_key(
+            &mut table,
+            "notify.ntfy_url",
+            "https://proxy.example.com/ntfy/chaldea",
+        )
+        .unwrap();
+        set_config_key(&mut table, "notify.token", "tk_raw_valid").unwrap();
+        set_config_key(&mut table, "notify.ntfy_url", "none").unwrap();
+        set_config_key(&mut table, "notify.token", "none").unwrap();
     }
 
     #[test]

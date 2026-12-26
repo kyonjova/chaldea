@@ -1746,3 +1746,261 @@ fn active_model_alias_prefers_text_llm_metadata_over_concurrent_media_model() {
     assert_eq!(info["model_info"]["max_input_tokens"], 65_536);
     assert_eq!(info["model_info"]["chaldea_status"], "active");
 }
+
+#[tokio::test]
+async fn strips_browser_origin_and_sec_fetch_headers_across_v1_endpoints() {
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_bg = seen.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first_line = raw.lines().next().unwrap_or("").to_owned();
+            seen_bg.lock().unwrap().push((first_line, raw));
+            let body = r#"{"id":"resp_1","object":"response","model":"Test-Model","choices":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let upstream_url = format!("http://{addr}");
+
+    let oa_cfg = OpenAiRouterConfig {
+        enabled: true,
+        require_auth: false,
+        ..OpenAiRouterConfig::default()
+    };
+    let (app, dir) = make_test_app("strip-origin", oa_cfg);
+    seed_serving_group(&app.store, "llm-grp", "Test-LLM", &upstream_url, 0, 0);
+    // Also seed a TTS group pointing to the same mock upstream so `/v1/audio/speech` routes cleanly.
+    let tts_launch = "tts-grp-20261208-0001";
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_001_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![
+                make_sample_group("llm-grp", "llm-grp-20261208-0001", "Test-LLM", 0, 0),
+                make_sample_group("tts-grp", tts_launch, "Test-TTS", 0, 0),
+            ],
+        }],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "tts-grp",
+        tts_launch,
+        FlareDetail {
+            url: upstream_url.clone(),
+            model: ModelMetadata {
+                id: "Test-TTS".into(),
+                modality: Some("text->audio".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["audio".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let app_router = router(app.clone());
+    let cases = [
+        (
+            "/v1/chat/completions",
+            r#"{"model":"Test-LLM","messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+        ("/v1/responses", r#"{"model":"Test-LLM","input":"hi"}"#),
+        (
+            "/v1/messages",
+            r#"{"model":"Test-LLM","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        ),
+        (
+            "/v1/audio/speech",
+            r#"{"model":"Test-TTS","input":"hello","voice":"alloy"}"#,
+        ),
+    ];
+
+    for (path, payload) in cases {
+        let resp = app_router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("origin", "https://webui.example.com")
+                    .header("sec-fetch-site", "cross-site")
+                    .header("sec-fetch-mode", "cors")
+                    .header("sec-fetch-dest", "empty")
+                    .header("cache-control", "no-cache")
+                    .header("anthropic-version", "2023-06-01")
+                    .header("anthropic-beta", "prompt-caching-2024-07-31")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "endpoint {path} failed");
+    }
+
+    server.await.unwrap();
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+    for (first_line, raw) in captured.iter() {
+        let head = raw.split("\r\n\r\n").next().unwrap_or("");
+        let lower = head.to_ascii_lowercase();
+        for forbidden in [
+            "\r\norigin:",
+            "\r\nsec-fetch-site:",
+            "\r\nsec-fetch-mode:",
+            "\r\nsec-fetch-dest:",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "upstream request '{first_line}' leaked header {forbidden}: {head}"
+            );
+        }
+        assert!(
+            lower.contains("\r\ncache-control: no-cache"),
+            "upstream request '{first_line}' dropped cache-control: {head}"
+        );
+        assert!(
+            lower.contains("\r\nanthropic-version: 2023-06-01"),
+            "upstream request '{first_line}' dropped anthropic-version: {head}"
+        );
+        assert!(
+            lower.contains("\r\nanthropic-beta: prompt-caching-2024-07-31"),
+            "upstream request '{first_line}' dropped anthropic-beta: {head}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn model_info_exposes_supports_video_input_without_video_generation_confusion() {
+    let oa_cfg = OpenAiRouterConfig {
+        enabled: true,
+        require_auth: false,
+        ..OpenAiRouterConfig::default()
+    };
+    let (app, dir) = make_test_app("video-input-info", oa_cfg);
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_002_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![
+                make_sample_group("vlm-grp", "vlm-grp-1", "Qwen3-VL-32B", 0, 0),
+                make_sample_group("vid-grp", "vid-grp-1", "LTX-2.3", 0, 0),
+                make_sample_group("llm-grp", "llm-grp-1", "Text-LLM", 0, 0),
+            ],
+        }],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "vlm-grp",
+        "vlm-grp-1",
+        FlareDetail {
+            url: "http://127.0.0.1:7777".into(),
+            model: ModelMetadata {
+                id: "Qwen3-VL-32B".into(),
+                max_model_len: Some(131_072),
+                modality: Some("text+image+video->text".into()),
+                input_modalities: vec!["text".into(), "image".into(), "video".into()],
+                output_modalities: vec!["text".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "vid-grp",
+        "vid-grp-1",
+        FlareDetail {
+            url: "http://127.0.0.1:7778".into(),
+            model: ModelMetadata {
+                id: "LTX-2.3".into(),
+                modality: Some("text->video".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["video".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "llm-grp",
+        "llm-grp-1",
+        FlareDetail {
+            url: "http://127.0.0.1:7779".into(),
+            model: ModelMetadata {
+                id: "Text-LLM".into(),
+                max_model_len: Some(65_536),
+                modality: Some("text->text".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["text".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let resp = router(app)
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/model/info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let entries = body["data"].as_array().unwrap();
+    let find = |name: &str| {
+        entries
+            .iter()
+            .find(|e| e["model_name"] == name)
+            .expect("model entry")
+    };
+
+    let vlm = find("Qwen3-VL-32B");
+    assert_eq!(vlm["model_info"]["mode"], "chat");
+    assert_eq!(vlm["model_info"]["supports_vision"], true);
+    assert_eq!(vlm["model_info"]["supports_video_input"], true);
+    assert!(
+        !vlm["model_info"]["supported_endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "/v1/videos")
+    );
+
+    let vid = find("LTX-2.3");
+    assert_eq!(vid["model_info"]["mode"], "video_generation");
+    assert_eq!(vid["model_info"]["supports_video_input"], false);
+
+    let llm = find("Text-LLM");
+    assert_eq!(llm["model_info"]["mode"], "chat");
+    assert_eq!(llm["model_info"]["supports_vision"], false);
+    assert_eq!(llm["model_info"]["supports_video_input"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

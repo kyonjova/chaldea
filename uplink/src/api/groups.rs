@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::control::{self, LaunchResult, OrbitRunSpec, SleepLevel, StopDrain};
@@ -569,6 +569,437 @@ pub(super) async fn build_group_command(
         &built.nodes,
     ));
     Ok(Json(json!(built)))
+}
+
+const FLARE_PLAN_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_FLARE_PLAN_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct GroupPlanRequest {
+    pub node: Option<String>,
+    pub gpus: Option<String>,
+    #[serde(flatten)]
+    pub spec: OrbitRunSpec,
+}
+
+fn sanitize_cli_stderr(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = String::with_capacity(text.len().min(2048));
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        // Strip ANSI CSI escape sequences (`ESC [ ... letter`).
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for seq_c in chars.by_ref() {
+                if ('@'..='~').contains(&seq_c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '\n' || c == '\t' || !c.is_control() {
+            out.push(c);
+            if out.len() >= 2048 {
+                break;
+            }
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn is_missing_plan_subcommand(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("unrecognized subcommand 'plan'")
+        || lower.contains("unknown subcommand 'plan'")
+        || lower.contains("no such subcommand")
+        || lower.contains("invalid choice: 'plan'")
+        || lower.contains("unexpected argument 'plan'")
+        || (lower.contains("unknown command") && lower.contains("plan"))
+}
+
+#[derive(Debug, Serialize)]
+struct GroupPlanCandidate {
+    id: String,
+    selected: bool,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct GroupPlanEstimates {
+    pool_bytes: Option<u64>,
+    concurrency: Option<u64>,
+    device_kv_tokens: Option<u64>,
+    host_kv_tokens: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct GroupPlanResponse {
+    node: String,
+    command: String,
+    deployment: Option<String>,
+    candidates: Vec<GroupPlanCandidate>,
+    estimates: GroupPlanEstimates,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    concurrency_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_class: Option<String>,
+    raw: Value,
+}
+
+fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> GroupPlanResponse {
+    let explicit_deployment = raw
+        .get("deployment")
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.get("id").and_then(Value::as_str).map(str::to_owned))
+                .or_else(|| v.get("name").and_then(Value::as_str).map(str::to_owned))
+        })
+        .or_else(|| {
+            raw.get("selected_deployment")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+
+    let raw_candidates = raw
+        .get("deployment_candidates")
+        .and_then(Value::as_array)
+        .or_else(|| raw.get("candidates").and_then(Value::as_array))
+        .or_else(|| raw.get("deployments").and_then(Value::as_array));
+    let mut candidates = Vec::new();
+    let mut selected_from_candidates = None;
+    if let Some(items) = raw_candidates {
+        for item in items {
+            let id = item
+                .get("deployment")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("id").and_then(Value::as_str))
+                .or_else(|| item.get("name").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_owned();
+            let selected = item
+                .get("selected")
+                .or_else(|| item.get("chosen"))
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    item.get("outcome")
+                        .and_then(Value::as_str)
+                        .map(|o| o.eq_ignore_ascii_case("selected"))
+                })
+                .unwrap_or_else(|| {
+                    explicit_deployment
+                        .as_deref()
+                        .is_some_and(|dep| !id.is_empty() && dep == id)
+                });
+            if selected && selected_from_candidates.is_none() && !id.is_empty() {
+                selected_from_candidates = Some(id.clone());
+            }
+            let reason = item
+                .get("reason")
+                .or_else(|| item.get("message"))
+                .or_else(|| item.get("error"))
+                .or_else(|| item.get("status"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            candidates.push(GroupPlanCandidate {
+                id,
+                selected,
+                reason,
+            });
+        }
+    }
+
+    let deployment = explicit_deployment.or(selected_from_candidates);
+    let est = raw.get("estimates").unwrap_or(&raw);
+    let est_cache = est.get("cache");
+    let rank0 = raw
+        .get("ranks")
+        .and_then(Value::as_array)
+        .and_then(|ranks| {
+            ranks
+                .iter()
+                .find(|r| r.get("rank").and_then(Value::as_u64) == Some(0))
+                .or_else(|| ranks.first())
+        });
+    let pick_u64 = |keys: &[&str]| -> Option<u64> {
+        for k in keys {
+            if let Some(v) = est.get(*k).and_then(Value::as_u64) {
+                return Some(v);
+            }
+            if let Some(v) = est_cache.and_then(|c| c.get(*k)).and_then(Value::as_u64) {
+                return Some(v);
+            }
+            if let Some(v) = raw.get(*k).and_then(Value::as_u64) {
+                return Some(v);
+            }
+        }
+        None
+    };
+
+    let pool_bytes_from_rank0 = rank0
+        .and_then(|r| r.get("estimated_cache_and_pool_bytes"))
+        .and_then(Value::as_u64);
+    let pool_bytes_from_device_pools = est_cache
+        .and_then(|c| c.get("device_pools"))
+        .and_then(Value::as_array)
+        .and_then(|pools| {
+            let mut total: u64 = 0;
+            let mut found = false;
+            for pool in pools {
+                if let Some(b) = pool.get("bytes").and_then(Value::as_u64) {
+                    total = total.saturating_add(b);
+                    found = true;
+                }
+            }
+            found.then_some(total)
+        });
+    let pool_bytes = pool_bytes_from_rank0
+        .or(pool_bytes_from_device_pools)
+        .or_else(|| pick_u64(&["pool_bytes", "memory_pool_bytes"]));
+
+    let concurrency_reason = est
+        .get("concurrency_reason")
+        .and_then(Value::as_str)
+        .or_else(|| raw.get("concurrency_reason").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let memory_class = rank0
+        .and_then(|r| r.get("memory_class"))
+        .and_then(Value::as_str)
+        .or_else(|| raw.get("memory_class").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let estimates = GroupPlanEstimates {
+        pool_bytes,
+        concurrency: pick_u64(&["concurrency", "max_concurrency", "estimated_concurrency"]),
+        device_kv_tokens: pick_u64(&["device_kv_tokens", "kv_tokens"]),
+        host_kv_tokens: pick_u64(&["host_kv_tokens"]),
+    };
+
+    GroupPlanResponse {
+        node,
+        command,
+        deployment,
+        candidates,
+        estimates,
+        concurrency_reason,
+        memory_class,
+        raw,
+    }
+}
+
+/// Preview single-host serving deployment selection and memory/KV estimates via offline
+/// `flare plan <CORE> --offline --json` on the local controller or a selected single peer Spark.
+pub(super) async fn plan_group(
+    State(app): State<Arc<App>>,
+    bytes: axum::body::Bytes,
+) -> Result<Json, ApiError> {
+    let mut req: GroupPlanRequest = required_body(&bytes)?;
+    let initial_plan =
+        control::build_flare_plan_args(&req.spec, req.node.as_deref(), req.gpus.as_deref())
+            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+
+    let local_node = app
+        .config
+        .topology
+        .nodes
+        .iter()
+        .find(|n| crate::sys::is_local_node(n))
+        .cloned()
+        .unwrap_or_else(crate::sys::hostname_short);
+
+    let (target_node, run_locally) = match initial_plan.node.as_deref() {
+        None => (local_node, true),
+        Some(node) if crate::sys::is_local_node(node) => (node.to_owned(), true),
+        Some(node) => {
+            if !super::is_known_cluster_node(&app, node) {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown cluster node '{node}'"),
+                ));
+            }
+            (node.to_owned(), false)
+        }
+    };
+
+    // Enforce the same strict path/repo containment as `POST /api/catalog/cores/describe` before
+    // running `flare plan` locally or over SSH (stripping any `<node>:` prefix before checking
+    // allowed storage roots).
+    let mut validated_core =
+        crate::catalog::validate_contained_core_ref(&app, &req.spec.core, run_locally, true)
+            .await?;
+
+    // Resolve a bare local core directory to `<dir>/model.safetensors` asynchronously and ONLY
+    // when executing on the local controller (never probing controller FS for a remote peer).
+    if run_locally
+        && validated_core.starts_with('/')
+        && tokio::fs::metadata(&validated_core)
+            .await
+            .is_ok_and(|m| m.is_dir())
+    {
+        let candidate = std::path::Path::new(&validated_core).join("model.safetensors");
+        if tokio::fs::metadata(&candidate)
+            .await
+            .is_ok_and(|m| m.is_file())
+        {
+            let candidate_str = candidate.to_string_lossy().into_owned();
+            validated_core =
+                crate::catalog::validate_contained_core_ref(&app, &candidate_str, true, false)
+                    .await?;
+        }
+    }
+
+    req.spec.core = validated_core.clone();
+    let built = control::build_flare_plan_args(&req.spec, req.node.as_deref(), req.gpus.as_deref())
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+
+    let output = if run_locally {
+        let mut cmd = tokio::process::Command::new(&app.flare.program);
+        cmd.args(&built.args);
+        cmd.envs(app.flare.environment.iter().cloned());
+        match crate::proc_runner::run_bounded_output(
+            cmd,
+            FLARE_PLAN_TIMEOUT,
+            MAX_FLARE_PLAN_OUTPUT_BYTES,
+        )
+        .await
+        {
+            Ok(crate::proc_runner::BoundedOutcome::Exited(out)) => out,
+            Ok(crate::proc_runner::BoundedOutcome::TimedOut) => {
+                return Err(ApiError(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!(
+                        "flare plan timed out after {}s",
+                        FLARE_PLAN_TIMEOUT.as_secs()
+                    ),
+                ));
+            }
+            Err(err) => {
+                return Err(ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    format!("cannot run flare plan: {err}"),
+                ));
+            }
+        }
+    } else {
+        let orbit_cfg = app
+            .config
+            .effective_orbit_config()
+            .map(std::path::Path::to_path_buf);
+        let orbit_addrs = tokio::task::spawn_blocking(move || {
+            crate::ssh::load_orbit_addresses(orbit_cfg.as_deref())
+        })
+        .await
+        .unwrap_or_default();
+        let targets = crate::ssh::candidate_targets(&target_node, &app.config.ssh, &orbit_addrs);
+        let remote_roots = crate::catalog::remote_core_inspection_roots(&app);
+        let remote_cmd = crate::catalog::build_remote_flare_cmdline_with_containment(
+            &built.args,
+            validated_core
+                .starts_with('/')
+                .then_some(validated_core.as_str()),
+            &remote_roots,
+        );
+        let mut final_out = None;
+        let mut last_err = format!("cannot reach peer Spark '{target_node}' over SSH");
+        for (idx, target) in targets.iter().enumerate() {
+            let cmd = crate::ssh::build_peer_ssh_command(target, &remote_cmd, 10, false);
+            match crate::proc_runner::run_bounded_output(
+                cmd,
+                FLARE_PLAN_TIMEOUT,
+                MAX_FLARE_PLAN_OUTPUT_BYTES,
+            )
+            .await
+            {
+                Ok(crate::proc_runner::BoundedOutcome::Exited(out)) => {
+                    if out.status.code() == Some(255) && idx + 1 < targets.len() {
+                        last_err = format!("SSH transport to {target} failed (exit 255)");
+                        continue;
+                    }
+                    final_out = Some(out);
+                    break;
+                }
+                Ok(crate::proc_runner::BoundedOutcome::TimedOut) => {
+                    return Err(ApiError(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        format!(
+                            "flare plan on '{target_node}' timed out after {}s",
+                            FLARE_PLAN_TIMEOUT.as_secs()
+                        ),
+                    ));
+                }
+                Err(crate::proc_runner::RunError::Spawn(msg)) if idx + 1 < targets.len() => {
+                    last_err = format!("cannot spawn ssh to {target}: {msg}");
+                    continue;
+                }
+                Err(err) => {
+                    return Err(ApiError(
+                        StatusCode::BAD_GATEWAY,
+                        format!("cannot run flare plan on '{target_node}': {err}"),
+                    ));
+                }
+            }
+        }
+        match final_out {
+            Some(out) => out,
+            None => return Err(ApiError(StatusCode::BAD_GATEWAY, last_err)),
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = sanitize_cli_stderr(&output.stderr);
+        let fallback = if stderr.is_empty() {
+            sanitize_cli_stderr(&output.stdout)
+        } else {
+            stderr
+        };
+        if output.status.code() == Some(crate::catalog::REMOTE_CONTAINMENT_EXIT_CODE) {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                if fallback.is_empty() {
+                    "remote core path escapes allowed storage roots".into()
+                } else {
+                    fallback
+                },
+            ));
+        }
+        if is_missing_plan_subcommand(&fallback) {
+            return Err(ApiError(
+                StatusCode::NOT_IMPLEMENTED,
+                "installed flare binary does not support 'flare plan' (requires HyperFlare v0.7.10+)"
+                    .into(),
+            ));
+        }
+        let detail = if fallback.is_empty() {
+            format!(
+                "flare plan failed with exit status {}",
+                output
+                    .status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".into())
+            )
+        } else {
+            fallback
+        };
+        return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, detail));
+    }
+
+    let raw: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+        ApiError(
+            StatusCode::BAD_GATEWAY,
+            format!("flare plan returned invalid JSON: {err}"),
+        )
+    })?;
+    Ok(Json(json!(parse_flare_plan_payload(
+        target_node,
+        built.command,
+        raw,
+    ))))
 }
 
 #[derive(Default, Deserialize)]

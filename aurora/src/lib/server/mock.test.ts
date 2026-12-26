@@ -643,15 +643,19 @@ test('mock POST /api/settings/notify/test supports draft, saved, and runtime sou
 	assert.equal(draftBody.source, 'draft');
 	assert.equal(draftBody.ntfy_url, 'https://198.51.100.50/<redacted>');
 
-	// Invalid draft URL rejected with 400.
-	const badUrl = await handleMockApi(
-		fakeEvent('POST', 'settings/notify/test', {
-			source: 'draft',
-			ntfy_url: 'ftp://198.51.100.50/topic'
-		}),
-		'settings/notify/test'
-	);
-	assert.equal(badUrl.status, 400);
+	// Invalid draft URL (bad scheme, bare host, trailing slash) and Bearer-prefixed token rejected with 400.
+	for (const badPayload of [
+		{ source: 'draft', ntfy_url: 'ftp://198.51.100.50/topic' },
+		{ source: 'draft', ntfy_url: 'https://198.51.100.50' },
+		{ source: 'draft', ntfy_url: 'https://198.51.100.50/topic/' },
+		{ source: 'draft', token: 'Bearer tk_prefixed' }
+	]) {
+		const badRes = await handleMockApi(
+			fakeEvent('POST', 'settings/notify/test', badPayload),
+			'settings/notify/test'
+		);
+		assert.equal(badRes.status, 400, JSON.stringify(badPayload));
+	}
 
 	// Clearing URL in draft returns 404.
 	const clearedDraft = await handleMockApi(
@@ -1131,4 +1135,327 @@ test('mock gateway and settings expose wake_sleeping_groups and wake counters', 
 	assert.equal(gwAfterRes.status, 200);
 	const gwAfter = (await gwAfterRes.json()) as typeof gwBefore;
 	assert.equal(gwAfter.openai.hotswap.wake_sleeping_groups, true);
+});
+
+test('mock command builder and launch validate allow_origins and block --allow-origin in extra_args', async () => {
+	const baseSpec = {
+		core: '/home/operator/hyperflare/flare-cores/DeepSeek-V4.1-Flash-1017-FLARE',
+		nodes: ['spark-0'],
+		name: 'origin-test',
+		persistent: true,
+		dry_run: true
+	};
+
+	const okRes = await handleMockApi(
+		fakeEvent('POST', 'groups/build-command', {
+			...baseSpec,
+			allow_origins: [
+				'HTTPS://WebUI.Example.COM:8443',
+				'http://192.0.2.10:3000',
+				'http://[2001:db8::1]:8080'
+			]
+		}),
+		'groups/build-command'
+	);
+	assert.equal(okRes.status, 200);
+	const okBody = (await okRes.json()) as { args: string[]; command: string };
+	const emitted: string[] = [];
+	for (let i = 0; i < okBody.args.length; i += 1) {
+		if (okBody.args[i] === '--allow-origin') emitted.push(okBody.args[i + 1]);
+	}
+	assert.deepEqual(emitted, [
+		'https://webui.example.com:8443',
+		'http://192.0.2.10:3000',
+		'http://[2001:db8::1]:8080'
+	]);
+
+	// Valid dry-run launch emits --allow-origin too.
+	const launchOk = await handleMockApi(
+		fakeEvent('POST', 'groups/launch', {
+			...baseSpec,
+			allow_origins: ['https://chat.example.com']
+		}),
+		'groups/launch'
+	);
+	assert.equal(launchOk.status, 200);
+	const launchBody = (await launchOk.json()) as { args: string[] };
+	assert.equal(
+		launchBody.args[launchBody.args.indexOf('--allow-origin') + 1],
+		'https://chat.example.com'
+	);
+
+	// Invalid origins rejected across build-command and launch.
+	for (const badOrigin of [
+		'',
+		'null',
+		'NULL',
+		'*',
+		'https://*.example.com',
+		'https://example.com/path',
+		'https://example.com?a=1',
+		'https://example.com#frag',
+		'https://user@example.com',
+		'ws://example.com:8080',
+		'http://example.com:0',
+		'https://example.com:99999',
+		'http://bad host'
+	]) {
+		const res = await handleMockApi(
+			fakeEvent('POST', 'groups/build-command', {
+				...baseSpec,
+				allow_origins: [badOrigin]
+			}),
+			'groups/build-command'
+		);
+		assert.equal(res.status, 400, `expected invalid allow_origin '${badOrigin}' to fail`);
+	}
+
+	// Duplicate origins rejected (case-insensitively after canonicalization).
+	const dupRes = await handleMockApi(
+		fakeEvent('POST', 'groups/launch', {
+			...baseSpec,
+			allow_origins: ['https://example.com', 'HTTPS://EXAMPLE.COM']
+		}),
+		'groups/launch'
+	);
+	assert.equal(dupRes.status, 400);
+
+	// More than 16 origins rejected.
+	const tooMany = Array.from({ length: 17 }, (_, i) => `https://host-${i}.example.com`);
+	const tooManyRes = await handleMockApi(
+		fakeEvent('POST', 'groups/build-command', {
+			...baseSpec,
+			allow_origins: tooMany
+		}),
+		'groups/build-command'
+	);
+	assert.equal(tooManyRes.status, 400);
+
+	// Raw --allow-origin blocked in extra_args.
+	for (const extra of [
+		['--allow-origin', 'https://example.com'],
+		['--allow-origin=https://example.com']
+	]) {
+		const res = await handleMockApi(
+			fakeEvent('POST', 'groups/build-command', {
+				...baseSpec,
+				extra_args: extra
+			}),
+			'groups/build-command'
+		);
+		assert.equal(res.status, 400, `expected extra_args ${JSON.stringify(extra)} to fail`);
+	}
+});
+
+test('mock POST /api/groups/plan previews single-host plans, honors memory_limit, and rejects multi-node', async () => {
+	// Rejects multi-node plans with 400.
+	const multiRes = await handleMockApi(
+		fakeEvent('POST', 'groups/plan', {
+			core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local',
+			nodes: ['spark-0', 'spark-1']
+		}),
+		'groups/plan'
+	);
+	assert.equal(multiRes.status, 400);
+
+	// Default single-host plan selects resident deployment.
+	const defaultRes = await handleMockApi(
+		fakeEvent('POST', 'groups/plan', {
+			core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local',
+			nodes: ['spark-0'],
+			persistent: true,
+			port: 7777,
+			allow_origins: ['https://chat.example.com']
+		}),
+		'groups/plan'
+	);
+	assert.equal(defaultRes.status, 200);
+	const defaultPlan = (await defaultRes.json()) as {
+		node: string;
+		command: string;
+		deployment: string | null;
+		candidates: { id: string; selected: boolean; reason: string | null }[];
+		estimates: {
+			pool_bytes: number | null;
+			concurrency: number | null;
+			device_kv_tokens: number | null;
+			host_kv_tokens: number | null;
+		};
+		concurrency_reason?: string | null;
+		memory_class?: string | null;
+		raw: Record<string, unknown>;
+	};
+	assert.equal(defaultPlan.node, 'spark-0');
+	assert.equal(defaultPlan.deployment, 'gb10-tp1-resident');
+	assert.match(defaultPlan.command, /^flare plan .* --offline .*--json$/);
+	assert.ok(!defaultPlan.command.includes('--persistent'));
+	assert.ok(!defaultPlan.command.includes('--port'));
+	assert.ok(!defaultPlan.command.includes('--allow-origin'));
+	assert.ok(defaultPlan.candidates.some((c) => c.id === 'gb10-tp1-resident' && c.selected));
+	assert.ok((defaultPlan.estimates.pool_bytes ?? 0) > 0);
+	assert.ok((defaultPlan.estimates.device_kv_tokens ?? 0) > 0);
+	assert.equal(defaultPlan.memory_class, 'unified');
+	assert.ok(
+		typeof defaultPlan.concurrency_reason === 'string' && defaultPlan.concurrency_reason.length > 0
+	);
+	assert.ok(Array.isArray(defaultPlan.raw.deployment_candidates));
+	assert.ok(Array.isArray(defaultPlan.raw.ranks));
+
+	// Supports `greedy` and fractional memory_limit values (e.g. `0.85`).
+	const greedyRes = await handleMockApi(
+		fakeEvent('POST', 'groups/plan', {
+			core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local',
+			node: 'spark-0',
+			memory_limit: 'greedy'
+		}),
+		'groups/plan'
+	);
+	assert.equal(greedyRes.status, 200);
+	const greedyPlan = (await greedyRes.json()) as typeof defaultPlan;
+	assert.equal(greedyPlan.deployment, 'gb10-tp1-resident');
+	assert.ok(greedyPlan.command.includes('--memory-limit=greedy'));
+
+	const fracRes = await handleMockApi(
+		fakeEvent('POST', 'groups/plan', {
+			core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local',
+			node: 'spark-0',
+			memory_limit: '0.85'
+		}),
+		'groups/plan'
+	);
+	assert.equal(fracRes.status, 200);
+	const fracPlan = (await fracRes.json()) as typeof defaultPlan;
+	assert.equal(fracPlan.deployment, 'gb10-tp1-resident');
+	assert.ok(fracPlan.command.includes('--memory-limit=0.85'));
+
+	// Tight memory_limit switches from resident to pool deployment with rejection reason.
+	const limitedRes = await handleMockApi(
+		fakeEvent('POST', 'groups/plan', {
+			core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local',
+			node: 'spark-2',
+			memory_limit: '64G',
+			lossless_kv_compression: 'gpu'
+		}),
+		'groups/plan'
+	);
+	assert.equal(limitedRes.status, 200);
+	const limitedPlan = (await limitedRes.json()) as typeof defaultPlan;
+	assert.equal(limitedPlan.node, 'spark-2');
+	assert.equal(limitedPlan.deployment, 'gb10-tp1-pool');
+	assert.ok(limitedPlan.command.includes('--memory-limit=64G'));
+	const rejectedResident = limitedPlan.candidates.find((c) => c.id === 'gb10-tp1-resident');
+	assert.ok(rejectedResident && rejectedResident.selected === false);
+	assert.ok(rejectedResident.reason && rejectedResident.reason.includes('64'));
+
+	// Negative headroom memory_limit (e.g. "-20G") and MTP flags mirror Uplink topology.rs.
+	const headroomRes = await handleMockApi(
+		fakeEvent('POST', 'groups/plan', {
+			core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local',
+			node: 'spark-0',
+			memory_limit: '-20G',
+			mtp_draft_tokens: 4,
+			mtp_adaptive_verification: false,
+			mtp_adaptive_verification_alpha: 1.5,
+			embedding_table_storage: 'disk',
+			embedding_table_cache_size: '32G',
+			embedding_table_workers: 4,
+			sleep_on_idle: '30m',
+			sleep_on_idle_level: 'auto'
+		}),
+		'groups/plan'
+	);
+	assert.equal(headroomRes.status, 200);
+	const headroomPlan = (await headroomRes.json()) as typeof defaultPlan;
+	assert.equal(headroomPlan.deployment, 'gb10-tp1-resident');
+	assert.ok(headroomPlan.command.includes('--memory-limit=-20G'));
+	assert.ok(headroomPlan.command.includes('--mtp-draft-tokens 4'));
+	assert.ok(headroomPlan.command.includes('--no-mtp-adaptive-verification'));
+	assert.ok(headroomPlan.command.includes('--mtp-adaptive-verification-alpha 1.5'));
+	assert.ok(headroomPlan.command.includes('--embedding-table-workers 4'));
+	assert.ok(headroomPlan.command.includes('--sleep-on-idle 30m'));
+
+	// Large negative headroom leaves <72 GiB budget and switches to pool deployment.
+	const tightHeadroomRes = await handleMockApi(
+		fakeEvent('POST', 'groups/plan', {
+			core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local',
+			node: 'spark-0',
+			memory_limit: '-60G',
+			mtp_adaptive_verification: true
+		}),
+		'groups/plan'
+	);
+	assert.equal(tightHeadroomRes.status, 200);
+	const tightHeadroomPlan = (await tightHeadroomRes.json()) as typeof defaultPlan;
+	assert.equal(tightHeadroomPlan.deployment, 'gb10-tp1-pool');
+	assert.ok(tightHeadroomPlan.command.includes('--mtp-adaptive-verification'));
+
+	// Invalid policy flags rejected with 400 matching Uplink validation.
+	for (const badPayload of [
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', sleep_on_idle: '0m' },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', sleep_on_idle: 'bogus' },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', sleep_on_idle_level: '3' },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', embedding_table_workers: 3 },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', embedding_table_cache_size: '-16G' },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', mtp_draft_tokens: 17 },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', mtp_adaptive_verification_alpha: 0 },
+		{ core: 'nvidia/Qwen3.8-Flash-Next-FP4-Local', mtp_adaptive_verification_alpha: 11 }
+	]) {
+		const res = await handleMockApi(fakeEvent('POST', 'groups/plan', badPayload), 'groups/plan');
+		assert.equal(
+			res.status,
+			400,
+			`expected invalid plan payload ${JSON.stringify(badPayload)} to fail`
+		);
+	}
+});
+
+test('mock POST /api/catalog/cores/describe validates core and returns reasoning_effort metadata', async () => {
+	for (const badCore of ['', '-bad', '../escape', '/etc/passwd', 'bad;cmd']) {
+		const res = await handleMockApi(
+			fakeEvent('POST', 'catalog/cores/describe', { core: badCore }),
+			'catalog/cores/describe'
+		);
+		assert.equal(res.status, 400, `expected invalid core '${badCore}' to fail`);
+	}
+
+	// Reasoning core returns declared reasoning_effort vocabulary.
+	const reasoningRes = await handleMockApi(
+		fakeEvent('POST', 'catalog/cores/describe', {
+			core: 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE@gb10'
+		}),
+		'catalog/cores/describe'
+	);
+	assert.equal(reasoningRes.status, 200);
+	const reasoningBody = (await reasoningRes.json()) as {
+		core: string;
+		node: string;
+		deployment: string | null;
+		deployments: string[];
+		reasoning: Record<string, unknown> | null;
+		reasoning_effort: { values: string[]; default_value: string | null } | null;
+		speech: Record<string, unknown> | null;
+		raw: Record<string, unknown>;
+	};
+	assert.equal(reasoningBody.core, 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE@gb10');
+	assert.equal(reasoningBody.node, 'spark-0');
+	assert.ok(reasoningBody.deployments.length >= 1);
+	assert.deepEqual(reasoningBody.reasoning_effort, {
+		values: ['low', 'high', 'xhigh', 'max'],
+		default_value: 'high'
+	});
+	assert.ok(reasoningBody.reasoning && typeof reasoningBody.reasoning === 'object');
+
+	// Non-reasoning core returns null reasoning_effort.
+	const nonReasoningRes = await handleMockApi(
+		fakeEvent('POST', 'catalog/cores/describe', {
+			core: '/home/operator/hyperflare/flare-cores/Qwen3-TTS-FLARE',
+			node: 'spark-1'
+		}),
+		'catalog/cores/describe'
+	);
+	assert.equal(nonReasoningRes.status, 200);
+	const nonReasoningBody = (await nonReasoningRes.json()) as typeof reasoningBody;
+	assert.equal(nonReasoningBody.node, 'spark-1');
+	assert.equal(nonReasoningBody.reasoning_effort, null);
+	assert.ok(nonReasoningBody.speech && typeof nonReasoningBody.speech === 'object');
 });

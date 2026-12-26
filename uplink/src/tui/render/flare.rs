@@ -201,6 +201,12 @@ fn build_flare_header(
         if d.model.video_i2v {
             meta.push("I2V".to_owned());
         }
+        if !flags.is_pure_diffusion && d.model.accepts_image() {
+            meta.push("Vision".to_owned());
+        }
+        if d.model.accepts_video() {
+            meta.push("Video-In".to_owned());
+        }
         if d.model.produces_audio() {
             meta.push("AUD".to_owned());
         }

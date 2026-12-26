@@ -644,6 +644,34 @@ pub(crate) fn build_peer_ssh_command(
     )
 }
 
+/// Build a standardized non-interactive peer `ssh` command that keeps `stdin` open (using `-T`
+/// instead of `-n`) so callers can pipe secrets such as ephemeral rendezvous tokens without ever
+/// exposing them in command-line arguments.
+pub(crate) fn build_peer_ssh_stdin_command(
+    target: &str,
+    remote_cmd: &str,
+    connect_timeout_secs: u64,
+) -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        &format!("ConnectTimeout={}", connect_timeout_secs.max(1)),
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "--",
+        target,
+        remote_cmd,
+    ]);
+    cmd
+}
+
 /// Same as [`build_peer_ssh_command`], parameterized by `ssh_bin` so tests can inject a stub.
 pub(crate) fn build_peer_ssh_command_with_bin(
     ssh_bin: impl AsRef<std::ffi::OsStr>,

@@ -1013,33 +1013,8 @@ struct SettingsNotifyTestRequest {
 }
 
 fn validate_ntfy_url_input(raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 512
-        || trimmed
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "ntfy_url must be an http:// or https:// URL without whitespace".into(),
-        ));
-    }
-    crate::http::ensure_http_url(trimmed, "ntfy_url")
-        .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))?;
-    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
-        ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("invalid ntfy_url: {}", gateway::redact_secret_url(trimmed)),
-        )
-    })?;
-    if parsed.host_str().is_none() {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("invalid ntfy_url: {}", gateway::redact_secret_url(trimmed)),
-        ));
-    }
-    Ok(trimmed.to_owned())
+    crate::notify::validate_ntfy_topic_url(raw)
+        .map_err(|msg| ApiError(StatusCode::BAD_REQUEST, msg))
 }
 
 /// Test `[notify]` delivery against `draft`, `saved`, or `runtime` settings (`Admin` scope).
@@ -1114,6 +1089,12 @@ pub(super) async fn test_settings_notify(
                         StatusCode::BAD_REQUEST,
                         "notify token must be at most 512 characters without control characters"
                             .into(),
+                    ));
+                }
+                if crate::notify::has_bearer_prefix(trimmed) {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        crate::notify::BEARER_PREFIX_ERROR.into(),
                     ));
                 }
                 notify_cfg.token = Some(trimmed.to_owned());

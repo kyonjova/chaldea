@@ -212,6 +212,10 @@ fn is_hop_by_hop_or_stripped(name: &str) -> bool {
             | "authorization"
             | "x-api-key"
             | "x-chaldea-model"
+            | "origin"
+            | "sec-fetch-site"
+            | "sec-fetch-mode"
+            | "sec-fetch-dest"
     )
 }
 

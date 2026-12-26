@@ -93,16 +93,19 @@
 		</div>
 	</div>
 
-	<div class="flex flex-col justify-between gap-3 rounded-xl border p-3 sm:flex-row sm:items-center" style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)">
+	<div
+		class="flex flex-col justify-between gap-3 border-t pt-3 sm:flex-row sm:items-center"
+		style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+	>
 		<div class="space-y-2 text-xs">
 			<div class="flex flex-wrap items-center gap-2">
 				<button
 					type="button"
-					class="rounded-lg border px-2.5 py-1 font-semibold transition"
+					aria-pressed={powerTargetAll}
+					class="py-0.5 transition"
 					style="
-						background: {powerTargetAll ? 'color-mix(in srgb, var(--c-accent) 16%, var(--c-surface))' : 'transparent'};
-						border-color: {powerTargetAll ? 'var(--c-accent)' : 'var(--c-border)'};
 						color: {powerTargetAll ? 'var(--c-accent)' : 'var(--c-muted)'};
+						font-weight: {powerTargetAll ? 600 : 500};
 					"
 					onclick={() => {
 						powerTargetAll = true;
@@ -112,13 +115,14 @@
 				>
 					Full Fleet
 				</button>
+				<span aria-hidden="true" style="color: color-mix(in srgb, var(--c-border) 60%, transparent)">|</span>
 				<button
 					type="button"
-					class="rounded-lg border px-2.5 py-1 font-semibold transition"
+					aria-pressed={!powerTargetAll}
+					class="py-0.5 transition"
 					style="
-						background: {!powerTargetAll ? 'color-mix(in srgb, var(--c-accent) 16%, var(--c-surface))' : 'transparent'};
-						border-color: {!powerTargetAll ? 'var(--c-accent)' : 'var(--c-border)'};
 						color: {!powerTargetAll ? 'var(--c-accent)' : 'var(--c-muted)'};
+						font-weight: {!powerTargetAll ? 600 : 500};
 					"
 					onclick={() => {
 						powerTargetAll = false;
@@ -131,15 +135,15 @@
 			</div>
 
 			{#if !powerTargetAll}
-				<div class="flex flex-wrap gap-1.5 pt-1">
+				<div class="flex flex-wrap gap-1.5 pt-0.5">
 					{#each fleetNodeNames as nodeName (nodeName)}
 						{@const picked = powerSelectedNodes.includes(nodeName)}
 						<button
 							type="button"
-							class="rounded-lg border px-2.5 py-1 font-mono text-[11px] font-semibold transition"
+							aria-pressed={picked}
+							class="rounded-md px-2 py-1 font-mono text-[11px] font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_6%,transparent)]"
 							style="
-								background: {picked ? 'color-mix(in srgb, var(--c-cyan) 18%, var(--c-surface))' : 'var(--c-surface)'};
-								border-color: {picked ? 'var(--c-cyan)' : 'color-mix(in srgb, var(--c-border) 50%, transparent)'};
+								background: {picked ? 'color-mix(in srgb, var(--c-cyan) 16%, transparent)' : 'transparent'};
 								color: {picked ? 'var(--c-cyan)' : 'var(--c-muted)'};
 							"
 							onclick={() => togglePowerNode(nodeName)}
@@ -154,7 +158,7 @@
 			{/if}
 		</div>
 
-		<div class="flex shrink-0 flex-wrap items-center gap-2">
+		<div class="tabular flex shrink-0 flex-wrap items-center gap-2">
 			{#snippet powerIcon()}
 				<Power class="h-3.5 w-3.5" />
 			{/snippet}

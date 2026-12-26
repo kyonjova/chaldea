@@ -6,11 +6,13 @@ import type {
 	BenchmarkRun,
 	BuiltOrbitRun,
 	CoreCatalogResponse,
+	CoreDescribeResponse,
 	DoctorReport,
 	FlareParityReport,
 	FlareUpdateSnapshot,
 	GatewayHookSettingRow,
 	GatewayStatusResponse,
+	GroupPlanResponse,
 	GroupsResponse,
 	HealthResponse,
 	HistogramSummary,
@@ -745,6 +747,84 @@ test('contract: GET /api/maintenance, GET /api/flare-update, and POST /api/group
 		}
 	}
 	assert.deepEqual(paramPairs, ['alpha=1.5', 'router.temperature=0.75']);
+});
+
+test('contract: POST /api/groups/plan, POST /api/catalog/cores/describe, allow_origins, and video input_modalities', async () => {
+	// 1. allow_origins in POST /api/groups/build-command
+	const builtWithOrigins = await postJson<BuiltOrbitRun>('groups/build-command', {
+		core: '/home/operator/hyperflare/flare-cores/Qwen3.8-235B-FLARE',
+		nodes: ['spark-0'],
+		name: 'qwen-origins',
+		persistent: true,
+		dry_run: true,
+		read_in_place: false,
+		allow_origins: ['https://webui.example.com:8443']
+	});
+	const originIdx = builtWithOrigins.args.indexOf('--allow-origin');
+	assert.ok(originIdx >= 0);
+	assert.equal(builtWithOrigins.args[originIdx + 1], 'https://webui.example.com:8443');
+
+	// 2. POST /api/groups/plan contract shape
+	const plan = await postJson<GroupPlanResponse>('groups/plan', {
+		core: '/home/operator/hyperflare/flare-cores/Qwen3.8-235B-FLARE',
+		nodes: ['spark-0'],
+		memory_limit: '64G'
+	});
+	assert.equal(typeof plan.node, 'string');
+	assert.equal(typeof plan.command, 'string');
+	assert.equal(typeof plan.deployment, 'string');
+	assert.ok(Array.isArray(plan.candidates) && plan.candidates.length >= 2);
+	for (const cand of plan.candidates) {
+		assert.equal(typeof cand.id, 'string');
+		assert.equal(typeof cand.selected, 'boolean');
+		assert.ok(cand.reason === null || typeof cand.reason === 'string');
+	}
+	assert.ok(plan.estimates && typeof plan.estimates === 'object');
+	for (const k of ['pool_bytes', 'concurrency', 'device_kv_tokens', 'host_kv_tokens'] as const) {
+		assert.ok(
+			plan.estimates[k] === null || typeof plan.estimates[k] === 'number',
+			`estimates.${k}`
+		);
+	}
+	assert.ok(plan.raw && typeof plan.raw === 'object');
+
+	// 3. POST /api/catalog/cores/describe contract shape
+	const described = await postJson<CoreDescribeResponse>('catalog/cores/describe', {
+		core: 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE@gb10'
+	});
+	assert.equal(typeof described.core, 'string');
+	assert.equal(typeof described.node, 'string');
+	assert.ok(described.deployment === null || typeof described.deployment === 'string');
+	assert.ok(Array.isArray(described.deployments) && described.deployments.length >= 1);
+	assert.ok(described.reasoning_effort !== null);
+	assert.ok(Array.isArray(described.reasoning_effort.values));
+	assert.ok(described.reasoning_effort.values.length > 0);
+	assert.ok(
+		described.reasoning_effort.default_value === null ||
+			typeof described.reasoning_effort.default_value === 'string'
+	);
+	assert.ok(described.raw && typeof described.raw === 'object');
+
+	// 4. Multimodal video input capability (text+image+video->text) exposed on serving group detail
+	const switchVl = await postJson<{ operation?: { id: number } }>(
+		'switch',
+		{ to: 'qwen38-tp4', force: true },
+		202
+	);
+	assert.ok(switchVl.operation?.id);
+	for (let attempt = 0; attempt < 240; attempt += 1) {
+		const opRes = await getJson<{ operation?: { state?: string } | null }>('operation');
+		if (opRes.operation && opRes.operation.state !== 'running') break;
+		await new Promise((resolve) => setTimeout(resolve, 40));
+	}
+	const metrics = await getJson<MetricsHistoryResponse>('metrics?window=60&group=qwen38-tp4');
+	const vl = metrics.groups['qwen38-tp4'];
+	assert.ok(vl?.detail?.model, 'serving qwen38-tp4 group must expose FlareDetail.model');
+	assert.ok(Array.isArray(vl.detail.model.input_modalities));
+	assert.ok(vl.detail.model.input_modalities.includes('video'));
+	assert.ok(vl.detail.model.input_modalities.includes('image'));
+	assert.ok(vl.detail.model.output_modalities?.includes('text'));
+	assert.ok(!vl.detail.model.output_modalities?.includes('video'));
 });
 
 test('contract: mock parses request bodies once without cloning and cleans up unified log streams on disconnect', async () => {

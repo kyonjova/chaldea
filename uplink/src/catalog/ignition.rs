@@ -262,6 +262,7 @@ pub(super) struct MultiNodeLaunchArgs<'a> {
     pub nodes: &'a [String],
     pub rendezvous: &'a str,
     pub roce_flag: Option<&'a str>,
+    pub checkpoint_token_file: Option<&'a str>,
 }
 
 #[derive(Clone, Debug)]
@@ -419,6 +420,7 @@ pub(crate) fn validate_ignition_extra_args(
         "--fail-on-divergence",
         "--ranks",
         "--rendezvous",
+        "--checkpoint-token-file",
         "--roce-ring",
         "--roce-chain",
         "--transfer-streams",
@@ -651,9 +653,45 @@ fn validate_rendezvous_addr(raw: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
+pub(super) fn validate_checkpoint_token_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || !trimmed.starts_with('/')
+        || trimmed.contains("..")
+        || raw.chars().any(char::is_control)
+        || !is_safe_ignition_token(trimmed)
+    {
+        return Err(format!("invalid checkpoint_token_file path '{raw}'"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(super) fn append_checkpoint_token_to_export_args(
+    args: &mut Vec<String>,
+    token_path: &str,
+) -> Result<(), String> {
+    let valid = validate_checkpoint_token_path(token_path)?;
+    args.push("--checkpoint-token-file".to_owned());
+    args.push(valid);
+    Ok(())
+}
+
+pub(super) fn insert_checkpoint_token_in_join_args(
+    args: &mut Vec<String>,
+    token_path: &str,
+) -> Result<(), String> {
+    let valid = validate_checkpoint_token_path(token_path)?;
+    // Place `--checkpoint-token-file PATH` immediately before the trailing positional `ADDR:PORT`.
+    let insert_at = args.len().saturating_sub(1);
+    args.insert(insert_at, valid);
+    args.insert(insert_at, "--checkpoint-token-file".to_owned());
+    Ok(())
+}
+
 /// Build validated Rank 0 `export` argv plus peer `join` argvs for single- or multi-node runs.
 /// Matches `.venv/bin/ignition join --help` and `.venv/bin/ignition-diffusion join --help`:
-///   `<bin> join --rank R --ranks N [--gpu INDEX] ADDR:PORT`
+///   `<bin> join --rank R --ranks N [--gpu INDEX] [--checkpoint-token-file PATH] ADDR:PORT`
 pub(super) fn build_ignition_rank0_and_peer_commands(
     spec: &IgnitionCommandSpec,
     allowed_models_dir: Option<&Path>,
@@ -670,6 +708,10 @@ pub(super) fn build_ignition_rank0_and_peer_commands(
         return Err("multi-node Ignition requires at least 2 target nodes".into());
     }
     let rendezvous = validate_rendezvous_addr(m.rendezvous)?;
+    let validated_token_path = match m.checkpoint_token_file {
+        Some(raw) => Some(validate_checkpoint_token_path(raw)?),
+        None => None,
+    };
     let ranks_str = m.nodes.len().to_string();
 
     // Insert multi-host flags before any trailing custom `extra_args`? Appending after base
@@ -683,6 +725,10 @@ pub(super) fn build_ignition_rank0_and_peer_commands(
             return Err(format!("unsupported RoCE flag '{flag}'"));
         }
         rank0.args.push(flag.to_owned());
+    }
+    if let Some(ref tok) = validated_token_path {
+        rank0.args.push("--checkpoint-token-file".to_owned());
+        rank0.args.push(tok.clone());
     }
     let mut full_r0 = Vec::with_capacity(rank0.args.len() + 1);
     full_r0.push(rank0.binary.to_owned());
@@ -710,6 +756,10 @@ pub(super) fn build_ignition_rank0_and_peer_commands(
         if peer_gpu != "0" {
             p_args.push("--gpu".to_owned());
             p_args.push(peer_gpu.to_owned());
+        }
+        if let Some(ref tok) = validated_token_path {
+            p_args.push("--checkpoint-token-file".to_owned());
+            p_args.push(tok.clone());
         }
         p_args.push(rendezvous.to_owned());
         let mut full_p = Vec::with_capacity(p_args.len() + 1);
@@ -2167,6 +2217,7 @@ mod tests {
                 nodes: &nodes[..2],
                 rendezvous: "192.0.2.10:29501",
                 roce_flag: None,
+                checkpoint_token_file: None,
             }),
         )
         .expect("multi-node diffusion commands");
@@ -2351,5 +2402,85 @@ mod tests {
             .len(),
             2
         );
+    }
+
+    #[test]
+    fn multi_node_commands_accept_validated_checkpoint_token_file_and_block_extra_args() {
+        let spec = IgnitionCommandSpec {
+            model: "qwen3.8-27b".into(),
+            ..IgnitionCommandSpec::default()
+        };
+        let nodes = vec!["spark-0".to_owned(), "spark-1".to_owned()];
+        let built = build_ignition_rank0_and_peer_commands(
+            &spec,
+            None,
+            Some(MultiNodeLaunchArgs {
+                nodes: &nodes,
+                rendezvous: "192.0.2.10:29500",
+                roce_flag: None,
+                checkpoint_token_file: Some("/var/lib/chaldea/ignition/tokens/job-7.token"),
+            }),
+        )
+        .unwrap();
+        assert!(
+            built.rank0.args.windows(2).any(|w| {
+                w == [
+                    "--checkpoint-token-file",
+                    "/var/lib/chaldea/ignition/tokens/job-7.token",
+                ]
+            }),
+            "rank0 args missing --checkpoint-token-file: {:?}",
+            built.rank0.args
+        );
+        assert_eq!(built.peers.len(), 1);
+        assert_eq!(
+            built.peers[0].args,
+            vec![
+                "join",
+                "--rank",
+                "1",
+                "--ranks",
+                "2",
+                "--checkpoint-token-file",
+                "/var/lib/chaldea/ignition/tokens/job-7.token",
+                "192.0.2.10:29500",
+            ]
+        );
+
+        for bad_path in [
+            "relative/job.token",
+            "/tmp/../etc/passwd",
+            "/tmp/has space.token",
+            "-flag",
+            "/tmp/ctrl\n.token",
+            "",
+        ] {
+            let res = build_ignition_rank0_and_peer_commands(
+                &spec,
+                None,
+                Some(MultiNodeLaunchArgs {
+                    nodes: &nodes,
+                    rendezvous: "192.0.2.10:29500",
+                    roce_flag: None,
+                    checkpoint_token_file: Some(bad_path),
+                }),
+            );
+            assert!(
+                res.is_err(),
+                "expected invalid checkpoint_token_file {bad_path:?} to be rejected"
+            );
+        }
+
+        // `--checkpoint-token-file` is blocked in user-supplied extra_args.
+        for raw in [
+            "--checkpoint-token-file",
+            "--checkpoint-token-file=/etc/shadow",
+        ] {
+            let mut out = Vec::new();
+            assert!(
+                validate_ignition_extra_args(&[raw.to_owned()], &mut out).is_err(),
+                "expected {raw} to be blocked in extra_args"
+            );
+        }
     }
 }

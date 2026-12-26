@@ -15,7 +15,6 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
-use rustls::crypto::ring::default_provider;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -30,6 +29,13 @@ use crate::config::TlsConfig;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Construct the `ring` rustls crypto provider explicitly so Uplink keeps zero C/CMake
+/// (`aws-lc-sys`) build dependencies on ARM64 Spark and CI targets.
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Load PEM certificate chain and private key from `cfg` into a `TlsAcceptor`.
 pub fn load_acceptor(cfg: &TlsConfig) -> Result<TlsAcceptor, Failure> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cfg.cert)
@@ -42,7 +48,7 @@ pub fn load_acceptor(cfg: &TlsConfig) -> Result<TlsAcceptor, Failure> {
     let key = PrivateKeyDer::from_pem_file(&cfg.key)
         .map_err(|e| format!("cannot read TLS key {}: {e}", cfg.key.display()))?;
 
-    let mut server_cfg = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+    let mut server_cfg = ServerConfig::builder_with_provider(ring_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS protocol config error: {e}"))?
         .with_no_client_auth()
@@ -69,7 +75,7 @@ pub fn build_client_connector(ca_cert: Option<&Path>) -> Result<TlsConnector, Fa
             return Err(format!("no usable certificates in {}", path.display()).into());
         }
     }
-    let mut client_cfg = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    let mut client_cfg = ClientConfig::builder_with_provider(ring_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS client protocol error: {e}"))?
         .with_root_certificates(roots)

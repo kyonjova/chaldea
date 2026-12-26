@@ -178,6 +178,129 @@ fn builds_validated_flare_orbit_run_commands_with_nodes_and_persistence() {
     };
     assert!(build_orbit_run(&bad_level, None, &TopologyConfig::default()).is_err());
 
+    // Validated `allow_origins` emits repeatable `--allow-origin <origin>` and rejects invalid inputs.
+    let with_origins = OrbitRunSpec {
+        core: "org/model@gb10".into(),
+        allow_origins: vec![
+            "https://webui.example.com".into(),
+            "http://192.0.2.10:3000".into(),
+            "http://[::1]:8080".into(),
+            "https://localhost".into(),
+        ],
+        ..OrbitRunSpec::default()
+    };
+    let built_origins = build_orbit_run(&with_origins, None, &TopologyConfig::default()).unwrap();
+    assert!(
+        built_origins
+            .command
+            .contains("--allow-origin https://webui.example.com --allow-origin http://192.0.2.10:3000 --allow-origin http://[::1]:8080 --allow-origin https://localhost"),
+        "expected repeatable --allow-origin flags, got: {}",
+        built_origins.command
+    );
+
+    // Exactly 16 unique origins succeed; 17 fails.
+    let sixteen: Vec<String> = (1..=16)
+        .map(|i| format!("https://app-{i}.example.com"))
+        .collect();
+    assert!(
+        build_orbit_run(
+            &OrbitRunSpec {
+                core: "org/model@gb10".into(),
+                allow_origins: sixteen,
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &TopologyConfig::default()
+        )
+        .is_ok()
+    );
+    let seventeen: Vec<String> = (1..=17)
+        .map(|i| format!("https://app-{i}.example.com"))
+        .collect();
+    assert!(
+        build_orbit_run(
+            &OrbitRunSpec {
+                core: "org/model@gb10".into(),
+                allow_origins: seventeen,
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &TopologyConfig::default()
+        )
+        .is_err()
+    );
+
+    // Duplicates (including case differences in scheme/host) are rejected.
+    assert!(
+        build_orbit_run(
+            &OrbitRunSpec {
+                core: "org/model@gb10".into(),
+                allow_origins: vec![
+                    "https://webui.example.com".into(),
+                    "HTTPS://WEBUI.EXAMPLE.COM".into(),
+                ],
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &TopologyConfig::default()
+        )
+        .is_err()
+    );
+
+    // Invalid origins are rejected.
+    for bad_origin in [
+        "",
+        "null",
+        "*",
+        "https://*",
+        "https://*.example.com",
+        "ftp://example.com",
+        "webui.example.com",
+        "https://webui.example.com/",
+        "https://webui.example.com/api",
+        "https://webui.example.com?a=1",
+        "https://webui.example.com#frag",
+        "https://user:pass@webui.example.com",
+        "https://webui.example.com:0",
+        "https://webui.example.com:99999",
+        "https://webui.example.com:",
+        "https://webui .example.com",
+        "https://webui.example.com\n",
+        "http://::1:8080",
+        "http://[not-ipv6]:8080",
+    ] {
+        let res = build_orbit_run(
+            &OrbitRunSpec {
+                core: "org/model@gb10".into(),
+                allow_origins: vec![bad_origin.into()],
+                ..OrbitRunSpec::default()
+            },
+            None,
+            &TopologyConfig::default(),
+        );
+        assert!(
+            res.is_err(),
+            "invalid allow_origin must be rejected: {bad_origin:?}"
+        );
+    }
+
+    // Raw `--allow-origin` in `extra_args` is blocked in favor of `allow_origins`.
+    for raw in ["--allow-origin", "--allow-origin=https://webui.example.com"] {
+        assert!(
+            build_orbit_run(
+                &OrbitRunSpec {
+                    core: "org/model@gb10".into(),
+                    extra_args: vec![raw.into()],
+                    ..OrbitRunSpec::default()
+                },
+                None,
+                &TopologyConfig::default()
+            )
+            .is_err(),
+            "expected extra_args '{raw}' to be blocked"
+        );
+    }
+
     // `persistent = true` requires a group name.
     let bad = OrbitRunSpec {
         core: "org/model@gb10".into(),
@@ -818,4 +941,138 @@ fn build_orbit_run_validates_deduplicates_and_emits_core_parameters() {
         serde_json::from_str::<CoreParameterSpec>(r#"{"name":"a","value":1.0,"extra":true}"#)
             .is_err()
     );
+}
+
+#[test]
+fn build_flare_plan_args_filters_launch_only_flags_and_rejects_multi_node() {
+    let spec = OrbitRunSpec {
+        core: "nvidia/Qwen3.8-Flash-Next-FP4-Local".into(),
+        nodes: vec!["spark-0".into()],
+        name: Some("qwen38".into()),
+        persistent: true,
+        dry_run: true,
+        host: Some("0.0.0.0".into()),
+        port: Some(7778),
+        served_model_name: Some("Qwen3.8".into()),
+        embedding_table_storage: Some("ram".into()),
+        embedding_table_cache_size: Some("8G".into()),
+        embedding_table_workers: Some(4),
+        embedding_table_resident_scales: Some(false),
+        mtp_draft_tokens: Some(4),
+        mtp_adaptive_verification: Some(true),
+        mtp_adaptive_verification_alpha: Some(0.5),
+        lossless_kv_compression: Some("gpu".into()),
+        memory_limit: Some("64G".into()),
+        audio_voices_dir: Some("/home/operator/voices".into()),
+        sleep_on_idle: Some("15m".into()),
+        sleep_on_idle_level: Some("auto".into()),
+        wake_on_request: true,
+        publisher_keys: Some("/etc/flare/publisher.json".into()),
+        approve_publisher: Some("acme".into()),
+        approve_key_fingerprint: Some("sha256:abcd".into()),
+        core_parameters: vec![CoreParameterSpec {
+            name: "temperature".into(),
+            value: 0.75,
+        }],
+        allow_origins: vec!["https://webui.example.com".into()],
+        extra_args: vec!["--max-concurrency".into(), "16".into()],
+        ..OrbitRunSpec::default()
+    };
+
+    let plan = build_flare_plan_args(&spec, None, Some("0")).unwrap();
+    assert_eq!(plan.node.as_deref(), Some("spark-0"));
+    assert_eq!(plan.args[0], "plan");
+    assert_eq!(plan.args[1], "nvidia/Qwen3.8-Flash-Next-FP4-Local");
+    assert!(plan.args.contains(&"--offline".to_owned()));
+    assert!(plan.args.contains(&"--json".to_owned()));
+    assert!(plan.command.contains("--gpus 0"));
+    assert!(plan.command.contains("--memory-limit=64G"));
+    assert!(plan.command.contains("--embedding-table-storage ram"));
+    assert!(plan.command.contains("--embedding-table-cache-size 8G"));
+    assert!(plan.command.contains("--embedding-table-workers 4"));
+    assert!(
+        plan.command
+            .contains("--no-embedding-table-resident-scales")
+    );
+    assert!(plan.command.contains("--mtp-draft-tokens 4"));
+    assert!(plan.command.contains("--mtp-adaptive-verification"));
+    assert!(
+        plan.command
+            .contains("--mtp-adaptive-verification-alpha 0.5")
+    );
+    assert!(plan.command.contains("--lossless-kv-compression gpu"));
+    assert!(plan.command.contains("--sleep-on-idle 15m"));
+    assert!(plan.command.contains("--sleep-on-idle-level auto"));
+    assert!(plan.command.contains("--wake-on-request"));
+    assert!(plan.command.contains("--core-parameter temperature=0.75"));
+
+    // Launch-only, peer, and trust flags must NEVER be emitted to `flare plan`.
+    for forbidden in [
+        "--persistent",
+        "--detach",
+        "--dry-run",
+        "--nodes",
+        "--cluster",
+        "--name",
+        "--host",
+        "--port",
+        "--served-model-name",
+        "--audio-voices-dir",
+        "--publisher-keys",
+        "--dangerously-accept-publisher",
+        "--dangerously-approve-key",
+        "--allow-origin",
+        "--max-concurrency",
+        "--roce-ring",
+        "--roce-chain",
+    ] {
+        assert!(
+            !plan
+                .args
+                .iter()
+                .any(|a| a == forbidden || a.starts_with(&format!("{forbidden}="))),
+            "flare plan args must not include {forbidden}: {:?}",
+            plan.args
+        );
+    }
+
+    // Multi-node requests are rejected cleanly with a message pointing to Dry Run.
+    let multi = OrbitRunSpec {
+        core: "nvidia/Qwen3.8-Flash-Next-FP4-Local".into(),
+        nodes: vec!["spark-0".into(), "spark-1".into()],
+        ..OrbitRunSpec::default()
+    };
+    let err = build_flare_plan_args(&multi, None, None).unwrap_err();
+    assert!(
+        err.contains("single-host") && err.contains("Dry Run"),
+        "unexpected multi-node error: {err}"
+    );
+
+    // Invalid `--gpus` and conflicting node selectors are rejected.
+    assert!(build_flare_plan_args(&spec, None, Some("0;rm -rf /")).is_err());
+    assert!(build_flare_plan_args(&spec, Some("spark-1"), None).is_err());
+
+    // `build_flare_plan_args` must remain pure (never probe controller FS for bare core dirs).
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-plan-pure-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), b"weights").unwrap();
+    let dir_spec = OrbitRunSpec {
+        core: dir.display().to_string(),
+        nodes: vec!["spark-1".into()],
+        ..OrbitRunSpec::default()
+    };
+    let pure_plan = build_flare_plan_args(&dir_spec, None, None).unwrap();
+    assert_eq!(
+        pure_plan.args[1],
+        dir.display().to_string(),
+        "build_flare_plan_args must not probe local controller FS"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -19,7 +19,7 @@ include_http_services = false            # set true to also route kind="http" au
 # connect_timeout_seconds = 10           # 1..=60s upstream rank-0 TCP connect budget
 ```
 
-Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). Listener `:7979` serves only `/health`, `/v1/models`, `/v1/model/info`, `/tokenize`, and `/v1/*` inference routes — including chat, embeddings, stateful `/v1/responses` (`POST` with `previous_response_id` replica pinning, model-less chaining, and buffered/SSE response-ID capture, plus `GET /{id}` and `DELETE /{id}`), `/v1/images/*`, streaming `/v1/audio/speech` with multi-model `/v1/audio/voices` selection (`?model=`, `X-Chaldea-Model`, or multipart `model` field), and async `/v1/videos` (`POST`, `GET`, `GET /{id}`, `GET /{id}/content` with HTTP `Range`, and `DELETE /{id}` with sticky rank-0 job routing) plus the un-versioned `/models`, `/models/{*id}`, and `/model/info` aliases — preserving `Cache-Control: no-store` upstream and exposing zero `/api/*` cluster-control endpoints on this port.
+Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). Listener `:7979` runs dual HTTP/1.1 + HTTP/2 (`h2c`) and serves only `/health`, `/v1/models`, `/v1/model/info`, `/tokenize`, `/v1/*` inference routes — including chat, embeddings, stateful `/v1/responses` (`POST` with `previous_response_id` replica pinning, model-less chaining, and buffered/SSE response-ID capture, plus `GET /{id}` and `DELETE /{id}`), `/v1/images/*`, streaming `/v1/audio/speech` with multi-model `/v1/audio/voices` selection (`?model=`, `X-Chaldea-Model`, or multipart `model` field), and async `/v1/videos` (`POST`, `GET`, `GET /{id}`, `GET /{id}/content` with HTTP `Range`, and `DELETE /{id}` with sticky rank-0 job routing) plus the un-versioned `/models`, `/models/{*id}`, and `/model/info` aliases — and HTTP/2 (`h2c`) gRPC `flare.continuations.v1.ContinuationService` (`flare code`). Uplink strips browser `Origin` and `Sec-Fetch-*` headers before forwarding HTTP traffic to LAN Helios (preventing `403 Forbidden` origin rejections from Helios `v0.7.10+` when browser OpenAI clients connect through `:7979`), preserves `Cache-Control: no-store` upstream, emits `x-chaldea-group` on responses, and exposes zero `/api/*` cluster-control endpoints on this port.
 
 ### Generating & Supplying the Inference API Key (`uplink.env`)
 
@@ -68,7 +68,7 @@ max_loaded_groups = 0            # 0 = topology-overlap eviction only; >0 caps c
 z-image = "z-image-turbo"
 ```
 
-Uplink persists every observed `group → (model_id, ModelMetadata)` mapping atomically to `state/group-models.json` (`0600`) so dormant saved groups continue advertising accurate model IDs, `max_model_len`, and modalities in `GET /v1/models` and `GET /v1/model/info` immediately after restarts. Deleted groups are pruned automatically on `DELETE /api/groups/{name}`.
+Uplink persists every observed `group → (model_id, ModelMetadata, core)` mapping atomically to `state/group-models.json` (`0600`) so dormant saved groups continue advertising accurate model IDs, `max_model_len`, modalities, and saved core provenance in `GET /v1/models` and `GET /v1/model/info` immediately after restarts. Deleted groups are pruned automatically on `DELETE /api/groups/{name}`.
 
 `idle_unload_minutes` also works **standalone** (even when `[openai.hotswap].enabled = false` or `[openai].enabled = false`): any non-excluded serving Flare group with zero router and Flare traffic (verified against a live metrics stream, including sub-second direct requests) for `idle_unload_minutes` is gracefully drained and stopped while active sibling groups on disjoint Sparks stay hot. When both `idle_return_group` and `idle_unload_minutes` are set, `idle_return_group` stays warm (exempt from idle auto-unload) while other auxiliary groups still unload on idle; leave `idle_return_group` unset if you want all models to unload to zero. ComfyUI and auxiliary services are never stopped by idle auto-unload (use `[quiet_hours]` for scheduled full-stack unloads).
 
@@ -165,9 +165,25 @@ If `dsh` already points at Bifrost (and Bifrost points at `:7979/v1`), updating 
 
 `dsh` loads extensions via its Cordis plugin system, so model syncing can also be packaged as a separate installable DSH plugin repository (independent of Chaldea). Such a plugin would read a configured Chaldea `:7979/v1` URL (and optional Bearer token), poll `GET /v1/models` + `GET /v1/model/info` on startup or on demand, and refresh the provider's model entries in `dsh` without needing SSH or shell scripts on the controller.
 
-## 4. Troubleshooting
+## 4. Remote `flare code` (HTTP/2 gRPC Continuations) & Reverse Proxies
 
-- **`401 invalid_api_key` on `:7979`:** Confirm the client sends the inference key from `[openai].api_keys` / `api_key_env`, not an Uplink `/api/*` admin key.
-- **`503 openai_auth_unconfigured`:** `require_auth = true` is set, but both `api_keys` and `api_key_env` resolved empty.
+Listener `:7979` accepts cleartext HTTP/2 (`h2c`) gRPC requests for `/flare.continuations.v1.ContinuationService/*` alongside HTTP/1.1 `/v1/*` traffic, allowing remote `flare code` clients to authenticate with the `[openai]` Bearer key, select models via optional `x-chaldea-model` gRPC metadata (or fall back to `active_model_alias` / the sole active text model), trigger opt-in wake-before-routing or single-flight hotswap, and maintain sticky continuation affinity across replicas.
+
+With HyperFlare `v0.7.11+`, `flare code` uses mDNS-only server discovery by default and does not connect to a remote Chaldea endpoint unless `--url https://<chaldea-host>` (or `--url http://<chaldea-host>:7979`) is passed explicitly. Passing `--url` still inherits `[server].api_key` or `[server].api_key_file` from the client's `~/.config/flare/config.toml` for Bearer authentication against `:7979`.
+
+When placing a TLS-terminating reverse proxy in front of `:7979` for `flare code`:
+
+- **End-to-end HTTP/2 (`h2c` upstream) and trailer preservation are required:** gRPC relies on HTTP/2 response trailers (`grpc-status`, `grpc-message`). Downgrading upstream connections to HTTP/1.1 strips trailers and breaks `ContinuationService` RPCs.
+  - **Caddy:** Use `transport http { versions h2c 2 }` on the reverse proxy block for `:7979` (with `flush_interval -1` so SSE and streaming gRPC frames are not buffered).
+  - **Nginx:** Proxy `/flare.continuations.v1.ContinuationService/` with `grpc_pass grpc://192.0.2.10:7979;` (and disable buffering with `proxy_buffering off;` on `/v1/`).
+  - **Traefik:** Set the upstream service scheme to `h2c` so Traefik maintains HTTP/2 end-to-end and forwards trailers intact.
+- **Browser OpenAI clients behind a reverse proxy:** Uplink `:7979` strips incoming `Origin`, `Sec-Fetch-Site`, `Sec-Fetch-Mode`, and `Sec-Fetch-Dest` headers before forwarding HTTP calls to LAN Helios, so browser clients (Open WebUI, playgrounds) do not require `--allow-origin` on Helios when routed through `:7979`. If clients talk directly to a Helios port (`:7777`) from a browser, configure explicit `--allow-origin` entries via `OrbitRunSpec.allow_origins` in Command Builder.
+- **Timeouts and body limits:** Configure read/send timeouts above `[openai.hotswap].swap_timeout_seconds` (for example `600s`) so long-lived `Session` streams and cold hotswaps are not cut off mid-turn, and keep body limits at or above `[openai].max_body_bytes` (default `32 MiB`; gRPC first-frame cap is `64 MiB`).
+
+## 5. Troubleshooting
+
+- **`401 invalid_api_key` or `grpc-status: 16` (`UNAUTHENTICATED`) on `:7979`:** Confirm the client sends the inference key from `[openai].api_keys` / `api_key_env`, not an Uplink `/api/*` admin key.
+- **`503 openai_auth_unconfigured` or `grpc-status: 14` (`UNAVAILABLE`):** `require_auth = true` is set, but both `api_keys` and `api_key_env` resolved empty.
+- **`grpc-status: 5` (`NOT_FOUND`) on `flare code`:** Returned intentionally when the owning group restarted or hotswapped out; `flare code` re-hydrates automatically via `CreateContinuation`. If every RPC fails with missing trailers, confirm your reverse proxy uses `h2c` / `grpc_pass` upstream.
 - **`404 model_not_found` for a dormant model:** Verify `[openai.hotswap].enabled = true` and the target saved Orbit group is either listed in `allowed_groups` or discovered via `include_saved_groups = true` (and not listed in `exclude_groups`).
 - **`503 hotswap_busy` / `hotswap_cooldown` / `hotswap_quiet_hours` / `hotswap_ups_outage`:** Inspect the `Retry-After` header and `GET /api/gateway` (`openai.hotswap`) for the active guard or in-flight swap. On slow cold starts, raise `swap_timeout_seconds` (for load time) and/or `connect_timeout_seconds` (if rank-0 accept lags immediately after serving begins).

@@ -163,7 +163,7 @@
 								{statusText}
 							</span>
 						</div>
-						<div class="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px]" style="color: var(--c-subtext)">
+						<div class="tabular flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px]" style="color: var(--c-subtext)">
 							<span>Battery: <strong style="color: var(--c-text)">{charge ?? '—'}%</strong></span>
 							<span>
 								Load: <strong style="color: var(--c-text)">{loadPct ?? '—'}%{#if loadW !== null && loadW !== undefined} (~{loadW} W){/if}</strong>
@@ -181,7 +181,7 @@
 							{/if}
 						</div>
 						{#if uplinkUps?.enabled && uplinkUps.policy}
-							<p class="text-[11px]" style="color: var(--c-muted)">
+							<p class="tabular text-[11px]" style="color: var(--c-muted)">
 								Uplink policy: unload after {uplinkUps.policy.debounce_seconds}s on battery
 								{#if uplinkUps.policy.shutdown_after_seconds > 0}
 									· shutdown at {Math.round(uplinkUps.policy.shutdown_after_seconds / 60)}m (or ≤{uplinkUps.policy.low_battery_pct}%)
@@ -194,8 +194,8 @@
 					<div class="flex shrink-0 flex-wrap items-center gap-2">
 						<button
 							type="button"
-							class="inline-flex min-h-9 items-center gap-1 rounded-xl border px-2.5 text-xs transition hover:bg-white/5"
-							style="border-color: var(--c-border); color: var(--c-subtext)"
+							class="inline-flex min-h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+							style="color: var(--c-subtext)"
 							onclick={loadUpsAndPower}
 						>
 							<RefreshCw class="h-3.5 w-3.5" />
@@ -236,19 +236,19 @@
 				<!-- Active workload confirmation gate for Graceful Power-Cycle -->
 				{#if cycleBusyPrompt}
 					<div
-						class="flex flex-col justify-between gap-3 rounded-xl border p-3 text-xs sm:flex-row sm:items-center"
-						style="background: color-mix(in srgb, var(--c-amber) 12%, var(--c-bg)); border-color: var(--c-amber)"
+						class="flex flex-col justify-between gap-3 border-t pt-3 text-xs sm:flex-row sm:items-center"
+						style="border-color: color-mix(in srgb, var(--c-amber) 45%, transparent)"
 					>
 						<div class="space-y-1">
-							<div class="font-bold" style="color: var(--c-text)">
+							<div class="font-bold" style="color: var(--c-amber)">
 								Active workloads running — how should Aurora shut down before cycling the UPS?
 							</div>
 							<p style="color: var(--c-subtext)">{cycleBusyPrompt.error}</p>
 						</div>
-						<div class="flex shrink-0 flex-wrap gap-2">
+						<div class="flex shrink-0 flex-wrap items-center gap-2">
 							<button
 								type="button"
-								class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold"
+								class="inline-flex min-h-8 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition hover:brightness-110 disabled:opacity-50"
 								style="background: var(--c-cyan); color: var(--c-bg)"
 								disabled={upsBusy}
 								onclick={() => triggerGracefulPowerCycle({ unloadFirst: true })}
@@ -257,7 +257,7 @@
 							</button>
 							<button
 								type="button"
-								class="inline-flex min-h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold"
+								class="inline-flex min-h-8 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition hover:brightness-110 disabled:opacity-50"
 								style="background: var(--c-crimson); color: var(--c-bg)"
 								disabled={upsBusy}
 								onclick={() => triggerGracefulPowerCycle({ forceShutdown: true })}
@@ -266,8 +266,8 @@
 							</button>
 							<button
 								type="button"
-								class="min-h-9 rounded-xl border px-3 text-xs font-medium"
-								style="border-color: var(--c-border); color: var(--c-muted)"
+								class="min-h-8 rounded-md px-2.5 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+								style="color: var(--c-muted)"
 								onclick={() => (cycleBusyPrompt = null)}
 							>
 								Cancel
@@ -278,7 +278,10 @@
 
 				<!-- Live Aurora Power Job Progress -->
 				{#if auroraPower?.job}
-					<div class="space-y-1.5 rounded-xl border p-3 font-mono text-[11px]" style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-border) 40%, transparent)">
+					<div
+						class="space-y-1.5 border-t pt-3 font-mono text-[11px]"
+						style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+					>
 						<div class="flex items-center justify-between gap-2">
 							<span class="font-semibold uppercase" style="color: var(--c-text)">
 								{auroraPower.job.kind.replaceAll('_', ' ')} · {auroraPower.job.phase.replaceAll('_', ' ')}

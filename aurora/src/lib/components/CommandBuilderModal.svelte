@@ -19,13 +19,15 @@
 	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
 	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import ModalShell from '$lib/components/ModalShell.svelte';
-	import { fmtBytes } from '$lib/format';
+	import { fmtBytes, fmtTokens } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		BuiltOrbitRun,
 		CoreInspectResponse,
 		CoreParameterSpec,
 		CoreTrustInfo,
+		GroupPlanRequest,
+		GroupPlanResponse,
 		OrbitRunSpec,
 		PlacementsResponse,
 		StorageInventoryResponse
@@ -74,6 +76,7 @@
 	let sleepOnIdle = $state<string>('');
 	let sleepOnIdleLevel = $state<'auto' | '1' | '2'>('auto');
 	let wakeOnRequest = $state(false);
+	let allowOriginsText = $state('');
 
 	interface CoreParamRow {
 		id: number;
@@ -100,10 +103,13 @@
 
 	let placements = $state<PlacementsResponse | null>(null);
 	let preview = $state<BuiltOrbitRun | null>(null);
+	let planPreview = $state<GroupPlanResponse | null>(null);
 	let dryRunOutput = $state<string | null>(null);
 	let error = $state<string | null>(null);
 	let busy = $state(false);
+	let planning = $state(false);
 	let portTouched = $state(false);
+	let isSingleHost = $derived(selectedNodes.length <= 1);
 
 	let allNodes = $derived(cluster.sortedNodes.map(([n]) => n));
 	let nodeCount = $derived(cluster.sortedNodes.length);
@@ -159,6 +165,7 @@
 			sleepOnIdle = '';
 			sleepOnIdleLevel = 'auto';
 			wakeOnRequest = false;
+			allowOriginsText = '';
 			coreParams = [];
 			showCustomFlags = false;
 			customFlagsText = '';
@@ -166,6 +173,7 @@
 			verifiedNote = null;
 			dryRunOutput = null;
 			preview = null;
+			planPreview = null;
 			port = 7777;
 			portTouched = false;
 			void loadDownloadedCores();
@@ -372,6 +380,13 @@
 		return { params, error: null };
 	}
 
+	function parseAllowOrigins(): string[] {
+		return allowOriginsText
+			.split(/[\n,]+/)
+			.map((s) => s.trim())
+			.filter(Boolean);
+	}
+
 	function buildSpec(dryRun: boolean, coreParameters: CoreParameterSpec[]): OrbitRunSpec {
 		const extraArgs = showCustomFlags
 			? customFlagsText
@@ -379,6 +394,7 @@
 					.split(/\s+/)
 					.filter(Boolean)
 			: [];
+		const allowOrigins = parseAllowOrigins();
 		return {
 			core: core.trim(),
 			nodes: selectedNodes,
@@ -404,8 +420,46 @@
 			approve_key_fingerprint:
 				activeTrust?.needs_approval && approveThirdParty ? (activeTrust.fingerprint ?? null) : null,
 			...(coreParameters.length > 0 ? { core_parameters: coreParameters } : {}),
+			...(allowOrigins.length > 0 ? { allow_origins: allowOrigins } : {}),
 			extra_args: extraArgs
 		};
+	}
+
+	async function previewPlan() {
+		error = null;
+		planPreview = null;
+		if (!core.trim()) {
+			error = 'Select a downloaded core or enter a valid path / HF repo';
+			return;
+		}
+		if (selectedNodes.length > 1) {
+			error =
+				'flare plan previews single-host deployments only; select 1 node or use Dry Run for multi-host Orbit placement';
+			return;
+		}
+		const collected = collectCoreParameters();
+		if (collected.error) {
+			error = collected.error;
+			return;
+		}
+		planning = true;
+		try {
+			const spec = buildSpec(true, collected.params);
+			const req: GroupPlanRequest = {
+				...spec,
+				...(selectedNodes.length === 1 ? { node: selectedNodes[0] } : {})
+			};
+			const res = await apiPost<GroupPlanResponse>('/api/groups/plan', req, {
+				fallbackError: 'Serving plan preview failed'
+			});
+			if (!res.ok) {
+				error = res.error;
+				return;
+			}
+			planPreview = res.data;
+		} finally {
+			planning = false;
+		}
 	}
 
 	async function previewCommand() {
@@ -495,305 +549,384 @@
 	ariaLabel="Orbit Command Builder"
 	panelClass="flex max-h-[92dvh] flex-col overflow-hidden sm:max-w-2xl"
 >
+	<div
+		class="flex items-center justify-between border-b px-4 py-3"
+		style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
+	>
+		<div class="flex items-center gap-2">
+			<Terminal class="h-4 w-4" style="color: var(--c-accent)" />
+			<h2 class="text-sm font-semibold tracking-wide uppercase">Launch Model / Command Builder</h2>
+		</div>
+		<button
+			type="button"
+			class="p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_10%,transparent)]"
+			onclick={() => (open = false)}
+			aria-label="Close"
+		>
+			<X class="h-4 w-4" />
+		</button>
+	</div>
+
+	<div class="space-y-4 overflow-x-hidden overflow-y-auto p-4 text-xs">
+		<!-- Section 1: FLARE Core Source & Group Identity -->
+		<div class="space-y-2.5">
 			<div
-				class="flex items-center justify-between border-b px-4 py-3"
-				style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
+				class="flex flex-wrap items-end justify-between gap-2 border-b pb-1.5"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 			>
-				<div class="flex items-center gap-2">
-					<Terminal class="h-4 w-4" style="color: var(--c-accent)" />
-					<h2 class="text-sm font-semibold tracking-wide uppercase">Launch Model / Command Builder</h2>
+				<span
+					class="text-[11px] font-semibold tracking-wider uppercase"
+					style="color: var(--c-muted)"
+				>
+					FLARE Core Source
+				</span>
+				<div class="flex items-center gap-3">
+					<button
+						type="button"
+						class="-mb-[7px] inline-flex items-center gap-1 border-b-2 pb-1.5 text-[11px] font-semibold transition"
+						style="
+							border-color: {coreSourceMode === 'downloaded' ? 'var(--c-accent)' : 'transparent'};
+							color: {coreSourceMode === 'downloaded' ? 'var(--c-accent)' : 'var(--c-muted)'};
+						"
+						onclick={() => {
+							coreSourceMode = 'downloaded';
+							if (
+								downloadedCores.length > 0 &&
+								!downloadedCores.some((o) => o.value === core)
+							) {
+								selectDownloadedCore(downloadedCores[0]);
+							}
+						}}
+					>
+						<HardDrive class="h-3 w-3" />
+						Downloaded ({downloadedCores.length})
+					</button>
+					<button
+						type="button"
+						class="-mb-[7px] border-b-2 pb-1.5 text-[11px] font-semibold transition"
+						style="
+							border-color: {coreSourceMode === 'custom' ? 'var(--c-cyan)' : 'transparent'};
+							color: {coreSourceMode === 'custom' ? 'var(--c-cyan)' : 'var(--c-muted)'};
+						"
+						onclick={() => (coreSourceMode = 'custom')}
+					>
+						Custom / HF Repo
+					</button>
 				</div>
-				<button type="button" class="rounded-lg p-1.5 transition hover:bg-white/10" onclick={() => (open = false)} aria-label="Close">
-					<X class="h-4 w-4" />
-				</button>
 			</div>
 
-			<div class="space-y-3.5 overflow-x-hidden overflow-y-auto p-4 text-xs">
-				<!-- Source Mode Switcher: Downloaded Cores vs Custom Path / HF Repo -->
-				<div class="space-y-2.5 rounded-xl p-3" style="background: var(--c-bg)">
-					<div class="flex flex-wrap items-center justify-between gap-2">
-						<span class="font-semibold" style="color: var(--c-subtext)">FLARE Core Source</span>
-						<div class="flex items-center gap-1 rounded-lg p-0.5" style="background: var(--c-surface)">
-							<button
-								type="button"
-								class="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold transition"
-								style="
-									background: {coreSourceMode === 'downloaded' ? 'var(--c-surface-alt)' : 'transparent'};
-									color: {coreSourceMode === 'downloaded' ? 'var(--c-accent)' : 'var(--c-muted)'};
-								"
-								onclick={() => {
-									coreSourceMode = 'downloaded';
-									if (
-										downloadedCores.length > 0 &&
-										!downloadedCores.some((o) => o.value === core)
-									) {
-										selectDownloadedCore(downloadedCores[0]);
-									}
-								}}
-							>
-								<HardDrive class="h-3 w-3" />
-								Downloaded ({downloadedCores.length})
-							</button>
-							<button
-								type="button"
-								class="rounded-md px-2.5 py-1 text-[11px] font-semibold transition"
-								style="
-									background: {coreSourceMode === 'custom' ? 'var(--c-surface-alt)' : 'transparent'};
-									color: {coreSourceMode === 'custom' ? 'var(--c-cyan)' : 'var(--c-muted)'};
-								"
-								onclick={() => (coreSourceMode = 'custom')}
-							>
-								Custom / HF Repo
-							</button>
-						</div>
+			{#if coreSourceMode === 'downloaded'}
+				{#if loadingCores}
+					<p class="py-1 text-[11px]" style="color: var(--c-muted)">
+						Scanning downloaded local NVMe &amp; NFS cores…
+					</p>
+				{:else if downloadedCores.length === 0}
+					<p class="py-1 text-[11px]" style="color: var(--c-muted)">
+						No downloaded cores detected yet. Download one in <strong>Catalog</strong> or switch to
+						<strong>Custom / HF Repo</strong>.
+					</p>
+				{:else}
+					<select
+						class="cb-field min-h-9 w-full px-3 font-mono text-xs"
+						value={core}
+						onchange={(e) => {
+							const val = (e.currentTarget as HTMLSelectElement).value;
+							const opt = downloadedCores.find((o) => o.value === val);
+							if (opt) selectDownloadedCore(opt);
+						}}
+					>
+						{#each downloadedCores as opt (opt.value)}
+							<option value={opt.value}>
+								{opt.label} [{opt.tier}{opt.size ? ` · ${opt.size}` : ''}]
+							</option>
+						{/each}
+					</select>
+					<div class="truncate font-mono text-[11px]" style="color: var(--c-muted)">
+						{core}
 					</div>
+				{/if}
+			{:else}
+				<div class="flex flex-col gap-2 sm:flex-row">
+					<input
+						id="cb-core"
+						bind:value={core}
+						oninput={() => (approveThirdParty = false)}
+						placeholder="/path/to/core or owner/repo@gb10 (or paste HF URL)"
+						class="cb-field min-h-9 min-w-0 flex-1 px-3 font-mono text-xs"
+					/>
+					<button
+						type="button"
+						disabled={verifying || !core.trim()}
+						class="inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 px-2.5 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-cyan)_12%,transparent)] disabled:opacity-45"
+						style="color: var(--c-cyan)"
+						onclick={verifyAndPullReadme}
+						title="Check if the Hugging Face repo exists and auto-fill recommended flags from its README"
+					>
+						<Search class="h-3.5 w-3.5" />
+						{verifying ? 'Checking…' : 'Verify & Pull README'}
+					</button>
+				</div>
+			{/if}
 
-					{#if coreSourceMode === 'downloaded'}
-						{#if loadingCores}
-							<p class="py-1 text-[11px]" style="color: var(--c-muted)">Scanning downloaded local NVMe &amp; NFS cores…</p>
-						{:else if downloadedCores.length === 0}
-							<p class="py-1 text-[11px]" style="color: var(--c-muted)">
-								No downloaded cores detected yet. Download one in <strong>Catalog</strong> or switch to <strong>Custom / HF Repo</strong>.
-							</p>
-						{:else}
-							<select
-								class="min-h-10 w-full rounded-xl border px-3 font-mono text-xs outline-none"
-								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-								value={core}
-								onchange={(e) => {
-									const val = (e.currentTarget as HTMLSelectElement).value;
-									const opt = downloadedCores.find((o) => o.value === val);
-									if (opt) selectDownloadedCore(opt);
-								}}
-							>
-								{#each downloadedCores as opt (opt.value)}
-									<option value={opt.value}>
-										{opt.label} [{opt.tier}{opt.size ? ` · ${opt.size}` : ''}]
-									</option>
-								{/each}
-							</select>
-							<div class="truncate font-mono text-[11px]" style="color: var(--c-muted)">
-								{core}
+			{#if verifiedNote}
+				<div class="flex items-center gap-1.5 text-[11px]" style="color: var(--c-ok)">
+					<CheckCircle2 class="h-3.5 w-3.5 shrink-0" />
+					<span>{verifiedNote}</span>
+				</div>
+			{/if}
+
+			{#if activeTrust?.capabilities}
+				{@const caps = activeTrust.capabilities}
+				<div
+					class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px]"
+					style="color: var(--c-subtext)"
+				>
+					<span
+						class="font-semibold uppercase"
+						style="color: {caps.modality === 'diffusion'
+							? 'var(--c-violet)'
+							: caps.modality === 'omni'
+								? 'var(--c-cyan)'
+								: 'var(--c-ok)'}"
+					>
+						{caps.modality}
+					</span>
+					{#if caps.zero_kv}
+						<span style="color: var(--c-muted)">·</span>
+						<span>zero-KV</span>
+					{/if}
+					{#if caps.image_editing}
+						<span style="color: var(--c-muted)">·</span>
+						<span style="color: var(--c-ok)">image editing</span>
+					{/if}
+					{#if caps.resolutions && caps.resolutions.length > 0}
+						<span style="color: var(--c-muted)">·</span>
+						<span style="color: var(--c-muted)">{caps.resolutions.slice(0, 3).join(', ')}</span>
+					{/if}
+					<span style="color: var(--c-muted)">({caps.source})</span>
+				</div>
+			{/if}
+
+			{#if activeTrust?.needs_approval}
+				<div
+					class="space-y-1.5 border-l-2 py-1 pl-3 text-[11px]"
+					style="border-color: var(--c-amber); background: color-mix(in srgb, var(--c-amber) 7%, transparent)"
+				>
+					<div class="flex items-center gap-1.5 font-semibold" style="color: var(--c-amber)">
+						<ShieldAlert class="h-4 w-4 shrink-0" />
+						<span>Third-Party Publisher Requires Trust Approval</span>
+					</div>
+					<div class="space-y-0.5 font-mono" style="color: var(--c-subtext)">
+						{#if activeTrust.publisher}
+							<div>
+								Publisher: <strong style="color: var(--c-text)">{activeTrust.publisher}</strong>
+								{#if activeTrust.namespace}({activeTrust.namespace}){/if}
 							</div>
 						{/if}
-					{:else}
-						<div class="flex flex-col gap-2 sm:flex-row">
-							<input
-								id="cb-core"
-								bind:value={core}
-								oninput={() => (approveThirdParty = false)}
-								placeholder="/path/to/core or owner/repo@gb10 (or paste HF URL)"
-								class="min-h-10 min-w-0 flex-1 rounded-xl border px-3 font-mono text-xs outline-none"
-								style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-							/>
-							<button
-								type="button"
-								disabled={verifying || !core.trim()}
-								class="inline-flex min-h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition hover:bg-white/10 disabled:opacity-45"
-								style="border-color: var(--c-cyan); color: var(--c-cyan)"
-								onclick={verifyAndPullReadme}
-								title="Check if the Hugging Face repo exists and auto-fill recommended flags from its README"
-							>
-								<Search class="h-3.5 w-3.5" />
-								{verifying ? 'Checking…' : 'Verify & Pull README'}
-							</button>
-						</div>
-					{/if}
-
-					{#if verifiedNote}
-						<div class="flex items-center gap-1.5 text-[11px]" style="color: var(--c-ok)">
-							<CheckCircle2 class="h-3.5 w-3.5 shrink-0" />
-							<span>{verifiedNote}</span>
-						</div>
-					{/if}
-
-					{#if activeTrust?.capabilities}
-						{@const caps = activeTrust.capabilities}
-						<div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-							<span
-								class="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase"
-								style="
-									background: color-mix(in srgb, {caps.modality === 'diffusion' ? 'var(--c-violet)' : caps.modality === 'omni' ? 'var(--c-cyan)' : 'var(--c-ok)'} 16%, transparent);
-									color: {caps.modality === 'diffusion' ? 'var(--c-violet)' : caps.modality === 'omni' ? 'var(--c-cyan)' : 'var(--c-ok)'};
-								"
-							>
-								{caps.modality}
-							</span>
-							{#if caps.zero_kv}
-								<span class="cockpit-pill px-2 py-0.5 text-[10px]">zero-KV</span>
-							{/if}
-							{#if caps.image_editing}
-								<span class="cockpit-pill px-2 py-0.5 text-[10px]" style="color: var(--c-ok)">image editing</span>
-							{/if}
-							{#if caps.resolutions && caps.resolutions.length > 0}
-								<span style="color: var(--c-muted)">{caps.resolutions.slice(0, 3).join(', ')}</span>
-							{/if}
-							<span style="color: var(--c-muted)">({caps.source})</span>
-						</div>
-					{/if}
-
-					{#if activeTrust?.needs_approval}
-						<div
-							class="space-y-2 rounded-xl border p-3 text-[11px]"
-							style="background: color-mix(in srgb, var(--c-amber) 10%, var(--c-surface)); border-color: var(--c-amber)"
-						>
-							<div class="flex items-center gap-1.5 font-semibold" style="color: var(--c-amber)">
-								<ShieldAlert class="h-4 w-4 shrink-0" />
-								<span>Third-Party Publisher Requires Trust Approval</span>
-							</div>
-							<div class="space-y-0.5 font-mono" style="color: var(--c-subtext)">
-								{#if activeTrust.publisher}<div>Publisher: <strong style="color: var(--c-text)">{activeTrust.publisher}</strong> {#if activeTrust.namespace}({activeTrust.namespace}){/if}</div>{/if}
-								{#if activeTrust.fingerprint}<div class="break-all">Key: {activeTrust.fingerprint}</div>{/if}
-								{#if activeTrust.license}<div>License: {activeTrust.license}</div>{/if}
-							</div>
-							<label class="flex cursor-pointer items-center gap-2 pt-0.5 font-semibold select-none" style="color: var(--c-text)">
-								<input type="checkbox" bind:checked={approveThirdParty} class="accent-[var(--c-amber)]" />
-								<span>Trust &amp; approve this publisher key for launch</span>
-							</label>
-						</div>
-					{/if}
-				</div>
-
-				<!-- Group Name -->
-				<div>
-					<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="cb-name">
-						Group Name {persistent ? '*' : '(optional for ephemeral launch)'}
+						{#if activeTrust.fingerprint}
+							<div class="break-all">Key: {activeTrust.fingerprint}</div>
+						{/if}
+						{#if activeTrust.license}
+							<div>License: {activeTrust.license}</div>
+						{/if}
+					</div>
+					<label
+						class="flex cursor-pointer items-center gap-2 pt-0.5 font-semibold select-none"
+						style="color: var(--c-text)"
+					>
+						<input
+							type="checkbox"
+							bind:checked={approveThirdParty}
+							class="accent-[var(--c-amber)]"
+						/>
+						<span>Trust &amp; approve this publisher key for launch</span>
 					</label>
+				</div>
+			{/if}
+
+			<div class="pt-1">
+				<label class="mb-1 block font-medium" style="color: var(--c-subtext)" for="cb-name">
+					Group Name {persistent ? '*' : '(optional for ephemeral launch)'}
+				</label>
+				<input
+					id="cb-name"
+					bind:value={name}
+					placeholder="e.g. qwen38-tp4"
+					class="cb-field min-h-9 w-full px-3 font-mono text-xs"
+				/>
+			</div>
+		</div>
+
+		<!-- Section 2: Target & Nodes -->
+		<div
+			class="space-y-2 border-t pt-3.5"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<span
+					class="text-[11px] font-semibold tracking-wider uppercase"
+					style="color: var(--c-muted)"
+				>
+					Target &amp; Nodes (Rank 0 first)
+				</span>
+				<div class="flex items-center gap-2">
+					{#each [1, 2, 3, 4].filter((n) => n <= Math.min(4, Math.max(1, allNodes.length))) as tp (tp)}
+						<button
+							type="button"
+							class="px-1.5 py-0.5 font-mono text-[11px] font-semibold transition hover:underline"
+							style="color: var(--c-cyan)"
+							onclick={async () => {
+								await loadPlacements(tp);
+								const firstValid = placements?.placements?.[0]?.nodes;
+								if (firstValid && firstValid.length === tp) {
+									selectedNodes = [...firstValid];
+								} else if (allNodes.length >= tp) {
+									selectedNodes = allNodes.slice(0, tp);
+								}
+							}}
+						>
+							TP{tp}
+						</button>
+					{/each}
+				</div>
+			</div>
+
+			<div class="flex flex-wrap gap-1.5">
+				{#each allNodes as n (n)}
+					{@const on = selectedNodes.includes(n)}
+					<button
+						type="button"
+						class="inline-flex items-center gap-1 border-b-2 px-2.5 py-1.5 font-mono text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+						style="
+							background: {on ? 'color-mix(in srgb, var(--c-accent) 12%, transparent)' : 'transparent'};
+							border-color: {on ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 40%, transparent)'};
+							color: {on ? 'var(--c-accent)' : 'var(--c-muted)'};
+						"
+						onclick={() => toggleNode(n)}
+					>
+						{#if on}<Check class="h-3 w-3" />{/if}
+						{n}
+					</button>
+				{/each}
+			</div>
+
+			{#if placements && placements.placements.length > 0}
+				<div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-0.5 font-mono text-[11px]">
+					<span class="font-sans" style="color: var(--c-muted)">Valid ring arcs:</span>
+					{#each placements.placements as pl, idx (idx)}
+						{#if idx > 0}<span style="color: var(--c-muted)">·</span>{/if}
+						<button
+							type="button"
+							class="transition hover:underline"
+							style="color: var(--c-subtext)"
+							onclick={() => {
+								selectedNodes = [...pl.nodes];
+								port = pl.port_suggestion;
+								portTouched = true;
+							}}
+						>
+							{pl.nodes.join(',')} ({pl.transport})
+						</button>
+					{/each}
+				</div>
+			{/if}
+		</div>
+
+		<!-- Section 3: Memory & Policy -->
+		<div
+			class="space-y-3 border-t pt-3.5"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
+			<div
+				class="text-[11px] font-semibold tracking-wider uppercase"
+				style="color: var(--c-muted)"
+			>
+				Memory &amp; Policy
+			</div>
+
+			<div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+				<div>
+					<label class="mb-1 block" style="color: var(--c-muted)" for="cb-port">Port</label>
 					<input
-						id="cb-name"
-						bind:value={name}
-						placeholder="e.g. qwen38-tp4"
-						class="min-h-10 w-full rounded-xl border px-3 font-mono text-xs outline-none"
-						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+						id="cb-port"
+						type="number"
+						bind:value={port}
+						oninput={() => (portTouched = true)}
+						class="cb-field min-h-9 w-full px-2.5 font-mono"
 					/>
 				</div>
-
-				<!-- Target Nodes & Suggested Placements -->
-				<div class="space-y-2 rounded-xl p-3" style="background: var(--c-bg)">
-					<div class="flex flex-wrap items-center justify-between gap-2">
-						<span class="font-semibold" style="color: var(--c-subtext)">Target Nodes (Rank 0 first)</span>
-						<div class="flex items-center gap-1">
-							{#each [1, 2, 3, 4].filter((n) => n <= Math.min(4, Math.max(1, allNodes.length))) as tp (tp)}
-								<button
-									type="button"
-									class="rounded-md px-2 py-0.5 font-mono text-[11px] transition hover:bg-white/10"
-									style="background: var(--c-surface); color: var(--c-cyan)"
-									onclick={async () => {
-										await loadPlacements(tp);
-										const firstValid = placements?.placements?.[0]?.nodes;
-										if (firstValid && firstValid.length === tp) {
-											selectedNodes = [...firstValid];
-										} else if (allNodes.length >= tp) {
-											selectedNodes = allNodes.slice(0, tp);
-										}
-									}}
-								>
-									TP{tp}
-								</button>
-							{/each}
-						</div>
-					</div>
-
-					<div class="flex flex-wrap gap-1.5">
-						{#each allNodes as n (n)}
-							{@const on = selectedNodes.includes(n)}
-							<button
-								type="button"
-								class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 font-mono text-xs font-medium transition"
-								style="
-									background: {on ? 'var(--c-surface-alt)' : 'var(--c-surface)'};
-									border-color: {on ? 'var(--c-accent)' : 'transparent'};
-									color: {on ? 'var(--c-accent)' : 'var(--c-muted)'};
-								"
-								onclick={() => toggleNode(n)}
-							>
-								{#if on}<Check class="h-3 w-3" />{/if}
-								{n}
-							</button>
-						{/each}
-					</div>
-
-					{#if placements && placements.placements.length > 0}
-						<div class="flex flex-wrap items-center gap-1.5 pt-1">
-							<span class="text-[11px]" style="color: var(--c-muted)">Valid ring arcs:</span>
-							{#each placements.placements as pl}
-								<button
-									type="button"
-									class="rounded-md border px-2 py-0.5 font-mono text-[11px] transition hover:bg-white/10"
-									style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-subtext)"
-									onclick={() => {
-										selectedNodes = [...pl.nodes];
-										port = pl.port_suggestion;
-										portTouched = true;
-									}}
-								>
-									{pl.nodes.join(',')} ({pl.transport})
-								</button>
-							{/each}
-						</div>
-					{/if}
+				<div>
+					<label class="mb-1 block" style="color: var(--c-muted)" for="cb-roce">RoCE Fabric</label>
+					<select id="cb-roce" bind:value={roceTopology} class="cb-field min-h-9 w-full px-2">
+						<option value="auto">auto (topology)</option>
+						<option value="ring">--roce-ring</option>
+						<option value="chain">--roce-chain</option>
+						<option value="direct">direct</option>
+					</select>
 				</div>
-
-				<!-- Transport, Port, KV Codec, Memory Limit -->
-				<div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-					<div>
-						<label class="mb-1 block" style="color: var(--c-muted)" for="cb-port">Port</label>
-						<input
-							id="cb-port"
-							type="number"
-							bind:value={port}
-							oninput={() => (portTouched = true)}
-							class="min-h-9 w-full rounded-lg border px-2.5 font-mono outline-none"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-						/>
-					</div>
-					<div>
-						<label class="mb-1 block" style="color: var(--c-muted)" for="cb-roce">RoCE Fabric</label>
-						<select
-							id="cb-roce"
-							bind:value={roceTopology}
-							class="min-h-9 w-full rounded-lg border px-2 outline-none"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+				<div>
+					<label class="mb-1 flex items-center gap-1" style="color: var(--c-muted)" for="cb-kv">
+						<span>KV Codec</span>
+						<span
+							title="Lossless KV-cache compression (~2-2.5x more context tokens in RAM using GPU CUDA rANS or CPU Zstd)"
 						>
-							<option value="auto">auto (topology)</option>
-							<option value="ring">--roce-ring</option>
-							<option value="chain">--roce-chain</option>
-							<option value="direct">direct</option>
-						</select>
-					</div>
+							<Info class="h-3 w-3" />
+						</span>
+					</label>
+					<select id="cb-kv" bind:value={kvCodec} class="cb-field min-h-9 w-full px-2">
+						<option value="">disabled</option>
+						<option value="gpu">gpu (CUDA rANS)</option>
+						<option value="cpu">cpu (Zstd)</option>
+					</select>
+				</div>
+				<div>
+					<label class="mb-1 block" style="color: var(--c-muted)" for="cb-mem">Memory Limit</label>
+					<input
+						id="cb-mem"
+						bind:value={memoryLimit}
+						placeholder="e.g. 96G, -16G, 0.85, greedy"
+						title="Optional --memory-limit budget: absolute size (96G), headroom reserve (-16G), memory fraction (0.85), or greedy"
+						class="cb-field min-h-9 w-full px-2.5 font-mono"
+					/>
+				</div>
+			</div>
+
+			<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+				<div>
+					<label class="mb-1 block" style="color: var(--c-muted)" for="cb-eg">Engram Storage</label>
+					<select id="cb-eg" bind:value={engramStorage} class="cb-field min-h-9 w-full px-2">
+						<option value="">none</option>
+						<option value="disk">disk (NVMe direct I/O)</option>
+						<option value="ram">ram (host RAM)</option>
+					</select>
+				</div>
+				{#if engramStorage}
 					<div>
-						<label class="mb-1 flex items-center gap-1" style="color: var(--c-muted)" for="cb-kv">
-							<span>KV Codec</span>
-							<span title="Lossless KV-cache compression (~2-2.5x more context tokens in RAM using GPU CUDA rANS or CPU Zstd)">
-								<Info class="h-3 w-3" />
-							</span>
+						<label class="mb-1 block" style="color: var(--c-muted)" for="cb-eg-cache">
+							Engram Cache
 						</label>
-						<select
-							id="cb-kv"
-							bind:value={kvCodec}
-							class="min-h-9 w-full rounded-lg border px-2 outline-none"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-						>
-							<option value="">disabled</option>
-							<option value="gpu">gpu (CUDA rANS)</option>
-							<option value="cpu">cpu (Zstd)</option>
-						</select>
-					</div>
-					<div>
-						<label class="mb-1 block" style="color: var(--c-muted)" for="cb-mem">Memory Limit</label>
 						<input
-							id="cb-mem"
-							bind:value={memoryLimit}
-							placeholder="e.g. 117G"
-							class="min-h-9 w-full rounded-lg border px-2.5 font-mono outline-none"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+							id="cb-eg-cache"
+							bind:value={engramCache}
+							placeholder="32G"
+							class="cb-field min-h-9 w-full px-2.5 font-mono"
 						/>
 					</div>
-				</div>
-
-				<!-- Audio voice store for /v1/audio/voices -->
-				<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-					<div>
+					<div class="flex items-end pb-1.5">
+						<label
+							class="flex cursor-pointer items-center gap-2 select-none"
+							style="color: var(--c-subtext)"
+						>
+							<input
+								type="checkbox"
+								bind:checked={engramResidentScales}
+								class="accent-[var(--c-accent)]"
+							/>
+							<span>Resident scales</span>
+						</label>
+					</div>
+				{:else}
+					<div class="sm:col-span-2">
 						<label class="mb-1 block" style="color: var(--c-muted)" for="cb-audio-voices">
 							Audio Voices Dir <span class="font-mono text-[10px]">(--audio-voices-dir)</span>
 						</label>
@@ -802,260 +935,425 @@
 							bind:value={audioVoicesDir}
 							placeholder="/home/operator/flare-voices (optional)"
 							title="Optional absolute directory for uploaded /v1/audio/voices reference WAV files; Flare defaults to ~/.cache/flare/voices"
-							class="min-h-9 w-full rounded-lg border px-2.5 font-mono outline-none"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+							class="cb-field min-h-9 w-full px-2.5 font-mono"
 						/>
-					</div>
-				</div>
-
-				<!-- Helios idle sleep / wake-on-request -->
-				<div class="grid grid-cols-1 items-end gap-3 sm:grid-cols-3">
-					<div>
-						<label class="mb-1 block" style="color: var(--c-muted)" for="cb-sleep-idle">
-							Sleep On Idle <span class="font-mono text-[10px]">(--sleep-on-idle)</span>
-						</label>
-						<input
-							id="cb-sleep-idle"
-							bind:value={sleepOnIdle}
-							placeholder="off / 30s / 5m / 1h (optional)"
-							title="Optional Helios server idle sleep duration (off or a positive duration). Supported on LLM cores; pure-diffusion runtimes reject this flag."
-							class="min-h-9 w-full rounded-lg border px-2.5 font-mono outline-none"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-						/>
-					</div>
-					<div>
-						<label class="mb-1 block" style="color: var(--c-muted)" for="cb-sleep-level">
-							Sleep Level <span class="font-mono text-[10px]">(--sleep-on-idle-level)</span>
-						</label>
-						<select
-							id="cb-sleep-level"
-							bind:value={sleepOnIdleLevel}
-							disabled={!sleepOnIdle.trim()}
-							title="auto uses level 2 on GB10 unified-memory nodes and level 1 on discrete GPUs"
-							class="min-h-9 w-full rounded-lg border px-2 outline-none disabled:opacity-45"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-						>
-							<option value="auto">auto (L2 on GB10)</option>
-							<option value="1">1 (host backup)</option>
-							<option value="2">2 (reload from core)</option>
-						</select>
-					</div>
-					<label
-						class="flex min-h-9 cursor-pointer items-center gap-2 select-none"
-						style="color: var(--c-subtext)"
-						title="Wake a sleeping Helios server when an inference request arrives (--wake-on-request)"
-					>
-						<input type="checkbox" bind:checked={wakeOnRequest} class="accent-[var(--c-accent)]" />
-						<span>Wake On Request <span class="font-mono text-[10px]">(--wake-on-request)</span></span>
-					</label>
-				</div>
-
-				<!-- Engram Options -->
-				<div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
-					<div>
-						<label class="mb-1 block" style="color: var(--c-muted)" for="cb-eg">Engram Storage</label>
-						<select
-							id="cb-eg"
-							bind:value={engramStorage}
-							class="min-h-9 w-full rounded-lg border px-2 outline-none"
-							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-						>
-							<option value="">none</option>
-							<option value="disk">disk (NVMe direct I/O)</option>
-							<option value="ram">ram (host RAM)</option>
-						</select>
-					</div>
-					{#if engramStorage}
-						<div>
-							<label class="mb-1 block" style="color: var(--c-muted)" for="cb-eg-cache">Engram Cache</label>
-							<input
-								id="cb-eg-cache"
-								bind:value={engramCache}
-								placeholder="32G"
-								class="min-h-9 w-full rounded-lg border px-2.5 font-mono outline-none"
-								style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-							/>
-						</div>
-						<div class="flex items-end pb-1.5">
-							<label class="flex cursor-pointer items-center gap-2 select-none" style="color: var(--c-subtext)">
-								<input type="checkbox" bind:checked={engramResidentScales} class="accent-[var(--c-accent)]" />
-								<span>Resident scales</span>
-							</label>
-						</div>
-					{/if}
-				</div>
-
-				<!-- Core Parameters (--core-parameter) -->
-				<div class="space-y-2 rounded-xl p-3" style="background: var(--c-bg)">
-					<div class="flex flex-wrap items-center justify-between gap-2">
-						<div>
-							<span class="font-semibold" style="color: var(--c-subtext)">
-								Core Parameters <span class="font-mono text-[10px]">(--core-parameter)</span>
-							</span>
-							<p class="text-[11px]" style="color: var(--c-muted)">
-								Optional runtime FP32 overrides (emitted as <code class="font-mono">--core-parameter NAME=VALUE</code>).
-							</p>
-						</div>
-						<button
-							type="button"
-							disabled={coreParams.length >= 64}
-							class="inline-flex min-h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-semibold transition hover:bg-white/10 disabled:opacity-45"
-							style="border-color: var(--c-border); color: var(--c-cyan)"
-							onclick={addCoreParam}
-						>
-							<Plus class="h-3.5 w-3.5" />
-							Add Parameter
-						</button>
-					</div>
-
-					{#if coreParams.length > 0}
-						<div class="space-y-1.5">
-							{#each coreParams as row, idx (row.id)}
-								<div class="flex items-center gap-2">
-									<input
-										id={`cb-core-param-name-${row.id}`}
-										bind:value={row.name}
-										aria-label={`Core parameter ${idx + 1} name`}
-										placeholder="guidance_scale"
-										class="min-h-9 min-w-0 flex-1 rounded-lg border px-2.5 font-mono text-xs outline-none"
-										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-									/>
-									<input
-										id={`cb-core-param-val-${row.id}`}
-										type="number"
-										step="any"
-										bind:value={row.value}
-										aria-label={`Core parameter ${idx + 1} value`}
-										placeholder="3.5"
-										class="min-h-9 w-32 shrink-0 rounded-lg border px-2.5 font-mono text-xs outline-none"
-										style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-									/>
-									<button
-										type="button"
-										class="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded-lg border transition hover:bg-white/10"
-										style="border-color: var(--c-border); color: var(--c-muted)"
-										aria-label="Remove parameter"
-										onclick={() => removeCoreParam(row.id)}
-									>
-										<Trash2 class="h-3.5 w-3.5" />
-									</button>
-								</div>
-							{/each}
-						</div>
-					{/if}
-				</div>
-
-				<!-- Standard Toggles + "Other / More Flags" Checkbox -->
-				<div class="flex flex-wrap gap-x-5 gap-y-2 pt-1" style="color: var(--c-subtext)">
-					<label class="flex cursor-pointer items-center gap-2 select-none">
-						<input type="checkbox" bind:checked={persistent} class="accent-[var(--c-accent)]" />
-						<span>Save to orbit.toml (<code class="font-mono">--persistent</code>)</span>
-					</label>
-					<label class="flex cursor-pointer items-center gap-2 select-none">
-						<input type="checkbox" bind:checked={readInPlace} class="accent-[var(--c-accent)]" />
-						<span>Read in place from NFS</span>
-					</label>
-					<label class="flex cursor-pointer items-center gap-2 select-none">
-						<input type="checkbox" bind:checked={roceProxy} class="accent-[var(--c-accent)]" />
-						<span><code class="font-mono">--roce-proxy</code></span>
-					</label>
-					<label class="flex cursor-pointer items-center gap-2 font-medium select-none" style="color: var(--c-cyan)">
-						<input type="checkbox" bind:checked={showCustomFlags} class="accent-[var(--c-cyan)]" />
-						<SlidersHorizontal class="h-3.5 w-3.5" />
-						<span>Other / Custom <code class="font-mono">--flags</code></span>
-					</label>
-				</div>
-
-				<!-- Blank Custom --flags Box -->
-				{#if showCustomFlags}
-					<div
-						class="space-y-1.5 rounded-xl border p-3"
-						style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-cyan) 35%, transparent)"
-					>
-						<label class="block font-medium" style="color: var(--c-subtext)" for="cb-extra">
-							Extra Flare CLI Flags (validated <code class="font-mono">--flag [value]</code> tokens)
-						</label>
-						<input
-							id="cb-extra"
-							bind:value={customFlagsText}
-							placeholder="--max-concurrency 16 --mtp-draft-tokens 4 --served-model-name MyModel"
-							class="min-h-10 w-full rounded-lg border px-3 font-mono text-xs outline-none"
-							style="background: var(--c-surface); border-color: var(--c-border); color: var(--c-text)"
-						/>
-						<p class="text-[11px]" style="color: var(--c-muted)">
-							Passed directly to <code class="font-mono">flare orbit run</code> without a shell (blocks dangerous or conflicting placement flags).
-						</p>
 					</div>
 				{/if}
+			</div>
 
-				<!-- Preview Command Box -->
-				{#if preview}
-					<div class="space-y-2 rounded-xl border p-3" style="background: var(--c-bg); border-color: color-mix(in srgb, var(--c-cyan) 45%, transparent)">
-						<div class="flex items-center justify-between">
-							<span class="font-semibold" style="color: var(--c-cyan)">
-								Preview ({preview.transport})
-							</span>
+			{#if engramStorage}
+				<div>
+					<label class="mb-1 block" style="color: var(--c-muted)" for="cb-audio-voices">
+						Audio Voices Dir <span class="font-mono text-[10px]">(--audio-voices-dir)</span>
+					</label>
+					<input
+						id="cb-audio-voices"
+						bind:value={audioVoicesDir}
+						placeholder="/home/operator/flare-voices (optional)"
+						title="Optional absolute directory for uploaded /v1/audio/voices reference WAV files; Flare defaults to ~/.cache/flare/voices"
+						class="cb-field min-h-9 w-full px-2.5 font-mono"
+					/>
+				</div>
+			{/if}
+
+			<div>
+				<label class="mb-1 block" style="color: var(--c-muted)" for="cb-allow-origins">
+					Allowed Origins <span class="font-mono text-[10px]">(--allow-origin)</span>
+				</label>
+				<textarea
+					id="cb-allow-origins"
+					bind:value={allowOriginsText}
+					rows="2"
+					placeholder="https://webui.example.com, http://192.0.2.10:3000 (optional; comma or newline separated)"
+					title="Optional browser origins allowed by direct Helios CORS/origin checks (http:// or https:// host[:port], max 16; not needed when routing through Uplink :7979)"
+					class="cb-field w-full px-2.5 py-2 font-mono text-xs"
+				></textarea>
+			</div>
+		</div>
+
+		<!-- Section 4: Sleep & Wake -->
+		<div
+			class="space-y-2.5 border-t pt-3.5"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
+			<div
+				class="text-[11px] font-semibold tracking-wider uppercase"
+				style="color: var(--c-muted)"
+			>
+				Sleep &amp; Wake
+			</div>
+
+			<div class="grid grid-cols-1 items-end gap-3 sm:grid-cols-3">
+				<div>
+					<label class="mb-1 block" style="color: var(--c-muted)" for="cb-sleep-idle">
+						Sleep On Idle <span class="font-mono text-[10px]">(--sleep-on-idle)</span>
+					</label>
+					<input
+						id="cb-sleep-idle"
+						bind:value={sleepOnIdle}
+						placeholder="off / 30s / 5m / 1h (optional)"
+						title="Optional Helios server idle sleep duration (off or a positive duration such as 30s, 5m, or 1h)."
+						class="cb-field min-h-9 w-full px-2.5 font-mono"
+					/>
+				</div>
+				<div>
+					<label class="mb-1 block" style="color: var(--c-muted)" for="cb-sleep-level">
+						Sleep Level <span class="font-mono text-[10px]">(--sleep-on-idle-level)</span>
+					</label>
+					<select
+						id="cb-sleep-level"
+						bind:value={sleepOnIdleLevel}
+						disabled={!sleepOnIdle.trim()}
+						title="auto uses level 2 on GB10 unified-memory nodes and level 1 on discrete GPUs"
+						class="cb-field min-h-9 w-full px-2 disabled:opacity-45"
+					>
+						<option value="auto">auto (L2 on GB10)</option>
+						<option value="1">1 (host backup)</option>
+						<option value="2">2 (reload from core)</option>
+					</select>
+				</div>
+				<label
+					class="flex min-h-9 cursor-pointer items-center gap-2 select-none"
+					style="color: var(--c-subtext)"
+					title="Wake a sleeping Helios server when an inference request arrives (--wake-on-request)"
+				>
+					<input type="checkbox" bind:checked={wakeOnRequest} class="accent-[var(--c-accent)]" />
+					<span>Wake On Request <span class="font-mono text-[10px]">(--wake-on-request)</span></span>
+				</label>
+			</div>
+		</div>
+
+		<!-- Section 5: Core Parameters & Launch Flags -->
+		<div
+			class="space-y-2.5 border-t pt-3.5"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<div>
+					<span
+						class="text-[11px] font-semibold tracking-wider uppercase"
+						style="color: var(--c-muted)"
+					>
+						Core Parameters <span class="font-mono normal-case">(--core-parameter)</span>
+					</span>
+					<p class="text-[11px]" style="color: var(--c-muted)">
+						Optional runtime FP32 overrides (emitted as
+						<code class="font-mono">--core-parameter NAME=VALUE</code>).
+					</p>
+				</div>
+				<button
+					type="button"
+					disabled={coreParams.length >= 64}
+					class="inline-flex min-h-8 items-center gap-1 px-2 text-[11px] font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-cyan)_12%,transparent)] disabled:opacity-45"
+					style="color: var(--c-cyan)"
+					onclick={addCoreParam}
+				>
+					<Plus class="h-3.5 w-3.5" />
+					Add Parameter
+				</button>
+			</div>
+
+			{#if coreParams.length > 0}
+				<div class="space-y-1.5">
+					{#each coreParams as row, idx (row.id)}
+						<div class="flex items-center gap-2">
+							<input
+								id={`cb-core-param-name-${row.id}`}
+								bind:value={row.name}
+								aria-label={`Core parameter ${idx + 1} name`}
+								placeholder="guidance_scale"
+								class="cb-field min-h-9 min-w-0 flex-1 px-2.5 font-mono text-xs"
+							/>
+							<input
+								id={`cb-core-param-val-${row.id}`}
+								type="number"
+								step="any"
+								bind:value={row.value}
+								aria-label={`Core parameter ${idx + 1} value`}
+								placeholder="3.5"
+								class="cb-field min-h-9 w-32 shrink-0 px-2.5 font-mono text-xs"
+							/>
 							<button
 								type="button"
-								class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] hover:bg-white/10"
-								style="color: var(--c-subtext)"
-								onclick={copyCmd}
+								class="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-crimson)_10%,transparent)]"
+								style="color: var(--c-muted)"
+								aria-label="Remove parameter"
+								onclick={() => removeCoreParam(row.id)}
 							>
-								<Copy class="h-3 w-3" /> Copy
+								<Trash2 class="h-3.5 w-3.5" />
 							</button>
 						</div>
-						<pre class="overflow-x-auto font-mono text-[11px] whitespace-pre-wrap break-all" style="color: var(--c-text)">{preview.command}</pre>
-						{#each preview.warnings as w (w)}
-							<div class="flex items-start gap-1.5 text-[11px]" style="color: var(--c-amber)">
-								<AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
-								<span>{w}</span>
-							</div>
-						{/each}
-					</div>
-				{/if}
+					{/each}
+				</div>
+			{/if}
 
-				{#if dryRunOutput}
-					<div class="rounded-xl border p-3 font-mono text-[11px]" style="background: var(--c-bg); border-color: var(--c-ok); color: var(--c-ok)">
-						{dryRunOutput}
-					</div>
-				{/if}
-
-				{#if error}
-					<AlertBanner tone="error" message={error} ondismiss={() => (error = null)} />
-				{/if}
+			<!-- Standard Toggles + "Other / More Flags" Checkbox -->
+			<div class="flex flex-wrap gap-x-5 gap-y-2 pt-1" style="color: var(--c-subtext)">
+				<label class="flex cursor-pointer items-center gap-2 select-none">
+					<input type="checkbox" bind:checked={persistent} class="accent-[var(--c-accent)]" />
+					<span>Save to orbit.toml (<code class="font-mono">--persistent</code>)</span>
+				</label>
+				<label class="flex cursor-pointer items-center gap-2 select-none">
+					<input type="checkbox" bind:checked={readInPlace} class="accent-[var(--c-accent)]" />
+					<span>Read in place from NFS</span>
+				</label>
+				<label class="flex cursor-pointer items-center gap-2 select-none">
+					<input type="checkbox" bind:checked={roceProxy} class="accent-[var(--c-accent)]" />
+					<span><code class="font-mono">--roce-proxy</code></span>
+				</label>
+				<label
+					class="flex cursor-pointer items-center gap-2 font-medium select-none"
+					style="color: var(--c-cyan)"
+				>
+					<input type="checkbox" bind:checked={showCustomFlags} class="accent-[var(--c-cyan)]" />
+					<SlidersHorizontal class="h-3.5 w-3.5" />
+					<span>Other / Custom <code class="font-mono">--flags</code></span>
+				</label>
 			</div>
 
+			<!-- Blank Custom --flags Input -->
+			{#if showCustomFlags}
+				<div class="space-y-1.5 pt-1">
+					<label class="block font-medium" style="color: var(--c-subtext)" for="cb-extra">
+						Extra Flare CLI Flags (validated <code class="font-mono">--flag [value]</code> tokens)
+					</label>
+					<input
+						id="cb-extra"
+						bind:value={customFlagsText}
+						placeholder="--max-concurrency 16 --mtp-draft-tokens 4 --served-model-name MyModel"
+						class="cb-field min-h-9 w-full px-3 font-mono text-xs"
+					/>
+					<p class="text-[11px]" style="color: var(--c-muted)">
+						Passed directly to <code class="font-mono">flare orbit run</code> without a shell (blocks
+						dangerous or conflicting placement flags).
+					</p>
+				</div>
+			{/if}
+		</div>
+
+		<!-- Section 6: Command Preview -->
+		{#if preview}
 			<div
-				class="pb-safe flex flex-wrap items-center justify-end gap-2 border-t px-4 py-3"
-				style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
+				class="space-y-2 border-t pt-3.5"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 			>
-				<button
-					type="button"
-					class="min-h-10 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5"
-					style="border-color: var(--c-border); color: var(--c-subtext)"
-					disabled={busy}
-					onclick={previewCommand}
-				>
-					Preview Cmd
-				</button>
-				<button
-					type="button"
-					class="min-h-10 rounded-xl border px-3.5 text-xs font-medium transition hover:bg-white/5"
-					style="border-color: var(--c-cyan); color: var(--c-cyan)"
-					disabled={busy}
-					onclick={() => runLaunch(true)}
-				>
-					Dry Run
-				</button>
-				<button
-					type="button"
-					class="inline-flex min-h-10 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
-					style="background: var(--c-accent); color: var(--c-bg)"
-					disabled={busy}
-					onclick={() => runLaunch(false)}
-				>
-					<Play class="h-3.5 w-3.5" />
-					Launch
-				</button>
+				<div class="flex items-center justify-between gap-2">
+					<span
+						class="text-[11px] font-semibold tracking-wider uppercase"
+						style="color: var(--c-cyan)"
+					>
+						Command Preview ({preview.transport})
+					</span>
+					<button
+						type="button"
+						class="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+						style="color: var(--c-subtext)"
+						onclick={copyCmd}
+					>
+						<Copy class="h-3 w-3" /> Copy
+					</button>
+				</div>
+				<pre
+					class="overflow-x-auto px-3 py-2 font-mono text-[11px] whitespace-pre-wrap break-all"
+					style="background: var(--c-bg); color: var(--c-text)">{preview.command}</pre>
+				{#each preview.warnings as w (w)}
+					<div class="flex items-start gap-1.5 text-[11px]" style="color: var(--c-amber)">
+						<AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+						<span>{w}</span>
+					</div>
+				{/each}
 			</div>
+		{/if}
+
+		<!-- Section 7: Preview Plan (single-host flare plan) -->
+		{#if planPreview}
+			<div
+				class="space-y-2.5 border-t pt-3.5"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+			>
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<div class="flex flex-wrap items-center gap-2">
+						<span
+							class="text-[11px] font-semibold tracking-wider uppercase"
+							style="color: var(--c-accent)"
+						>
+							Preview Plan ({planPreview.node})
+						</span>
+						{#if planPreview.deployment}
+							<span class="font-mono text-[11px] font-semibold" style="color: var(--c-ok)">
+								· {planPreview.deployment}
+							</span>
+						{/if}
+					</div>
+					<button
+						type="button"
+						class="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+						style="color: var(--c-subtext)"
+						onclick={() =>
+							planPreview && cluster.copyText(planPreview.command, 'Copied flare plan command')}
+					>
+						<Copy class="h-3 w-3" /> Copy
+					</button>
+				</div>
+
+				<dl
+					class="tabular grid grid-cols-2 gap-x-4 gap-y-1.5 border-y py-2 font-mono text-[11px] sm:grid-cols-4"
+					style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+				>
+					<div>
+						<dt class="text-[10px] uppercase" style="color: var(--c-muted)">Pool Bytes</dt>
+						<dd style="color: var(--c-text)">
+							{planPreview.estimates.pool_bytes != null
+								? fmtBytes(planPreview.estimates.pool_bytes, 1)
+								: '—'}
+						</dd>
+					</div>
+					<div>
+						<dt class="text-[10px] uppercase" style="color: var(--c-muted)">Concurrency</dt>
+						<dd style="color: var(--c-text)">
+							{planPreview.estimates.concurrency ?? '—'}
+						</dd>
+					</div>
+					<div>
+						<dt class="text-[10px] uppercase" style="color: var(--c-muted)">Device KV</dt>
+						<dd style="color: var(--c-text)">
+							{planPreview.estimates.device_kv_tokens != null
+								? `${fmtTokens(planPreview.estimates.device_kv_tokens)} tok`
+								: '—'}
+						</dd>
+					</div>
+					<div>
+						<dt class="text-[10px] uppercase" style="color: var(--c-muted)">Host KV</dt>
+						<dd style="color: var(--c-text)">
+							{planPreview.estimates.host_kv_tokens != null
+								? `${fmtTokens(planPreview.estimates.host_kv_tokens)} tok`
+								: '—'}
+						</dd>
+					</div>
+					{#if planPreview.memory_class}
+						<div>
+							<dt class="text-[10px] uppercase" style="color: var(--c-muted)">Memory Class</dt>
+							<dd style="color: var(--c-text)">{planPreview.memory_class}</dd>
+						</div>
+					{/if}
+					{#if planPreview.concurrency_reason}
+						<div class={planPreview.memory_class ? 'col-span-2 sm:col-span-3' : 'col-span-2 sm:col-span-4'}>
+							<dt class="text-[10px] uppercase" style="color: var(--c-muted)">
+								Concurrency Reason
+							</dt>
+							<dd class="font-sans" style="color: var(--c-subtext)">
+								{planPreview.concurrency_reason}
+							</dd>
+						</div>
+					{/if}
+				</dl>
+
+				{#if planPreview.candidates.length > 0}
+					<div class="space-y-1">
+						<div class="text-[10px] font-semibold uppercase" style="color: var(--c-muted)">
+							Candidate Deployments
+						</div>
+						<ul class="divide-y font-mono text-[11px]">
+							{#each planPreview.candidates as cand, idx (`${cand.id}-${idx}`)}
+								<li
+									class="flex flex-wrap items-baseline justify-between gap-2 py-1"
+									style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
+								>
+									<span
+										class="font-semibold"
+										style="color: {cand.selected ? 'var(--c-ok)' : 'var(--c-muted)'}"
+									>
+										{cand.selected ? '✓' : '×'}
+										{cand.id}
+									</span>
+									{#if cand.reason}
+										<span class="text-right" style="color: var(--c-subtext)">
+											{cand.reason}
+										</span>
+									{/if}
+								</li>
+							{/each}
+						</ul>
+					</div>
+				{/if}
+
+				<pre
+					class="overflow-x-auto px-3 py-2 font-mono text-[11px] whitespace-pre-wrap break-all"
+					style="background: var(--c-bg); color: var(--c-muted)">{planPreview.command}</pre>
+			</div>
+		{/if}
+
+		{#if dryRunOutput}
+			<div
+				class="border-l-2 py-1.5 pl-3 font-mono text-[11px]"
+				style="border-color: var(--c-ok); background: color-mix(in srgb, var(--c-ok) 6%, transparent); color: var(--c-ok)"
+			>
+				{dryRunOutput}
+			</div>
+		{/if}
+
+		{#if error}
+			<AlertBanner tone="error" message={error} ondismiss={() => (error = null)} />
+		{/if}
+	</div>
+
+	<div
+		class="pb-safe flex flex-wrap items-center justify-end gap-1.5 border-t px-4 py-3"
+		style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
+	>
+		<button
+			type="button"
+			class="min-h-9 px-3 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] disabled:opacity-45"
+			style="color: var(--c-subtext)"
+			disabled={busy || planning || !isSingleHost}
+			title={isSingleHost
+				? 'Run offline single-host flare plan to preview deployment choice, pool bytes, concurrency, and KV tokens'
+				: 'Single-host only — select 1 node to preview flare plan (use Dry Run for multi-host Orbit placement)'}
+			onclick={previewPlan}
+		>
+			{planning ? 'Planning…' : 'Preview Plan'}
+		</button>
+		<button
+			type="button"
+			class="min-h-9 px-3 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] disabled:opacity-45"
+			style="color: var(--c-subtext)"
+			disabled={busy || planning}
+			onclick={previewCommand}
+		>
+			Preview Cmd
+		</button>
+		<button
+			type="button"
+			class="min-h-9 px-3 text-xs font-medium transition hover:bg-[color-mix(in_srgb,var(--c-cyan)_12%,transparent)] disabled:opacity-45"
+			style="color: var(--c-cyan)"
+			disabled={busy}
+			onclick={() => runLaunch(true)}
+		>
+			Dry Run
+		</button>
+		<button
+			type="button"
+			class="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-4 text-xs font-semibold transition hover:brightness-110 disabled:opacity-45"
+			style="background: var(--c-accent); color: var(--c-bg)"
+			disabled={busy}
+			onclick={() => runLaunch(false)}
+		>
+			<Play class="h-3.5 w-3.5" />
+			Launch
+		</button>
+	</div>
 </ModalShell>
+
+<style>
+	.cb-field {
+		background: var(--c-bg);
+		border: 1px solid color-mix(in srgb, var(--c-border) 55%, transparent);
+		border-radius: 0.375rem;
+		color: var(--c-text);
+		transition: border-color 150ms ease;
+	}
+
+	.cb-field:focus-visible {
+		border-color: var(--c-accent);
+	}
+</style>

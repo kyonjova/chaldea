@@ -55,85 +55,96 @@
 
 <div class="mx-auto max-w-7xl space-y-4 sm:space-y-5">
 	<!-- Header -->
-	<div class="flex flex-wrap items-center justify-between gap-2">
-		<div>
-			<h1 class="text-lg font-bold tracking-tight sm:text-xl" style="color: var(--c-text)">
-				Maintenance &amp; System
-			</h1>
-			<p class="text-xs" style="color: var(--c-muted)">
-				Fleet OS/firmware upgrades, scheduled Quiet Hours, preflight doctor diagnostics, companion tools, and audit timeline
-			</p>
-		</div>
-
-		<div class="flex flex-wrap items-center gap-1 rounded-xl p-1 text-xs" style="background: var(--c-surface)">
-			<button
-				type="button"
-				class="rounded-lg px-3 py-1.5 font-semibold transition"
-				style="
-					background: {tab === 'maintenance' ? 'var(--c-surface-alt)' : 'transparent'};
-					color: {tab === 'maintenance' ? 'var(--c-accent)' : 'var(--c-muted)'};
-				"
-				onclick={() => selectTab('maintenance')}
-			>
-				Fleet Update
-			</button>
-			<button
-				type="button"
-				class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold transition"
-				style="
-					background: {tab === 'quiet-hours' ? 'var(--c-surface-alt)' : 'transparent'};
-					color: {tab === 'quiet-hours' ? 'var(--c-accent)' : 'var(--c-muted)'};
-				"
-				onclick={() => selectTab('quiet-hours')}
-			>
-				<Moon class="h-3.5 w-3.5" />
-				Quiet Hours
-				{#if qhStatus?.config.enabled}
-					<span
-						class="h-1.5 w-1.5 rounded-full"
-						style="background: {qhStatus.in_window ? 'var(--c-cyan)' : 'var(--c-ok)'}"
-					></span>
-				{/if}
-			</button>
-			<button
-				type="button"
-				class="rounded-lg px-3 py-1.5 font-semibold transition"
-				style="
-					background: {tab === 'doctor' ? 'var(--c-surface-alt)' : 'transparent'};
-					color: {tab === 'doctor' ? 'var(--c-accent)' : 'var(--c-muted)'};
-				"
-				onclick={() => selectTab('doctor')}
-			>
-				Doctor &amp; Tools
-			</button>
-			<button
-				type="button"
-				class="rounded-lg px-3 py-1.5 font-semibold transition"
-				style="
-					background: {tab === 'audit' ? 'var(--c-surface-alt)' : 'transparent'};
-					color: {tab === 'audit' ? 'var(--c-accent)' : 'var(--c-muted)'};
-				"
-				onclick={() => selectTab('audit')}
-			>
-				Audit &amp; Config
-			</button>
-			<button
-				type="button"
-				class="rounded-lg px-3 py-1.5 font-semibold transition"
-				style="
-					background: {tab === 'settings' ? 'var(--c-surface-alt)' : 'transparent'};
-					color: {tab === 'settings' ? 'var(--c-accent)' : 'var(--c-muted)'};
-				"
-				onclick={() => selectTab('settings')}
-			>
-				Settings
-			</button>
-		</div>
+	<div>
+		<h1 class="text-lg font-bold tracking-tight sm:text-xl" style="color: var(--c-text)">
+			Maintenance &amp; System
+		</h1>
+		<p class="text-xs" style="color: var(--c-muted)">
+			Fleet OS/firmware upgrades, scheduled Quiet Hours, preflight doctor diagnostics, companion tools, and audit timeline
+		</p>
 	</div>
 
-	<!-- Live Fleet Node Liveness Strip -->
-	{#if fleetStripNodes.length > 0}
-		<div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+	<!-- Canvas-first Underline Tab Bar -->
+	<nav
+		class="flex items-center gap-5 overflow-x-auto border-b text-xs"
+		style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
+		aria-label="System sections"
+	>
+		<button
+			type="button"
+			aria-current={tab === 'maintenance' ? 'page' : undefined}
+			class="-mb-px shrink-0 border-b-2 pb-2.5 pt-1 font-semibold transition"
+			style="
+				border-color: {tab === 'maintenance' ? 'var(--c-accent)' : 'transparent'};
+				color: {tab === 'maintenance' ? 'var(--c-accent)' : 'var(--c-muted)'};
+			"
+			onclick={() => selectTab('maintenance')}
+		>
+			Fleet Update
+		</button>
+		<button
+			type="button"
+			aria-current={tab === 'quiet-hours' ? 'page' : undefined}
+			class="-mb-px inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-semibold transition"
+			style="
+				border-color: {tab === 'quiet-hours' ? 'var(--c-accent)' : 'transparent'};
+				color: {tab === 'quiet-hours' ? 'var(--c-accent)' : 'var(--c-muted)'};
+			"
+			onclick={() => selectTab('quiet-hours')}
+		>
+			<Moon class="h-3.5 w-3.5" />
+			Quiet Hours
+			{#if qhStatus?.config.enabled}
+				<span
+					class="h-1.5 w-1.5 rounded-full"
+					style="background: {qhStatus.in_window ? 'var(--c-cyan)' : 'var(--c-ok)'}"
+				></span>
+			{/if}
+		</button>
+		<button
+			type="button"
+			aria-current={tab === 'doctor' ? 'page' : undefined}
+			class="-mb-px shrink-0 border-b-2 pb-2.5 pt-1 font-semibold transition"
+			style="
+				border-color: {tab === 'doctor' ? 'var(--c-accent)' : 'transparent'};
+				color: {tab === 'doctor' ? 'var(--c-accent)' : 'var(--c-muted)'};
+			"
+			onclick={() => selectTab('doctor')}
+		>
+			Doctor &amp; Tools
+		</button>
+		<button
+			type="button"
+			aria-current={tab === 'audit' ? 'page' : undefined}
+			class="-mb-px shrink-0 border-b-2 pb-2.5 pt-1 font-semibold transition"
+			style="
+				border-color: {tab === 'audit' ? 'var(--c-accent)' : 'transparent'};
+				color: {tab === 'audit' ? 'var(--c-accent)' : 'var(--c-muted)'};
+			"
+			onclick={() => selectTab('audit')}
+		>
+			Audit &amp; Config
+		</button>
+		<button
+			type="button"
+			aria-current={tab === 'settings' ? 'page' : undefined}
+			class="-mb-px shrink-0 border-b-2 pb-2.5 pt-1 font-semibold transition"
+			style="
+				border-color: {tab === 'settings' ? 'var(--c-accent)' : 'transparent'};
+				color: {tab === 'settings' ? 'var(--c-accent)' : 'var(--c-muted)'};
+			"
+			onclick={() => selectTab('settings')}
+		>
+			Settings
+		</button>
+	</nav>
+
+	<!-- Live Fleet Node Liveness Strip (Flat Canvas Bar, operational tabs only) -->
+	{#if fleetStripNodes.length > 0 && (tab === 'maintenance' || tab === 'quiet-hours' || tab === 'doctor')}
+		<div
+			class="grid grid-cols-2 gap-x-4 gap-y-2 border-b pb-3 sm:grid-cols-4"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+		>
 			{#each fleetStripNodes as node (node.name)}
 				{@const dotColor = !node.streamUp
 					? 'var(--c-amber)'
@@ -146,14 +157,13 @@
 						? 'online'
 						: 'offline'}
 				<div
-					class="cockpit-card flex items-center justify-between gap-2 px-3 py-2 text-xs"
-					style="border-color: {node.reachable ? 'var(--c-border)' : `color-mix(in srgb, ${dotColor} 55%, var(--c-border))`}"
+					class="flex min-w-0 items-center justify-between gap-2 text-xs"
 					title={node.error ? `${node.name}: ${node.error}` : `${node.name} ${statusLabel}`}
 				>
 					<div class="flex min-w-0 items-center gap-2">
 						<span
-							class="h-2.5 w-2.5 shrink-0 rounded-full {node.reachable ? '' : 'animate-pulse'}"
-							style="background: {dotColor}; box-shadow: 0 0 8px {dotColor}"
+							class="h-2 w-2 shrink-0 rounded-full {node.reachable ? '' : 'animate-pulse'}"
+							style="background: {dotColor}"
 						></span>
 						<div class="min-w-0">
 							<div class="truncate font-mono font-bold" style="color: var(--c-text)">
@@ -165,7 +175,7 @@
 						</div>
 					</div>
 					{#if node.reachable}
-						<div class="shrink-0 text-right font-mono text-[10px]" style="color: var(--c-muted)">
+						<div class="tabular shrink-0 text-right font-mono text-[10px]" style="color: var(--c-muted)">
 							{#if node.memUsedPct != null}
 								<div>{node.memUsedPct}% RAM{#if node.util != null} · {Math.round(node.util)}% GPU{/if}</div>
 							{:else if node.util != null}

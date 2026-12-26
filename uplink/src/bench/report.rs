@@ -207,8 +207,8 @@ fn parse_decode_section(
             tps_n += 1;
         }
     }
-    let mtp_acceptance_rate = (mtp_n > 0).then(|| mtp_sum / mtp_n as f64);
-    let tokens_per_verify_step = (tps_n > 0).then(|| tps_sum / tps_n as f64);
+    let mtp_acceptance_rate = (mtp_n > 0).then_some(mtp_sum / mtp_n as f64);
+    let tokens_per_verify_step = (tps_n > 0).then_some(tps_sum / tps_n as f64);
     let mut summary = format!("decode: {cells_count} cells");
     if let Some(c1) = c1_tok_s {
         summary.push_str(&format!(" · C1 {c1:.1} tok/s"));
