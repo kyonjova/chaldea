@@ -44,9 +44,8 @@ browser cockpit; `chaldea top` is the terminal cockpit.
   Catalog/System/Benchmarks, dismissible/auto-expiring alert banners &
   `last_crash` dismissal, mobile view, mock mode, and Docker Compose.
 - **Verification:** **397 Rust tests** and **108 Aurora Node tests** pass
-  (`cargo fmt`, `cargo clippy -D warnings`, `svelte-check`,
-  `tsc -p tsconfig.gateway.json`, Vite build, Prettier, release-metadata
-  checks, and the Playwright smoke test).
+  (`cargo fmt`, `cargo clippy -D warnings`, `pnpm --dir aurora check`, Vite
+  build, Prettier, release-metadata checks, and the Playwright smoke test).
 - **Hardware status:** core Uplink control/telemetry/TLS/cache/benchmark paths
   are verified on a 4-Spark GB10 cluster. The hardware paths still awaiting a
   physical Spark pass are listed in [Testing](#testing).

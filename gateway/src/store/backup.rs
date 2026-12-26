@@ -2,8 +2,9 @@
 //! verification, audit-log copying, and SHA-256 `manifest.json` generation.
 
 use std::ffi::OsString;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -89,60 +90,76 @@ fn resolve_nonexistent_or_existing_path(path: &Path) -> Result<PathBuf, StoreErr
         path.to_path_buf()
     };
 
-    // Normalize lexical components first while preserving root.
-    let mut normalized = PathBuf::new();
-    for comp in abs.components() {
+    // Resolve components from the root forward, canonicalizing existing prefixes before
+    // applying any `..` so symlinks traversed prior to `ParentDir` cannot bypass containment.
+    let components: Vec<Component<'_>> = abs.components().collect();
+    let last_idx = components.len().saturating_sub(1);
+    let mut resolved = PathBuf::new();
+    let mut missing_tail: Vec<OsString> = Vec::new();
+
+    for (idx, comp) in components.into_iter().enumerate() {
         match comp {
-            Component::Prefix(p) => normalized.push(p.as_os_str()),
-            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                if missing_tail.pop().is_none() {
+                    resolved.pop();
+                    if !resolved.as_os_str().is_empty() {
+                        resolved = fs::canonicalize(&resolved)?;
+                    }
+                }
             }
-            Component::Normal(part) => normalized.push(part),
+            Component::Normal(part) => {
+                if !missing_tail.is_empty() {
+                    missing_tail.push(part.to_os_string());
+                    continue;
+                }
+                let candidate = resolved.join(part);
+                match fs::symlink_metadata(&candidate) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() && idx == last_idx {
+                            return Err(StoreError::Io(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "refusing to use symlink as backup output: {}",
+                                    path.display()
+                                ),
+                            )));
+                        }
+                        resolved = fs::canonicalize(&candidate)?;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        missing_tail.push(part.to_os_string());
+                    }
+                    Err(err) => return Err(StoreError::Io(err)),
+                }
+            }
         }
     }
 
-    // Walk up to the deepest existing ancestor so symlinks in existing parents are resolved.
-    let mut probe = normalized.clone();
-    let mut tail: Vec<OsString> = Vec::new();
-    loop {
-        match fs::symlink_metadata(&probe) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() && probe == normalized {
-                    return Err(StoreError::Io(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "refusing to use symlink as backup output: {}",
-                            path.display()
-                        ),
-                    )));
-                }
-                let mut resolved = fs::canonicalize(&probe)?;
-                for part in tail.into_iter().rev() {
-                    resolved.push(part);
-                }
-                return Ok(resolved);
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let Some(name) = probe.file_name().map(|n| n.to_os_string()) else {
-                    return Ok(normalized);
-                };
-                tail.push(name);
-                if !probe.pop() {
-                    return Ok(normalized);
-                }
-            }
-            Err(err) => return Err(StoreError::Io(err)),
-        }
+    for part in missing_tail {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn remove_db_and_sidecars(db_path: &Path) {
+    let _ = fs::remove_file(db_path);
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let _ = fs::remove_file(sidecar_path(db_path, suffix));
     }
 }
 
 fn assert_no_wal_sidecars_for_db(db_path: &Path) -> Result<(), StoreError> {
     for suffix in ["-wal", "-shm"] {
-        let mut os = db_path.as_os_str().to_os_string();
-        os.push(suffix);
-        let sidecar = PathBuf::from(os);
+        let sidecar = sidecar_path(db_path, suffix);
         if fs::symlink_metadata(&sidecar).is_ok() {
             return Err(StoreError::BackupConflict(format!(
                 "stray SQLite sidecar file left in backup output: {}",
@@ -185,6 +202,9 @@ fn snapshot_sqlite_db(
             src_path.display()
         )));
     }
+    for suffix in ["-wal", "-shm"] {
+        reject_symlink(&sidecar_path(src_path, suffix))?;
+    }
 
     let src = Connection::open_with_flags(
         src_path,
@@ -196,10 +216,17 @@ fn snapshot_sqlite_db(
     let created = create_new_file_0600(dst_path)?;
     drop(created);
 
-    let mut dst = Connection::open_with_flags(
+    let mut dst = match Connection::open_with_flags(
         dst_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    ) {
+        Ok(conn) => conn,
+        Err(err) => {
+            remove_db_and_sidecars(dst_path);
+            let _ = src.close();
+            return Err(StoreError::Sqlite(err));
+        }
+    };
 
     let backup_result = (|| -> Result<(), StoreError> {
         let backup = Backup::new(&src, &mut dst)?;
@@ -217,15 +244,15 @@ fn snapshot_sqlite_db(
     let src_close = src.close();
 
     if let Err(err) = backup_result {
-        let _ = fs::remove_file(dst_path);
+        remove_db_and_sidecars(dst_path);
         return Err(err);
     }
     if let Err((_, err)) = dst_close {
-        let _ = fs::remove_file(dst_path);
+        remove_db_and_sidecars(dst_path);
         return Err(StoreError::Sqlite(err));
     }
     if let Err((_, err)) = src_close {
-        let _ = fs::remove_file(dst_path);
+        remove_db_and_sidecars(dst_path);
         return Err(StoreError::Sqlite(err));
     }
 
@@ -249,9 +276,23 @@ fn copy_audit_if_present(
     filename: &str,
 ) -> Result<Option<BackupFileEntry>, StoreError> {
     let src_path = data_dir.join(filename);
-    let Some(meta) = reject_symlink(&src_path)? else {
-        return Ok(None);
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&src_path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to operate on symlink: {}", src_path.display()),
+            )));
+        }
+        Err(err) => return Err(StoreError::Io(err)),
     };
+
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(StoreError::InvalidInput(format!(
             "audit file is not a regular file: {}",
@@ -259,8 +300,9 @@ fn copy_audit_if_present(
         )));
     }
 
-    // Read once so the exact bytes written to disk and hashed into manifest.json match.
-    let data = fs::read(&src_path)?;
+    // Read once from the validated fd so the exact bytes written and hashed match.
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
     let dst_path = out_dir.join(filename);
     write_atomic_0600(&dst_path, &data)?;
     enforce_file_0600(&dst_path)?;
@@ -402,7 +444,7 @@ mod tests {
     use crate::store::{GatewayStore, GatewayStoreConfig};
     use std::fs::{self, OpenOptions};
     use std::io::{Seek, SeekFrom, Write};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -624,5 +666,62 @@ mod tests {
             matches!(err, StoreError::IntegrityCheckFailed(ref rows) if !rows.is_empty() && rows != &["ok"]),
             "expected IntegrityCheckFailed from non-'ok' PRAGMA integrity_check rows, got: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn backup_rejects_symlink_parent_traversal_into_data_dir_without_creating_dir() {
+        let root = TempDir::new("symlink-dotdot");
+        let data_dir = root.path().join("data");
+        let store = GatewayStore::open(&data_dir).unwrap();
+        store.shutdown().await.unwrap();
+
+        let sub_inside_data = data_dir.join("sub");
+        fs::create_dir(&sub_inside_data).unwrap();
+        let link_sub = root.path().join("link_sub");
+        symlink(&sub_inside_data, &link_sub).unwrap();
+
+        // `<symlink>/../nested_out` resolves to `<data_dir>/nested_out` on POSIX.
+        // `run_backup` must reject it BEFORE creating `<data_dir>/nested_out`.
+        let tricky_out = link_sub.join("..").join("nested_out");
+        let err = run_backup(&data_dir, &tricky_out, false)
+            .expect_err("must reject symlink + '..' escaping into data_dir");
+        assert!(
+            matches!(err, StoreError::BackupConflict(_)),
+            "expected BackupConflict, got: {err:?}"
+        );
+        assert!(
+            !data_dir.join("nested_out").exists(),
+            "nested_out inside data_dir must never be created"
+        );
+    }
+
+    #[tokio::test]
+    async fn backup_rejects_symlink_source_sidecars_and_symlink_audit() {
+        let root = TempDir::new("symlink-src");
+        let data_dir = root.path().join("data");
+        let out_dir = root.path().join("out");
+        let store = GatewayStore::open(&data_dir).unwrap();
+        store.shutdown().await.unwrap();
+
+        // Symlink at source `gateway.db-wal` must be rejected before opening SQLite.
+        let decoy = root.path().join("decoy");
+        fs::write(&decoy, b"decoy").unwrap();
+        let wal_path = data_dir.join(format!("{GATEWAY_DB_FILENAME}-wal"));
+        let _ = fs::remove_file(&wal_path);
+        symlink(&decoy, &wal_path).unwrap();
+        assert!(run_backup(&data_dir, &out_dir, false).is_err());
+        fs::remove_file(&wal_path).unwrap();
+
+        // Symlink at audit log must be rejected with InvalidInput via O_NOFOLLOW.
+        let audit_path = data_dir.join(AUDIT_LOG_FILENAME);
+        let _ = fs::remove_file(&audit_path);
+        symlink(&decoy, &audit_path).unwrap();
+        let out_dir2 = root.path().join("out2");
+        let err = run_backup(&data_dir, &out_dir2, false)
+            .expect_err("symlink audit file must be rejected");
+        assert!(matches!(
+            err,
+            StoreError::Io(ref io_err) if io_err.kind() == io::ErrorKind::InvalidInput
+        ));
     }
 }

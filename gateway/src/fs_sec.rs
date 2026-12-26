@@ -66,20 +66,22 @@ pub fn ensure_private_dir_0700(path: &Path) -> io::Result<()> {
         DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     }
 
-    let meta = reject_symlink(path)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("directory vanished after creation: {}", path.display()),
-        )
-    })?;
-    if !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("expected directory: {}", path.display()),
-        ));
-    }
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to operate on symlink: {}", path.display()),
+                )
+            } else {
+                err
+            }
+        })?;
 
-    fs::set_permissions(path, Permissions::from_mode(0o700))
+    dir.set_permissions(Permissions::from_mode(0o700))
 }
 
 /// Pre-creates a regular file with mode `0600` (refusing symlinks) and enforces `0600` on
@@ -334,6 +336,11 @@ impl AuditLog {
                 ));
             }
             fs::rename(&self.active_path, &self.rotated_path)?;
+            if let Some(parent) = self.active_path.parent()
+                && let Ok(dir_file) = File::open(parent)
+            {
+                let _ = dir_file.sync_all();
+            }
             enforce_file_0600(&self.rotated_path)?;
             precreate_file_0600(&self.active_path)?;
         }

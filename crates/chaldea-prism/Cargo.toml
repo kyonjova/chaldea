@@ -6,7 +6,8 @@ license.workspace = true
 description = "Shared HTTP/gRPC framing, proto3 wire inspection, and multipart rewriting for Chaldea"
 
 [dependencies]
-bytes.workspace = true
 http.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
 serde_json.workspace = true

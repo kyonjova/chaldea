@@ -233,6 +233,7 @@ enum LogControlCmd {
         cutoff_ms: i64,
         reply: oneshot::Sender<Result<PruneReport, StoreError>>,
     },
+    Shutdown,
 }
 
 #[derive(Clone)]
@@ -464,6 +465,27 @@ fn prune_older_than_conn(conn: &mut Connection, cutoff_ms: i64) -> Result<PruneR
     })
 }
 
+fn commit_single_batch(
+    conn: &mut Connection,
+    event_rx: &mut mpsc::Receiver<RequestLogEvent>,
+    pending_last_used: &mut HashMap<String, i64>,
+    store_errors_total: &AtomicU64,
+    first: RequestLogEvent,
+) {
+    let mut batch = Vec::with_capacity(LOG_BATCH_MAX);
+    batch.push(first);
+    while batch.len() < LOG_BATCH_MAX {
+        match event_rx.try_recv() {
+            Ok(ev) => batch.push(ev),
+            Err(_) => break,
+        }
+    }
+    if let Err(err) = commit_event_batch(conn, &batch, pending_last_used) {
+        store_errors_total.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(error = %err, batch_len = batch.len(), "failed to commit request log batch");
+    }
+}
+
 fn drain_queued_events(
     conn: &mut Connection,
     event_rx: &mut mpsc::Receiver<RequestLogEvent>,
@@ -530,24 +552,25 @@ pub fn spawn_log_writer(
                 prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 prune_tick.tick().await;
 
+                let mut ctrl_closed = false;
+
                 loop {
                     tokio::select! {
-                        biased;
                         maybe_ev = event_rx.recv() => {
                             match maybe_ev {
                                 Some(first) => {
-                                    drain_queued_events(
+                                    commit_single_batch(
                                         &mut conn,
                                         &mut event_rx,
                                         &mut pending_last_used,
                                         &thread_errors,
-                                        Some(first),
+                                        first,
                                     );
                                 }
                                 None => break,
                             }
                         }
-                        maybe_ctrl = ctrl_rx.recv() => {
+                        maybe_ctrl = ctrl_rx.recv(), if !ctrl_closed => {
                             match maybe_ctrl {
                                 Some(LogControlCmd::Flush { reply }) => {
                                     drain_queued_events(
@@ -574,7 +597,14 @@ pub fn spawn_log_writer(
                                     }
                                     let _ = reply.send(res);
                                 }
-                                None => {}
+                                Some(LogControlCmd::Shutdown) => {
+                                    event_rx.close();
+                                    ctrl_rx.close();
+                                    break;
+                                }
+                                None => {
+                                    ctrl_closed = true;
+                                }
                             }
                         }
                         _ = last_used_tick.tick() => {
@@ -672,6 +702,10 @@ impl LogHandle {
             .await
             .map_err(|_| StoreError::Closed)?;
         rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub(crate) async fn request_shutdown(&self) {
+        let _ = self.ctrl_tx.send(LogControlCmd::Shutdown).await;
     }
 }
 
@@ -914,6 +948,9 @@ fn build_usage_where(filter: &UsageFilter) -> (String, Vec<SqlValue>) {
 }
 
 fn query_usage_sync(conn: &Connection, filter: &UsageFilter) -> Result<UsageSummary, StoreError> {
+    if filter.from_ms > filter.to_ms {
+        return Ok(UsageSummary::default());
+    }
     let (where_clause, values) = build_usage_where(filter);
 
     let totals_sql = format!(
@@ -1245,6 +1282,19 @@ mod tests {
         assert_eq!(usage.buckets.len(), 2);
         assert!(usage.top_models.iter().any(|m| m.model == "_unknown"));
         assert!(usage.top_models.iter().any(|m| m.model == "qwen3-32b"));
+
+        // Inverted range within the same hour (e.g. 10:45..10:15) short-circuits cleanly.
+        let inverted = pool
+            .query_usage(UsageFilter {
+                from_ms: h1 + 45 * 60_000,
+                to_ms: h1 + 15 * 60_000,
+                key_id: Some(key_id.clone()),
+                model: None,
+                cluster_id: None,
+            })
+            .await
+            .expect("inverted range returns empty usage summary");
+        assert_eq!(inverted, UsageSummary::default());
 
         // Prune rows older than h2 -> deletes the 2 hour-1 rows, keeps the 2 hour-2 rows.
         let prune = logs.prune_older_than(h2).await.expect("prune old logs");

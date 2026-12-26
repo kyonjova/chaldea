@@ -15,7 +15,6 @@ path = "src/main.rs"
 
 [dependencies]
 base64.workspace = true
-chaldea-prism = { path = "../crates/chaldea-prism" }
 clap.workspace = true
 libc.workspace = true
 ring.workspace = true

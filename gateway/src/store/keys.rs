@@ -2,6 +2,7 @@
 //! in-memory cache, and dedicated `AdminWriter` thread for `gateway.db` + `AuditLog`.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
@@ -34,10 +35,19 @@ const MAX_SETTING_JSON_BYTES: usize = 64 * 1024;
 const DUMMY_SECRET_RAW: [u8; 32] = [0x5au8; 32];
 const DUMMY_SECRET_HASH: [u8; 32] = [0xa5u8; 32];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParsedVirtualKey<'a> {
     pub id: &'a str,
     pub secret_raw: [u8; 32],
+}
+
+impl fmt::Debug for ParsedVirtualKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedVirtualKey")
+            .field("id", &self.id)
+            .field("secret_raw", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,10 +79,19 @@ pub struct VirtualKeyRecord {
     pub last_used_at_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CreatedVirtualKey {
     pub key: VirtualKeyRecord,
     pub secret: String,
+}
+
+impl fmt::Debug for CreatedVirtualKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedVirtualKey")
+            .field("key", &self.key)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -132,6 +151,7 @@ pub enum AdminCmd {
         value_json: String,
         reply: oneshot::Sender<Result<GatewaySetting, StoreError>>,
     },
+    Shutdown,
 }
 
 #[derive(Clone)]
@@ -218,12 +238,13 @@ fn validate_key_name(raw: &str) -> Result<String, StoreError> {
 }
 
 fn validate_key_notes(raw: &str) -> Result<String, StoreError> {
-    if raw.chars().count() > MAX_KEY_NOTES_CHARS {
+    let normalized = raw.replace("\r\n", "\n");
+    if normalized.chars().count() > MAX_KEY_NOTES_CHARS {
         return Err(StoreError::InvalidInput(format!(
             "key notes must be at most {MAX_KEY_NOTES_CHARS} characters"
         )));
     }
-    if raw
+    if normalized
         .chars()
         .any(|c| c.is_control() && c != '\n' && c != '\t')
     {
@@ -231,7 +252,7 @@ fn validate_key_notes(raw: &str) -> Result<String, StoreError> {
             "key notes must not contain control characters".to_string(),
         ));
     }
-    Ok(raw.to_string())
+    Ok(normalized)
 }
 
 fn validate_setting_key(key: &str) -> Result<(), StoreError> {
@@ -417,6 +438,7 @@ impl AdminWriterState {
             } => {
                 let _ = reply.send(self.set_setting(&key, &value_json));
             }
+            AdminCmd::Shutdown => {}
         }
     }
 
@@ -456,7 +478,7 @@ impl AdminWriterState {
         )?;
         tx.commit()?;
 
-        self.audit.append(&AuditEvent {
+        if let Err(err) = self.audit.append(&AuditEvent {
             ts_ms: now,
             action: "key.create".to_string(),
             target_id: Some(id.clone()),
@@ -464,7 +486,19 @@ impl AdminWriterState {
                 "name": name,
                 "key_prefix": key_prefix,
             }),
-        })?;
+        }) {
+            if let Err(del_err) = self
+                .conn
+                .execute("DELETE FROM virtual_keys WHERE id = ?1", [&id])
+            {
+                tracing::warn!(
+                    error = %del_err,
+                    key_id = %id,
+                    "failed to roll back unissued virtual key after audit failure"
+                );
+            }
+            return Err(err.into());
+        }
 
         swap_cache_entry(
             &self.cache,
@@ -534,13 +568,12 @@ impl AdminWriterState {
             [id],
             |r| r.get(0),
         )?;
-        tx.commit()?;
-
         let secret_hash: [u8; 32] = secret_hash_blob
             .try_into()
             .map_err(|_| StoreError::InvalidInput(format!("corrupt secret_hash for key {id}")))?;
+        tx.commit()?;
 
-        self.audit.append(&AuditEvent {
+        let audit_res = self.audit.append(&AuditEvent {
             ts_ms: now,
             action: "key.update".to_string(),
             target_id: Some(id.to_string()),
@@ -548,8 +581,10 @@ impl AdminWriterState {
                 "name": new_name,
                 "enabled": new_enabled,
             }),
-        })?;
+        });
 
+        // SQLite is the committed source of truth: update the in-memory auth cache
+        // unconditionally before propagating any audit-log write error.
         if new_enabled {
             swap_cache_entry(
                 &self.cache,
@@ -564,6 +599,8 @@ impl AdminWriterState {
         } else {
             swap_cache_entry(&self.cache, id, None);
         }
+
+        audit_res?;
 
         query_key_by_id(&self.conn, id)?
             .ok_or_else(|| StoreError::NotFound(format!("virtual key disappeared: {id}")))
@@ -593,15 +630,17 @@ impl AdminWriterState {
         )?;
         tx.commit()?;
 
-        self.audit.append(&AuditEvent {
+        let audit_res = self.audit.append(&AuditEvent {
             ts_ms: now,
             action: "key.rotate".to_string(),
             target_id: Some(existing.id.clone()),
             detail: serde_json::json!({
                 "key_prefix": existing.key_prefix,
             }),
-        })?;
+        });
 
+        // SQLite is the committed source of truth: install the rotated hash or evict
+        // unconditionally so the previous secret can never stay valid in memory.
         if existing.enabled {
             swap_cache_entry(
                 &self.cache,
@@ -616,6 +655,8 @@ impl AdminWriterState {
         } else {
             swap_cache_entry(&self.cache, id, None);
         }
+
+        audit_res?;
 
         let record = query_key_by_id(&self.conn, id)?
             .ok_or_else(|| StoreError::NotFound(format!("virtual key disappeared: {id}")))?;
@@ -643,16 +684,20 @@ impl AdminWriterState {
         )?;
         tx.commit()?;
 
-        self.audit.append(&AuditEvent {
+        let audit_res = self.audit.append(&AuditEvent {
             ts_ms: now,
             action: "key.revoke".to_string(),
             target_id: Some(existing.id),
             detail: serde_json::json!({
                 "key_prefix": existing.key_prefix,
             }),
-        })?;
+        });
 
+        // SQLite is the committed source of truth: evict the revoked key unconditionally
+        // before propagating any audit-log write error.
         swap_cache_entry(&self.cache, id, None);
+
+        audit_res?;
 
         query_key_by_id(&self.conn, id)?
             .ok_or_else(|| StoreError::NotFound(format!("virtual key disappeared: {id}")))
@@ -757,8 +802,12 @@ pub fn spawn_admin_writer(
         .name("gateway-admin-writer".to_string())
         .spawn(move || -> Result<(), StoreError> {
             while let Ok(cmd) = rx.recv() {
+                if matches!(cmd, AdminCmd::Shutdown) {
+                    break;
+                }
                 state.handle_cmd(cmd);
             }
+            drop(rx);
             if let Err(err) = checkpoint_wal(&state.conn, WalCheckpointMode::Truncate) {
                 tracing::warn!(error = %err, "gateway.db WAL truncate checkpoint failed on shutdown");
             }
@@ -782,6 +831,10 @@ impl AdminHandle {
 
     pub(crate) fn sender(&self) -> mpsc::SyncSender<AdminCmd> {
         self.tx.clone()
+    }
+
+    pub(crate) async fn request_shutdown(&self) {
+        let _ = self.send_cmd(AdminCmd::Shutdown).await;
     }
 
     async fn send_cmd(&self, cmd: AdminCmd) -> Result<(), StoreError> {
@@ -1157,6 +1210,145 @@ mod tests {
         assert!(actions.contains(&"setting.update"));
 
         // Clean shutdown.
+        drop(admin);
+        handle
+            .join()
+            .expect("join thread")
+            .expect("clean admin shutdown");
+    }
+
+    #[tokio::test]
+    async fn audit_append_failure_keeps_auth_cache_consistent_with_sqlite() {
+        let dir = TempDir::new("audit-fail-cache");
+        let (admin, handle) = spawn_admin_writer(dir.path()).expect("spawn admin writer");
+
+        let k_disable = admin
+            .create_key(CreateKeyInput {
+                name: "k-disable".to_string(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let k_rotate = admin
+            .create_key(CreateKeyInput {
+                name: "k-rotate".to_string(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let k_revoke = admin
+            .create_key(CreateKeyInput {
+                name: "k-revoke".to_string(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+
+        assert!(admin.verify(&k_disable.secret).is_some());
+        assert!(admin.verify(&k_rotate.secret).is_some());
+        assert!(admin.verify(&k_revoke.secret).is_some());
+
+        // Replace gateway-audit.jsonl with a directory so AuditLog::append fails reliably
+        // regardless of process UID while gateway.db remains writable.
+        let audit_path = dir.path().join(AUDIT_LOG_FILENAME);
+        fs::remove_file(&audit_path).unwrap();
+        fs::create_dir(&audit_path).unwrap();
+
+        // create_key rolls back the unissued DB row and does not publish into cache.
+        assert!(
+            admin
+                .create_key(CreateKeyInput {
+                    name: "k-unissued".to_string(),
+                    notes: None,
+                })
+                .await
+                .is_err()
+        );
+        let keys_after_failed_create = admin.list_keys().await.unwrap();
+        assert_eq!(keys_after_failed_create.len(), 3);
+
+        // update_key(enabled: false) evicts the disabled key even when audit fails.
+        assert!(
+            admin
+                .update_key(
+                    &k_disable.key.id,
+                    UpdateKeyInput {
+                        enabled: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            admin.verify(&k_disable.secret).is_none(),
+            "disabled key must be evicted from cache immediately even on audit error"
+        );
+
+        // rotate_key installs the new hash in cache so the previous secret fails immediately.
+        assert!(admin.rotate_key(&k_rotate.key.id).await.is_err());
+        assert!(
+            admin.verify(&k_rotate.secret).is_none(),
+            "pre-rotation secret must be rejected immediately even on audit error"
+        );
+
+        // revoke_key evicts the revoked key immediately even when audit fails.
+        assert!(admin.revoke_key(&k_revoke.key.id).await.is_err());
+        assert!(
+            admin.verify(&k_revoke.secret).is_none(),
+            "revoked key must be evicted from cache immediately even on audit error"
+        );
+
+        drop(admin);
+        handle
+            .join()
+            .expect("join thread")
+            .expect("clean admin shutdown");
+    }
+
+    #[tokio::test]
+    async fn debug_formatting_redacts_secrets_and_notes_normalize_crlf() {
+        let dir = TempDir::new("debug-crlf");
+        let (admin, handle) = spawn_admin_writer(dir.path()).expect("spawn admin writer");
+
+        // CRLF multi-line notes are accepted and normalized to LF.
+        let created = admin
+            .create_key(CreateKeyInput {
+                name: "crlf-key".to_string(),
+                notes: Some("line1\r\nline2\r\n\tindented".to_string()),
+            })
+            .await
+            .expect("CRLF notes must be accepted");
+        assert_eq!(created.key.notes, "line1\nline2\n\tindented");
+
+        // Lone CR control character is still rejected.
+        assert!(
+            admin
+                .create_key(CreateKeyInput {
+                    name: "lone-cr".to_string(),
+                    notes: Some("bad\rnote".to_string()),
+                })
+                .await
+                .is_err()
+        );
+
+        // Debug representations must redact raw secret material.
+        let created_dbg = format!("{created:?}");
+        assert!(created_dbg.contains("[REDACTED]"));
+        assert!(!created_dbg.contains(&created.secret));
+        let secret_part = created
+            .secret
+            .rsplit_once('_')
+            .map(|(_, s)| s)
+            .expect("virtual key has secret suffix");
+        assert!(!created_dbg.contains(secret_part));
+
+        let parsed = parse_virtual_key(&created.secret).expect("parse created virtual key");
+        let parsed_dbg = format!("{parsed:?}");
+        assert!(parsed_dbg.contains("[REDACTED]"));
+        assert!(parsed_dbg.contains(parsed.id));
+        assert!(!parsed_dbg.contains(&format!("{:?}", parsed.secret_raw)));
+
         drop(admin);
         handle
             .join()

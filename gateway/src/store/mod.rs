@@ -119,18 +119,19 @@ impl GatewayStore {
 
     /// Executes the strict 3-step shutdown sequence:
     /// 1. Close all read-only `gateway-logs.db` pool connections so WAL truncation is unblocked.
-    /// 2. Close `log_tx` and join `LogWriter` (drain -> final `FlushLastUsed` -> `TRUNCATE` -> close).
-    /// 3. Close `admin_tx` and join `AdminWriter` (apply final `FlushLastUsed` -> `TRUNCATE` -> close).
+    /// 2. Signal `LogWriter` to shut down and join it (close event intake -> drain -> final `FlushLastUsed` -> `TRUNCATE` -> close).
+    /// 3. Signal `AdminWriter` to shut down and join it (process prior commands including final `FlushLastUsed` -> `TRUNCATE` -> close).
     pub async fn shutdown(mut self) -> Result<(), StoreError> {
         let mut first_err: Option<StoreError> = None;
 
         // Step 1: Close all read-only connections on gateway-logs.db.
         self.read_pool.close_all().await;
 
-        // Step 2: Drop log handles and join LogWriter thread.
+        // Step 2: Signal LogWriter shutdown and join its thread so any cloned LogHandles cannot hang shutdown.
         let log_thread = self.log_thread.take();
         let admin_thread = self.admin_thread.take();
         let Self { admin, logs, .. } = self;
+        logs.request_shutdown().await;
         drop(logs);
 
         if let Some(handle) = log_thread {
@@ -145,7 +146,8 @@ impl GatewayStore {
             }
         }
 
-        // Step 3: Drop admin handle (LogWriter's sender clone is already dropped) and join AdminWriter.
+        // Step 3: Signal AdminWriter shutdown (after LogWriter's final FlushLastUsed is queued) and join it.
+        admin.request_shutdown().await;
         drop(admin);
         if let Some(handle) = admin_thread {
             match tokio::task::spawn_blocking(move || handle.join()).await {
@@ -277,5 +279,112 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_completes_promptly_with_cloned_handles_held() {
+        let dir = TempDir::new("shutdown-clones");
+        let store = GatewayStore::open(dir.path()).expect("open gateway store");
+
+        let created = store
+            .admin()
+            .create_key(CreateKeyInput {
+                name: "clone-holder".to_string(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+
+        // Hold clones of AdminHandle, LogHandle, and LogsReadPool across shutdown.
+        let lingering_admin = store.admin().clone();
+        let lingering_logs = store.logs().clone();
+        let lingering_pool = store.read_pool().clone();
+
+        let make_event = |req_id: &str, ts: i64| RequestLogEvent {
+            request_id: req_id.to_string(),
+            cluster_id: "default".to_string(),
+            started_at_ms: ts,
+            ended_at_ms: ts + 20,
+            duration_ms: 20,
+            ttft_ms: Some(5),
+            key_id: created.key.id.clone(),
+            key_name_snapshot: Some("clone-holder".to_string()),
+            endpoint: "/v1/chat/completions".to_string(),
+            protocol: "openai".to_string(),
+            requested_model: Some("qwen3-32b".to_string()),
+            served_model: Some("qwen3-32b".to_string()),
+            chaldea_group: None,
+            streaming: false,
+            status: 200,
+            error_code: None,
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            total_tokens: Some(15),
+            cached_tokens: Some(0),
+            reasoning_tokens: Some(0),
+            bytes_in: 32,
+            bytes_out: 64,
+            media_kind: None,
+            media_meta_json: None,
+        };
+
+        assert!(lingering_logs.record(make_event("req_before_sd", 1_700_000_010_000)));
+
+        // Shutdown must complete promptly instead of deadlocking on the lingering handle clones.
+        tokio::time::timeout(Duration::from_secs(5), store.shutdown())
+            .await
+            .expect("shutdown must not deadlock with cloned handles")
+            .expect("clean shutdown");
+
+        // Both -wal files must be removed or truncated to 0 bytes.
+        for db in [GATEWAY_DB_FILENAME, GATEWAY_LOGS_DB_FILENAME] {
+            let wal = dir.path().join(format!("{db}-wal"));
+            if wal.exists() {
+                let len = fs::metadata(&wal).unwrap().len();
+                assert_eq!(
+                    len, 0,
+                    "expected 0-byte WAL after shutdown for {db}, got {len}"
+                );
+            }
+        }
+
+        // Subsequent operations on lingering clones return closed errors cleanly.
+        assert!(!lingering_logs.record(make_event("req_after_sd", 1_700_000_020_000)));
+        assert!(matches!(
+            lingering_logs.flush().await,
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            lingering_logs.prune_older_than(0).await,
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            lingering_admin.list_keys().await,
+            Err(StoreError::Closed)
+        ));
+        assert!(matches!(
+            lingering_pool
+                .query_requests(RequestLogFilter::default())
+                .await,
+            Err(StoreError::Closed)
+        ));
+
+        // Reopen to confirm the pre-shutdown event and its final last_used flush persisted.
+        let reopened = GatewayStore::open(dir.path()).expect("reopen gateway store");
+        let key_row = reopened
+            .admin()
+            .get_key(&created.key.id)
+            .await
+            .unwrap()
+            .expect("key exists");
+        assert_eq!(key_row.last_used_at_ms, Some(1_700_000_010_000));
+        let page = reopened
+            .read_pool()
+            .query_requests(RequestLogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].request_id, "req_before_sd");
+        reopened.shutdown().await.unwrap();
     }
 }
