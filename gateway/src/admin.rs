@@ -1,0 +1,506 @@
+//! Loopback-only admin HTTP API (`127.0.0.1:0` or optional `--admin-unix-socket`)
+//! authenticated by constant-time `X-Chaldea-Admin-Token`.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::Router;
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::net::{TcpListener, UnixListener};
+
+use crate::auth::verify_admin_token;
+use crate::fs_sec::{enforce_file_0600, reject_symlink};
+use crate::metrics::GatewayMetrics;
+use crate::store::{
+    AdminHandle, CreateKeyInput, LogHandle, LogsReadPool, RequestCursor, RequestLogFilter,
+    StoreError, UpdateKeyInput, UsageBucket, UsageByModel, UsageFilter, UsageTotals,
+};
+use crate::tap::now_unix_ms;
+
+const DEFAULT_USAGE_WINDOW_MS: i64 = 86_400_000;
+
+/// Shared state for the loopback admin API router.
+pub struct AdminApiState {
+    pub admin_token: String,
+    pub listen_addr: String,
+    pub model_prefix: String,
+    pub retention_days: u32,
+    pub started_at: Instant,
+    pub admin: AdminHandle,
+    pub logs: LogHandle,
+    pub read_pool: LogsReadPool,
+    pub metrics: Arc<GatewayMetrics>,
+}
+
+/// Build the loopback admin API Axum router.
+pub fn build_admin_router(state: Arc<AdminApiState>) -> Router {
+    Router::new()
+        .route("/admin/status", get(handle_status))
+        .route("/admin/keys", get(handle_list_keys).post(handle_create_key))
+        .route(
+            "/admin/keys/{id}",
+            patch(handle_update_key).delete(handle_revoke_key),
+        )
+        .route("/admin/keys/{id}/rotate", post(handle_rotate_key))
+        .route("/admin/requests", get(handle_list_requests))
+        .route("/admin/usage", get(handle_usage))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_admin_token,
+        ))
+        .with_state(state)
+}
+
+async fn require_admin_token(
+    State(state): State<Arc<AdminApiState>>,
+    headers: HeaderMap,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !verify_admin_token(&headers, &state.admin_token) {
+        return admin_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    next.run(req).await
+}
+
+fn admin_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, axum::Json(json!({ "error": message.into() }))).into_response()
+}
+
+fn map_store_error(err: StoreError) -> Response {
+    match err {
+        StoreError::NotFound(msg) => admin_error(StatusCode::NOT_FOUND, msg),
+        StoreError::InvalidInput(msg) => {
+            if msg.contains("revoked") {
+                admin_error(StatusCode::CONFLICT, msg)
+            } else {
+                admin_error(StatusCode::BAD_REQUEST, msg)
+            }
+        }
+        other => admin_error(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+#[derive(Serialize)]
+struct StatusResponse {
+    state: &'static str,
+    listen_addr: String,
+    model_prefix: String,
+    active_streams: i64,
+    active_keys: usize,
+    total_keys: usize,
+    log_dropped_total: u64,
+    store_errors_total: u64,
+    parse_fallbacks_total: u64,
+    retention_days: u32,
+    uptime_secs: u64,
+}
+
+async fn handle_status(State(state): State<Arc<AdminApiState>>) -> Response {
+    let keys = match state.admin.list_keys().await {
+        Ok(k) => k,
+        Err(err) => return map_store_error(err),
+    };
+    let total_keys = keys.len();
+    let active_keys = keys
+        .iter()
+        .filter(|k| k.enabled && k.revoked_at_ms.is_none())
+        .count();
+
+    (
+        StatusCode::OK,
+        axum::Json(StatusResponse {
+            state: "running",
+            listen_addr: state.listen_addr.clone(),
+            model_prefix: state.model_prefix.clone(),
+            active_streams: state.metrics.active_streams(),
+            active_keys,
+            total_keys,
+            log_dropped_total: state.logs.dropped_total(),
+            store_errors_total: state.logs.store_errors_total(),
+            parse_fallbacks_total: state.metrics.parse_fallbacks_total(),
+            retention_days: state.retention_days,
+            uptime_secs: state.started_at.elapsed().as_secs(),
+        }),
+    )
+        .into_response()
+}
+
+async fn handle_list_keys(State(state): State<Arc<AdminApiState>>) -> Response {
+    match state.admin.list_keys().await {
+        Ok(keys) => (StatusCode::OK, axum::Json(json!({ "keys": keys }))).into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateKeyBody {
+    name: String,
+    notes: Option<String>,
+}
+
+async fn handle_create_key(
+    State(state): State<Arc<AdminApiState>>,
+    body: Result<axum::Json<CreateKeyBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let axum::Json(payload) = match body {
+        Ok(p) => p,
+        Err(err) => return admin_error(StatusCode::BAD_REQUEST, err.body_text()),
+    };
+    match state
+        .admin
+        .create_key(CreateKeyInput {
+            name: payload.name,
+            notes: payload.notes,
+        })
+        .await
+    {
+        Ok(created) => (
+            StatusCode::CREATED,
+            axum::Json(json!({
+                "key": created.key,
+                "secret": created.secret,
+            })),
+        )
+            .into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateKeyBody {
+    name: Option<String>,
+    notes: Option<String>,
+    enabled: Option<bool>,
+}
+
+async fn handle_update_key(
+    State(state): State<Arc<AdminApiState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<axum::Json<UpdateKeyBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let axum::Json(payload) = match body {
+        Ok(p) => p,
+        Err(err) => return admin_error(StatusCode::BAD_REQUEST, err.body_text()),
+    };
+    match state
+        .admin
+        .update_key(
+            id,
+            UpdateKeyInput {
+                name: payload.name,
+                notes: payload.notes,
+                enabled: payload.enabled,
+            },
+        )
+        .await
+    {
+        Ok(key) => (StatusCode::OK, axum::Json(json!({ "key": key }))).into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+async fn handle_rotate_key(
+    State(state): State<Arc<AdminApiState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.admin.rotate_key(id).await {
+        Ok(rotated) => (
+            StatusCode::OK,
+            axum::Json(json!({
+                "key": rotated.key,
+                "secret": rotated.secret,
+            })),
+        )
+            .into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+async fn handle_revoke_key(
+    State(state): State<Arc<AdminApiState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.admin.revoke_key(id).await {
+        Ok(key) => (StatusCode::OK, axum::Json(json!({ "key": key }))).into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+fn parse_cursor(raw: &str) -> Result<RequestCursor, &'static str> {
+    let (ts_s, id_s) = raw
+        .split_once(':')
+        .ok_or("invalid cursor format; expected <started_at_ms>:<id>")?;
+    if id_s.contains(':') {
+        return Err("invalid cursor format; expected <started_at_ms>:<id>");
+    }
+    let started_at_ms = ts_s
+        .parse::<i64>()
+        .map_err(|_| "invalid cursor timestamp")?;
+    let id = id_s.parse::<i64>().map_err(|_| "invalid cursor id")?;
+    if started_at_ms < 0 || id < 0 {
+        return Err("cursor values must be non-negative");
+    }
+    Ok(RequestCursor { started_at_ms, id })
+}
+
+fn parse_opt_i64(params: &HashMap<String, String>, key: &str) -> Result<Option<i64>, String> {
+    let Some(raw) = params.get(key) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<i64>()
+        .map(Some)
+        .map_err(|_| format!("invalid integer query parameter '{key}'"))
+}
+
+fn parse_opt_u16(params: &HashMap<String, String>, key: &str) -> Result<Option<u16>, String> {
+    let Some(raw) = params.get(key) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u16>()
+        .map(Some)
+        .map_err(|_| format!("invalid status query parameter '{key}'"))
+}
+
+fn parse_opt_usize(params: &HashMap<String, String>, key: &str) -> Result<Option<usize>, String> {
+    let Some(raw) = params.get(key) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<usize>()
+        .map(Some)
+        .map_err(|_| format!("invalid numeric query parameter '{key}'"))
+}
+
+fn parse_opt_bool(params: &HashMap<String, String>, key: &str) -> Result<bool, String> {
+    let Some(raw) = params.get(key) else {
+        return Ok(false);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "false" | "0" => Ok(false),
+        "true" | "1" => Ok(true),
+        _ => Err(format!("invalid boolean query parameter '{key}'")),
+    }
+}
+
+fn non_empty_param(params: &HashMap<String, String>, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn handle_list_requests(
+    State(state): State<Arc<AdminApiState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let limit = match parse_opt_usize(&params, "limit") {
+        Ok(Some(0)) => return admin_error(StatusCode::BAD_REQUEST, "limit must be >= 1"),
+        Ok(Some(n)) => n,
+        Ok(None) => 50,
+        Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let cursor = match non_empty_param(&params, "cursor") {
+        Some(raw) => match parse_cursor(&raw) {
+            Ok(c) => Some(c),
+            Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
+        },
+        None => None,
+    };
+    let status = match parse_opt_u16(&params, "status") {
+        Ok(v) => v,
+        Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let errors_only = match parse_opt_bool(&params, "errors_only") {
+        Ok(v) => v,
+        Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let from_ms = match parse_opt_i64(&params, "from_ms") {
+        Ok(v) => v,
+        Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let to_ms = match parse_opt_i64(&params, "to_ms") {
+        Ok(v) => v,
+        Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
+    };
+
+    let filter = RequestLogFilter {
+        key_id: non_empty_param(&params, "key_id"),
+        model: non_empty_param(&params, "model"),
+        status,
+        errors_only,
+        protocol: non_empty_param(&params, "protocol"),
+        endpoint: non_empty_param(&params, "endpoint"),
+        from_ms,
+        to_ms,
+        cursor,
+        limit,
+    };
+
+    match state.read_pool.query_requests(filter).await {
+        Ok(page) => {
+            let next_cursor = page
+                .next_cursor
+                .map(|c| format!("{}:{}", c.started_at_ms, c.id));
+            (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "requests": page.items,
+                    "next_cursor": next_cursor,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => map_store_error(err),
+    }
+}
+
+#[derive(Serialize)]
+struct UsageByKeyEnriched {
+    key_id: String,
+    key_name: Option<String>,
+    key_prefix: Option<String>,
+    requests: i64,
+    errors: i64,
+    total_tokens: i64,
+    cached_tokens: i64,
+    bytes_out: i64,
+    duration_sum_ms: i64,
+}
+
+#[derive(Serialize)]
+struct UsageResponse {
+    from_ms: i64,
+    to_ms: i64,
+    totals: UsageTotals,
+    buckets: Vec<UsageBucket>,
+    top_models: Vec<UsageByModel>,
+    top_keys: Vec<UsageByKeyEnriched>,
+}
+
+async fn handle_usage(
+    State(state): State<Arc<AdminApiState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let now = now_unix_ms();
+    let to_ms = match parse_opt_i64(&params, "to_ms") {
+        Ok(Some(v)) => v,
+        Ok(None) => now,
+        Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let from_ms = match parse_opt_i64(&params, "from_ms") {
+        Ok(Some(v)) => v,
+        Ok(None) => to_ms.saturating_sub(DEFAULT_USAGE_WINDOW_MS),
+        Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
+    };
+    if from_ms > to_ms {
+        return admin_error(StatusCode::BAD_REQUEST, "from_ms must be <= to_ms");
+    }
+
+    let filter = UsageFilter {
+        from_ms,
+        to_ms,
+        key_id: non_empty_param(&params, "key_id"),
+        model: non_empty_param(&params, "model"),
+        cluster_id: non_empty_param(&params, "cluster_id"),
+    };
+
+    let summary = match state.read_pool.query_usage(filter).await {
+        Ok(s) => s,
+        Err(err) => return map_store_error(err),
+    };
+    let keys = match state.admin.list_keys().await {
+        Ok(k) => k,
+        Err(err) => return map_store_error(err),
+    };
+    let key_lookup: HashMap<&str, (&str, &str)> = keys
+        .iter()
+        .map(|k| (k.id.as_str(), (k.name.as_str(), k.key_prefix.as_str())))
+        .collect();
+
+    let top_keys = summary
+        .top_keys
+        .into_iter()
+        .map(|row| {
+            let (key_name, key_prefix) = match key_lookup.get(row.key_id.as_str()) {
+                Some(&(name, prefix)) => (Some(name.to_owned()), Some(prefix.to_owned())),
+                None => (None, None),
+            };
+            UsageByKeyEnriched {
+                key_id: row.key_id,
+                key_name,
+                key_prefix,
+                requests: row.requests,
+                errors: row.errors,
+                total_tokens: row.total_tokens,
+                cached_tokens: row.cached_tokens,
+                bytes_out: row.bytes_out,
+                duration_sum_ms: row.duration_sum_ms,
+            }
+        })
+        .collect();
+
+    (
+        StatusCode::OK,
+        axum::Json(UsageResponse {
+            from_ms,
+            to_ms,
+            totals: summary.totals,
+            buckets: summary.buckets,
+            top_models: summary.top_models,
+            top_keys,
+        }),
+    )
+        .into_response()
+}
+
+/// Bind an ephemeral loopback TCP admin listener (`127.0.0.1:0`).
+pub async fn bind_loopback_admin_tcp() -> std::io::Result<(TcpListener, String)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    Ok((listener, format!("http://{addr}")))
+}
+
+/// Bind a Unix domain socket for the admin API (bare-metal systemd deployment).
+pub fn bind_admin_unix_socket(path: &Path) -> std::io::Result<(UnixListener, String)> {
+    if let Some(meta) = reject_symlink(path)? {
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_socket() {
+            std::fs::remove_file(path)?;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("refusing to replace non-socket path at {}", path.display()),
+            ));
+        }
+    }
+    let listener = UnixListener::bind(path)?;
+    // Ensure owner-only permissions on the socket file even if caller didn't set umask.
+    let _ = enforce_file_0600(path);
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    Ok((listener, format!("unix://{}", path.display())))
+}

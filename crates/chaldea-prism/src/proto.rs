@@ -184,6 +184,25 @@ pub struct SessionServerEvent {
     pub completed: Option<TurnCompleted>,
 }
 
+/// Discriminated `oneof event` payload of `flare.continuations.v1.SessionServerEvent`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionServerEventKind {
+    /// Field 2 (`started`).
+    Started,
+    /// Field 3 (`text_delta`).
+    TextDelta,
+    /// Field 4 (`reasoning_delta`).
+    ReasoningDelta,
+    /// Field 5 (`tool_call_delta`).
+    ToolCallDelta,
+    /// Field 6 (`TurnCompleted completed`).
+    Completed(TurnCompleted),
+    /// Field 7 (`error`, with optional extracted code or message).
+    Error(Option<String>),
+    /// Event carrying no recognized `oneof event` field.
+    Unknown,
+}
+
 fn merge_continuation_info(msg: &[u8], out: &mut ContinuationInfo) -> bool {
     let mut valid = true;
     let ok = visit_wire_fields(msg, |field_num, field| match (field_num, field) {
@@ -286,6 +305,85 @@ pub fn parse_session_server_event(msg: &[u8]) -> Option<SessionServerEvent> {
 /// event is another `oneof` variant or if any outer/nested frame is truncated or malformed.
 pub fn parse_session_turn_completed(msg: &[u8]) -> Option<TurnCompleted> {
     parse_session_server_event(msg)?.completed
+}
+
+fn parse_session_error_detail(sub: &[u8]) -> Option<String> {
+    if sub.is_empty() {
+        return None;
+    }
+    let mut field1: Option<String> = None;
+    let mut field2: Option<String> = None;
+    let valid_proto = visit_wire_fields(sub, |num, field| match (num, field) {
+        (1, WireField::Len(bytes)) => {
+            if let Ok(s) = std::str::from_utf8(bytes)
+                && !s.trim().is_empty()
+            {
+                field1 = Some(s.trim().to_owned());
+            }
+        }
+        (2, WireField::Len(bytes)) => {
+            if let Ok(s) = std::str::from_utf8(bytes)
+                && !s.trim().is_empty()
+            {
+                field2 = Some(s.trim().to_owned());
+            }
+        }
+        _ => {}
+    });
+    if valid_proto {
+        return field1.or(field2);
+    }
+    std::str::from_utf8(sub)
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Return `true` when `msg` is a well-formed `SessionClientEvent` carrying field `1`
+/// (`StartTurn`) whose nested wire format is also valid.
+pub fn is_session_start_turn(msg: &[u8]) -> bool {
+    let mut saw_start = false;
+    let mut valid = true;
+    let ok = visit_wire_fields(msg, |field_num, field| {
+        if field_num == 1 {
+            match field {
+                WireField::Len(sub) if visit_wire_fields(sub, |_, _| {}) => {
+                    saw_start = true;
+                }
+                _ => {
+                    valid = false;
+                }
+            }
+        }
+    });
+    ok && valid && saw_start
+}
+
+/// Parse the `oneof event` discriminator of `SessionServerEvent` with strict outer and
+/// nested truncation rollback. Returns `None` on malformed or truncated wire data.
+pub fn parse_session_server_event_kind(msg: &[u8]) -> Option<SessionServerEventKind> {
+    let mut kind = SessionServerEventKind::Unknown;
+    let mut valid = true;
+    let ok = visit_wire_fields(msg, |field_num, field| match (field_num, field) {
+        (2, WireField::Len(_)) => kind = SessionServerEventKind::Started,
+        (3, WireField::Len(_)) => kind = SessionServerEventKind::TextDelta,
+        (4, WireField::Len(_)) => kind = SessionServerEventKind::ReasoningDelta,
+        (5, WireField::Len(_)) => kind = SessionServerEventKind::ToolCallDelta,
+        (6, WireField::Len(sub)) => {
+            let mut tc = TurnCompleted::default();
+            if merge_turn_completed(sub, &mut tc) {
+                kind = SessionServerEventKind::Completed(tc);
+            } else {
+                valid = false;
+            }
+        }
+        (7, WireField::Len(sub)) => {
+            kind = SessionServerEventKind::Error(parse_session_error_detail(sub));
+        }
+        _ => {}
+    });
+    (ok && valid).then_some(kind)
 }
 
 fn peek_string_field(msg: &[u8], target_field: u32) -> Option<String> {
@@ -725,5 +823,148 @@ mod tests {
         let decoded: TurnCompleted =
             serde_json::from_str(&json).expect("deserialize TurnCompleted");
         assert_eq!(decoded, tc);
+    }
+
+    #[test]
+    fn detects_session_start_turn_and_rejects_truncation() {
+        let mut start = Vec::new();
+        encode_len_field(1, b"cont_parent_1", &mut start);
+        let mut start_event = Vec::new();
+        encode_len_field(1, &start, &mut start_event);
+        assert!(is_session_start_turn(&start_event));
+
+        // Empty StartTurn submessage (root turn) is still a StartTurn event.
+        let mut empty_start = Vec::new();
+        encode_len_field(1, b"", &mut empty_start);
+        assert!(is_session_start_turn(&empty_start));
+
+        // Non-StartTurn client event (e.g. cancel on field 2) is not StartTurn.
+        let mut cancel_event = Vec::new();
+        encode_len_field(2, b"", &mut cancel_event);
+        assert!(!is_session_start_turn(&cancel_event));
+
+        // Empty message is not StartTurn.
+        assert!(!is_session_start_turn(&[]));
+
+        // Truncated outer message rolls back to false.
+        let mut outer_trunc = start_event.clone();
+        outer_trunc.extend_from_slice(&[0x10, 0x80]);
+        assert!(!is_session_start_turn(&outer_trunc));
+
+        // Truncated nested StartTurn payload rolls back to false.
+        let mut bad_start = start.clone();
+        bad_start.extend_from_slice(&[0x0a, 0x05, b'a']);
+        let mut nested_trunc = Vec::new();
+        encode_len_field(1, &bad_start, &mut nested_trunc);
+        assert!(!is_session_start_turn(&nested_trunc));
+    }
+
+    #[test]
+    fn parses_all_session_server_event_kinds_with_strict_rollback() {
+        // Started (#2)
+        let mut started = Vec::new();
+        encode_varint_field(1, 1, &mut started);
+        encode_len_field(2, b"", &mut started);
+        assert_eq!(
+            parse_session_server_event_kind(&started),
+            Some(SessionServerEventKind::Started)
+        );
+
+        // TextDelta (#3)
+        let mut text_delta = Vec::new();
+        encode_varint_field(1, 2, &mut text_delta);
+        encode_len_field(3, b"hello", &mut text_delta);
+        assert_eq!(
+            parse_session_server_event_kind(&text_delta),
+            Some(SessionServerEventKind::TextDelta)
+        );
+
+        // ReasoningDelta (#4)
+        let mut reasoning_delta = Vec::new();
+        encode_varint_field(1, 3, &mut reasoning_delta);
+        encode_len_field(4, b"think", &mut reasoning_delta);
+        assert_eq!(
+            parse_session_server_event_kind(&reasoning_delta),
+            Some(SessionServerEventKind::ReasoningDelta)
+        );
+
+        // ToolCallDelta (#5)
+        let mut tool_delta = Vec::new();
+        encode_varint_field(1, 4, &mut tool_delta);
+        encode_len_field(5, b"tool", &mut tool_delta);
+        assert_eq!(
+            parse_session_server_event_kind(&tool_delta),
+            Some(SessionServerEventKind::ToolCallDelta)
+        );
+
+        // Completed (#6)
+        let info_bytes = build_full_continuation_info();
+        let mut tc = Vec::new();
+        encode_len_field(1, &info_bytes, &mut tc);
+        encode_len_field(2, b"stop", &mut tc);
+        encode_varint_field(3, 1000, &mut tc);
+        encode_varint_field(4, 800, &mut tc);
+        encode_varint_field(5, 120, &mut tc);
+        let mut completed = Vec::new();
+        encode_varint_field(1, 5, &mut completed);
+        encode_len_field(6, &tc, &mut completed);
+        match parse_session_server_event_kind(&completed) {
+            Some(SessionServerEventKind::Completed(parsed)) => {
+                assert_eq!(parsed.prompt_tokens, 1000);
+                assert_eq!(parsed.reused_tokens, 800);
+                assert_eq!(parsed.output_tokens, 120);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Error (#7) as structured proto message
+        let mut err_sub = Vec::new();
+        encode_len_field(1, b"context_length_exceeded", &mut err_sub);
+        let mut err_proto = Vec::new();
+        encode_varint_field(1, 6, &mut err_proto);
+        encode_len_field(7, &err_sub, &mut err_proto);
+        assert_eq!(
+            parse_session_server_event_kind(&err_proto),
+            Some(SessionServerEventKind::Error(Some(
+                "context_length_exceeded".to_owned()
+            )))
+        );
+
+        // Error (#7) as direct string or empty
+        let mut err_plain = Vec::new();
+        encode_len_field(7, b"backend_error", &mut err_plain);
+        assert_eq!(
+            parse_session_server_event_kind(&err_plain),
+            Some(SessionServerEventKind::Error(Some(
+                "backend_error".to_owned()
+            )))
+        );
+        let mut err_empty = Vec::new();
+        encode_len_field(7, b"", &mut err_empty);
+        assert_eq!(
+            parse_session_server_event_kind(&err_empty),
+            Some(SessionServerEventKind::Error(None))
+        );
+
+        // Unknown / sequence-only event
+        let mut unknown = Vec::new();
+        encode_varint_field(1, 9, &mut unknown);
+        encode_varint_field(99, 1, &mut unknown);
+        assert_eq!(
+            parse_session_server_event_kind(&unknown),
+            Some(SessionServerEventKind::Unknown)
+        );
+
+        // Truncated outer event returns None.
+        let mut trunc_outer = started.clone();
+        trunc_outer.extend_from_slice(&[0x18, 0x80]);
+        assert_eq!(parse_session_server_event_kind(&trunc_outer), None);
+
+        // Truncated nested TurnCompleted returns None.
+        let mut bad_tc = tc.clone();
+        bad_tc.extend_from_slice(&[0x38, 0x80]);
+        let mut trunc_nested = Vec::new();
+        encode_len_field(6, &bad_tc, &mut trunc_nested);
+        assert_eq!(parse_session_server_event_kind(&trunc_nested), None);
     }
 }

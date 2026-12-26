@@ -1,0 +1,490 @@
+//! Environment configuration loading, URL normalization, and credential separation
+//! validation for `chaldea-gateway`.
+
+use std::fmt;
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use http::uri::{Authority, Scheme, Uri};
+
+pub const DEFAULT_BIND: &str = "0.0.0.0";
+pub const DEFAULT_PORT: u16 = 3001;
+pub const DEFAULT_MAX_BODY_BYTES: usize = 33_554_432; // 32 MiB
+pub const DEFAULT_REQUEST_RETENTION_DAYS: u32 = 30;
+pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 25;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    MissingEnv(&'static str),
+    InvalidEnv { key: &'static str, message: String },
+    CredentialSeparation,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingEnv(key) => write!(f, "missing required environment variable {key}"),
+            Self::InvalidEnv { key, message } => {
+                write!(f, "invalid environment variable {key}: {message}")
+            }
+            Self::CredentialSeparation => write!(
+                f,
+                "UPLINK_INFERENCE_KEY must not match UPLINK_API_KEY (inference and control credentials must stay separate)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Source of an optional custom CA PEM bundle for upstream HTTPS connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaCertSource {
+    /// Explicitly configured via `CHALDEA_GATEWAY_CA_CERT`; missing or invalid files fail closed.
+    Explicit(PathBuf),
+    /// Inherited from `NODE_EXTRA_CA_CERTS`; `NotFound` logs a warning and continues with `webpki-roots`,
+    /// whereas an existing unreadable or invalid PEM fails closed.
+    NodeFallback(PathBuf),
+}
+
+/// Normalized upstream Uplink inference base URL (`http://` or `https://`), with trailing `/`
+/// and trailing `/v1` stripped while preserving any reverse-proxy subpath before `/v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamBaseUrl {
+    pub scheme: Scheme,
+    pub authority: Authority,
+    /// Empty string or path starting with `/` and never ending with `/`.
+    pub base_path: String,
+    pub normalized: String,
+}
+
+impl UpstreamBaseUrl {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::MissingEnv("UPLINK_INFERENCE_URL"));
+        }
+        let uri: Uri = trimmed.parse().map_err(|err| ConfigError::InvalidEnv {
+            key: "UPLINK_INFERENCE_URL",
+            message: format!("invalid URI '{trimmed}': {err}"),
+        })?;
+        let scheme = uri
+            .scheme()
+            .cloned()
+            .ok_or_else(|| ConfigError::InvalidEnv {
+                key: "UPLINK_INFERENCE_URL",
+                message: "URL must include an http:// or https:// scheme".to_owned(),
+            })?;
+        if scheme != Scheme::HTTP && scheme != Scheme::HTTPS {
+            return Err(ConfigError::InvalidEnv {
+                key: "UPLINK_INFERENCE_URL",
+                message: format!("unsupported scheme '{scheme}'; expected http or https"),
+            });
+        }
+        let authority = uri
+            .authority()
+            .cloned()
+            .ok_or_else(|| ConfigError::InvalidEnv {
+                key: "UPLINK_INFERENCE_URL",
+                message: "URL must include a host".to_owned(),
+            })?;
+        if uri.query().is_some() {
+            return Err(ConfigError::InvalidEnv {
+                key: "UPLINK_INFERENCE_URL",
+                message: "base URL must not contain a query string".to_owned(),
+            });
+        }
+
+        let mut path = uri.path().trim_end_matches('/');
+        if let Some(prefix) = path.strip_suffix("/v1") {
+            path = prefix.trim_end_matches('/');
+        }
+        let base_path = if path.is_empty() {
+            String::new()
+        } else if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        let normalized = format!("{scheme}://{authority}{base_path}");
+
+        Ok(Self {
+            scheme,
+            authority,
+            base_path,
+            normalized,
+        })
+    }
+
+    /// Build a full upstream `Uri` by joining `base_path` with `path_and_query`.
+    pub fn join(&self, path_and_query: &str) -> Result<Uri, http::Error> {
+        let suffix = if path_and_query.starts_with('/') {
+            path_and_query
+        } else {
+            // Preserve valid path construction even if caller omitted leading slash.
+            return Uri::builder()
+                .scheme(self.scheme.clone())
+                .authority(self.authority.clone())
+                .path_and_query(format!("{}/{path_and_query}", self.base_path))
+                .build();
+        };
+        let combined = if self.base_path.is_empty() {
+            suffix.to_owned()
+        } else {
+            format!("{}{suffix}", self.base_path)
+        };
+        Uri::builder()
+            .scheme(self.scheme.clone())
+            .authority(self.authority.clone())
+            .path_and_query(combined)
+            .build()
+    }
+}
+
+/// Validated runtime configuration for `chaldea-gateway serve`.
+#[derive(Clone)]
+pub struct GatewayConfig {
+    pub data_dir: PathBuf,
+    pub bind: String,
+    pub port: u16,
+    pub uplink_inference_url: UpstreamBaseUrl,
+    pub uplink_inference_key: String,
+    pub metrics_token: Option<String>,
+    pub model_prefix: String,
+    pub max_body_bytes: usize,
+    pub request_retention_days: u32,
+    pub shutdown_grace_secs: u64,
+    pub admin_token: String,
+    pub ca_cert: Option<CaCertSource>,
+}
+
+impl fmt::Debug for GatewayConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatewayConfig")
+            .field("data_dir", &self.data_dir)
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field(
+                "uplink_inference_url",
+                &self.uplink_inference_url.normalized,
+            )
+            .field("uplink_inference_key", &"[REDACTED]")
+            .field(
+                "metrics_token",
+                &self.metrics_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("model_prefix", &self.model_prefix)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("request_retention_days", &self.request_retention_days)
+            .field("shutdown_grace_secs", &self.shutdown_grace_secs)
+            .field("admin_token", &"[REDACTED]")
+            .field("ca_cert", &self.ca_cert)
+            .finish()
+    }
+}
+
+fn lookup_trimmed<F>(
+    get: &F,
+    primary: &'static str,
+    fallback: Option<&'static str>,
+) -> Option<(&'static str, String)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(v) = get(primary) {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some((primary, t.to_owned()));
+        }
+    }
+    if let Some(fb) = fallback
+        && let Some(v) = get(fb)
+    {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some((fb, t.to_owned()));
+        }
+    }
+    None
+}
+
+impl GatewayConfig {
+    /// Load configuration from the process environment.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_env_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Load configuration from a caller-provided key lookup (used for deterministic tests).
+    pub fn from_env_lookup<F>(get: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let data_dir = lookup_trimmed(&get, "CHALDEA_GATEWAY_DATA_DIR", Some("AURORA_DATA_DIR"))
+            .map(|(_, v)| PathBuf::from(v))
+            .ok_or(ConfigError::MissingEnv("CHALDEA_GATEWAY_DATA_DIR"))?;
+
+        let bind = lookup_trimmed(&get, "CHALDEA_GATEWAY_BIND", Some("AURORA_INFERENCE_BIND"))
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| DEFAULT_BIND.to_owned());
+        if bind.parse::<IpAddr>().is_err() && bind != "localhost" {
+            return Err(ConfigError::InvalidEnv {
+                key: "CHALDEA_GATEWAY_BIND",
+                message: format!("expected an IP address or 'localhost', got '{bind}'"),
+            });
+        }
+
+        let port = match lookup_trimmed(&get, "CHALDEA_GATEWAY_PORT", Some("AURORA_INFERENCE_PORT"))
+        {
+            Some((key, val)) => val.parse::<u16>().map_err(|err| ConfigError::InvalidEnv {
+                key,
+                message: format!("invalid port '{val}': {err}"),
+            })?,
+            None => DEFAULT_PORT,
+        };
+
+        let raw_url = lookup_trimmed(&get, "UPLINK_INFERENCE_URL", None)
+            .map(|(_, v)| v)
+            .ok_or(ConfigError::MissingEnv("UPLINK_INFERENCE_URL"))?;
+        let uplink_inference_url = UpstreamBaseUrl::parse(&raw_url)?;
+
+        let uplink_inference_key = lookup_trimmed(&get, "UPLINK_INFERENCE_KEY", None)
+            .map(|(_, v)| v)
+            .ok_or(ConfigError::MissingEnv("UPLINK_INFERENCE_KEY"))?;
+
+        if let Some((_, api_key)) = lookup_trimmed(&get, "UPLINK_API_KEY", None)
+            && uplink_inference_key == api_key
+        {
+            return Err(ConfigError::CredentialSeparation);
+        }
+
+        let admin_token = lookup_trimmed(&get, "CHALDEA_GATEWAY_ADMIN_TOKEN", None)
+            .map(|(_, v)| v)
+            .ok_or(ConfigError::MissingEnv("CHALDEA_GATEWAY_ADMIN_TOKEN"))?;
+
+        let metrics_token = lookup_trimmed(
+            &get,
+            "CHALDEA_GATEWAY_METRICS_TOKEN",
+            Some("AURORA_METRICS_TOKEN"),
+        )
+        .map(|(_, v)| v);
+
+        let model_prefix = lookup_trimmed(
+            &get,
+            "CHALDEA_GATEWAY_MODEL_PREFIX",
+            Some("AURORA_GATEWAY_MODEL_PREFIX"),
+        )
+        .map(|(_, v)| v)
+        .unwrap_or_default();
+
+        let max_body_bytes = match lookup_trimmed(
+            &get,
+            "CHALDEA_GATEWAY_MAX_BODY_BYTES",
+            Some("AURORA_GATEWAY_MAX_BODY_BYTES"),
+        ) {
+            Some((key, val)) => {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|err| ConfigError::InvalidEnv {
+                        key,
+                        message: format!("invalid byte limit '{val}': {err}"),
+                    })?;
+                if parsed == 0 {
+                    return Err(ConfigError::InvalidEnv {
+                        key,
+                        message: "max body bytes must be greater than 0".to_owned(),
+                    });
+                }
+                parsed
+            }
+            None => DEFAULT_MAX_BODY_BYTES,
+        };
+
+        let request_retention_days = match lookup_trimmed(
+            &get,
+            "CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS",
+            Some("AURORA_GATEWAY_REQUEST_RETENTION_DAYS"),
+        ) {
+            Some((key, val)) => val.parse::<u32>().map_err(|err| ConfigError::InvalidEnv {
+                key,
+                message: format!("invalid retention days '{val}': {err}"),
+            })?,
+            None => DEFAULT_REQUEST_RETENTION_DAYS,
+        };
+
+        let shutdown_grace_secs =
+            match lookup_trimmed(&get, "CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS", None) {
+                Some((key, val)) => {
+                    let parsed = val.parse::<u64>().map_err(|err| ConfigError::InvalidEnv {
+                        key,
+                        message: format!("invalid grace duration '{val}': {err}"),
+                    })?;
+                    if parsed == 0 {
+                        return Err(ConfigError::InvalidEnv {
+                            key,
+                            message: "shutdown grace seconds must be greater than 0".to_owned(),
+                        });
+                    }
+                    parsed
+                }
+                None => DEFAULT_SHUTDOWN_GRACE_SECS,
+            };
+
+        let ca_cert = if let Some((_, path)) = lookup_trimmed(&get, "CHALDEA_GATEWAY_CA_CERT", None)
+        {
+            Some(CaCertSource::Explicit(PathBuf::from(path)))
+        } else {
+            lookup_trimmed(&get, "NODE_EXTRA_CA_CERTS", None)
+                .map(|(_, path)| CaCertSource::NodeFallback(PathBuf::from(path)))
+        };
+
+        Ok(Self {
+            data_dir,
+            bind,
+            port,
+            uplink_inference_url,
+            uplink_inference_key,
+            metrics_token,
+            model_prefix,
+            max_body_bytes,
+            request_retention_days,
+            shutdown_grace_secs,
+            admin_token,
+            ca_cert,
+        })
+    }
+
+    pub fn listen_addr_string(&self) -> String {
+        if self.bind.contains(':') {
+            format!("[{}]:{}", self.bind, self.port)
+        } else {
+            format!("{}:{}", self.bind, self.port)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn base_env() -> HashMap<&'static str, &'static str> {
+        HashMap::from([
+            ("CHALDEA_GATEWAY_DATA_DIR", "/tmp/gw-data"),
+            ("UPLINK_INFERENCE_URL", "http://192.0.2.10:7979/v1"),
+            ("UPLINK_INFERENCE_KEY", "sk-inf-secret"),
+            ("UPLINK_API_KEY", "sk-ctrl-secret"),
+            ("CHALDEA_GATEWAY_ADMIN_TOKEN", "admin-secret-token"),
+        ])
+    }
+
+    fn load(map: &HashMap<&str, &str>) -> Result<GatewayConfig, ConfigError> {
+        GatewayConfig::from_env_lookup(|k| map.get(k).map(|v| (*v).to_owned()))
+    }
+
+    #[test]
+    fn normalizes_upstream_url_stripping_trailing_slash_and_v1_preserving_subpath() {
+        assert_eq!(
+            UpstreamBaseUrl::parse("  http://192.0.2.10:7979/v1  ")
+                .unwrap()
+                .normalized,
+            "http://192.0.2.10:7979"
+        );
+        assert_eq!(
+            UpstreamBaseUrl::parse("http://192.0.2.10:7979/v1/")
+                .unwrap()
+                .normalized,
+            "http://192.0.2.10:7979"
+        );
+        assert_eq!(
+            UpstreamBaseUrl::parse("https://198.51.100.5:7979/proxy/v1/")
+                .unwrap()
+                .normalized,
+            "https://198.51.100.5:7979/proxy"
+        );
+        assert_eq!(
+            UpstreamBaseUrl::parse("https://198.51.100.5:7979/proxy/custom-v1/")
+                .unwrap()
+                .normalized,
+            "https://198.51.100.5:7979/proxy/custom-v1"
+        );
+
+        let base = UpstreamBaseUrl::parse("https://198.51.100.5:7979/cluster/v1").unwrap();
+        assert_eq!(
+            base.join("/v1/chat/completions").unwrap().to_string(),
+            "https://198.51.100.5:7979/cluster/v1/chat/completions"
+        );
+        assert_eq!(
+            base.join("/tokenize").unwrap().to_string(),
+            "https://198.51.100.5:7979/cluster/tokenize"
+        );
+    }
+
+    #[test]
+    fn fails_closed_on_missing_credentials_or_key_reuse() {
+        let mut env = base_env();
+        env.remove("UPLINK_INFERENCE_KEY");
+        assert_eq!(
+            load(&env).unwrap_err(),
+            ConfigError::MissingEnv("UPLINK_INFERENCE_KEY")
+        );
+
+        let mut env2 = base_env();
+        env2.insert("UPLINK_INFERENCE_KEY", "  same-key  ");
+        env2.insert("UPLINK_API_KEY", "same-key\n");
+        assert_eq!(load(&env2).unwrap_err(), ConfigError::CredentialSeparation);
+
+        let mut env3 = base_env();
+        env3.remove("UPLINK_INFERENCE_URL");
+        assert_eq!(
+            load(&env3).unwrap_err(),
+            ConfigError::MissingEnv("UPLINK_INFERENCE_URL")
+        );
+    }
+
+    #[test]
+    fn supports_aurora_fallbacks_ca_precedence_and_redacts_debug() {
+        let env = HashMap::from([
+            ("AURORA_DATA_DIR", "/tmp/aurora-data"),
+            ("AURORA_INFERENCE_BIND", "127.0.0.1"),
+            ("AURORA_INFERENCE_PORT", "3101"),
+            ("AURORA_METRICS_TOKEN", "  metrics-tok "),
+            ("AURORA_GATEWAY_MODEL_PREFIX", "spark/"),
+            ("AURORA_GATEWAY_MAX_BODY_BYTES", "1048576"),
+            ("AURORA_GATEWAY_REQUEST_RETENTION_DAYS", "14"),
+            ("NODE_EXTRA_CA_CERTS", "/etc/ssl/node-ca.pem"),
+            ("UPLINK_INFERENCE_URL", " http://192.0.2.20:7979/ "),
+            ("UPLINK_INFERENCE_KEY", " inf-key "),
+            ("CHALDEA_GATEWAY_ADMIN_TOKEN", " adm-tok "),
+        ]);
+        let cfg = load(&env).expect("valid fallback config");
+        assert_eq!(cfg.data_dir, PathBuf::from("/tmp/aurora-data"));
+        assert_eq!(cfg.bind, "127.0.0.1");
+        assert_eq!(cfg.port, 3101);
+        assert_eq!(cfg.metrics_token.as_deref(), Some("metrics-tok"));
+        assert_eq!(cfg.model_prefix, "spark/");
+        assert_eq!(cfg.max_body_bytes, 1_048_576);
+        assert_eq!(cfg.request_retention_days, 14);
+        assert_eq!(cfg.shutdown_grace_secs, DEFAULT_SHUTDOWN_GRACE_SECS);
+        assert_eq!(
+            cfg.ca_cert,
+            Some(CaCertSource::NodeFallback(PathBuf::from(
+                "/etc/ssl/node-ca.pem"
+            )))
+        );
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("inf-key"));
+        assert!(!dbg.contains("metrics-tok"));
+        assert!(!dbg.contains("adm-tok"));
+
+        let mut env_explicit = env.clone();
+        env_explicit.insert("CHALDEA_GATEWAY_CA_CERT", "/etc/ssl/explicit-ca.pem");
+        let cfg2 = load(&env_explicit).unwrap();
+        assert_eq!(
+            cfg2.ca_cert,
+            Some(CaCertSource::Explicit(PathBuf::from(
+                "/etc/ssl/explicit-ca.pem"
+            )))
+        );
+    }
+}

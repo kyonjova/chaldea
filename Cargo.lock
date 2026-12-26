@@ -249,16 +249,30 @@ dependencies = [
 name = "chaldea-gateway"
 version = "1.4.0"
 dependencies = [
+ "axum",
  "base64 0.23.1",
+ "bytes",
+ "chaldea-prism",
  "clap",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "libc",
  "ring",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
 ]
 
 [[package]]
