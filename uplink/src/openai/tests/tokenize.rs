@@ -78,6 +78,7 @@ async fn tokenize_routes_active_models_aliases_and_preserves_prompt_options() {
                 make_sample_group("llm-grp", "llm-1", "Text-Chat", 0, 0),
                 make_sample_group("tts-grp", "tts-1", "Qwen3-TTS", 0, 0),
             ],
+            agent: None,
         }],
     };
     app.store.ingest(&sample);
@@ -262,6 +263,7 @@ async fn tokenize_omitted_model_requires_a_unique_active_text_model() {
             error: None,
             gpus: vec![],
             groups: vec![make_sample_group("tts-grp", "tts-1", "Qwen3-TTS", 0, 0)],
+            agent: None,
         }],
     };
     app.store.ingest(&tts_only);
@@ -302,6 +304,7 @@ async fn tokenize_omitted_model_requires_a_unique_active_text_model() {
                 make_sample_group("llm-a", "a-1", "Text-A", 0, 0),
                 make_sample_group("llm-b", "b-1", "Text-B", 0, 0),
             ],
+            agent: None,
         }],
     };
     app.store.ingest(&two_text);

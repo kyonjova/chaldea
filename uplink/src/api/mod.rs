@@ -637,6 +637,16 @@ impl App {
         probed
     }
 
+    /// Clear cached `flare --version` and immediately re-probe so `/api/health`, `/api/ready`,
+    /// and `/api/tools` observe a freshly upgraded binary right after an install completes.
+    pub async fn invalidate_flare_version(&self) {
+        {
+            let mut guard = self.flare_version.lock().await;
+            *guard = (None, None);
+        }
+        let _ = self.resolve_flare_version().await;
+    }
+
     #[cfg(test)]
     pub async fn reset_flare_version_probe_cooldown(&self) {
         self.flare_version.lock().await.1 = None;
@@ -687,8 +697,10 @@ impl App {
             *cached = Some((Instant::now(), ls.clone()));
             ls
         };
-        // Update Store saved-group snapshot & persisted models strictly outside the `self.ls` mutex.
+        // Update Store saved-group snapshot, persisted models, and Orbit agent telemetry strictly
+        // outside the `self.ls` mutex.
         self.store.set_saved_groups(&ls.saved);
+        self.store.sync_node_agents_from_ls(&ls.nodes);
         Ok(ls)
     }
 
@@ -917,6 +929,7 @@ define_protected_routes! {
     "/api/catalog/cores" => { GET: cores::get_catalog_cores => Read },
     "/api/catalog/cores/inspect" => { GET: cores::inspect_catalog_core => Read },
     "/api/catalog/cores/describe" => { POST: cores::describe_catalog_core => Read },
+    "/api/catalog/models/search" => { GET: cores::search_catalog_models => Read },
     "/api/catalog/ignition" => { GET: cores::get_ignition => Read },
     "/api/catalog/ignition/validate" => { POST: cores::validate_ignition => Read },
     "/api/catalog/ignition/help" => { GET: cores::get_ignition_help => Read },

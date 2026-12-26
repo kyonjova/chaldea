@@ -461,8 +461,8 @@ async fn api_key_scopes_and_expiry_enforce_least_privilege() {
 fn every_registered_route_has_explicit_scope_classification() {
     assert_eq!(
         PROTECTED_ROUTES.len(),
-        105,
-        "expected 105 protected (method, path) pairs in api::PROTECTED_ROUTES, got {}",
+        106,
+        "expected 106 protected (method, path) pairs in api::PROTECTED_ROUTES, got {}",
         PROTECTED_ROUTES.len()
     );
     let mut seen = std::collections::HashSet::new();
@@ -489,7 +489,7 @@ fn every_registered_route_has_explicit_scope_classification() {
             KeyScope::Admin => admin_n += 1,
         }
     }
-    assert_eq!((read_n, ctrl_n, admin_n), (47, 25, 33));
+    assert_eq!((read_n, ctrl_n, admin_n), (48, 25, 33));
     // Unclassified routes and mismatched methods fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),
@@ -928,4 +928,65 @@ async fn state_directory_and_persisted_state_files_enforce_private_0700_0600_mod
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cluster_and_metrics_endpoints_surface_and_clear_node_agent_info() {
+    let store = Arc::new(crate::metrics::Store::new());
+    store.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 10_000,
+        nodes: vec![crate::flare::SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![],
+            agent: Some(crate::flare::NodeAgentInfo {
+                cli_version: Some("0.7.11".into()),
+                os: Some("linux".into()),
+                arch: Some("aarch64".into()),
+                instance_id: Some("inst-xyz".into()),
+                self_update: true,
+                roce_transport: true,
+            }),
+        }],
+    });
+    let ta = TestApp::builder("agent-endpoints")
+        .store(store.clone())
+        .build();
+
+    let (st, cluster) = get_json(&ta.router, "/api/cluster", Some(&ta.key)).await;
+    assert_eq!(st, StatusCode::OK, "{cluster}");
+    assert_eq!(cluster["nodes"][0]["agent"]["cli_version"], "0.7.11");
+    assert_eq!(cluster["nodes"][0]["agent"]["roce_transport"], true);
+
+    let (st, metrics) = get_json(&ta.router, "/api/metrics?window=60", Some(&ta.key)).await;
+    assert_eq!(st, StatusCode::OK, "{metrics}");
+    assert_eq!(
+        metrics["nodes"]["spark-0"]["agent"]["instance_id"],
+        "inst-xyz"
+    );
+
+    // Node becomes unreachable -> agent disappears from both endpoints.
+    store.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 11_000,
+        nodes: vec![crate::flare::SampleNode {
+            name: "spark-0".into(),
+            reachable: false,
+            error: Some("timeout".into()),
+            gpus: vec![],
+            groups: vec![],
+            agent: None,
+        }],
+    });
+    let (_, cluster2) = get_json(&ta.router, "/api/cluster", Some(&ta.key)).await;
+    assert!(cluster2["nodes"][0].get("agent").is_none(), "{cluster2}");
+    let (_, metrics2) = get_json(&ta.router, "/api/metrics?window=60", Some(&ta.key)).await;
+    assert!(
+        metrics2["nodes"]["spark-0"].get("agent").is_none(),
+        "{metrics2}"
+    );
+    ta.cleanup();
 }

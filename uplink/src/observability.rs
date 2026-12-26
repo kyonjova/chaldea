@@ -2023,6 +2023,7 @@ mod tests {
                     integrated: Some(true),
                 }],
                 groups: vec![],
+                agent: None,
             }],
         });
         let text = render_cluster_prometheus(&store.live(), None, true);

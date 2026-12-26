@@ -71,7 +71,24 @@ pub struct Saved {
     pub nodes: Vec<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// Agent identity and capabilities advertised in the Orbit `HELLO` handshake (HyperFlare v0.7.11+).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeAgentInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub self_update: bool,
+    #[serde(default)]
+    pub roce_transport: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct LsNode {
     pub name: String,
     #[serde(default)]
@@ -80,6 +97,8 @@ pub struct LsNode {
     pub error: Option<String>,
     #[serde(default)]
     pub groups: Vec<Run>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<NodeAgentInfo>,
 }
 
 /// One rank of one launch, running or retained after its exit.
@@ -175,7 +194,7 @@ pub struct Sample {
     pub nodes: Vec<SampleNode>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct SampleNode {
     pub name: String,
     #[serde(default)]
@@ -186,6 +205,8 @@ pub struct SampleNode {
     pub gpus: Vec<Gpu>,
     #[serde(default)]
     pub groups: Vec<SampleGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<NodeAgentInfo>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -384,6 +405,16 @@ impl Flare {
     /// `flare orbit attach LAUNCH`: the launch's retained output, then its live output.
     pub fn attach(&self, launch: &str) -> Command {
         Self::piped(self.orbit(&["attach", launch]))
+    }
+
+    /// `flare orbit update [--version TAG]`: cluster-wide release binary upgrade.
+    pub fn orbit_update(&self, target_version: Option<&str>) -> Command {
+        let mut args = vec!["update"];
+        if let Some(ver) = target_version {
+            args.push("--version");
+            args.push(ver);
+        }
+        Self::piped(self.orbit_base(&args, true))
     }
 
     /// Run `flare orbit ARGUMENTS` and parse its standard output as one JSON document.

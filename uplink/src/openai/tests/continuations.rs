@@ -643,6 +643,7 @@ async fn h2c_grpc_coexists_with_http1_enforces_grpc_auth_and_routes_get_capabili
                 make_sample_group("grp-a", "la-1", "Qwen3-Coder", 0, 0),
                 make_sample_group("grp-b", "lb-1", "DeepSeek-Coder", 2, 0),
             ],
+            agent: None,
         }],
     };
     app.store.ingest(&sample);
@@ -883,6 +884,7 @@ async fn sticky_pinning_across_two_replicas_for_create_append_session_get_delete
                 make_sample_group("rep-a", "launch-a-1", "Qwen3-Coder", 0, 0),
                 make_sample_group("rep-b", "launch-b-1", "Qwen3-Coder", 0, 0),
             ],
+            agent: None,
         }],
     };
     app.store.ingest(&sample);
@@ -1207,6 +1209,7 @@ async fn stale_continuation_after_group_restart_returns_not_found_and_evicts() {
                 0,
                 0,
             )],
+            agent: None,
         }],
     };
     app.store.ingest(&restarted);
@@ -1664,6 +1667,7 @@ esac
             error: None,
             gpus: vec![],
             groups: vec![sg],
+            agent: None,
         }],
     });
     app.store.set_group_detail(
@@ -1811,6 +1815,7 @@ esac
                     0,
                     0,
                 )],
+                agent: None,
             }],
         });
     });

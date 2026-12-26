@@ -110,6 +110,7 @@ async fn standalone_idle_unload_respects_dwell_excludes_and_unloads_only_idle_gr
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group("active-tp2", "l-a", "Model-A", 0, 0)],
+                agent: None,
             },
             SampleNode {
                 name: "spark-1".into(),
@@ -117,6 +118,7 @@ async fn standalone_idle_unload_respects_dwell_excludes_and_unloads_only_idle_gr
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group("idle-tp2", "l-b", "Model-B", 0, 0)],
+                agent: None,
             },
             SampleNode {
                 name: "spark-2".into(),
@@ -124,6 +126,7 @@ async fn standalone_idle_unload_respects_dwell_excludes_and_unloads_only_idle_gr
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group("pinned-grp", "l-c", "Model-C", 0, 0)],
+                agent: None,
             },
         ],
     });
@@ -274,6 +277,7 @@ async fn max_loaded_groups_evicts_least_recently_used_disjoint_group_before_swit
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group("grp-old", "l-old", "Model-Old", 0, 0)],
+                agent: None,
             },
             SampleNode {
                 name: "spark-1".into(),
@@ -287,6 +291,7 @@ async fn max_loaded_groups_evicts_least_recently_used_disjoint_group_before_swit
                     0,
                     0,
                 )],
+                agent: None,
             },
         ],
     });
@@ -318,6 +323,7 @@ async fn max_loaded_groups_evicts_least_recently_used_disjoint_group_before_swit
                             error: None,
                             gpus: vec![],
                             groups: vec![],
+                            agent: None,
                         },
                         SampleNode {
                             name: "spark-1".into(),
@@ -331,6 +337,7 @@ async fn max_loaded_groups_evicts_least_recently_used_disjoint_group_before_swit
                                 0,
                                 0,
                             )],
+                            agent: None,
                         },
                         SampleNode {
                             name: "spark-2".into(),
@@ -338,6 +345,7 @@ async fn max_loaded_groups_evicts_least_recently_used_disjoint_group_before_swit
                             error: None,
                             gpus: vec![],
                             groups: vec![make_sample_group("grp-new", "l-new", "Model-New", 0, 0)],
+                            agent: None,
                         },
                     ],
                 });
@@ -445,6 +453,7 @@ async fn idle_unload_exempts_idle_return_group_checks_liveness_and_fleet_guards(
             error: None,
             gpus: vec![],
             groups: vec![make_sample_group("baseline", "l-base", "Base-Model", 0, 0)],
+            agent: None,
         }],
     };
     // 1. Fallback sample does NOT mark the watch stream alive -> StaleMetrics.
@@ -557,6 +566,7 @@ fn select_lru_victims_filters_dwell_prioritizes_idle_and_protects_unknown_groups
                     uptime_seconds: 10,
                     model: None,
                 }],
+                agent: None,
             },
             LsNode {
                 name: "spark-1".into(),
@@ -573,6 +583,7 @@ fn select_lru_victims_filters_dwell_prioritizes_idle_and_protects_unknown_groups
                     uptime_seconds: 600,
                     model: None,
                 }],
+                agent: None,
             },
         ],
     };
@@ -766,6 +777,7 @@ async fn standalone_idle_unload_sleep_action_sleeps_idle_group_with_auto_level()
                 integrated: Some(true),
             }],
             groups: vec![make_sample_group("sleepy", "l-a", "Model-A", 0, 0)],
+            agent: None,
         }],
     });
     app.store.set_group_activity_age_for_test(

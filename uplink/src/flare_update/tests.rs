@@ -334,6 +334,8 @@ fn phase_args_gate_recipes_and_diffusion_by_scope_and_role() {
 
     for (upd_rec, upd_diff, scope, role, exp_rec, exp_diff) in cases {
         let target = FlareUpdateTarget {
+            channel: FlareUpdateChannel::Source,
+            target_version: None,
             core_dir: "~/core".into(),
             core_repo_url: UPSTREAM_CORE_REPO_URL.into(),
             core_branch: "main".into(),
@@ -686,5 +688,214 @@ fn manager_clear_rejects_active_jobs_and_clears_finished_jobs_while_keeping_next
         event_to_json(&FlareUpdateEvent::Cleared),
         ("cleared", json!({ "job": Value::Null }))
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn from_strict_json_remains_backwards_compatible_without_channel_or_target_version() {
+    let legacy_payload = r#"{
+        "enabled": true,
+        "core_dir": "~/hyperflare/repos/hyperflare-inference",
+        "core_repo_url": "https://github.com/NVIDIA/hyperflare-inference.git",
+        "core_branch": "main",
+        "build_selene": true,
+        "install_agent": true,
+        "update_recipes": true,
+        "recipes_nodes": "all",
+        "recipes_dir": "~/hyperflare/repos/hyperflare-recipes",
+        "recipes_repo_url": "https://github.com/local-inference-lab/hyperflare-recipes.git",
+        "recipes_branch": "main",
+        "build_timeout_seconds": 1800
+    }"#;
+    let parsed = FlareUpdateSettings::from_strict_json(legacy_payload.as_bytes())
+        .expect("legacy payload omitting channel/target_version must parse");
+    assert_eq!(parsed.channel, FlareUpdateChannel::Source);
+    assert_eq!(parsed.target_version, None);
+
+    let release_payload = r#"{
+        "enabled": true,
+        "channel": "release",
+        "target_version": "v0.7.11",
+        "core_dir": "~/hyperflare/repos/hyperflare-inference",
+        "core_repo_url": "https://github.com/NVIDIA/hyperflare-inference.git",
+        "core_branch": "main",
+        "build_selene": true,
+        "install_agent": true,
+        "update_recipes": true,
+        "recipes_nodes": "all",
+        "recipes_dir": "~/hyperflare/repos/hyperflare-recipes",
+        "recipes_repo_url": "https://github.com/local-inference-lab/hyperflare-recipes.git",
+        "recipes_branch": "main",
+        "build_timeout_seconds": 1800
+    }"#;
+    let parsed_rel = FlareUpdateSettings::from_strict_json(release_payload.as_bytes()).unwrap();
+    assert_eq!(parsed_rel.channel, FlareUpdateChannel::Release);
+    assert_eq!(parsed_rel.target_version.as_deref(), Some("v0.7.11"));
+}
+
+#[test]
+fn target_version_validator_accepts_semver_tags_and_rejects_injection() {
+    for ok in [
+        "0.7.11",
+        "v0.7.11",
+        "v0.7.11-rc.1",
+        "1.2.3.post1",
+        "0.8.0-beta-2",
+    ] {
+        assert_eq!(
+            validate_target_version(ok).unwrap(),
+            ok,
+            "expected valid version: {ok}"
+        );
+    }
+    for bad in [
+        "",
+        "   ",
+        "v0.7",
+        "V0.7.11",
+        "--version",
+        "-v0.7.11",
+        "v0.7.11;id",
+        "v0.7.11 $(whoami)",
+        "v0.7.11\n--all",
+        "v0.7.11-",
+        "v0.7.11.",
+        "v0.7.11..1",
+        "latest",
+    ] {
+        assert!(
+            validate_target_version(bad).is_err(),
+            "expected invalid version rejection for '{bad}'"
+        );
+    }
+}
+
+#[test]
+fn release_channel_parity_passes_on_binary_only_nodes_and_checks_target_version() {
+    // Binary-only Spark installs have no git repos, no core_sha, no recipes_sha, no selene.
+    let bin_node = |ver: &str, agent: &str| FlareNodeParity {
+        core_sha: None,
+        built_core_sha: None,
+        core_branch: None,
+        recipes_sha: None,
+        diffusion_recipes_sha: None,
+        flare_version: Some(ver.into()),
+        selene_status: None,
+        agent_state: Some(agent.into()),
+    };
+
+    let matching = vec![
+        (
+            "spark-1".into(),
+            MaintRole::Peer,
+            bin_node("0.7.11", "active"),
+        ),
+        (
+            "spark-0".into(),
+            MaintRole::Controller,
+            bin_node("flare 0.7.11", "active"),
+        ),
+    ];
+    let (ok, mm) = compute_release_fleet_parity(&matching, Some("v0.7.11"));
+    assert!(ok, "binary-only release nodes should pass parity: {mm:?}");
+
+    // Mismatched target version fails parity.
+    let (ok_wrong_target, mm_wrong_target) =
+        compute_release_fleet_parity(&matching, Some("v0.7.12"));
+    assert!(!ok_wrong_target);
+    assert!(
+        mm_wrong_target.iter().any(|m| m.contains("0.7.12")),
+        "{mm_wrong_target:?}"
+    );
+
+    // Fleet drift between nodes fails parity.
+    let drifted = vec![
+        (
+            "spark-1".into(),
+            MaintRole::Peer,
+            bin_node("0.7.10", "active"),
+        ),
+        (
+            "spark-0".into(),
+            MaintRole::Controller,
+            bin_node("0.7.11", "active"),
+        ),
+    ];
+    let (ok_drift, mm_drift) = compute_release_fleet_parity(&drifted, None);
+    assert!(!ok_drift);
+    assert!(
+        mm_drift.iter().any(|m| m.contains("mismatch")),
+        "{mm_drift:?}"
+    );
+
+    // Inactive agent fails release parity.
+    let inactive = vec![(
+        "spark-0".into(),
+        MaintRole::Controller,
+        bin_node("0.7.11", "inactive"),
+    )];
+    let (ok_inactive, mm_inactive) = compute_release_fleet_parity(&inactive, None);
+    assert!(!ok_inactive);
+    assert!(
+        mm_inactive.iter().any(|m| m.contains("flare-agent")),
+        "{mm_inactive:?}"
+    );
+}
+
+#[test]
+fn helper_verify_recognizes_release_built_sha_marker_without_binary_modified() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let root = std::env::temp_dir().join(format!(
+        "chaldea-helper-release-marker-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let bin_dir = root.join(".local/bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_flare = bin_dir.join("flare");
+    std::fs::write(&fake_flare, "#!/bin/sh\necho 'flare 0.7.11'\n").unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        bin_dir.join(".chaldea-flare-built-sha"),
+        "release:v0.7.11\n",
+    )
+    .unwrap();
+
+    let helper = root.join("chaldea-flare-update");
+    std::fs::write(
+        &helper,
+        include_str!("../../examples/flare-update/chaldea-flare-update"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = Command::new(&helper)
+        .args([
+            "verify",
+            "--core-dir",
+            &root.join("no-repo").display().to_string(),
+            "--update-recipes",
+            "0",
+            "--update-diffusion-recipes",
+            "0",
+            "--build-selene",
+            "0",
+        ])
+        .env("HOME", &root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<String> = stdout.lines().map(str::to_owned).collect();
+    let parsed = parse_verify_output(&lines);
+    assert_eq!(parsed.built_core_sha.as_deref(), Some("release:v0.7.11"));
+    assert_ne!(parsed.built_core_sha.as_deref(), Some("binary-modified"));
     let _ = std::fs::remove_dir_all(&root);
 }

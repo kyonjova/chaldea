@@ -2229,3 +2229,176 @@ async fn describe_local_core_multi_deployment_fallback_passes_unverified_and_par
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn detect_cluster_hardware_detail_separates_gpu_count_from_reachable_node_count() {
+    let mk_gpu = |idx: u32, rev: &str| crate::flare::Gpu {
+        index: idx,
+        name: "NVIDIA GPU".into(),
+        revision: rev.into(),
+        memory_total: 128 << 30,
+        memory_free: 120 << 30,
+        utilization: Some(0),
+        memory_utilization: Some(0),
+        temperature: Some(40),
+        clock_mhz: Some(2000),
+        group: None,
+        integrated: None,
+    };
+
+    // 1-node 4-GPU host: total gpus = 4, reachable_gpu_nodes = 1 (single-host!).
+    let store_1x4 = Store::new();
+    store_1x4.ingest(&crate::flare::Sample {
+        cluster: "workstation".into(),
+        at: 1000,
+        nodes: vec![crate::flare::SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: (0..4).map(|i| mk_gpu(i, "gb202")).collect(),
+            groups: vec![],
+            agent: None,
+        }],
+    });
+    let hw = detect_cluster_hardware_detail(&store_1x4);
+    assert_eq!(hw.platform.as_deref(), Some("gb202"));
+    assert_eq!(hw.gpus, 4);
+    assert_eq!(hw.reachable_gpu_nodes, 1);
+
+    // 2-node 2-GPU cluster: total gpus = 2, reachable_gpu_nodes = 2 (multi-host).
+    let store_2x1 = Store::new();
+    store_2x1.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 1000,
+        nodes: vec![
+            crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![mk_gpu(0, "gb10")],
+                groups: vec![],
+                agent: None,
+            },
+            crate::flare::SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![mk_gpu(0, "gb10")],
+                groups: vec![],
+                agent: None,
+            },
+        ],
+    });
+    let hw2 = detect_cluster_hardware_detail(&store_2x1);
+    assert_eq!(hw2.platform.as_deref(), Some("gb10"));
+    assert_eq!(hw2.gpus, 2);
+    assert_eq!(hw2.reachable_gpu_nodes, 2);
+
+    // Empty store: 0 GPUs, 0 reachable GPU nodes.
+    let empty = Store::new();
+    let hw0 = detect_cluster_hardware_detail(&empty);
+    assert_eq!(hw0.platform, None);
+    assert_eq!(hw0.gpus, 0);
+    assert_eq!(hw0.reachable_gpu_nodes, 0);
+}
+
+#[test]
+fn upstream_models_search_fixture_parses_cleanly() {
+    let fixture = r#"{
+        "query": "qwen",
+        "platform": "gb10",
+        "single_gpu_only": false,
+        "tensor_parallel": 2,
+        "topology": "multi-host",
+        "filtered": true,
+        "metadata": {"source": "hf", "fetched_at": 1795048030},
+        "hidden": 3,
+        "models": [
+            {
+                "id": "NVIDIA/Qwen3.8-Next-FLARE",
+                "title": "Qwen3.8-Next",
+                "publisher": "NVIDIA",
+                "downloads": 42100,
+                "likes": 215,
+                "platforms": ["gb10"],
+                "verified": true,
+                "gated": false,
+                "compatible": true
+            }
+        ]
+    }"#;
+    let parsed: UpstreamModelsSearchOutput = serde_json::from_str(fixture).unwrap();
+    assert_eq!(parsed.query.as_deref(), Some("qwen"));
+    assert_eq!(parsed.platform.as_deref(), Some("gb10"));
+    assert_eq!(parsed.tensor_parallel, Some(2));
+    assert_eq!(parsed.topology.as_deref(), Some("multi-host"));
+    assert!(parsed.filtered);
+    assert_eq!(parsed.models.len(), 1);
+    assert_eq!(parsed.models[0].id, "NVIDIA/Qwen3.8-Next-FLARE");
+    assert_eq!(parsed.models[0].extra["compatible"], json!(true));
+}
+
+#[tokio::test]
+async fn search_flare_models_returns_gateway_timeout_and_bad_gateway_on_invalid_json() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-search-errors-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let keys = crate::keys::Keys::open(&dir).unwrap();
+
+    // 1. Timeout returns CatalogError::GatewayTimeout (mapped to HTTP 504).
+    let slow_flare = dir.join("slow-flare.sh");
+    fs::write(&slow_flare, "#!/bin/sh\nsleep 5\n").unwrap();
+    fs::set_permissions(&slow_flare, fs::Permissions::from_mode(0o755)).unwrap();
+    let app_slow = Arc::new(App::new(
+        crate::config::Config::default(),
+        crate::flare::Flare::cli(slow_flare, None, vec![]),
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let err = search_flare_models_with_timeout(
+        &app_slow,
+        Some("qwen"),
+        None,
+        None,
+        None,
+        false,
+        Duration::from_millis(100),
+    )
+    .await
+    .expect_err("slow search must time out");
+    assert!(
+        matches!(err, CatalogError::GatewayTimeout(_)),
+        "expected GatewayTimeout, got {err:?}"
+    );
+
+    // 2. Corrupt JSON output returns CatalogError::BadGateway (mapped to HTTP 502, never supported=false).
+    let bad_json_flare = dir.join("bad-json-flare.sh");
+    fs::write(&bad_json_flare, "#!/bin/sh\necho 'not-valid-json'\n").unwrap();
+    fs::set_permissions(&bad_json_flare, fs::Permissions::from_mode(0o755)).unwrap();
+    let keys2 = crate::keys::Keys::open(&dir).unwrap();
+    let app_bad = Arc::new(App::new(
+        crate::config::Config::default(),
+        crate::flare::Flare::cli(bad_json_flare, None, vec![]),
+        Arc::new(Store::new()),
+        keys2,
+        None,
+        dir.join("state2"),
+    ));
+    let err2 = search_flare_models(&app_bad, Some("qwen"), None, None, None, false)
+        .await
+        .expect_err("corrupt JSON must return BadGateway");
+    assert!(
+        matches!(err2, CatalogError::BadGateway(_)),
+        "expected BadGateway, got {err2:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

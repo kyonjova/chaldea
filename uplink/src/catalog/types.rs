@@ -197,6 +197,99 @@ pub struct CoreRepoEntry {
     pub variants: Vec<CoreBranchVariant>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct CatalogSearchModelItem {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub likes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deployments: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpstreamModelsSearchOutput {
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub single_gpu_only: Option<bool>,
+    #[serde(default)]
+    pub tensor_parallel: Option<u32>,
+    #[serde(default)]
+    pub topology: Option<String>,
+    #[serde(default)]
+    pub filtered: bool,
+    #[serde(default)]
+    pub metadata: Option<Value>,
+    #[serde(default)]
+    pub hidden: Option<Value>,
+    #[serde(default)]
+    pub models: Vec<CatalogSearchModelItem>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CatalogModelsSearchResponse {
+    pub supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub single_gpu_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tensor_parallel: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topology: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filtered: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<Value>,
+    pub models: Vec<CatalogSearchModelItem>,
+}
+
+impl CatalogModelsSearchResponse {
+    pub fn unsupported() -> Self {
+        Self {
+            supported: false,
+            reason: Some("requires HyperFlare v0.7.11+".to_owned()),
+            query: None,
+            platform: None,
+            single_gpu_only: None,
+            tensor_parallel: None,
+            topology: None,
+            filtered: None,
+            metadata: None,
+            hidden: None,
+            models: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoreDescribeRequest {
@@ -714,6 +807,7 @@ pub enum CatalogError {
     Conflict(String),
     NotFound(String),
     TooManyRequests(String),
+    BadGateway(String),
     GatewayTimeout(String),
     Internal(String),
 }

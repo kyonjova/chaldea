@@ -528,6 +528,22 @@ pub fn set_config_key(table: &mut toml::Table, key: &str, raw_value: &str) -> Re
         }
 
         // [flare_update]
+        "flare_update.channel" => {
+            let ch = crate::flare_update::FlareUpdateChannel::parse(trimmed)?;
+            ensure_subtable(table, "flare_update")?
+                .insert("channel".into(), toml::Value::String(ch.as_str().to_owned()));
+            Ok(())
+        }
+        "flare_update.target_version" => {
+            let sub = ensure_subtable(table, "flare_update")?;
+            if trimmed.is_empty() || trimmed == "-" {
+                sub.remove("target_version");
+            } else {
+                let valid = crate::flare_update::validate_target_version(trimmed)?;
+                sub.insert("target_version".into(), toml::Value::String(valid));
+            }
+            Ok(())
+        }
         "flare_update.enabled"
         | "flare_update.build_selene"
         | "flare_update.install_agent"
@@ -768,6 +784,14 @@ pub fn run_show(config_dir: &Path) -> Result<(), Failure> {
     println!(
         "  flare_update.enabled       = {}",
         cfg.flare_update.enabled
+    );
+    println!(
+        "  flare_update.channel       = {}",
+        cfg.flare_update.channel.as_str()
+    );
+    println!(
+        "  flare_update.target_version = {}",
+        opt_display(cfg.flare_update.target_version.as_deref(), "(latest)")
     );
     println!(
         "  flare_update.core_repo_url = {}",

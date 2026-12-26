@@ -49,6 +49,7 @@ impl From<CatalogError> for ApiError {
             CatalogError::Conflict(msg) => Self(StatusCode::CONFLICT, msg),
             CatalogError::NotFound(msg) => Self(StatusCode::NOT_FOUND, msg),
             CatalogError::TooManyRequests(msg) => Self(StatusCode::TOO_MANY_REQUESTS, msg),
+            CatalogError::BadGateway(msg) => Self(StatusCode::BAD_GATEWAY, msg),
             CatalogError::GatewayTimeout(msg) => Self(StatusCode::GATEWAY_TIMEOUT, msg),
             CatalogError::Internal(msg) => Self(StatusCode::INTERNAL_SERVER_ERROR, msg),
         }
@@ -87,6 +88,69 @@ pub(super) async fn inspect_catalog_core(
     Query(query): Query<InspectCoreQuery>,
 ) -> Result<Json, ApiError> {
     Ok(Json(catalog::inspect_hf_core_repo(&app, &query.url).await?))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct SearchCatalogModelsQuery {
+    q: Option<String>,
+    platform: Option<String>,
+    tp: Option<String>,
+    topology: Option<String>,
+    all: Option<String>,
+}
+
+pub(super) async fn search_catalog_models(
+    State(app): State<Arc<App>>,
+    Query(query): Query<SearchCatalogModelsQuery>,
+) -> Result<Json, ApiError> {
+    let tp = match query.tp.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(raw.parse::<u32>().map_err(|_| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("invalid tp '{raw}' (expected integer 1..=64)"),
+            )
+        })?),
+        None => None,
+    };
+    let all = match query
+        .all
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => false,
+        Some(raw)
+            if raw.eq_ignore_ascii_case("true")
+                || raw == "1"
+                || raw.eq_ignore_ascii_case("yes") =>
+        {
+            true
+        }
+        Some(raw)
+            if raw.eq_ignore_ascii_case("false")
+                || raw == "0"
+                || raw.eq_ignore_ascii_case("no") =>
+        {
+            false
+        }
+        Some(other) => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("invalid all '{other}' (expected boolean true/false)"),
+            ));
+        }
+    };
+    let resp = catalog::search_flare_models(
+        &app,
+        query.q.as_deref(),
+        query.platform.as_deref(),
+        tp,
+        query.topology.as_deref(),
+        all,
+    )
+    .await?;
+    Ok(Json(json!(resp)))
 }
 
 pub(super) async fn describe_catalog_core(

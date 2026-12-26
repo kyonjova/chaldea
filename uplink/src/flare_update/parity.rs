@@ -168,6 +168,90 @@ pub(super) fn compute_fleet_parity(
     (mismatches.is_empty(), mismatches)
 }
 
+/// Normalize a reported `flare --version` / Orbit `cli_version` / release tag into its
+/// bare semver token (stripping optional leading `"flare "` prefix, trailing commit parenthetical,
+/// and optional leading `'v'`/`'V'`).
+pub(super) fn normalize_release_version(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() || s == "-" {
+        return None;
+    }
+    if let Some(rest) = s
+        .strip_prefix("flare ")
+        .or_else(|| s.strip_prefix("FLARE "))
+    {
+        s = rest.trim();
+    }
+    let tok = s.split_whitespace().next().unwrap_or("").trim();
+    let clean = tok
+        .strip_prefix('v')
+        .or_else(|| tok.strip_prefix('V'))
+        .unwrap_or(tok);
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+/// Evaluate fleet-wide parity for the `release` channel (binary-only Spark installs):
+/// skips git `core_sha` / `built_core_sha` / `selene` / recipes checks and verifies every target
+/// node reports a non-empty, matching `flare_version` (matching `target_version` when specified)
+/// and `agent_state == "active"`.
+pub(super) fn compute_release_fleet_parity(
+    nodes: &[(String, MaintRole, FlareNodeParity)],
+    target_version: Option<&str>,
+) -> (bool, Vec<String>) {
+    let mut mismatches = Vec::new();
+    if nodes.is_empty() {
+        return (false, vec!["no nodes checked".into()]);
+    }
+
+    let expected_norm = target_version.and_then(normalize_release_version);
+    let mut normalized_vers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut missing_ver_nodes: Vec<String> = Vec::new();
+    for (name, _, p) in nodes {
+        match p
+            .flare_version
+            .as_deref()
+            .and_then(normalize_release_version)
+        {
+            Some(ver) => {
+                if let Some(ref exp) = expected_norm
+                    && !ver.eq_ignore_ascii_case(exp)
+                {
+                    mismatches.push(format!(
+                        "{name}: installed flare version '{ver}' does not match target '{exp}'"
+                    ));
+                }
+                normalized_vers.entry(ver).or_default().push(name.clone());
+            }
+            None => missing_ver_nodes.push(name.clone()),
+        }
+    }
+    if !missing_ver_nodes.is_empty() {
+        mismatches.push(format!(
+            "flare version missing or unreadable on {}",
+            missing_ver_nodes.join(", ")
+        ));
+    }
+    if normalized_vers.len() > 1 {
+        let detail = normalized_vers
+            .iter()
+            .map(|(ver, ns)| format!("'{ver}' ({})", ns.join(",")))
+            .collect::<Vec<_>>()
+            .join(" vs ");
+        mismatches.push(format!("flare version mismatch across fleet: {detail}"));
+    }
+
+    for (name, _, p) in nodes {
+        if p.agent_state.as_deref() != Some("active") {
+            mismatches.push(format!(
+                "{name}: flare-agent is {}",
+                p.agent_state.as_deref().unwrap_or("unknown")
+            ));
+        }
+    }
+
+    (mismatches.is_empty(), mismatches)
+}
+
 fn check_repo_sha_parity(
     nodes: &[(String, MaintRole, FlareNodeParity)],
     scope: RecipesNodeScope,

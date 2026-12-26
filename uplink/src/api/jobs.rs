@@ -285,6 +285,8 @@ pub(super) async fn update_flare_update_config(
         json!({
             "event": "flare_update_config_updated",
             "key": key,
+            "channel": saved_redacted.channel.as_str(),
+            "target_version": saved_redacted.target_version,
             "core_repo_url": saved_redacted.core_repo_url,
             "core_branch": saved_redacted.core_branch,
             "update_recipes": saved_redacted.update_recipes,

@@ -324,6 +324,8 @@ async fn audit_flare_update(app: &App, job: &FlareUpdateJob, event: &str) {
             "flare_update_job": job.id,
             "state": job.state,
             "key": job.requested_by,
+            "channel": job.target.channel.as_str(),
+            "target_version": job.target.target_version,
             "nodes": job.order,
             "core_repo_url": redacted_core_url,
             "core_branch": job.target.core_branch,
@@ -339,6 +341,229 @@ async fn audit_flare_update(app: &App, job: &FlareUpdateJob, event: &str) {
         }),
     )
     .await;
+}
+
+fn find_node_entry<'a, T>(map: &'a BTreeMap<String, T>, node: &str) -> Option<&'a T> {
+    map.get(node).or_else(|| {
+        map.iter()
+            .find(|(k, _)| crate::sys::same_spark_node(k, node))
+            .map(|(_, v)| v)
+    })
+}
+
+/// Precheck `self_update == true` across all target nodes before starting a `release` upgrade.
+/// Uses cached `Store` `NodeAgentInfo` first, falling back to a direct Orbit wire `HELLO` probe
+/// when any target node lacks cached agent info and `OrbitWire` is available.
+async fn precheck_release_self_update(
+    app: &App,
+    target_nodes: &[String],
+) -> Result<(), MaintError> {
+    let cached_agents = app.store.node_agents();
+    let needs_probe = target_nodes
+        .iter()
+        .any(|n| !find_node_entry(&cached_agents, n).is_some_and(Option::is_some));
+
+    let probed_hellos =
+        if needs_probe && let Some(wire) = app.flare.wire.as_ref().filter(|w| w.is_available()) {
+            match wire.probe_all_hellos().await {
+                Ok(map) => Some(map),
+                Err(err) => {
+                    return Err(MaintError::Conflict(format!(
+                        "cannot probe Orbit agents before release-channel update: {err}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+    let mut unsupported = Vec::new();
+    let mut unreachable = Vec::new();
+    for node in target_nodes {
+        if let Some(Some(agent)) = find_node_entry(&cached_agents, node) {
+            if !agent.self_update {
+                unsupported.push(node.clone());
+            }
+            continue;
+        }
+        if let Some(ref probed) = probed_hellos {
+            match find_node_entry(probed, node) {
+                Some(Ok(hello)) => {
+                    if !hello.self_update {
+                        unsupported.push(node.clone());
+                    }
+                }
+                Some(Err(err)) => unreachable.push(format!("{node} ({err})")),
+                None => {}
+            }
+        }
+    }
+
+    if !unsupported.is_empty() {
+        return Err(MaintError::Conflict(format!(
+            "cannot run release-channel update: node(s) {} report self_update=false (pre-v0.7.11 flare-agent) — run a one-time `flare agent install` on those nodes or switch the update channel to `source`",
+            unsupported.join(", ")
+        )));
+    }
+    if !unreachable.is_empty() {
+        return Err(MaintError::Conflict(format!(
+            "cannot verify self_update support on unreachable node(s): {}",
+            unreachable.join("; ")
+        )));
+    }
+    Ok(())
+}
+
+async fn probe_node_flare_version_fallback(
+    app: &App,
+    node: &str,
+    role: MaintRole,
+    orbit_addrs: &HashMap<String, String>,
+) -> FlareNodeParity {
+    if role == MaintRole::Controller {
+        let ver = app.flare.version().await;
+        return FlareNodeParity {
+            flare_version: ver,
+            agent_state: Some("active".to_owned()),
+            ..FlareNodeParity::default()
+        };
+    }
+    let cands = candidate_targets(node, &app.config.ssh, orbit_addrs);
+    let remote_cmd = "if [ -x \"$HOME/.local/bin/flare\" ]; then \"$HOME/.local/bin/flare\" --version; else flare --version; fi";
+    for target in cands {
+        let cmd = crate::ssh::build_peer_ssh_command(&target, remote_cmd, 5, false);
+        if let Ok(crate::proc_runner::BoundedOutcome::Exited(out)) =
+            crate::proc_runner::run_bounded_output(cmd, VERIFY_TIMEOUT, 16 * 1024).await
+            && out.status.success()
+        {
+            let ver = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            return FlareNodeParity {
+                flare_version: ver,
+                agent_state: Some("active".to_owned()),
+                ..FlareNodeParity::default()
+            };
+        }
+    }
+    FlareNodeParity {
+        agent_state: Some("unreachable".to_owned()),
+        ..FlareNodeParity::default()
+    }
+}
+
+/// Collect `FlareNodeParity` across `all_nodes` in `release` mode.
+/// Prefers a fresh Orbit wire `HELLO` probe (zero SSH or `chaldea-flare-update` helper required),
+/// falling back to `chaldea-flare-update verify` or `flare --version` only when `OrbitWire` is inactive.
+async fn collect_release_parity(
+    app: &Arc<App>,
+    job_id: Option<u64>,
+    all_nodes: &[(String, MaintRole)],
+    orbit_addrs: &HashMap<String, String>,
+    retry_for_restart: bool,
+) -> (
+    Vec<(String, MaintRole, FlareNodeParity)>,
+    BTreeMap<String, FlareNodeParity>,
+) {
+    if let Some(wire) = app.flare.wire.as_ref().filter(|w| w.is_available()) {
+        let attempts = if retry_for_restart { 5 } else { 1 };
+        let mut last_probe: Option<BTreeMap<String, Result<crate::orbit::OrbitHello, String>>> =
+            None;
+        for attempt in 0..attempts {
+            if let Ok(map) = wire.probe_all_hellos().await {
+                let all_reached = all_nodes
+                    .iter()
+                    .all(|(n, _)| matches!(find_node_entry(&map, n), Some(Ok(_))));
+                last_probe = Some(map);
+                if all_reached || attempt + 1 >= attempts {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let probed = last_probe.unwrap_or_default();
+        let mut inputs = Vec::with_capacity(all_nodes.len());
+        let mut map = BTreeMap::new();
+        for (node, role) in all_nodes {
+            let parity = match find_node_entry(&probed, node) {
+                Some(Ok(hello)) => FlareNodeParity {
+                    flare_version: hello
+                        .cli_version
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    agent_state: Some("active".to_owned()),
+                    ..FlareNodeParity::default()
+                },
+                _ => FlareNodeParity {
+                    agent_state: Some("unreachable".to_owned()),
+                    ..FlareNodeParity::default()
+                },
+            };
+            inputs.push((node.clone(), *role, parity.clone()));
+            map.insert(node.clone(), parity);
+        }
+        return (inputs, map);
+    }
+
+    let settings = app.flare_update.settings();
+    let use_helper = app.flare_update.helper_installed();
+    let verify_spec = VerifyPhaseSpec {
+        core_dir: &settings.core_dir,
+        recipes_dir: &settings.recipes_dir,
+        diffusion_recipes_dir: &settings.diffusion_recipes_dir,
+        update_recipes: false,
+        update_diffusion_recipes: false,
+        recipes_nodes: settings.recipes_nodes,
+        build_selene: false,
+    };
+
+    let mut handles = Vec::with_capacity(all_nodes.len());
+    for (node, role) in all_nodes {
+        let app_c = app.clone();
+        let node_c = node.clone();
+        let role_c = *role;
+        let args = verify_phase_args(&verify_spec, role_c);
+        let orbit_c = orbit_addrs.clone();
+        handles.push(tokio::spawn(async move {
+            let parity = if use_helper {
+                match run_node_phase(
+                    app_c.clone(),
+                    job_id,
+                    &node_c,
+                    role_c,
+                    &args,
+                    VERIFY_TIMEOUT,
+                    None,
+                    &orbit_c,
+                )
+                .await
+                {
+                    Ok(lines) => parse_verify_output(&lines),
+                    Err(_) => {
+                        probe_node_flare_version_fallback(&app_c, &node_c, role_c, &orbit_c).await
+                    }
+                }
+            } else {
+                probe_node_flare_version_fallback(&app_c, &node_c, role_c, &orbit_c).await
+            };
+            (node_c, role_c, parity)
+        }));
+    }
+
+    let mut inputs = Vec::with_capacity(all_nodes.len());
+    let mut map = BTreeMap::new();
+    for h in handles {
+        if let Ok((node, role, parity)) = h.await {
+            inputs.push((node.clone(), role, parity.clone()));
+            map.insert(node, parity);
+        }
+    }
+    (inputs, map)
 }
 
 /// Start a two-stage atomic fleet HyperFlare update (`202 Accepted`).
@@ -366,6 +591,18 @@ pub async fn start_update(
                 .into(),
         ));
     }
+    let effective_channel = req.channel.unwrap_or(saved.channel);
+    if effective_channel == FlareUpdateChannel::Release && !req.nodes.is_empty() {
+        return Err(MaintError::BadRequest(
+            "release channel updates the cluster atomically via `flare orbit update`; omit `nodes` (or pass an empty list) instead of selecting a subset"
+                .into(),
+        ));
+    }
+    let effective_target_version = match req.target_version {
+        Some(v) if v.trim().is_empty() => None,
+        Some(v) => Some(v),
+        None => saved.target_version.clone(),
+    };
     let effective_update_recipes = req.update_recipes.unwrap_or(saved.update_recipes);
     if !effective_update_recipes
         && (req
@@ -410,6 +647,8 @@ pub async fn start_update(
     }
     let merged = FlareUpdateSettings {
         enabled: saved.enabled,
+        channel: effective_channel,
+        target_version: effective_target_version,
         core_dir: req.core_dir.unwrap_or(saved.core_dir),
         core_repo_url: req.core_repo_url.unwrap_or(saved.core_repo_url),
         core_branch: req.core_branch.unwrap_or(saved.core_branch),
@@ -473,7 +712,13 @@ pub async fn start_update(
         );
     }
 
+    if valid.channel == FlareUpdateChannel::Release {
+        precheck_release_self_update(app, &order).await?;
+    }
+
     let target = FlareUpdateTarget {
+        channel: valid.channel,
+        target_version: valid.target_version.clone(),
         core_dir: valid.core_dir.clone(),
         core_repo_url: valid.core_repo_url.clone(),
         core_branch: valid.core_branch.clone(),
@@ -496,12 +741,16 @@ pub async fn start_update(
 
     let (cancel_tx, cancel_rx) = watch::channel(None);
     // Acquire FleetLease before locking `flare_update.inner` (Invariant 1 lock hierarchy).
+    let lease_reason = match target.channel {
+        FlareUpdateChannel::Release => format!(
+            "HyperFlare release update ({})",
+            target.target_version.as_deref().unwrap_or("latest")
+        ),
+        FlareUpdateChannel::Source => format!("HyperFlare update ({})", target.core_branch),
+    };
     let lease = app
         .fleet_lease
-        .try_acquire(
-            "flare_update",
-            format!("HyperFlare update ({})", target.core_branch),
-        )
+        .try_acquire("flare_update", lease_reason)
         .map_err(|h| MaintError::Conflict(format!("fleet is busy: {} ({})", h.owner, h.reason)))?;
     crate::maint::ensure_no_active_ignition(app, req.force, "updating HyperFlare")?;
     crate::maint::ensure_no_active_flare_download(app, req.force, "updating HyperFlare")?;
@@ -545,11 +794,227 @@ pub async fn start_update(
     let app_bg = app.clone();
     let job_id = job.id;
     let build_timeout = Duration::from_secs(valid.build_timeout_seconds);
+    let channel = valid.channel;
     tokio::spawn(async move {
-        run_fleet_flare_update(app_bg, job_id, peers, controller, build_timeout, cancel_rx).await;
+        match channel {
+            FlareUpdateChannel::Release => {
+                run_fleet_flare_release_update(app_bg, job_id, peers, controller, cancel_rx).await;
+            }
+            FlareUpdateChannel::Source => {
+                run_fleet_flare_update(app_bg, job_id, peers, controller, build_timeout, cancel_rx)
+                    .await;
+            }
+        }
     });
 
     Ok(job)
+}
+
+async fn run_fleet_flare_release_update(
+    app: Arc<App>,
+    job_id: u64,
+    peers: Vec<String>,
+    controller: Option<String>,
+    mut cancel_rx: watch::Receiver<Option<String>>,
+) {
+    let orbit_addrs = load_orbit_addresses(app.config.effective_orbit_config());
+    let target = match app.flare_update.snapshot().1 {
+        Some(j) if j.id == job_id => j.target,
+        _ => return,
+    };
+
+    let mut all_nodes: Vec<(String, MaintRole)> =
+        peers.iter().map(|n| (n.clone(), MaintRole::Peer)).collect();
+    if let Some(ref ctrl) = controller {
+        all_nodes.push((ctrl.clone(), MaintRole::Controller));
+    }
+
+    if cancel_rx.borrow().is_some() {
+        finish_cancelled(&app, job_id).await;
+        return;
+    }
+
+    app.flare_update.update_job(job_id, |j| {
+        j.state = FlareUpdateState::Installing;
+        j.agents_untouched = false;
+        for ns in j.nodes.values_mut() {
+            ns.status = FlareNodeStatus::Installing;
+        }
+    });
+
+    let log_anchor = controller
+        .clone()
+        .or_else(|| all_nodes.first().map(|(n, _)| n.clone()))
+        .unwrap_or_else(hostname_short);
+    let cmd_label = match target.target_version.as_deref() {
+        Some(v) => format!("flare orbit update --version {v}"),
+        None => "flare orbit update".to_owned(),
+    };
+    app.flare_update.append_line(
+        job_id,
+        &log_anchor,
+        "stdout",
+        format!("[chaldea] running `{cmd_label}` across cluster"),
+    );
+    for (node, _) in &all_nodes {
+        if node != &log_anchor {
+            app.flare_update.append_line(
+                job_id,
+                node,
+                "stdout",
+                format!("[chaldea] upgrading via controller `{cmd_label}`"),
+            );
+        }
+    }
+
+    let cmd = app.flare.orbit_update(target.target_version.as_deref());
+    let collected = Arc::new(Mutex::new(Vec::<String>::new()));
+    let make_sink = |stream: &'static str| {
+        let app_s = app.clone();
+        let node_s = log_anchor.clone();
+        let col = collected.clone();
+        move |line: String| {
+            if let Ok(mut buf) = col.lock() {
+                buf.push(line.clone());
+            }
+            app_s
+                .flare_update
+                .append_line(job_id, &node_s, stream, line);
+        }
+    };
+    let outcome = run_streaming_split(
+        cmd,
+        INSTALL_TIMEOUT,
+        Some(&mut cancel_rx),
+        make_sink("stdout"),
+        make_sink("stderr"),
+    )
+    .await;
+    let lines = collected.lock().map(|g| g.clone()).unwrap_or_default();
+
+    match outcome {
+        Ok(RunOutcome::Exited(status)) if status.success() => {
+            app.flare_update.update_job(job_id, |j| {
+                for ns in j.nodes.values_mut() {
+                    ns.status = FlareNodeStatus::Installed;
+                    ns.exit_code = Some(0);
+                }
+            });
+        }
+        Ok(RunOutcome::Cancelled(_)) => {
+            finish_cancelled(&app, job_id).await;
+            return;
+        }
+        Ok(RunOutcome::TimedOut) => {
+            let msg = format!("{cmd_label} timed out after {}s", INSTALL_TIMEOUT.as_secs());
+            app.flare_update.update_job(job_id, |j| {
+                for ns in j.nodes.values_mut() {
+                    ns.status = FlareNodeStatus::Failed;
+                    ns.error = Some(msg.clone());
+                }
+            });
+            finish_failed(&app, job_id, msg).await;
+            return;
+        }
+        Ok(RunOutcome::Exited(status)) => {
+            let code = status.code();
+            let tail = lines
+                .iter()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("{cmd_label} exited with status {code:?}"));
+            app.flare_update.update_job(job_id, |j| {
+                for ns in j.nodes.values_mut() {
+                    ns.status = FlareNodeStatus::Failed;
+                    ns.exit_code = code;
+                    ns.error = Some(tail.clone());
+                }
+            });
+            finish_failed(&app, job_id, tail).await;
+            return;
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            app.flare_update.update_job(job_id, |j| {
+                for ns in j.nodes.values_mut() {
+                    ns.status = FlareNodeStatus::Failed;
+                    ns.error = Some(msg.clone());
+                }
+            });
+            finish_failed(&app, job_id, msg).await;
+            return;
+        }
+    }
+
+    // Refresh cached flare version, tool version cache, and Orbit listings immediately.
+    app.invalidate_flare_version().await;
+    app.tool_cache.invalidate("flare").await;
+    app.invalidate().await;
+
+    // Verify fleet release parity across all Sparks.
+    app.flare_update.update_job(job_id, |j| {
+        j.state = FlareUpdateState::Verifying;
+        for ns in j.nodes.values_mut() {
+            ns.status = FlareNodeStatus::Verifying;
+        }
+    });
+
+    let (parity_inputs, parity_map) =
+        collect_release_parity(&app, Some(job_id), &all_nodes, &orbit_addrs, true).await;
+    for (node, parity) in &parity_map {
+        let p = parity.clone();
+        app.flare_update.update_job(job_id, |j| {
+            if let Some(ns) = j.nodes.get_mut(node) {
+                ns.parity = p;
+                ns.status = FlareNodeStatus::Verified;
+            }
+        });
+    }
+
+    let (parity_ok, mismatches) =
+        compute_release_fleet_parity(&parity_inputs, target.target_version.as_deref());
+    let report = ParityReport {
+        checked_at: now_millis(),
+        channel: FlareUpdateChannel::Release,
+        parity_ok,
+        mismatches: mismatches.clone(),
+        order: all_nodes.iter().map(|(n, _)| n.clone()).collect(),
+        nodes: parity_map,
+        remote: None,
+    };
+    {
+        let mut guard = app
+            .flare_update
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.last_parity = Some(report);
+    }
+    app.flare_update.persist_latest();
+
+    if !parity_ok {
+        let err = mismatches.join("; ");
+        if let Some(snap) = app.flare_update.update_job(job_id, |j| {
+            j.state = FlareUpdateState::Failed;
+            j.any_failed = true;
+            j.parity_ok = Some(false);
+            j.parity_mismatches = mismatches;
+            j.error = Some(err.clone());
+            j.finished_at = Some(now_millis());
+        }) {
+            audit_flare_update(&app, &snap, "flare_update_failed").await;
+            notify_flare_update(&app, &snap).await;
+        }
+    } else if let Some(snap) = app.flare_update.update_job(job_id, |j| {
+        j.state = FlareUpdateState::Succeeded;
+        j.parity_ok = Some(true);
+        j.parity_mismatches.clear();
+        j.finished_at = Some(now_millis());
+    }) {
+        audit_flare_update(&app, &snap, "flare_update_finished").await;
+        notify_flare_update(&app, &snap).await;
+    }
 }
 
 async fn run_fleet_flare_update(
@@ -828,6 +1293,11 @@ async fn run_fleet_flare_update(
         }
     }
 
+    // Refresh cached flare version, tool version cache, and Orbit listings after source install.
+    app.invalidate_flare_version().await;
+    app.tool_cache.invalidate("flare").await;
+    app.invalidate().await;
+
     // Stage 3: Verify fleet parity across all Sparks even if an install step warned/failed
     // so the operator sees exact installed SHAs and agent states on every Spark.
     app.flare_update.update_job(job_id, |j| {
@@ -912,6 +1382,7 @@ async fn run_fleet_flare_update(
     );
     let report = ParityReport {
         checked_at: now_millis(),
+        channel: FlareUpdateChannel::Source,
         parity_ok,
         mismatches: mismatches.clone(),
         order: all_nodes.iter().map(|(n, _)| n.clone()).collect(),
@@ -990,21 +1461,38 @@ async fn notify_flare_update(app: &App, job: &FlareUpdateJob) {
         return;
     }
     let (title, priority, tags, body) = if job.state == FlareUpdateState::Succeeded {
-        let sha = job
-            .nodes
-            .values()
-            .find_map(|n| n.parity.core_sha.as_deref())
-            .unwrap_or("unknown");
-        (
-            "Chaldea: Fleet HyperFlare Updated",
-            "default",
-            "rocket,white_check_mark",
-            format!(
-                "All {} Spark(s) verified in parity on {} ({sha}).",
-                job.order.len(),
-                job.target.core_branch
-            ),
-        )
+        if job.target.channel == FlareUpdateChannel::Release {
+            let ver = job
+                .nodes
+                .values()
+                .find_map(|n| n.parity.flare_version.as_deref())
+                .unwrap_or("unknown");
+            (
+                "Chaldea: Fleet HyperFlare Updated",
+                "default",
+                "rocket,white_check_mark",
+                format!(
+                    "All {} Spark(s) verified in parity on release {ver}.",
+                    job.order.len(),
+                ),
+            )
+        } else {
+            let sha = job
+                .nodes
+                .values()
+                .find_map(|n| n.parity.core_sha.as_deref())
+                .unwrap_or("unknown");
+            (
+                "Chaldea: Fleet HyperFlare Updated",
+                "default",
+                "rocket,white_check_mark",
+                format!(
+                    "All {} Spark(s) verified in parity on {} ({sha}).",
+                    job.order.len(),
+                    job.target.core_branch
+                ),
+            )
+        }
     } else {
         (
             "Chaldea: Fleet HyperFlare Update Failed",
@@ -1037,6 +1525,41 @@ pub async fn verify_fleet_parity(
         })?;
 
     let settings = app.flare_update.settings();
+    let effective_channel = req.channel.unwrap_or(settings.channel);
+    if effective_channel == FlareUpdateChannel::Release {
+        let local_short = hostname_short();
+        let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
+        let orbit_addrs = load_orbit_addresses(app.config.effective_orbit_config());
+        let mut all_nodes: Vec<(String, MaintRole)> =
+            peers.into_iter().map(|n| (n, MaintRole::Peer)).collect();
+        if let Some(ctrl) = controller {
+            all_nodes.push((ctrl, MaintRole::Controller));
+        }
+        let (inputs, nodes_map) =
+            collect_release_parity(app, None, &all_nodes, &orbit_addrs, false).await;
+        let (parity_ok, mismatches) =
+            compute_release_fleet_parity(&inputs, settings.target_version.as_deref());
+        let report = ParityReport {
+            checked_at: now_millis(),
+            channel: FlareUpdateChannel::Release,
+            parity_ok,
+            mismatches,
+            order: all_nodes.into_iter().map(|(n, _)| n).collect(),
+            nodes: nodes_map,
+            remote: None,
+        };
+        {
+            let mut guard = app
+                .flare_update
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.last_parity = Some(report.clone());
+        }
+        app.flare_update.persist_latest();
+        return Ok(report);
+    }
+
     let core_repo_url = match req
         .core_repo_url
         .as_deref()
@@ -1284,6 +1807,7 @@ pub async fn verify_fleet_parity(
 
     let report = ParityReport {
         checked_at: now_millis(),
+        channel: FlareUpdateChannel::Source,
         parity_ok,
         mismatches,
         order: all_nodes.into_iter().map(|(n, _)| n).collect(),

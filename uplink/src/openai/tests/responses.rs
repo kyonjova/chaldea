@@ -238,6 +238,7 @@ fn seed_two_replicas(
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group(group_a, "la-1", model_a, 0, 0)],
+                agent: None,
             },
             SampleNode {
                 name: "spark-1".into(),
@@ -245,6 +246,7 @@ fn seed_two_replicas(
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group(group_b, "lb-1", model_b, 0, 0)],
+                agent: None,
             },
         ],
     };
@@ -737,6 +739,7 @@ async fn responses_stateful_affinity_chaining_sse_get_delete_and_cache_control()
                 } else {
                     vec![]
                 },
+                agent: None,
             },
             SampleNode {
                 name: "spark-1".into(),
@@ -748,6 +751,7 @@ async fn responses_stateful_affinity_chaining_sse_get_delete_and_cache_control()
                 } else {
                     vec![]
                 },
+                agent: None,
             },
         ],
     };
@@ -874,6 +878,7 @@ async fn responses_affinity_keys_on_launch_id_and_survives_model_enrichment() {
                 error: None,
                 gpus: vec![],
                 groups: vec![sg_a],
+                agent: None,
             },
             SampleNode {
                 name: "spark-1".into(),
@@ -881,6 +886,7 @@ async fn responses_affinity_keys_on_launch_id_and_survives_model_enrichment() {
                 error: None,
                 gpus: vec![],
                 groups: vec![sg_b],
+                agent: None,
             },
         ],
     });
@@ -996,6 +1002,7 @@ async fn responses_affinity_keys_on_launch_id_and_survives_model_enrichment() {
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group("rep-a", "la-2", "Qwen3-32B", 0, 0)],
+                agent: None,
             },
             SampleNode {
                 name: "spark-1".into(),
@@ -1003,6 +1010,7 @@ async fn responses_affinity_keys_on_launch_id_and_survives_model_enrichment() {
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group("rep-b", "lb-1", "Other-Model", 0, 0)],
+                agent: None,
             },
         ],
     };

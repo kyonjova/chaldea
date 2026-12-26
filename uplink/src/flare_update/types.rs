@@ -35,6 +35,35 @@ fn default_check_remote() -> bool {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum FlareUpdateChannel {
+    /// Build `flare` (and optional `selene` / recipes) from git source via `chaldea-flare-update`.
+    #[default]
+    Source,
+    /// Upgrade prebuilt release binaries cluster-wide via `flare orbit update`.
+    Release,
+}
+
+impl FlareUpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Release => "release",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "source" => Ok(Self::Source),
+            "release" => Ok(Self::Release),
+            other => Err(format!(
+                "invalid channel '{other}' (expected \"source\" or \"release\")"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RecipesNodeScope {
     /// Sync `hyperflare-recipes` + `heliopause`/`ignition` on all Sparks (required for multi-node Ignition).
     #[default]
@@ -66,6 +95,11 @@ impl RecipesNodeScope {
 #[serde(default)]
 pub struct FlareUpdateConfig {
     pub enabled: bool,
+    /// Delivery channel: `"source"` (git build, default) or `"release"` (`flare orbit update`).
+    pub channel: FlareUpdateChannel,
+    /// Optional pinned release tag/version when `channel == "release"` (e.g. `"v0.7.11"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
     /// Optional command override for `chaldea-flare-update` (configurable only in `uplink.toml`,
     /// never via HTTP). Empty uses `~/.local/bin/chaldea-flare-update`.
     pub helper_cmd: Vec<String>,
@@ -109,6 +143,8 @@ impl Default for FlareUpdateConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            channel: FlareUpdateChannel::Source,
+            target_version: None,
             helper_cmd: Vec::new(),
             core_dir: DEFAULT_CORE_DIR.to_owned(),
             core_repo_url: DEFAULT_CORE_REPO_URL.to_owned(),
@@ -139,6 +175,10 @@ impl Default for FlareUpdateConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlareUpdateSettings {
     pub enabled: bool,
+    #[serde(default)]
+    pub channel: FlareUpdateChannel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
     pub core_dir: String,
     pub core_repo_url: String,
     pub core_branch: String,
@@ -198,6 +238,8 @@ impl From<&FlareUpdateConfig> for FlareUpdateSettings {
     fn from(c: &FlareUpdateConfig) -> Self {
         Self {
             enabled: c.enabled,
+            channel: c.channel,
+            target_version: c.target_version.clone(),
             core_dir: c.core_dir.clone(),
             core_repo_url: c.core_repo_url.clone(),
             core_branch: c.core_branch.clone(),
@@ -338,7 +380,64 @@ fn validate_repo_checkout(
     Ok((dir, url, branch))
 }
 
+/// Validate a pinned HyperFlare release tag/version (`^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$`).
+pub fn validate_target_version(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("target_version must be 1..=64 characters".into());
+    }
+    let body = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    for part in 0..3 {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return Err(format!(
+                "invalid target_version '{trimmed}' (expected semver tag like v0.7.11)"
+            ));
+        }
+        if part < 2 {
+            if bytes.get(i) != Some(&b'.') {
+                return Err(format!(
+                    "invalid target_version '{trimmed}' (expected semver tag like v0.7.11)"
+                ));
+            }
+            i += 1;
+        }
+    }
+    if i < bytes.len() {
+        if !matches!(bytes[i], b'.' | b'-') {
+            return Err(format!(
+                "invalid target_version '{trimmed}' (expected semver tag like v0.7.11)"
+            ));
+        }
+        let suffix = &body[i + 1..];
+        if suffix.is_empty()
+            || suffix.starts_with('.')
+            || suffix.starts_with('-')
+            || suffix.ends_with('.')
+            || suffix.ends_with('-')
+            || body[i..].contains("..")
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err(format!(
+                "invalid target_version '{trimmed}' (expected semver tag like v0.7.11)"
+            ));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
 pub fn validate_settings(s: &FlareUpdateSettings) -> Result<FlareUpdateSettings, String> {
+    let target_version = match s.target_version.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(v) => Some(validate_target_version(v)?),
+    };
     let (core_dir, core_repo_url, core_branch) =
         validate_repo_checkout("core", &s.core_dir, &s.core_repo_url, &s.core_branch)?;
     let (recipes_dir, recipes_repo_url, recipes_branch) = validate_repo_checkout(
@@ -359,6 +458,8 @@ pub fn validate_settings(s: &FlareUpdateSettings) -> Result<FlareUpdateSettings,
     }
     Ok(FlareUpdateSettings {
         enabled: s.enabled,
+        channel: s.channel,
+        target_version,
         core_dir,
         core_repo_url,
         core_branch,
@@ -460,6 +561,10 @@ pub struct NodeFlareState {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FlareUpdateTarget {
+    #[serde(default)]
+    pub channel: FlareUpdateChannel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
     pub core_dir: String,
     pub core_repo_url: String,
     pub core_branch: String,
@@ -553,6 +658,8 @@ pub struct RemoteRevisionStatus {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParityReport {
     pub checked_at: u64,
+    #[serde(default)]
+    pub channel: FlareUpdateChannel,
     pub parity_ok: bool,
     pub mismatches: Vec<String>,
     pub order: Vec<String>,
@@ -628,6 +735,10 @@ pub fn event_to_json(ev: &FlareUpdateEvent) -> (&'static str, Value) {
 #[serde(deny_unknown_fields)]
 pub struct StartFlareUpdateRequest {
     #[serde(default)]
+    pub channel: Option<FlareUpdateChannel>,
+    #[serde(default)]
+    pub target_version: Option<String>,
+    #[serde(default)]
     pub core_repo_url: Option<String>,
     #[serde(default)]
     pub core_branch: Option<String>,
@@ -667,6 +778,8 @@ pub struct StartFlareUpdateRequest {
 #[serde(deny_unknown_fields)]
 pub struct VerifyFlareRequest {
     #[serde(default)]
+    pub channel: Option<FlareUpdateChannel>,
+    #[serde(default)]
     pub nodes: Vec<String>,
     #[serde(default = "default_check_remote")]
     pub check_remote: bool,
@@ -699,6 +812,7 @@ impl VerifyFlareRequest {
 impl Default for VerifyFlareRequest {
     fn default() -> Self {
         Self {
+            channel: None,
             nodes: Vec::new(),
             check_remote: DEFAULT_CHECK_REMOTE,
             core_repo_url: None,

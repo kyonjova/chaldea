@@ -737,6 +737,7 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
                 }),
                 model: Some("GLM-5.3".into()),
             }],
+            agent: None,
         }],
     });
     let (st, busy_body) = post_json(&ta.router, "/api/fleet/down", &ctrl_key, "{}").await;
@@ -874,6 +875,7 @@ async fn fleet_down_enforces_scope_reports_active_workloads_and_unloads_idle_fle
                 }),
                 model: Some("GLM-5.3".into()),
             }],
+            agent: None,
         }],
     });
     let (st, down_body) = post_json(&ta2.router, "/api/fleet/down", &ctrl_key, "{}").await;

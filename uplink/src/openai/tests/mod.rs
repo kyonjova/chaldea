@@ -76,6 +76,7 @@ fn seed_serving_group(
             error: None,
             gpus: vec![],
             groups: vec![make_sample_group(group, &launch, model, active, pending)],
+            agent: None,
         }],
     };
     store.ingest(&sample);

@@ -192,6 +192,7 @@ async fn picks_least_loaded_replica_for_replicated_tp2_serving() {
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group("glm-a", "glm-a-1", "GLM-5.3-Flash", 3, 1)],
+                agent: None,
             },
             SampleNode {
                 name: "spark-2".into(),
@@ -199,6 +200,7 @@ async fn picks_least_loaded_replica_for_replicated_tp2_serving() {
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group("glm-b", "glm-b-1", "GLM-5.3-Flash", 0, 0)],
+                agent: None,
             },
         ],
     };
@@ -504,6 +506,7 @@ async fn fails_over_on_connect_refused_balances_local_inflight_retrieves_model_a
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group("dead-a", "dead-a-1", "Qwen-TP1", 0, 0)],
+                agent: None,
             },
             SampleNode {
                 name: "spark-1".into(),
@@ -511,6 +514,7 @@ async fn fails_over_on_connect_refused_balances_local_inflight_retrieves_model_a
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group("live-b", "live-b-1", "Qwen-TP1", 2, 0)],
+                agent: None,
             },
         ],
     };
@@ -717,6 +721,7 @@ async fn serves_diffusion_and_omni_model_info_images_json_sse_and_multipart_edit
                     0,
                     0,
                 )],
+                agent: None,
             },
             SampleNode {
                 name: "spark-1".into(),
@@ -730,6 +735,7 @@ async fn serves_diffusion_and_omni_model_info_images_json_sse_and_multipart_edit
                     0,
                     0,
                 )],
+                agent: None,
             },
         ],
     };
@@ -984,6 +990,7 @@ async fn serves_diffusion_and_omni_model_info_images_json_sse_and_multipart_edit
                     0,
                     0,
                 )],
+                agent: None,
             },
             SampleNode {
                 name: "spark-1".into(),
@@ -991,6 +998,7 @@ async fn serves_diffusion_and_omni_model_info_images_json_sse_and_multipart_edit
                 error: None,
                 gpus: vec![],
                 groups: vec![stopped_omni],
+                agent: None,
             },
         ],
     };
@@ -1173,6 +1181,7 @@ async fn rejects_non_object_json_bodies_on_images_auto_route_without_panicking()
                 0,
                 0,
             )],
+            agent: None,
         }],
     };
     app.store.ingest(&sample);
@@ -1309,6 +1318,7 @@ async fn saved_groups_invalidate_refreshes_effective_allowed_groups_and_prunes_d
             error: None,
             gpus: vec![],
             groups: vec![make_sample_group("grp-old", "l-1", "Model-Old", 0, 0)],
+            agent: None,
         }],
     });
     // Mark `grp-old` stopped so pruning can remove it once gone from `ls.saved`.
@@ -1321,6 +1331,7 @@ async fn saved_groups_invalidate_refreshes_effective_allowed_groups_and_prunes_d
             error: None,
             gpus: vec![],
             groups: vec![],
+            agent: None,
         }],
     });
 
@@ -1792,6 +1803,7 @@ async fn strips_browser_origin_and_sec_fetch_headers_across_v1_endpoints() {
                 make_sample_group("llm-grp", "llm-grp-20261208-0001", "Test-LLM", 0, 0),
                 make_sample_group("tts-grp", tts_launch, "Test-TTS", 0, 0),
             ],
+            agent: None,
         }],
     };
     app.store.ingest(&sample);
@@ -1906,6 +1918,7 @@ async fn model_info_exposes_supports_video_input_without_video_generation_confus
                 make_sample_group("vid-grp", "vid-grp-1", "LTX-2.3", 0, 0),
                 make_sample_group("llm-grp", "llm-grp-1", "Text-LLM", 0, 0),
             ],
+            agent: None,
         }],
     };
     app.store.ingest(&sample);

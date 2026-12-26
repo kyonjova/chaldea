@@ -1373,3 +1373,298 @@ async fn settings_api_requires_admin_whitelists_keys_and_audits_only_changed_nam
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flare_update_release_channel_guards_orbit_update_and_invalidates_version_cache() {
+    let dir = temp_test_dir("flare-release-api");
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let cluster_dir = dir.join("cluster");
+    std::fs::create_dir_all(&cluster_dir).unwrap();
+    std::fs::write(cluster_dir.join("version.txt"), "flare 0.7.10\n").unwrap();
+
+    let local = crate::sys::hostname_short();
+    let store = Arc::new(crate::metrics::Store::new());
+    // Seed cached NodeAgentInfo with self_update = false (pre-v0.7.11 agent).
+    store.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 1_000,
+        nodes: vec![crate::flare::SampleNode {
+            name: local.clone(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![],
+            agent: Some(crate::flare::NodeAgentInfo {
+                cli_version: Some("0.7.10".into()),
+                os: Some("linux".into()),
+                arch: Some("aarch64".into()),
+                instance_id: Some("old-inst".into()),
+                self_update: false,
+                roce_transport: false,
+            }),
+        }],
+    });
+
+    let ta = TestApp::builder("flare-release-api")
+        .dir(dir.clone())
+        .state_dir(state_dir.clone())
+        .store(store.clone())
+        .with_rbac_keys()
+        .flare_version("flare 0.7.10")
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string())],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|config| {
+            config.maintenance.nodes = vec![local.clone()];
+            config.flare_update = crate::flare_update::FlareUpdateConfig {
+                enabled: true,
+                channel: crate::flare_update::FlareUpdateChannel::Release,
+                skip_ls_remote: true,
+                ..crate::flare_update::FlareUpdateConfig::default()
+            };
+        })
+        .build();
+    let admin = ta.key("admin").to_owned();
+    let read = ta.key("read").to_owned();
+    let ctrl = ta.key("control").to_owned();
+    let router = ta.router.clone();
+
+    // 1. Non-empty partial `nodes` is rejected with 400 Bad Request in release mode.
+    let (st, bad_nodes) = post_json(
+        &router,
+        "/api/flare-update/start",
+        &admin,
+        &json!({ "channel": "release", "nodes": [&local] }).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_nodes}");
+
+    // 2. Invalid target_version is rejected with 400 Bad Request.
+    let (st, bad_ver) = post_json(
+        &router,
+        "/api/flare-update/start",
+        &admin,
+        r#"{"channel":"release","target_version":"v0.7.11;rm -rf /"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_ver}");
+
+    // 3. Pre-v0.7.11 peer (`self_update == false`) fails fast with 409 Conflict.
+    let (st, refused) = post_json(
+        &router,
+        "/api/flare-update/start",
+        &admin,
+        r#"{"channel":"release","target_version":"v0.7.11"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("self_update"),
+        "{refused}"
+    );
+
+    // 4. Once peer advertises `self_update == true`, release upgrade succeeds via `flare orbit update`
+    //    AND invalidates `App::flare_version` so `/api/health` immediately reports `flare 0.7.11`!
+    store.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 2_000,
+        nodes: vec![crate::flare::SampleNode {
+            name: local.clone(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![],
+            agent: Some(crate::flare::NodeAgentInfo {
+                cli_version: Some("0.7.10".into()),
+                os: Some("linux".into()),
+                arch: Some("aarch64".into()),
+                instance_id: Some("capable-inst".into()),
+                self_update: true,
+                roce_transport: true,
+            }),
+        }],
+    });
+    let (st, started) = post_json(
+        &router,
+        "/api/flare-update/start",
+        &admin,
+        r#"{"channel":"release","target_version":"v0.7.11"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+    assert_eq!(started["job"]["target"]["channel"], "release");
+    assert_eq!(started["job"]["target"]["target_version"], "v0.7.11");
+
+    let final_job = wait_for_json(&router, "/api/flare-update", Some(&read), |cur| {
+        cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed"
+    })
+    .await["job"]
+        .clone();
+    assert_eq!(final_job["state"], "succeeded", "{final_job}");
+    assert_eq!(final_job["parity_ok"], true, "{final_job}");
+    assert_eq!(
+        final_job["nodes"][&local]["parity"]["flare_version"],
+        "flare 0.7.11"
+    );
+
+    // Verify `App::flare_version` cache was invalidated and immediately reflects `flare 0.7.11`.
+    let (hst, health) = get_json(&router, "/api/health", None).await;
+    assert_eq!(hst, StatusCode::OK, "{health}");
+    assert_eq!(health["flare"]["version"], "flare 0.7.11", "{health}");
+
+    // 5. Standalone release parity verification passes at control scope without git repos.
+    let (vst, ver) = post_json(
+        &router,
+        "/api/flare-update/verify",
+        &ctrl,
+        r#"{"channel":"release"}"#,
+    )
+    .await;
+    assert_eq!(vst, StatusCode::OK, "{ver}");
+    assert_eq!(ver["parity"]["channel"], "release", "{ver}");
+    assert_eq!(ver["parity"]["parity_ok"], true, "{ver}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flare_update_release_channel_cold_store_probes_orbit_wire_hello_for_precheck_and_parity() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let dir = temp_test_dir("flare-release-wire");
+    let controller_seed = [0x81u8; 32];
+    let controller_kp = Ed25519KeyPair::from_seed_unchecked(&controller_seed).unwrap();
+    let controller_pk: [u8; 32] = controller_kp.public_key().as_ref().try_into().unwrap();
+    let node_seed = [0x82u8; 32];
+    let node_kp = Ed25519KeyPair::from_seed_unchecked(&node_seed).unwrap();
+    let node_pk_hex = crate::orbit::tests::hex_bytes(node_kp.public_key().as_ref());
+
+    let local = crate::sys::hostname_short();
+    let key_path = dir.join("controller.key");
+    std::fs::write(&key_path, crate::orbit::tests::hex_bytes(&controller_seed)).unwrap();
+
+    // 1. Cold Store + OrbitWire agent with self_update=false -> start fails fast with 409 Conflict.
+    let old_addr = crate::orbit::tests::spawn_mock_agent_with_hello(
+        7,
+        node_seed,
+        controller_pk,
+        local.clone(),
+        None,
+        4,
+    );
+    let old_cfg = dir.join("orbit-old.toml");
+    std::fs::write(
+        &old_cfg,
+        format!(
+            "[[node]]\nname = \"{local}\"\npublic_key = \"{node_pk_hex}\"\naddress = \"{old_addr}\"\n\
+             [cluster.sparks]\nnodes = [\"{local}\"]\n"
+        ),
+    )
+    .unwrap();
+    let ta_old = TestApp::builder("flare-release-wire-old")
+        .dir(dir.join("old"))
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![],
+            backend: crate::config::OrbitBackend::Wire,
+            wire: Some(crate::orbit::OrbitWire {
+                orbit_config: Some(old_cfg),
+                controller_key: Some(key_path.clone()),
+                cluster: Some("sparks".into()),
+                protocol_version: Some(7),
+            }),
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+        })
+        .build();
+    let (st, refused) = post_json(
+        &ta_old.router,
+        "/api/flare-update/start",
+        &ta_old.key,
+        r#"{"channel":"release"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("self_update=false"),
+        "{refused}"
+    );
+
+    // 2. Cold Store + OrbitWire agent with cli_version="0.7.11", self_update=true ->
+    //    release verify synthesizes FlareNodeParity directly from Orbit HELLO (zero helper/SSH!).
+    let new_addr = crate::orbit::tests::spawn_mock_agent_with_hello(
+        7,
+        node_seed,
+        controller_pk,
+        local.clone(),
+        Some(crate::flare::NodeAgentInfo {
+            cli_version: Some("0.7.11".into()),
+            os: Some("linux".into()),
+            arch: Some("aarch64".into()),
+            instance_id: Some("mock-inst".into()),
+            self_update: true,
+            roce_transport: true,
+        }),
+        4,
+    );
+    let new_cfg = dir.join("orbit-new.toml");
+    std::fs::write(
+        &new_cfg,
+        format!(
+            "[[node]]\nname = \"{local}\"\npublic_key = \"{node_pk_hex}\"\naddress = \"{new_addr}\"\n\
+             [cluster.sparks]\nnodes = [\"{local}\"]\n"
+        ),
+    )
+    .unwrap();
+    let ta_new = TestApp::builder("flare-release-wire-new")
+        .dir(dir.join("new"))
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![],
+            backend: crate::config::OrbitBackend::Wire,
+            wire: Some(crate::orbit::OrbitWire {
+                orbit_config: Some(new_cfg),
+                controller_key: Some(key_path),
+                cluster: Some("sparks".into()),
+                protocol_version: Some(7),
+            }),
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.target_version = Some("v0.7.11".into());
+        })
+        .build();
+    let (vst, ver) = post_json(
+        &ta_new.router,
+        "/api/flare-update/verify",
+        &ta_new.key,
+        r#"{"channel":"release"}"#,
+    )
+    .await;
+    assert_eq!(vst, StatusCode::OK, "{ver}");
+    assert_eq!(ver["parity"]["channel"], "release");
+    assert_eq!(ver["parity"]["parity_ok"], true, "{ver}");
+    assert_eq!(ver["parity"]["nodes"][&local]["flare_version"], "0.7.11");
+    assert_eq!(ver["parity"]["nodes"][&local]["agent_state"], "active");
+    assert!(ver["parity"]["nodes"][&local]["core_sha"].is_null());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -395,22 +395,29 @@ case "$phase" in
       read -r raw_sha raw_hash _ <<EOF
 $raw_line
 EOF
-      if is_hex_sha "$raw_sha"; then
-        if [ -n "$raw_hash" ]; then
-          if [ ! -f "$HOME/.local/bin/flare" ]; then
-            built_core_sha="-"
-          else
-            cur_hash="$(file_sha256 "$HOME/.local/bin/flare" || true)"
-            if [ -n "$cur_hash" ] && [ "$cur_hash" != "$raw_hash" ]; then
-              built_core_sha="binary-modified"
+      case "$raw_sha" in
+        release:*)
+          built_core_sha="$raw_sha"
+          ;;
+        *)
+          if is_hex_sha "$raw_sha"; then
+            if [ -n "$raw_hash" ]; then
+              if [ ! -f "$HOME/.local/bin/flare" ]; then
+                built_core_sha="-"
+              else
+                cur_hash="$(file_sha256 "$HOME/.local/bin/flare" || true)"
+                if [ -n "$cur_hash" ] && [ "$cur_hash" != "$raw_hash" ]; then
+                  built_core_sha="binary-modified"
+                else
+                  built_core_sha="$raw_sha"
+                fi
+              fi
             else
               built_core_sha="$raw_sha"
             fi
           fi
-        else
-          built_core_sha="$raw_sha"
-        fi
-      fi
+          ;;
+      esac
     fi
 
     recipes_sha="skipped"

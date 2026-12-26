@@ -850,6 +850,7 @@ exit 1
                 error: None,
                 gpus: Vec::new(),
                 groups: Vec::new(),
+                agent: None,
             },
             crate::flare::SampleNode {
                 name: "spark-1".into(),
@@ -857,6 +858,7 @@ exit 1
                 error: None,
                 gpus: Vec::new(),
                 groups: Vec::new(),
+                agent: None,
             },
         ],
     });
@@ -1407,6 +1409,7 @@ exit 0
                 integrated: Some(true),
             }],
             groups: Vec::new(),
+            agent: None,
         }],
     });
 
@@ -2809,6 +2812,7 @@ RECIPE = Recipe(
                 integrated: Some(true),
             }],
             groups: Vec::new(),
+            agent: None,
         }],
     });
 
@@ -3204,4 +3208,237 @@ exit 0
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
     ta.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_models_search_enforces_hardware_defaults_guards_flag_injection_and_v0711_fallback()
+{
+    let dir = temp_test_dir("models-search");
+    let args_log = dir.join("args.json");
+
+    let mk_gpu = |idx: u32, rev: &str| crate::flare::Gpu {
+        index: idx,
+        name: "NVIDIA GPU".into(),
+        revision: rev.into(),
+        memory_total: 128 << 30,
+        memory_free: 120 << 30,
+        utilization: Some(0),
+        memory_utilization: Some(0),
+        temperature: Some(42),
+        clock_mhz: Some(2100),
+        group: None,
+        integrated: None,
+    };
+
+    // 1. 2-node 2-GPU cluster: auto-fills platform=gb10, tp=2, topology=multi-host;
+    //    flag-injection `q=--all` is passed strictly after `--`; empty `q` omits `--`.
+    let store_2n = Arc::new(crate::metrics::Store::new());
+    store_2n.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 1000,
+        nodes: vec![
+            crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![mk_gpu(0, "gb10")],
+                groups: vec![],
+                agent: None,
+            },
+            crate::flare::SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![mk_gpu(0, "gb10")],
+                groups: vec![],
+                agent: None,
+            },
+        ],
+    });
+    let ta = TestApp::builder("models-search-2n")
+        .dir(dir.clone())
+        .store(store_2n)
+        .scoped_key("reader", KeyScope::Read)
+        .flare(Flare::cli(
+            fake_flare_path(),
+            Some("sparks".into()),
+            vec![("FAKE_FLARE_ARGS_LOG".into(), args_log.display().to_string())],
+        ))
+        .build();
+    let read_key = ta.key("reader").to_owned();
+
+    // Empty `q` omits `--` and auto-fills platform/tp/topology.
+    let (st, empty_resp) =
+        get_json(&ta.router, "/api/catalog/models/search", Some(&read_key)).await;
+    assert_eq!(st, StatusCode::OK, "{empty_resp}");
+    assert_eq!(empty_resp["supported"], true, "{empty_resp}");
+    assert_eq!(empty_resp["platform"], "gb10");
+    assert_eq!(empty_resp["tensor_parallel"], 2);
+    assert_eq!(empty_resp["topology"], "multi-host");
+    let logged: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&args_log).unwrap()).unwrap();
+    assert!(
+        !logged.contains(&"--".to_owned()),
+        "empty q must omit '--': {logged:?}"
+    );
+
+    // Flag-like query `q=--all` MUST be passed strictly after `--` (never toggling `--all`).
+    let (st, flag_resp) = get_json(
+        &ta.router,
+        "/api/catalog/models/search?q=--all",
+        Some(&read_key),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{flag_resp}");
+    assert_eq!(flag_resp["supported"], true);
+    assert_eq!(
+        flag_resp["filtered"], true,
+        "q=--all must NOT act as --all flag: {flag_resp}"
+    );
+    assert_eq!(flag_resp["query"], "--all");
+    let logged_flag: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&args_log).unwrap()).unwrap();
+    let dd = logged_flag
+        .iter()
+        .position(|a| a == "--")
+        .expect("non-empty q must pass '--'");
+    assert_eq!(logged_flag.get(dd + 1).map(String::as_str), Some("--all"));
+
+    // Explicit `tp=1` on a 2-node cluster MUST NOT auto-pass `--topology multi-host`.
+    let (st, tp1_resp) = get_json(
+        &ta.router,
+        "/api/catalog/models/search?tp=1",
+        Some(&read_key),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tp1_resp}");
+    assert_eq!(tp1_resp["tensor_parallel"], 1);
+    assert_eq!(tp1_resp["topology"], "single-host");
+
+    // Explicit `tp=1&topology=multi-host` returns 400 Bad Request.
+    let (st, bad_combo) = get_json(
+        &ta.router,
+        "/api/catalog/models/search?tp=1&topology=multi-host",
+        Some(&read_key),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_combo}");
+
+    // Strict validation rejects bad platform, tp=0, tp=65, bad topology, control chars.
+    for bad_uri in [
+        "/api/catalog/models/search?platform=-gb10",
+        "/api/catalog/models/search?platform=gb10;id",
+        "/api/catalog/models/search?tp=0",
+        "/api/catalog/models/search?tp=65",
+        "/api/catalog/models/search?topology=ring",
+        "/api/catalog/models/search?q=bad%00char",
+    ] {
+        let (st, err) = get_json(&ta.router, bad_uri, Some(&read_key)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_uri}: {err}");
+    }
+
+    // 2. 1-node 4-GPU host infers `single-host` (NOT `multi-host`).
+    let store_1x4 = Arc::new(crate::metrics::Store::new());
+    store_1x4.ingest(&crate::flare::Sample {
+        cluster: "ws".into(),
+        at: 1000,
+        nodes: vec![crate::flare::SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: (0..4).map(|i| mk_gpu(i, "gb202")).collect(),
+            groups: vec![],
+            agent: None,
+        }],
+    });
+    let ta_1x4 = TestApp::builder("models-search-1x4")
+        .dir(dir.join("ws"))
+        .store(store_1x4)
+        .flare(Flare::cli(fake_flare_path(), None, vec![]))
+        .build();
+    let (st, ws_resp) = get_json(
+        &ta_1x4.router,
+        "/api/catalog/models/search",
+        Some(&ta_1x4.key),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ws_resp}");
+    assert_eq!(ws_resp["platform"], "gb202");
+    assert_eq!(ws_resp["tensor_parallel"], 4);
+    assert_eq!(ws_resp["topology"], "single-host");
+
+    // 3. 0 GPUs detected omits `--tp` completely (NEVER passes `--tp 0`).
+    let args_log_0 = dir.join("args-0gpu.json");
+    let ta_0 = TestApp::builder("models-search-0gpu")
+        .dir(dir.join("zero"))
+        .flare(Flare::cli(
+            fake_flare_path(),
+            None,
+            vec![(
+                "FAKE_FLARE_ARGS_LOG".into(),
+                args_log_0.display().to_string(),
+            )],
+        ))
+        .build();
+    let (st, zero_resp) = get_json(
+        &ta_0.router,
+        "/api/catalog/models/search?q=qwen",
+        Some(&ta_0.key),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{zero_resp}");
+    assert!(zero_resp["tensor_parallel"].is_null());
+    let logged_0: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&args_log_0).unwrap()).unwrap();
+    assert!(
+        !logged_0.contains(&"--tp".to_owned()),
+        "0 GPUs must omit --tp: {logged_0:?}"
+    );
+    assert!(
+        !logged_0.contains(&"--topology".to_owned()),
+        "0 GPUs must omit --topology: {logged_0:?}"
+    );
+
+    // 4. Pre-v0.7.11 fallback (`unrecognized subcommand 'search'`) returns 200 `{ supported: false }`.
+    let ta_old = TestApp::builder("models-search-old")
+        .dir(dir.join("old"))
+        .flare(Flare::cli(
+            fake_flare_path(),
+            None,
+            vec![("FAKE_FLARE_NO_MODELS_SEARCH".into(), "1".into())],
+        ))
+        .build();
+    let (st, old_resp) = get_json(
+        &ta_old.router,
+        "/api/catalog/models/search?q=qwen",
+        Some(&ta_old.key),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{old_resp}");
+    assert_eq!(old_resp["supported"], false);
+    assert_eq!(old_resp["reason"], "requires HyperFlare v0.7.11+");
+    assert_eq!(old_resp["models"], json!([]));
+
+    // 5. Real subprocess failure (network/hub error) returns 502 Bad Gateway (NEVER masked as supported: false).
+    let ta_fail = TestApp::builder("models-search-fail")
+        .dir(dir.join("fail"))
+        .flare(Flare::cli(
+            fake_flare_path(),
+            None,
+            vec![("FAKE_FLARE_SEARCH_FAIL".into(), "1".into())],
+        ))
+        .build();
+    let (st, fail_resp) = get_json(
+        &ta_fail.router,
+        "/api/catalog/models/search?q=qwen",
+        Some(&ta_fail.key),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{fail_resp}");
+
+    // 6. Unauthenticated request returns 401.
+    let (st, _) = get_json(&ta.router, "/api/catalog/models/search", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

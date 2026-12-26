@@ -66,8 +66,29 @@ class State:
         return [launch for launch in self.settle().launches if launch["exit"] is None]
 
 
+def agent_metadata():
+    raw = os.environ.get("FAKE_FLARE_AGENT_JSON")
+    if not raw:
+        return None
+    return json.loads(raw)
+
+
 def ls_document(state):
     running = {launch["name"] for launch in state.running()}
+    agent = agent_metadata()
+    nodes = []
+    for rank, node in enumerate(NODES):
+        entry = {
+            "name": node, "reachable": True, "groups": [
+                {"id": launch["id"], "name": launch["name"], "rank": rank,
+                 "core": f"/cores/{launch['name']}/model.safetensors", "gpus": [GPUS[node]],
+                 "running": launch["exit"] is None, "exit": launch["exit"],
+                 "uptime_seconds": int(time.time() - launch["started"]),
+                 "model": SAVED.get(launch["name"])}
+                for launch in state.launches]}
+        if agent is not None:
+            entry["agent"] = agent
+        nodes.append(entry)
     return {
         "cluster": "sparks",
         "saved": [
@@ -76,16 +97,7 @@ def ls_document(state):
              "url": "http://spark-0:7777", "nodes": NODES, "gpus": []}
             for name, model in SAVED.items()
         ],
-        "nodes": [
-            {"name": node, "reachable": True, "groups": [
-                {"id": launch["id"], "name": launch["name"], "rank": rank,
-                 "core": f"/cores/{launch['name']}/model.safetensors", "gpus": [GPUS[node]],
-                 "running": launch["exit"] is None, "exit": launch["exit"],
-                 "uptime_seconds": int(time.time() - launch["started"]),
-                 "model": SAVED.get(launch["name"])}
-                for launch in state.launches]}
-            for rank, node in enumerate(NODES)
-        ],
+        "nodes": nodes,
     }
 
 
@@ -93,6 +105,7 @@ def metrics_sample(state):
     now = int(time.time() * 1000)
     running = state.running()
     holder = running[0]["id"] if running else None
+    agent = agent_metadata()
     nodes = []
     for rank, node in enumerate(NODES):
         groups = []
@@ -110,7 +123,7 @@ def metrics_sample(state):
                 if serving else None,
                 "model": SAVED.get(launch["name"]),
             })
-        nodes.append({
+        entry = {
             "name": node, "reachable": True, "at": now, "gpus_at": now,
             "gpus": [{"index": 0, "uuid": GPUS[node], "name": "NVIDIA GB10", "revision": "gb10",
                       "memory_total": 130661068800,
@@ -118,7 +131,10 @@ def metrics_sample(state):
                       "utilization": 0, "memory_utilization": 0, "temperature": 50,
                       "clock_mhz": 2333, "group": holder}],
             "groups": groups,
-        })
+        }
+        if agent is not None:
+            entry["agent"] = agent
+        nodes.append(entry)
     return {"cluster": "sparks", "at": now, "nodes": nodes}
 
 
@@ -180,15 +196,138 @@ def attach(state, arguments):
         launches = [l for l in State(state.path.parent).settle().launches if l["id"] in {x["id"] for x in launches}]
 
 
+def orbit_update(directory, rest):
+    if os.environ.get("FAKE_FLARE_UPDATE_FAIL") == "1":
+        fail("simulated flare orbit update failure")
+    version = option(rest, "--version") or "0.7.11"
+    clean_ver = version.lstrip("vV")
+    print(f"Checking release {version} for cluster...", flush=True)
+    print(f"Updated flare binary and agent to {clean_ver}", flush=True)
+    if directory is not None:
+        state_dir = Path(directory)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "version.txt").write_text(f"flare {clean_ver}\n")
+
+
+def models_search(rest):
+    if os.environ.get("FAKE_FLARE_NO_MODELS_SEARCH") == "1":
+        print("error: unrecognized subcommand 'search'", file=sys.stderr)
+        sys.exit(2)
+    if os.environ.get("FAKE_FLARE_SEARCH_FAIL") == "1":
+        fail("huggingface hub lookup failed: connection refused")
+    sleep_s = os.environ.get("FAKE_FLARE_SEARCH_SLEEP")
+    if sleep_s:
+        time.sleep(float(sleep_s))
+
+    platform = None
+    tp = None
+    topology = None
+    show_all = False
+    query = None
+    i = 0
+    positional_only = False
+    while i < len(rest):
+        tok = rest[i]
+        if not positional_only and tok == "--":
+            positional_only = True
+            i += 1
+            continue
+        if not positional_only:
+            if tok == "--json":
+                i += 1
+                continue
+            if tok == "--all":
+                show_all = True
+                i += 1
+                continue
+            if tok == "--platform" and i + 1 < len(rest):
+                platform = rest[i + 1]
+                i += 2
+                continue
+            if tok == "--tp" and i + 1 < len(rest):
+                tp = int(rest[i + 1])
+                i += 2
+                continue
+            if tok == "--topology" and i + 1 < len(rest):
+                topology = rest[i + 1]
+                i += 2
+                continue
+            if tok.startswith("-"):
+                print(f"error: unexpected argument '{tok}' found", file=sys.stderr)
+                sys.exit(2)
+        if query is None:
+            query = tok
+        i += 1
+
+    catalog = [
+        {
+            "id": "local-inference-lab/GLM-5.3-Flash-FLARE",
+            "title": "GLM-5.3-Flash",
+            "publisher": "local-inference-lab",
+            "downloads": 12450,
+            "likes": 89,
+            "platforms": ["gb10", "gb202"],
+            "verified": True,
+            "gated": False,
+        },
+        {
+            "id": "NVIDIA/Qwen3.8-Next-FLARE",
+            "title": "Qwen3.8-Next",
+            "publisher": "NVIDIA",
+            "downloads": 42100,
+            "likes": 215,
+            "platforms": ["gb10"],
+            "verified": True,
+            "gated": False,
+        },
+    ]
+    if query:
+        q_lc = query.lower()
+        models = [m for m in catalog if q_lc in m["id"].lower() or q_lc in m["title"].lower()]
+    else:
+        models = catalog
+    doc = {
+        "query": query,
+        "platform": platform,
+        "single_gpu_only": (tp == 1) if tp is not None else False,
+        "tensor_parallel": tp,
+        "topology": topology,
+        "filtered": not show_all,
+        "metadata": {"source": "fake-flare", "matched": len(models)},
+        "hidden": 0,
+        "models": models,
+    }
+    print(json.dumps(doc))
+
+
 def main():
     arguments = sys.argv[1:]
+    args_log = os.environ.get("FAKE_FLARE_ARGS_LOG")
+    if args_log:
+        Path(args_log).write_text(json.dumps(arguments))
+    directory = os.environ.get("FAKE_FLARE_STATE")
     if arguments == ["--version"]:
-        print("flare fake")
+        if directory is not None:
+            ver_file = Path(directory) / "version.txt"
+            if ver_file.exists():
+                print(ver_file.read_text().strip())
+                return
+        print(os.environ.get("FAKE_FLARE_VERSION", "flare fake"))
+        return
+    if len(arguments) >= 2 and arguments[0] == "models" and arguments[1] == "search":
+        models_search(arguments[2:])
         return
     if not arguments or arguments[0] != "orbit" or len(arguments) < 2:
         fail(f"fake flare does not implement: {' '.join(arguments)}", 2)
-    command, rest = arguments[1], arguments[2:]
-    directory = os.environ.get("FAKE_FLARE_STATE")
+    idx = 1
+    while idx < len(arguments) and arguments[idx] in ("--orbit-file", "--key-file"):
+        idx += 2
+    if idx >= len(arguments):
+        fail(f"fake flare does not implement: {' '.join(arguments)}", 2)
+    command, rest = arguments[idx], arguments[idx + 1:]
+    if command == "update":
+        orbit_update(directory, rest)
+        return
     if directory is None:
         if command in ("ls", "status", "cores"):
             sys.stdout.write((FIXTURES / f"{command}.json").read_text())

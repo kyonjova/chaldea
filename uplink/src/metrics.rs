@@ -19,7 +19,7 @@ use tokio::sync::broadcast;
 
 use crate::comfy::ComfyState;
 use crate::config::OrbitBackend;
-use crate::flare::{Counters, Flare, Sample, SampleGroup, Saved};
+use crate::flare::{Counters, Flare, NodeAgentInfo, Sample, SampleGroup, Saved};
 use crate::nvml::{GpuProcess, NvmlGpuExtra, NvmlReader};
 use crate::prom::FlareDetail;
 use crate::services::ServiceStatus;
@@ -221,6 +221,7 @@ struct NodeHistory {
     memory_kind: MemoryKind,
     gpus: Vec<GpuReading>,
     points: VecDeque<NodePoint>,
+    agent: Option<NodeAgentInfo>,
 }
 
 /// Classify a process exit code into `(likely_oom, human_reason)`.
@@ -536,7 +537,7 @@ impl NodeHistory {
                 enriched
             })
             .collect();
-        json!({
+        let mut obj = json!({
             "reachable": self.reachable,
             "error": self.error,
             "memory_kind": self.memory_kind,
@@ -546,7 +547,11 @@ impl NodeHistory {
             "temperature": latest.and_then(|point| point.temperature),
             "host": host,
             "gpus": gpus,
-        })
+        });
+        if let Some(ref agent) = self.agent {
+            obj["agent"] = json!(agent);
+        }
+        obj
     }
 }
 
@@ -864,12 +869,15 @@ impl Inner {
                 memory_kind: MemoryKind::Unknown,
                 gpus: Vec::new(),
                 points: VecDeque::new(),
+                agent: None,
             });
             history.reachable = node.reachable;
             history.error.clone_from(&node.error);
             if !node.reachable {
+                history.agent = None;
                 continue;
             }
+            history.agent.clone_from(&node.agent);
             history.gpus = node
                 .gpus
                 .iter()
@@ -1770,6 +1778,43 @@ impl Store {
             .collect()
     }
 
+    /// Cached Orbit `HELLO` agent telemetry per node name (cleared when a node goes unreachable).
+    pub fn node_agents(&self) -> BTreeMap<String, Option<NodeAgentInfo>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .nodes
+            .iter()
+            .map(|(name, h)| (name.clone(), h.agent.clone()))
+            .collect()
+    }
+
+    /// Merge Orbit `HELLO` agent metadata observed on `flare orbit ls` (`LsNode.agent`) into the
+    /// node table so `/api/cluster` and `/api/metrics` reflect fresh peer identity even before the
+    /// next 1 Hz metrics sample, and clear stale agent info when a node is reported unreachable.
+    pub fn sync_node_agents_from_ls(&self, nodes: &[crate::flare::LsNode]) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for node in nodes {
+            if !node.reachable {
+                if let Some(history) = inner.nodes.get_mut(&node.name) {
+                    history.agent = None;
+                }
+                continue;
+            }
+            if let Some(ref agent) = node.agent {
+                let history = inner.nodes.entry(node.name.clone()).or_insert(NodeHistory {
+                    reachable: true,
+                    error: None,
+                    memory_kind: MemoryKind::Unknown,
+                    gpus: Vec::new(),
+                    points: VecDeque::new(),
+                    agent: None,
+                });
+                history.agent = Some(agent.clone());
+            }
+        }
+    }
+
     pub fn set_group_url_hint(&self, group: String, url: String) {
         self.inner
             .lock()
@@ -2435,6 +2480,7 @@ pub(crate) mod tests {
                     metrics: Some(Counters::default()),
                     model: Some("Qwen/Qwen3-Coder-Next".into()),
                 }],
+                agent: None,
             }],
         };
         store.ingest(&sample);
@@ -2482,6 +2528,7 @@ pub(crate) mod tests {
                 error: None,
                 gpus: Vec::new(),
                 groups: Vec::new(),
+                agent: None,
             }],
         });
         store.prune_persisted_group("qwen38");
@@ -2583,6 +2630,7 @@ pub(crate) mod tests {
                     metrics: Some(Counters::default()),
                     model: Some("Qwen3.8-Flash-Next".into()),
                 }],
+                agent: None,
             }],
         });
         store.set_group_detail(
@@ -2672,6 +2720,7 @@ pub(crate) mod tests {
                     }),
                     model: model.map(str::to_owned),
                 }],
+                agent: None,
             }],
         };
 
@@ -2772,6 +2821,7 @@ pub(crate) mod tests {
                     metrics: Some(Counters::default()),
                     model: Some("Test-Model".into()),
                 }],
+                agent: None,
             }],
         };
         store.ingest(&serving_sample("mimo26f", "mimo26f-l2", fresh_at + 1000));
@@ -2811,6 +2861,7 @@ pub(crate) mod tests {
                     metrics: Some(Counters::default()),
                     model: Some("Test-Model".into()),
                 }],
+                agent: None,
             }],
         };
 
@@ -2881,5 +2932,70 @@ pub(crate) mod tests {
             false
         );
         assert!(!store2.active_model_endpoints()[0].sleeping);
+    }
+
+    #[test]
+    fn node_agent_info_propagates_to_live_and_history_and_clears_when_unreachable() {
+        let store = Store::new();
+        let agent = crate::flare::NodeAgentInfo {
+            cli_version: Some("0.7.11".into()),
+            os: Some("linux".into()),
+            arch: Some("aarch64".into()),
+            instance_id: Some("inst-42".into()),
+            self_update: true,
+            roce_transport: true,
+        };
+        let online = Sample {
+            cluster: "sparks".into(),
+            at: 1000,
+            nodes: vec![crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![],
+                agent: Some(agent.clone()),
+            }],
+        };
+        store.ingest(&online);
+        assert_eq!(
+            store.live()["nodes"]["spark-0"]["agent"]["cli_version"],
+            "0.7.11"
+        );
+        assert_eq!(
+            store.live()["nodes"]["spark-0"]["agent"]["roce_transport"],
+            true
+        );
+        assert_eq!(
+            store.history(60, None)["nodes"]["spark-0"]["agent"]["instance_id"],
+            "inst-42"
+        );
+        assert_eq!(store.node_agents().get("spark-0"), Some(&Some(agent)));
+
+        // Transitioning unreachable must clear stale agent metadata cleanly.
+        let offline = Sample {
+            cluster: "sparks".into(),
+            at: 2000,
+            nodes: vec![crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: false,
+                error: Some("connection refused".into()),
+                gpus: vec![],
+                groups: vec![],
+                agent: None,
+            }],
+        };
+        store.ingest(&offline);
+        assert!(
+            store.live()["nodes"]["spark-0"].get("agent").is_none(),
+            "unreachable node must clear stale agent metadata: {}",
+            store.live()
+        );
+        assert!(
+            store.history(60, None)["nodes"]["spark-0"]
+                .get("agent")
+                .is_none()
+        );
+        assert_eq!(store.node_agents().get("spark-0"), Some(&None));
     }
 }

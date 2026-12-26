@@ -996,6 +996,8 @@ fn configure_flare_update(
         );
         let settings = crate::flare_update::FlareUpdateSettings {
             enabled: true,
+            channel: crate::flare_update::FlareUpdateChannel::Source,
+            target_version: None,
             core_dir,
             core_repo_url: core_url,
             core_branch,

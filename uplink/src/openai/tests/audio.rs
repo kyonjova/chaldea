@@ -159,6 +159,7 @@ async fn audio_fixture() -> (
                 make_sample_group("tts-grp", "tts-1", "Qwen3-TTS", 0, 0),
                 make_sample_group("llm-grp", "llm-1", "Text-Chat", 0, 0),
             ],
+            agent: None,
         }],
     };
     app.store.ingest(&sample);
@@ -493,6 +494,7 @@ async fn audio_speech_auto_route_rejects_missing_and_ambiguous_audio_models() {
                 make_sample_group("tts-a", "a-1", "TTS-A", 0, 0),
                 make_sample_group("tts-b", "b-1", "TTS-B", 0, 0),
             ],
+            agent: None,
         }],
     };
     app.store.ingest(&sample);
@@ -611,6 +613,7 @@ async fn audio_speech_dormant_hotswap_is_listed_and_blocked_by_quiet_hours() {
             error: None,
             gpus: vec![],
             groups: vec![make_sample_group("tts-grp", "tts-1", "Qwen3-TTS", 0, 0)],
+            agent: None,
         }],
     };
     app.store.ingest(&running_tts);
@@ -633,6 +636,7 @@ async fn audio_speech_dormant_hotswap_is_listed_and_blocked_by_quiet_hours() {
             error: None,
             gpus: vec![],
             groups: vec![make_sample_group("llm-grp", "llm-1", "Text-Chat", 0, 0)],
+            agent: None,
         }],
     };
     app.store.ingest(&running_llm);
@@ -824,6 +828,7 @@ async fn audio_voices_multi_model_routing_selectors_stripping_and_disambiguation
                 make_sample_group("tts-a", "la-1", "Qwen3-TTS", 0, 0),
                 make_sample_group("tts-b", "lb-1", "Orpheus-TTS", 0, 0),
             ],
+            agent: None,
         }],
     };
     app.store.ingest(&sample);
@@ -990,6 +995,7 @@ async fn audio_voices_multi_model_routing_selectors_stripping_and_disambiguation
                 make_sample_group("tts-a", "la-1", "Qwen3-TTS", 0, 0),
                 make_sample_group("tts-b", "lb-1", "Qwen3-TTS", 0, 0),
             ],
+            agent: None,
         }],
     };
     app.store.ingest(&dup_sample);
