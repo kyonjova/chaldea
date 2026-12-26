@@ -91,7 +91,7 @@ fn extract_and_strip_model_query(uri: &axum::http::Uri) -> (Option<String>, Opti
 
 fn extract_header_model_selector(headers: &HeaderMap) -> Option<String> {
     headers
-        .get("x-chaldea-model")
+        .get(chaldea_prism::headers::HEADER_CHALDEA_MODEL)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())

@@ -198,7 +198,7 @@ pub(super) fn build_buffered_response(
     }
     builder = builder.header(header::CONTENT_LENGTH, body.len().to_string());
     if let Ok(hv) = HeaderValue::from_str(group) {
-        builder = builder.header("x-chaldea-group", hv);
+        builder = builder.header(chaldea_prism::headers::HEADER_CHALDEA_GROUP, hv);
     }
     builder.body(Body::from(body)).unwrap_or_else(|_| {
         openai_error(

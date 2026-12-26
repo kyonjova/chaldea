@@ -1,0 +1,473 @@
+//! gRPC 5-byte length-prefixed framing helpers, `ContinuationService` RPC taxonomy,
+//! and incremental zero-copy-header `GrpcFrameTap`.
+
+use http::{HeaderMap, header};
+
+/// HTTP/2 path prefix for `flare.continuations.v1.ContinuationService`.
+pub const GRPC_CONTINUATIONS_PREFIX: &str = "/flare.continuations.v1.ContinuationService/";
+
+/// Bounded per-frame tap limit when buffering uncompressed gRPC frames (16 MiB).
+pub const MAX_TAP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+// Standard gRPC status codes (gRPC over HTTP/2 PROTOCOL-HTTP2).
+pub const GRPC_STATUS_OK: u8 = 0;
+pub const GRPC_STATUS_INVALID_ARGUMENT: u8 = 3;
+pub const GRPC_STATUS_DEADLINE_EXCEEDED: u8 = 4;
+pub const GRPC_STATUS_NOT_FOUND: u8 = 5;
+pub const GRPC_STATUS_RESOURCE_EXHAUSTED: u8 = 8;
+pub const GRPC_STATUS_FAILED_PRECONDITION: u8 = 9;
+pub const GRPC_STATUS_UNIMPLEMENTED: u8 = 12;
+pub const GRPC_STATUS_INTERNAL: u8 = 13;
+pub const GRPC_STATUS_UNAVAILABLE: u8 = 14;
+pub const GRPC_STATUS_UNAUTHENTICATED: u8 = 16;
+
+/// Known RPC methods on `flare.continuations.v1.ContinuationService`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContinuationRpc {
+    GetCapabilities,
+    CreateContinuation,
+    GetContinuation,
+    DeleteContinuation,
+    Append,
+    Session,
+}
+
+impl ContinuationRpc {
+    /// Parse a method name (without the service prefix).
+    pub fn from_method(method: &str) -> Option<Self> {
+        match method {
+            "GetCapabilities" => Some(Self::GetCapabilities),
+            "CreateContinuation" => Some(Self::CreateContinuation),
+            "GetContinuation" => Some(Self::GetContinuation),
+            "DeleteContinuation" => Some(Self::DeleteContinuation),
+            "Append" => Some(Self::Append),
+            "Session" => Some(Self::Session),
+            _ => None,
+        }
+    }
+
+    /// Parse a full HTTP/2 request path under `GRPC_CONTINUATIONS_PREFIX`.
+    pub fn from_path(path: &str) -> Option<Self> {
+        path.strip_prefix(GRPC_CONTINUATIONS_PREFIX)
+            .and_then(Self::from_method)
+    }
+
+    /// Return the wire method name (without the service prefix).
+    pub fn method_name(self) -> &'static str {
+        match self {
+            Self::GetCapabilities => "GetCapabilities",
+            Self::CreateContinuation => "CreateContinuation",
+            Self::GetContinuation => "GetContinuation",
+            Self::DeleteContinuation => "DeleteContinuation",
+            Self::Append => "Append",
+            Self::Session => "Session",
+        }
+    }
+
+    /// Return `true` for client-streaming or bidirectional-streaming RPCs.
+    pub fn is_streaming(self) -> bool {
+        matches!(self, Self::Append | Self::Session)
+    }
+}
+
+/// Return `true` if `Content-Type` is `application/grpc`, `application/grpc+*`,
+/// or `application/grpc;*` (ASCII case-insensitive).
+pub fn is_grpc_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let trimmed = ct.trim();
+            let bytes = trimmed.as_bytes();
+            bytes.len() >= 16
+                && bytes[..16].eq_ignore_ascii_case(b"application/grpc")
+                && bytes.get(16).is_none_or(|&b| b == b'+' || b == b';')
+        })
+}
+
+/// Percent-encode a `grpc-message` header/trailer value per gRPC over HTTP/2
+/// (`PROTOCOL-HTTP2`). Escapes `%`, spaces, control characters, and non-ASCII
+/// bytes as uppercase `%XX`.
+pub fn percent_encode_grpc_message(msg: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(msg.len());
+    for &b in msg.as_bytes() {
+        if (0x21..=0x7E).contains(&b) && b != b'%' {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Borrowed view of the first 5-byte length-prefixed gRPC frame in a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrpcFramePeek<'a> {
+    Uncompressed(&'a [u8]),
+    Compressed,
+}
+
+/// Inspect the first gRPC 5-byte length-prefixed frame in `frame` without copying.
+/// Returns `None` if the header or payload is truncated or the compression flag is invalid.
+pub fn peek_grpc_frame(frame: &[u8]) -> Option<GrpcFramePeek<'_>> {
+    if frame.len() < 5 {
+        return None;
+    }
+    let compressed = frame[0];
+    let len = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
+    let end = 5usize.checked_add(len)?;
+    if frame.len() < end {
+        return None;
+    }
+    match compressed {
+        0 => Some(GrpcFramePeek::Uncompressed(&frame[5..end])),
+        1 => Some(GrpcFramePeek::Compressed),
+        _ => None,
+    }
+}
+
+/// Event emitted by [`GrpcFrameTap::feed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapFrameEvent<'a> {
+    /// Complete uncompressed protobuf frame payload (`compressed == 0`, `len <= MAX_TAP_FRAME_BYTES`).
+    Uncompressed(&'a [u8]),
+    /// Frame with `compressed == 1`; its `len` payload bytes are skipped without buffering.
+    SkippedCompressed { len: usize },
+    /// Uncompressed frame with `len > MAX_TAP_FRAME_BYTES`; its `len` payload bytes are skipped without buffering.
+    SkippedOversized { len: usize },
+    /// Frame with invalid compression flag (`> 1`); the tap transitions permanently to poisoned state.
+    MalformedCompressionFlag(u8),
+}
+
+#[derive(Debug)]
+enum TapState {
+    Header { buf: [u8; 5], len: usize },
+    Payload { buf: Vec<u8>, remaining: usize },
+    Skip { remaining: usize },
+    Poisoned,
+}
+
+/// Incremental gRPC 5-byte frame tap that handles arbitrary HTTP/2 chunk boundaries
+/// without delaying pass-through streaming.
+#[derive(Debug)]
+pub struct GrpcFrameTap {
+    state: TapState,
+}
+
+impl Default for GrpcFrameTap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GrpcFrameTap {
+    /// Create a fresh gRPC frame tap positioned at the start of a stream.
+    pub fn new() -> Self {
+        Self {
+            state: TapState::Header {
+                buf: [0u8; 5],
+                len: 0,
+            },
+        }
+    }
+
+    /// Return `true` after a malformed compression flag (`> 1`) permanently poisoned the tap.
+    pub fn is_poisoned(&self) -> bool {
+        matches!(self.state, TapState::Poisoned)
+    }
+
+    /// Feed an incoming HTTP/2 DATA chunk into the tap, invoking `on_event` for each
+    /// completed or skipped frame.
+    pub fn feed<F>(&mut self, mut chunk: &[u8], mut on_event: F)
+    where
+        F: FnMut(TapFrameEvent<'_>),
+    {
+        while !chunk.is_empty() {
+            match &mut self.state {
+                TapState::Poisoned => return,
+                TapState::Header { buf, len } => {
+                    let take = (5 - *len).min(chunk.len());
+                    buf[*len..*len + take].copy_from_slice(&chunk[..take]);
+                    *len += take;
+                    chunk = &chunk[take..];
+                    if *len == 5 {
+                        let compressed = buf[0];
+                        let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                        match compressed {
+                            0 => {
+                                if msg_len == 0 {
+                                    on_event(TapFrameEvent::Uncompressed(&[]));
+                                    self.state = TapState::Header {
+                                        buf: [0u8; 5],
+                                        len: 0,
+                                    };
+                                } else if msg_len <= MAX_TAP_FRAME_BYTES {
+                                    self.state = TapState::Payload {
+                                        buf: Vec::with_capacity(msg_len.min(4096)),
+                                        remaining: msg_len,
+                                    };
+                                } else {
+                                    on_event(TapFrameEvent::SkippedOversized { len: msg_len });
+                                    self.state = TapState::Skip { remaining: msg_len };
+                                }
+                            }
+                            1 => {
+                                on_event(TapFrameEvent::SkippedCompressed { len: msg_len });
+                                if msg_len == 0 {
+                                    self.state = TapState::Header {
+                                        buf: [0u8; 5],
+                                        len: 0,
+                                    };
+                                } else {
+                                    self.state = TapState::Skip { remaining: msg_len };
+                                }
+                            }
+                            flag => {
+                                self.state = TapState::Poisoned;
+                                on_event(TapFrameEvent::MalformedCompressionFlag(flag));
+                                return;
+                            }
+                        }
+                    }
+                }
+                TapState::Payload { buf, remaining } => {
+                    let take = (*remaining).min(chunk.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    *remaining -= take;
+                    chunk = &chunk[take..];
+                    if *remaining == 0 {
+                        on_event(TapFrameEvent::Uncompressed(buf));
+                        self.state = TapState::Header {
+                            buf: [0u8; 5],
+                            len: 0,
+                        };
+                    }
+                }
+                TapState::Skip { remaining } => {
+                    let take = (*remaining).min(chunk.len());
+                    *remaining -= take;
+                    chunk = &chunk[take..];
+                    if *remaining == 0 {
+                        self.state = TapState::Header {
+                            buf: [0u8; 5],
+                            len: 0,
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::HeaderValue;
+
+    fn frame(compressed: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(compressed);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn continuation_rpc_classification_and_paths() {
+        assert_eq!(
+            ContinuationRpc::from_path(
+                "/flare.continuations.v1.ContinuationService/GetCapabilities"
+            ),
+            Some(ContinuationRpc::GetCapabilities)
+        );
+        assert_eq!(
+            ContinuationRpc::from_method("CreateContinuation"),
+            Some(ContinuationRpc::CreateContinuation)
+        );
+        assert_eq!(
+            ContinuationRpc::from_method("Append"),
+            Some(ContinuationRpc::Append)
+        );
+        assert_eq!(
+            ContinuationRpc::from_method("Session"),
+            Some(ContinuationRpc::Session)
+        );
+        assert_eq!(ContinuationRpc::from_method("Unknown"), None);
+        assert_eq!(ContinuationRpc::from_path("/other/Session"), None);
+
+        assert!(!ContinuationRpc::GetCapabilities.is_streaming());
+        assert!(!ContinuationRpc::CreateContinuation.is_streaming());
+        assert!(!ContinuationRpc::GetContinuation.is_streaming());
+        assert!(!ContinuationRpc::DeleteContinuation.is_streaming());
+        assert!(ContinuationRpc::Append.is_streaming());
+        assert!(ContinuationRpc::Session.is_streaming());
+        assert_eq!(ContinuationRpc::Session.method_name(), "Session");
+    }
+
+    #[test]
+    fn grpc_content_type_and_percent_encoding() {
+        for ct in [
+            "application/grpc",
+            "APPLICATION/GRPC",
+            "application/grpc+proto",
+            "application/grpc; charset=utf-8",
+            "  application/grpc+proto  ",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
+            assert!(is_grpc_content_type(&h), "expected grpc ct for {ct}");
+        }
+        for ct in [
+            "application/json",
+            "application/grpc-web",
+            "application/grpcfoo",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
+            assert!(!is_grpc_content_type(&h), "expected non-grpc ct for {ct}");
+        }
+
+        assert_eq!(
+            percent_encode_grpc_message("bad 100% input\n✓"),
+            "bad%20100%25%20input%0A%E2%9C%93"
+        );
+    }
+
+    #[test]
+    fn peek_grpc_frame_handles_uncompressed_compressed_and_malformed() {
+        let f0 = frame(0, b"hello");
+        assert_eq!(
+            peek_grpc_frame(&f0),
+            Some(GrpcFramePeek::Uncompressed(b"hello"))
+        );
+        let f1 = frame(1, b"gzipped");
+        assert_eq!(peek_grpc_frame(&f1), Some(GrpcFramePeek::Compressed));
+        assert_eq!(peek_grpc_frame(&[0, 0, 0, 0]), None);
+        assert_eq!(peek_grpc_frame(&[0, 0, 0, 0, 5, b'a']), None);
+        assert_eq!(peek_grpc_frame(&[2, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn tap_handles_one_byte_splits_and_multiple_frames_per_chunk() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame(0, b"first"));
+        stream.extend_from_slice(&frame(0, b""));
+        stream.extend_from_slice(&frame(0, b"third-payload"));
+
+        // 1 byte at a time across every header and payload byte.
+        let mut tap = GrpcFrameTap::new();
+        let mut got = Vec::new();
+        for b in &stream {
+            tap.feed(std::slice::from_ref(b), |ev| match ev {
+                TapFrameEvent::Uncompressed(p) => got.push(p.to_vec()),
+                other => panic!("unexpected event: {other:?}"),
+            });
+        }
+        assert!(!tap.is_poisoned());
+        assert_eq!(
+            got,
+            vec![b"first".to_vec(), Vec::new(), b"third-payload".to_vec()]
+        );
+
+        // All frames in a single chunk.
+        let mut tap2 = GrpcFrameTap::new();
+        let mut got2 = Vec::new();
+        tap2.feed(&stream, |ev| match ev {
+            TapFrameEvent::Uncompressed(p) => got2.push(p.to_vec()),
+            other => panic!("unexpected event: {other:?}"),
+        });
+        assert_eq!(got2, got);
+    }
+
+    #[test]
+    fn tap_skips_compressed_frame_accurately_and_resumes_next_frame() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame(1, b"compressed-body-bytes"));
+        stream.extend_from_slice(&frame(1, b""));
+        stream.extend_from_slice(&frame(0, b"after-compressed"));
+
+        let mut tap = GrpcFrameTap::new();
+        let mut events = Vec::new();
+        for chunk in stream.chunks(3) {
+            tap.feed(chunk, |ev| match ev {
+                TapFrameEvent::Uncompressed(p) => {
+                    events.push(format!("ok:{}", std::str::from_utf8(p).unwrap()))
+                }
+                TapFrameEvent::SkippedCompressed { len } => events.push(format!("comp:{len}")),
+                other => panic!("unexpected event: {other:?}"),
+            });
+        }
+        assert!(!tap.is_poisoned());
+        assert_eq!(events, vec!["comp:21", "comp:0", "ok:after-compressed"]);
+    }
+
+    #[test]
+    fn tap_skips_oversized_frame_without_buffering_and_resumes_next_frame() {
+        let oversized_len = MAX_TAP_FRAME_BYTES + 17;
+        let mut header = [0u8; 5];
+        header[0] = 0;
+        header[1..5].copy_from_slice(&(oversized_len as u32).to_be_bytes());
+
+        let mut tap = GrpcFrameTap::new();
+        let mut events = Vec::new();
+        tap.feed(&header, |ev| match ev {
+            TapFrameEvent::SkippedOversized { len } => events.push(format!("big:{len}")),
+            other => panic!("unexpected event: {other:?}"),
+        });
+        assert_eq!(events, vec![format!("big:{oversized_len}")]);
+
+        // Feed the oversized payload in 1 MiB slices without allocating oversized_len bytes.
+        let zero_block = vec![0u8; 1024 * 1024];
+        let mut rem = oversized_len;
+        while rem > 0 {
+            let take = rem.min(zero_block.len());
+            tap.feed(&zero_block[..take], |ev| {
+                panic!("unexpected event while skipping oversized payload: {ev:?}");
+            });
+            rem -= take;
+        }
+
+        // Next valid frame immediately after the oversized frame parses cleanly.
+        let next = frame(0, b"recovered");
+        tap.feed(&next, |ev| match ev {
+            TapFrameEvent::Uncompressed(p) => {
+                events.push(format!("ok:{}", std::str::from_utf8(p).unwrap()));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        });
+        assert!(!tap.is_poisoned());
+        assert_eq!(
+            events,
+            vec![format!("big:{oversized_len}"), "ok:recovered".to_owned()]
+        );
+    }
+
+    #[test]
+    fn tap_poisons_permanently_on_malformed_compression_flag() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame(0, b"before"));
+        stream.extend_from_slice(&frame(2, b"corrupt"));
+        stream.extend_from_slice(&frame(0, b"ignored-after"));
+
+        let mut tap = GrpcFrameTap::new();
+        let mut events = Vec::new();
+        tap.feed(&stream, |ev| match ev {
+            TapFrameEvent::Uncompressed(p) => {
+                events.push(format!("ok:{}", std::str::from_utf8(p).unwrap()));
+            }
+            TapFrameEvent::MalformedCompressionFlag(flag) => events.push(format!("bad:{flag}")),
+            other => panic!("unexpected event: {other:?}"),
+        });
+        assert!(tap.is_poisoned());
+        assert_eq!(events, vec!["ok:before", "bad:2"]);
+
+        // Subsequent chunks are completely ignored.
+        tap.feed(&frame(0, b"still-ignored"), |ev| {
+            panic!("poisoned tap emitted event: {ev:?}");
+        });
+        assert!(tap.is_poisoned());
+    }
+}

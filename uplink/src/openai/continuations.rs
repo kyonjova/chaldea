@@ -20,9 +20,30 @@ use super::proxy::{
 };
 use super::*;
 
+use chaldea_prism::grpc::{
+    ContinuationRpc, GrpcFrameTap, TapFrameEvent, percent_encode_grpc_message,
+};
+pub(super) use chaldea_prism::grpc::{
+    GRPC_CONTINUATIONS_PREFIX, GRPC_STATUS_DEADLINE_EXCEEDED, GRPC_STATUS_FAILED_PRECONDITION,
+    GRPC_STATUS_INTERNAL, GRPC_STATUS_INVALID_ARGUMENT, GRPC_STATUS_NOT_FOUND,
+    GRPC_STATUS_RESOURCE_EXHAUSTED, GRPC_STATUS_UNAUTHENTICATED, GRPC_STATUS_UNAVAILABLE,
+    GRPC_STATUS_UNIMPLEMENTED, GrpcFramePeek, is_grpc_content_type, peek_grpc_frame,
+};
+use chaldea_prism::headers::{
+    HEADER_CHALDEA_GROUP, HEADER_CHALDEA_MODEL, is_browser_origin_header, is_hop_by_hop_header,
+    is_request_framing_header,
+};
+use chaldea_prism::proto::{
+    is_valid_continuation_id, peek_create_response_id, peek_request_continuation_id,
+};
+#[cfg(test)]
+pub(super) use chaldea_prism::proto::{
+    peek_append_parent_id, peek_continuation_id, peek_session_start_parent_id,
+};
+pub(super) use chaldea_prism::proto::{peek_append_response_id, peek_session_turn_completed_id};
+
 pub(super) const MAX_CONTINUATION_ENTRIES: usize = 2048;
 pub(super) const CONTINUATION_IDLE_TTL: Duration = Duration::from_secs(3600);
-pub(super) const GRPC_CONTINUATIONS_PREFIX: &str = "/flare.continuations.v1.ContinuationService/";
 
 /// Bounded buffer limit for unary requests and frame 1 peeking on streaming RPCs (64 MiB).
 const MAX_GRPC_FIRST_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -31,20 +52,6 @@ const GRPC_INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// HTTP/2 server limits on `:7979` to bound per-connection memory and stream fan-out.
 const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 256;
 const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
-/// Bounded per-frame tap limit when inspecting downstream response metadata frames (16 MiB).
-const MAX_TAP_FRAME_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CONTINUATION_ID_LEN: usize = 256;
-
-// Standard gRPC status codes (RFC / gRPC PROTOCOL-HTTP2).
-pub(super) const GRPC_STATUS_INVALID_ARGUMENT: u8 = 3;
-pub(super) const GRPC_STATUS_DEADLINE_EXCEEDED: u8 = 4;
-pub(super) const GRPC_STATUS_NOT_FOUND: u8 = 5;
-pub(super) const GRPC_STATUS_RESOURCE_EXHAUSTED: u8 = 8;
-pub(super) const GRPC_STATUS_FAILED_PRECONDITION: u8 = 9;
-pub(super) const GRPC_STATUS_UNIMPLEMENTED: u8 = 12;
-pub(super) const GRPC_STATUS_INTERNAL: u8 = 13;
-pub(super) const GRPC_STATUS_UNAVAILABLE: u8 = 14;
-pub(super) const GRPC_STATUS_UNAUTHENTICATED: u8 = 16;
 
 #[derive(Clone, Debug)]
 pub(super) struct ContinuationEntry {
@@ -130,260 +137,10 @@ impl ContinuationRegistry {
     }
 }
 
-fn is_valid_continuation_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_CONTINUATION_ID_LEN
-        && id.bytes().all(|b| b.is_ascii_graphic())
-}
-
-// ---- Bounds-checked gRPC 5-byte framing & minimal protobuf wire-tag peeker ----
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum GrpcFramePeek<'a> {
-    Uncompressed(&'a [u8]),
-    Compressed,
-}
-
-/// Inspect the first gRPC 5-byte length-prefixed frame in `frame` without copying.
-/// Returns `None` if the frame header or payload is truncated or the compression flag is invalid.
-pub(super) fn peek_grpc_frame(frame: &[u8]) -> Option<GrpcFramePeek<'_>> {
-    if frame.len() < 5 {
-        return None;
-    }
-    let compressed = frame[0];
-    let len = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
-    let end = 5usize.checked_add(len)?;
-    if frame.len() < end {
-        return None;
-    }
-    match compressed {
-        0 => Some(GrpcFramePeek::Uncompressed(&frame[5..end])),
-        1 => Some(GrpcFramePeek::Compressed),
-        _ => None,
-    }
-}
-
-/// Decode a standard unsigned protobuf base-128 varint (at most 10 bytes), returning
-/// `(value, next_pos)`. Rejects truncated or oversized (> 10 byte) varints without panicking.
-fn read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
-    let mut val = 0u64;
-    for shift in 0..10u32 {
-        let byte = *buf.get(pos)?;
-        pos += 1;
-        // On the 10th byte only bit 0 is valid for a 64-bit varint.
-        if shift == 9 && byte > 1 {
-            return None;
-        }
-        val |= u64::from(byte & 0x7f) << (shift * 7);
-        if (byte & 0x80) == 0 {
-            return Some((val, pos));
-        }
-    }
-    None
-}
-
-/// Walk all wire fields in a protobuf message slice, invoking `on_len_field(slice)` for every
-/// length-delimited (wire type 2) occurrence matching `target_field`. Unknown fields (varint,
-/// 64-bit, length-delimited, 32-bit) are skipped safely; malformed wire types or out-of-bounds
-/// lengths abort cleanly and return `false`.
-fn visit_len_fields<'a, F>(msg: &'a [u8], target_field: u32, mut on_len_field: F) -> bool
-where
-    F: FnMut(&'a [u8]),
-{
-    let mut pos = 0usize;
-    while pos < msg.len() {
-        let Some((key, next)) = read_varint(msg, pos) else {
-            return false;
-        };
-        pos = next;
-        let field_num = key >> 3;
-        let wire_type = (key & 0x07) as u8;
-        if field_num == 0 || field_num > u64::from(u32::MAX) {
-            return false;
-        }
-        match wire_type {
-            0 => {
-                // Varint
-                let Some((_, next)) = read_varint(msg, pos) else {
-                    return false;
-                };
-                pos = next;
-            }
-            1 => {
-                // 64-bit fixed
-                let Some(end) = pos.checked_add(8) else {
-                    return false;
-                };
-                if end > msg.len() {
-                    return false;
-                }
-                pos = end;
-            }
-            2 => {
-                // Length-delimited
-                let Some((len_u64, next)) = read_varint(msg, pos) else {
-                    return false;
-                };
-                let Ok(len) = usize::try_from(len_u64) else {
-                    return false;
-                };
-                let Some(end) = next.checked_add(len) else {
-                    return false;
-                };
-                if end > msg.len() {
-                    return false;
-                }
-                if field_num as u32 == target_field {
-                    on_len_field(&msg[next..end]);
-                }
-                pos = end;
-            }
-            5 => {
-                // 32-bit fixed
-                let Some(end) = pos.checked_add(4) else {
-                    return false;
-                };
-                if end > msg.len() {
-                    return false;
-                }
-                pos = end;
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
-/// Extract the last non-empty valid UTF-8 string from length-delimited field `field_num`
-/// (following protobuf merge last-wins semantics).
-fn peek_string_field(msg: &[u8], field_num: u32) -> Option<String> {
-    let mut found: Option<&[u8]> = None;
-    if !visit_len_fields(msg, field_num, |slice| {
-        found = Some(slice);
-    }) {
-        return None;
-    }
-    let slice = found?;
-    let s = std::str::from_utf8(slice).ok()?;
-    (!s.is_empty()).then(|| s.to_owned())
-}
-
-/// Peek direct field `1` (`continuation_id`) from `GetContinuationRequest`,
-/// `DeleteContinuationRequest`, or `ContinuationInfo`.
-pub(super) fn peek_continuation_id(msg: &[u8]) -> Option<String> {
-    let id = peek_string_field(msg, 1)?;
-    is_valid_continuation_id(&id).then_some(id)
-}
-
-/// Peek `continuation_id` from `CreateContinuation` response (`ContinuationInfo` field `1`,
-/// with fallback to a wrapped `field 1 -> field 1` message if present).
-fn peek_create_response_id(msg: &[u8]) -> Option<String> {
-    if let Some(id) = peek_continuation_id(msg) {
-        return Some(id);
-    }
-    let mut found: Option<String> = None;
-    if !visit_len_fields(msg, 1, |sub| {
-        if let Some(id) = peek_continuation_id(sub) {
-            found = Some(id);
-        }
-    }) {
-        return None;
-    }
-    found
-}
-
-/// Peek `AppendRequest` field `1` (`AppendHeader`) -> field `1` (`parent_continuation_id`).
-pub(super) fn peek_append_parent_id(msg: &[u8]) -> Option<String> {
-    let mut found: Option<String> = None;
-    if !visit_len_fields(msg, 1, |header| {
-        if let Some(id) = peek_continuation_id(header) {
-            found = Some(id);
-        }
-    }) {
-        return None;
-    }
-    found
-}
-
-/// Peek `AppendResponse` field `1` (`ContinuationInfo`) -> field `1` (`continuation_id`).
-pub(super) fn peek_append_response_id(msg: &[u8]) -> Option<String> {
-    let mut found: Option<String> = None;
-    if !visit_len_fields(msg, 1, |info| {
-        if let Some(id) = peek_continuation_id(info) {
-            found = Some(id);
-        }
-    }) {
-        return None;
-    }
-    found
-}
-
-/// Peek `SessionClientEvent` field `1` (`StartTurn`) -> field `1` (`parent_continuation_id`).
-/// Returns `None` when `parent_continuation_id` is absent or empty (root turn).
-pub(super) fn peek_session_start_parent_id(msg: &[u8]) -> Option<String> {
-    let mut found: Option<String> = None;
-    if !visit_len_fields(msg, 1, |start_turn| {
-        if let Some(id) = peek_continuation_id(start_turn) {
-            found = Some(id);
-        }
-    }) {
-        return None;
-    }
-    found
-}
-
-/// Peek `SessionServerEvent` field `6` (`TurnCompleted`) -> field `1` (`ContinuationInfo`) ->
-/// field `1` (`continuation_id`).
-pub(super) fn peek_session_turn_completed_id(msg: &[u8]) -> Option<String> {
-    let mut found: Option<String> = None;
-    if !visit_len_fields(msg, 6, |turn_completed| {
-        let _ = visit_len_fields(turn_completed, 1, |info| {
-            if let Some(id) = peek_continuation_id(info) {
-                found = Some(id);
-            }
-        });
-    }) {
-        return None;
-    }
-    found
-}
-
-// ---- gRPC header detection, percent-encoding, and Trailers-Only error helpers ----
-
-pub(super) fn is_grpc_content_type(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            let trimmed = ct.trim();
-            trimmed.len() >= 16
-                && trimmed[..16].eq_ignore_ascii_case("application/grpc")
-                && trimmed
-                    .as_bytes()
-                    .get(16)
-                    .is_none_or(|&b| b == b'+' || b == b';')
-        })
-}
+// ---- gRPC request detection and Trailers-Only error helpers ----
 
 pub(super) fn is_grpc_request<B>(req: &axum::http::Request<B>) -> bool {
     is_grpc_content_type(req.headers()) || req.uri().path().starts_with(GRPC_CONTINUATIONS_PREFIX)
-}
-
-/// Percent-encode a `grpc-message` value per gRPC over HTTP/2 (`PROTOCOL-HTTP2`).
-/// Escapes `%`, spaces, control characters, and non-ASCII bytes as `%XX` uppercase hex.
-fn percent_encode_grpc_message(msg: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(msg.len());
-    for &b in msg.as_bytes() {
-        if (0x21..=0x7E).contains(&b) && b != b'%' {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
 }
 
 /// Build a valid gRPC Trailers-Only error response (`200 OK`, `content-type: application/grpc`,
@@ -433,71 +190,19 @@ async fn http_error_response_to_grpc(resp: Response) -> Response {
     grpc_error_response(grpc_code, &msg)
 }
 
-// ---- RPC classification & routing ----
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ContinuationRpc {
-    GetCapabilities,
-    CreateContinuation,
-    GetContinuation,
-    DeleteContinuation,
-    Append,
-    Session,
-}
-
-impl ContinuationRpc {
-    fn from_method(method: &str) -> Option<Self> {
-        match method {
-            "GetCapabilities" => Some(Self::GetCapabilities),
-            "CreateContinuation" => Some(Self::CreateContinuation),
-            "GetContinuation" => Some(Self::GetContinuation),
-            "DeleteContinuation" => Some(Self::DeleteContinuation),
-            "Append" => Some(Self::Append),
-            "Session" => Some(Self::Session),
-            _ => None,
-        }
-    }
-
-    fn is_streaming(self) -> bool {
-        matches!(self, Self::Append | Self::Session)
-    }
-}
+// ---- RPC header filtering & routing ----
 
 fn is_stripped_grpc_request_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-connection"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-            | "content-length"
-            | "expect"
-            | "te"
-            | "authorization"
-            | "x-api-key"
-            | "x-chaldea-model"
-            | "origin"
-            | "sec-fetch-site"
-            | "sec-fetch-mode"
-            | "sec-fetch-dest"
-    )
+    is_hop_by_hop_header(name)
+        || is_request_framing_header(name)
+        || is_browser_origin_header(name)
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case(HEADER_CHALDEA_MODEL)
 }
 
 fn is_stripped_grpc_response_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-connection"
-            | "transfer-encoding"
-            | "upgrade"
-            | "te"
-            | "x-chaldea-group"
-    )
+    is_hop_by_hop_header(name) || name.eq_ignore_ascii_case(HEADER_CHALDEA_GROUP)
 }
 
 fn active_text_targets(targets: &[RouteTarget]) -> Vec<RouteTarget> {
@@ -575,7 +280,7 @@ async fn resolve_unpinned_targets(
     uri: &axum::http::Uri,
 ) -> Result<Vec<RouteTarget>, Box<Response>> {
     let explicit_model = headers
-        .get("x-chaldea-model")
+        .get(HEADER_CHALDEA_MODEL)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -881,91 +586,6 @@ impl Drop for AbortOnDrop {
     }
 }
 
-// ---- Incremental zero-delay downstream gRPC frame tap ----
-
-enum TapState {
-    Header { buf: [u8; 5], len: usize },
-    Payload { buf: Vec<u8>, remaining: usize },
-    Skip { remaining: usize },
-}
-
-struct GrpcFrameTap {
-    state: TapState,
-}
-
-impl Default for GrpcFrameTap {
-    fn default() -> Self {
-        Self {
-            state: TapState::Header {
-                buf: [0u8; 5],
-                len: 0,
-            },
-        }
-    }
-}
-
-impl GrpcFrameTap {
-    fn feed<F>(&mut self, mut chunk: &[u8], mut on_uncompressed_frame: F)
-    where
-        F: FnMut(&[u8]),
-    {
-        while !chunk.is_empty() {
-            match &mut self.state {
-                TapState::Header { buf, len } => {
-                    let take = (5 - *len).min(chunk.len());
-                    buf[*len..*len + take].copy_from_slice(&chunk[..take]);
-                    *len += take;
-                    chunk = &chunk[take..];
-                    if *len == 5 {
-                        let compressed = buf[0];
-                        let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-                        if msg_len == 0 {
-                            if compressed == 0 {
-                                on_uncompressed_frame(&[]);
-                            }
-                            self.state = TapState::Header {
-                                buf: [0u8; 5],
-                                len: 0,
-                            };
-                        } else if compressed == 0 && msg_len <= MAX_TAP_FRAME_BYTES {
-                            self.state = TapState::Payload {
-                                buf: Vec::with_capacity(msg_len.min(4096)),
-                                remaining: msg_len,
-                            };
-                        } else {
-                            self.state = TapState::Skip { remaining: msg_len };
-                        }
-                    }
-                }
-                TapState::Payload { buf, remaining } => {
-                    let take = (*remaining).min(chunk.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    *remaining -= take;
-                    chunk = &chunk[take..];
-                    if *remaining == 0 {
-                        on_uncompressed_frame(buf);
-                        self.state = TapState::Header {
-                            buf: [0u8; 5],
-                            len: 0,
-                        };
-                    }
-                }
-                TapState::Skip { remaining } => {
-                    let take = (*remaining).min(chunk.len());
-                    *remaining -= take;
-                    chunk = &chunk[take..];
-                    if *remaining == 0 {
-                        self.state = TapState::Header {
-                            buf: [0u8; 5],
-                            len: 0,
-                        };
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[allow(dead_code)]
 enum GrpcLifecycleGuard {
     Streaming(Arc<ActiveStreamGuard>),
@@ -1014,30 +634,35 @@ impl<S: Unpin> HttpBody for GrpcResponseBody<S> {
                     let rank0_url = &this.rank0_url;
                     let instance_epoch = &this.instance_epoch;
                     let pending_register_id = &mut this.pending_register_id;
-                    this.tap.feed(data, |msg| match rpc {
-                        ContinuationRpc::CreateContinuation => {
-                            if let Some(id) = peek_create_response_id(msg) {
-                                *pending_register_id = Some(id);
+                    this.tap.feed(data, |event| {
+                        let TapFrameEvent::Uncompressed(msg) = event else {
+                            return;
+                        };
+                        match rpc {
+                            ContinuationRpc::CreateContinuation => {
+                                if let Some(id) = peek_create_response_id(msg) {
+                                    *pending_register_id = Some(id);
+                                }
                             }
-                        }
-                        ContinuationRpc::Append => {
-                            if let Some(id) = peek_append_response_id(msg) {
-                                *pending_register_id = Some(id);
+                            ContinuationRpc::Append => {
+                                if let Some(id) = peek_append_response_id(msg) {
+                                    *pending_register_id = Some(id);
+                                }
                             }
-                        }
-                        ContinuationRpc::Session => {
-                            if let Some(id) = peek_session_turn_completed_id(msg) {
-                                registry.record(
-                                    id,
-                                    group.clone(),
-                                    rank0_url.clone(),
-                                    instance_epoch.clone(),
-                                );
+                            ContinuationRpc::Session => {
+                                if let Some(id) = peek_session_turn_completed_id(msg) {
+                                    registry.record(
+                                        id,
+                                        group.clone(),
+                                        rank0_url.clone(),
+                                        instance_epoch.clone(),
+                                    );
+                                }
                             }
+                            ContinuationRpc::GetCapabilities
+                            | ContinuationRpc::GetContinuation
+                            | ContinuationRpc::DeleteContinuation => {}
                         }
-                        ContinuationRpc::GetCapabilities
-                        | ContinuationRpc::GetContinuation
-                        | ContinuationRpc::DeleteContinuation => {}
                     });
                 } else if let Some(trailers) = frame.trailers_ref() {
                     this.saw_trailers = true;
@@ -1261,7 +886,7 @@ fn build_downstream_grpc_response<S: Unpin + Send + 'static>(
         )
     });
     if let Ok(hv) = HeaderValue::from_str(&target.group) {
-        resp.headers_mut().insert("x-chaldea-group", hv);
+        resp.headers_mut().insert(HEADER_CHALDEA_GROUP, hv);
     }
     resp
 }
@@ -1298,7 +923,7 @@ pub(super) async fn proxy_continuations_grpc(
 
         let pinned_id: Option<String> = match peek_grpc_frame(&first.prefix) {
             Some(GrpcFramePeek::Uncompressed(msg)) => match rpc {
-                ContinuationRpc::Append => match peek_append_parent_id(msg) {
+                ContinuationRpc::Append => match peek_request_continuation_id(rpc, msg) {
                     Some(id) => Some(id),
                     None => {
                         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -1308,7 +933,7 @@ pub(super) async fn proxy_continuations_grpc(
                         );
                     }
                 },
-                ContinuationRpc::Session => peek_session_start_parent_id(msg),
+                ContinuationRpc::Session => peek_request_continuation_id(rpc, msg),
                 _ => None,
             },
             Some(GrpcFramePeek::Compressed) => None,
@@ -1432,16 +1057,18 @@ pub(super) async fn proxy_continuations_grpc(
     let pinned_id: Option<String> = match rpc {
         ContinuationRpc::GetContinuation | ContinuationRpc::DeleteContinuation => {
             match peek_grpc_frame(&req_bytes) {
-                Some(GrpcFramePeek::Uncompressed(msg)) => match peek_continuation_id(msg) {
-                    Some(id) => Some(id),
-                    None => {
-                        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                        return grpc_error_response(
-                            GRPC_STATUS_NOT_FOUND,
-                            "continuation not found",
-                        );
+                Some(GrpcFramePeek::Uncompressed(msg)) => {
+                    match peek_request_continuation_id(rpc, msg) {
+                        Some(id) => Some(id),
+                        None => {
+                            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                            return grpc_error_response(
+                                GRPC_STATUS_NOT_FOUND,
+                                "continuation not found",
+                            );
+                        }
                     }
-                },
+                }
                 Some(GrpcFramePeek::Compressed) => None,
                 None => {
                     app.openai.errors_total.fetch_add(1, Ordering::Relaxed);

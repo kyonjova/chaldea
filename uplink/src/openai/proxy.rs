@@ -1,3 +1,4 @@
+use super::multipart::{MultipartScan, rewrite_multipart_model_ranges};
 use super::*;
 
 fn order_by_load<'a>(matches: Vec<&'a RouteTarget>, rr: &AtomicUsize) -> Vec<&'a RouteTarget> {
@@ -196,27 +197,12 @@ pub(super) fn extract_hotswap_caller(
 }
 
 fn is_hop_by_hop_or_stripped(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-            | "content-length"
-            | "expect"
-            | "authorization"
-            | "x-api-key"
-            | "x-chaldea-model"
-            | "origin"
-            | "sec-fetch-site"
-            | "sec-fetch-mode"
-            | "sec-fetch-dest"
-    )
+    chaldea_prism::headers::is_hop_by_hop_header(name)
+        || chaldea_prism::headers::is_request_framing_header(name)
+        || chaldea_prism::headers::is_browser_origin_header(name)
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case(chaldea_prism::headers::HEADER_CHALDEA_MODEL)
 }
 
 /// Strip encoding and conditional-cache headers when Chaldea needs to parse an upstream JSON
@@ -234,21 +220,6 @@ pub(super) fn strip_headers_for_json_inspect(headers: &HeaderMap) -> HeaderMap {
         out.append(k.clone(), v.clone());
     }
     out
-}
-
-fn is_hop_by_hop_response_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-            | "content-length"
-    )
 }
 
 /// Parse an upstream `http://` base URL into `(host, port, base_path)`.
@@ -291,8 +262,7 @@ enum ParsedRequestBody {
     Json(Value),
     Multipart {
         boundary: String,
-        model_ranges: Vec<std::ops::Range<usize>>,
-        first_boundary_offset: Option<usize>,
+        scan: MultipartScan,
     },
 }
 
@@ -362,15 +332,8 @@ pub(super) async fn proxy_v1_post(
                     );
                 }
             };
-            let model = scan.model;
-            (
-                ParsedRequestBody::Multipart {
-                    boundary,
-                    model_ranges: scan.model_ranges,
-                    first_boundary_offset: scan.first_boundary_offset,
-                },
-                model,
-            )
+            let model = scan.model.clone();
+            (ParsedRequestBody::Multipart { boundary, scan }, model)
         } else {
             let parsed: Value = match serde_json::from_slice::<Value>(&body) {
                 Ok(v) if v.is_object() => v,
@@ -670,38 +633,10 @@ pub(super) async fn proxy_v1_post(
                 obj.insert("model".into(), json!(target.model));
                 Bytes::from(parsed.to_string())
             }
-            ParsedRequestBody::Multipart {
-                boundary,
-                model_ranges,
-                first_boundary_offset,
-            } => {
-                let clean_model: String = target
-                    .model
-                    .chars()
-                    .filter(|&c| c != '\r' && c != '\n')
-                    .collect();
-                if !model_ranges.is_empty() {
-                    let mut rebuilt = Vec::with_capacity(body.len() + clean_model.len());
-                    let mut cursor = 0usize;
-                    for range in model_ranges {
-                        rebuilt.extend_from_slice(&body[cursor..range.start]);
-                        rebuilt.extend_from_slice(clean_model.as_bytes());
-                        cursor = range.end;
-                    }
-                    rebuilt.extend_from_slice(&body[cursor..]);
-                    Bytes::from(rebuilt)
-                } else if let Some(offset) = first_boundary_offset {
-                    let injected = format!(
-                        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{clean_model}\r\n"
-                    );
-                    let mut rebuilt = Vec::with_capacity(body.len() + injected.len());
-                    rebuilt.extend_from_slice(&body[..offset]);
-                    rebuilt.extend_from_slice(injected.as_bytes());
-                    rebuilt.extend_from_slice(&body[offset..]);
-                    Bytes::from(rebuilt)
-                } else {
-                    body
-                }
+            ParsedRequestBody::Multipart { boundary, scan } => {
+                rewrite_multipart_model_ranges(&body, &boundary, &scan, &target.model, true)
+                    .map(Bytes::from)
+                    .unwrap_or(body)
             }
         }
     } else {
@@ -1037,7 +972,7 @@ pub(super) async fn write_and_read_upstream_head(
                 }
                 continue;
             }
-            if is_hop_by_hop_response_header(k_trim) {
+            if chaldea_prism::headers::is_hop_by_hop_header(k_trim) {
                 continue;
             }
             if let (Ok(hn), Ok(hv)) = (
@@ -1132,7 +1067,7 @@ where
         resp_builder = resp_builder.header(header::CONTENT_LENGTH, len.to_string());
     }
     if let Ok(hv) = HeaderValue::from_str(&group) {
-        resp_builder = resp_builder.header("x-chaldea-group", hv);
+        resp_builder = resp_builder.header(chaldea_prism::headers::HEADER_CHALDEA_GROUP, hv);
     }
     if upstream.status.is_server_error() {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
