@@ -1520,3 +1520,220 @@ test('mock /api/inference/* simulates virtual keys, filtered requests pagination
 	assert.ok(usage.totals.cached_tokens > 0);
 	assert.ok(usage.top_keys.every((k) => k.key_name !== null && k.key_prefix !== null));
 });
+
+test('mock /api/cluster and /api/metrics include Orbit NodeAgentInfo on reachable nodes', async () => {
+	const clusterRes = await handleMockApi(fakeEvent('GET', 'cluster'), 'cluster');
+	assert.equal(clusterRes.status, 200);
+	const clusterBody = (await clusterRes.json()) as {
+		nodes: Array<{
+			name: string;
+			agent?: {
+				cli_version?: string;
+				os?: string;
+				arch?: string;
+				instance_id?: string;
+				self_update: boolean;
+				roce_transport: boolean;
+			};
+		}>;
+	};
+	assert.ok(clusterBody.nodes.length >= 4);
+	for (const node of clusterBody.nodes) {
+		assert.ok(node.agent, `${node.name} must expose Orbit agent telemetry`);
+		assert.equal(node.agent.cli_version, '0.7.11');
+		assert.equal(node.agent.os, 'linux');
+		assert.equal(node.agent.arch, 'aarch64');
+		assert.equal(node.agent.instance_id, `inst-${node.name}`);
+		assert.equal(node.agent.self_update, true);
+		assert.equal(node.agent.roce_transport, true);
+	}
+
+	const metricsRes = await handleMockApi(fakeEvent('GET', 'metrics'), 'metrics');
+	assert.equal(metricsRes.status, 200);
+	const metricsBody = (await metricsRes.json()) as {
+		nodes: Record<string, { agent?: { cli_version?: string; roce_transport: boolean } }>;
+	};
+	assert.equal(metricsBody.nodes['spark-0']?.agent?.cli_version, '0.7.11');
+	assert.equal(metricsBody.nodes['spark-0']?.agent?.roce_transport, true);
+});
+
+test('mock /api/flare-update supports release channel config, start, verify, and rejects partial nodes', async () => {
+	// Invalid target_version rejected on config.
+	const badVerConfig = await handleMockApi(
+		fakeEvent('POST', 'flare-update/config', {
+			channel: 'release',
+			target_version: 'not-a-semver!'
+		}),
+		'flare-update/config'
+	);
+	assert.equal(badVerConfig.status, 400);
+
+	// Persist release channel + pinned target_version.
+	const saveCfg = await handleMockApi(
+		fakeEvent('POST', 'flare-update/config', {
+			channel: 'release',
+			target_version: 'v0.7.12'
+		}),
+		'flare-update/config'
+	);
+	assert.equal(saveCfg.status, 200);
+	const savedBody = (await saveCfg.json()) as {
+		config: { channel: string; target_version: string | null };
+	};
+	assert.equal(savedBody.config.channel, 'release');
+	assert.equal(savedBody.config.target_version, 'v0.7.12');
+
+	// Release channel refuses per-node subsets with 400.
+	const partialStart = await handleMockApi(
+		fakeEvent('POST', 'flare-update/start', {
+			channel: 'release',
+			nodes: ['spark-0'],
+			force: true
+		}),
+		'flare-update/start'
+	);
+	assert.equal(partialStart.status, 400);
+
+	// Release channel start completes and updates node versions & release parity cleanly.
+	const started = await handleMockApi(
+		fakeEvent('POST', 'flare-update/start', {
+			channel: 'release',
+			target_version: 'v0.7.12',
+			force: true
+		}),
+		'flare-update/start'
+	);
+	assert.equal(started.status, 202);
+	const startedBody = (await started.json()) as {
+		job: { id: number; target: { channel: string; target_version: string | null } };
+	};
+	assert.equal(startedBody.job.target.channel, 'release');
+	assert.equal(startedBody.job.target.target_version, 'v0.7.12');
+
+	type ReleaseSnap = {
+		job: { state: string } | null;
+		parity: {
+			channel?: string;
+			parity_ok: boolean;
+			remote?: unknown;
+			nodes: Record<
+				string,
+				{ core_sha?: string | null; flare_version?: string | null; agent_state?: string | null }
+			>;
+		} | null;
+	};
+	let finalSnap: ReleaseSnap | null = null;
+	for (let attempt = 0; attempt < 60; attempt += 1) {
+		const res = await handleMockApi(fakeEvent('GET', 'flare-update'), 'flare-update');
+		const body = (await res.json()) as ReleaseSnap;
+		if (body.job && ['succeeded', 'failed', 'cancelled'].includes(body.job.state)) {
+			finalSnap = body;
+			break;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 40));
+	}
+	assert.ok(finalSnap, 'release update should reach a terminal state');
+	assert.equal(finalSnap.job?.state, 'succeeded');
+	assert.equal(finalSnap.parity?.channel, 'release');
+	assert.equal(finalSnap.parity?.parity_ok, true);
+	assert.equal(finalSnap.parity?.remote, null);
+	assert.equal(finalSnap.parity?.nodes['spark-0']?.core_sha, undefined);
+	assert.equal(finalSnap.parity?.nodes['spark-0']?.flare_version, '0.7.12');
+	assert.equal(finalSnap.parity?.nodes['spark-0']?.agent_state, 'active');
+
+	// Verify in release mode passes without core_sha and reflects the upgraded version.
+	const verifyRes = await handleMockApi(
+		fakeEvent('POST', 'flare-update/verify', { channel: 'release' }),
+		'flare-update/verify'
+	);
+	assert.equal(verifyRes.status, 200);
+	const verifyBody = (await verifyRes.json()) as {
+		parity: {
+			channel: string;
+			parity_ok: boolean;
+			remote: unknown;
+			nodes: Record<string, { core_sha?: string | null; flare_version?: string | null }>;
+		};
+	};
+	assert.equal(verifyBody.parity.channel, 'release');
+	assert.equal(verifyBody.parity.parity_ok, true);
+	assert.equal(verifyBody.parity.remote, null);
+	assert.equal(verifyBody.parity.nodes['spark-0']?.core_sha, undefined);
+	assert.equal(verifyBody.parity.nodes['spark-0']?.flare_version, '0.7.12');
+
+	// Node agent telemetry reflects the upgraded version too.
+	const clusterAfter = (await (
+		await handleMockApi(fakeEvent('GET', 'cluster'), 'cluster')
+	).json()) as { nodes: Array<{ name: string; agent?: { cli_version?: string } }> };
+	assert.equal(clusterAfter.nodes[0]?.agent?.cli_version, '0.7.12');
+});
+
+test('mock GET /api/catalog/models/search filters by hardware/query and validates parameters', async () => {
+	// Default empty query filters for the mock 4-node GB10 cluster and hides GB300-only entries.
+	const defaultRes = await handleMockApi(
+		fakeEvent('GET', 'catalog/models/search'),
+		'catalog/models/search'
+	);
+	assert.equal(defaultRes.status, 200);
+	const defaultBody = (await defaultRes.json()) as {
+		supported: boolean;
+		platform: string;
+		tensor_parallel: number;
+		topology: string;
+		filtered: boolean;
+		hidden: number;
+		models: Array<{ id: string }>;
+	};
+	assert.equal(defaultBody.supported, true);
+	assert.equal(defaultBody.platform, 'gb10');
+	assert.equal(defaultBody.tensor_parallel, 4);
+	assert.equal(defaultBody.topology, 'multi-host');
+	assert.equal(defaultBody.filtered, true);
+	assert.ok(defaultBody.hidden >= 1);
+	assert.ok(defaultBody.models.some((m) => m.id === 'NVIDIA/Qwen3.8-Next-FLARE'));
+	assert.ok(!defaultBody.models.some((m) => m.id === 'NVIDIA/Llama-4-Behemoth-GB300-FLARE'));
+
+	// all=true reveals hardware-incompatible models.
+	const allRes = await handleMockApi(
+		fakeEvent('GET', 'catalog/models/search?all=true'),
+		'catalog/models/search'
+	);
+	assert.equal(allRes.status, 200);
+	const allBody = (await allRes.json()) as typeof defaultBody;
+	assert.equal(allBody.filtered, false);
+	assert.equal(allBody.hidden, 0);
+	assert.ok(allBody.models.some((m) => m.id === 'NVIDIA/Llama-4-Behemoth-GB300-FLARE'));
+
+	// Query filtering matches substring case-insensitively.
+	const qRes = await handleMockApi(
+		fakeEvent('GET', 'catalog/models/search?q=Nemotron'),
+		'catalog/models/search'
+	);
+	assert.equal(qRes.status, 200);
+	const qBody = (await qRes.json()) as typeof defaultBody & { query?: string };
+	assert.equal(qBody.query, 'Nemotron');
+	assert.equal(qBody.models.length, 1);
+	assert.equal(qBody.models[0].id, 'NVIDIA/Nemotron-3.5-Super-FLARE');
+
+	// Explicit tp=1&topology=multi-host must return 400 (mirroring Uplink).
+	const badCombo = await handleMockApi(
+		fakeEvent('GET', 'catalog/models/search?tp=1&topology=multi-host'),
+		'catalog/models/search'
+	);
+	assert.equal(badCombo.status, 400);
+
+	// Invalid tp, topology, and control characters in q return 400.
+	for (const qs of [
+		'tp=0',
+		'tp=65',
+		'topology=ring',
+		'all=maybe',
+		`q=${encodeURIComponent('bad\nquery')}`
+	]) {
+		const res = await handleMockApi(
+			fakeEvent('GET', `catalog/models/search?${qs}`),
+			'catalog/models/search'
+		);
+		assert.equal(res.status, 400, `expected 400 for query '${qs}'`);
+	}
+});

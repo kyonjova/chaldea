@@ -6,6 +6,7 @@ import type {
 	DownloadJob,
 	FlareNodeParity,
 	FlareParityReport,
+	FlareUpdateChannel,
 	FlareUpdateJob,
 	FlareUpdateSettings,
 	GatewayHookSettingRow,
@@ -30,6 +31,7 @@ import {
 	BENCH_CATALOG,
 	GIB,
 	GROUP_DEFS,
+	MOCK_HUB_SEARCH_CATALOG,
 	MOCK_TETRIS_HTML,
 	NODE_NAMES,
 	buildMockCatalogCores,
@@ -40,6 +42,7 @@ import {
 	createInitialMockQuietHours,
 	createInitialMockBenchHistory,
 	createInitialMockServices,
+	createMockNodeAgent,
 	type MockGroupDef
 } from './mock-fixtures.ts';
 import {
@@ -205,6 +208,7 @@ class MockCluster {
 	private quietHoursLastEvent: string | null = null;
 	private quietHoursLastError: string | null = null;
 	private flareUpdateSeq = 1;
+	private flareReleaseVersion = '0.7.11';
 	private flareUpdateConfig: FlareUpdateSettings = createInitialMockFlareUpdateConfig();
 	private currentFlareUpdate: FlareUpdateJob | null = null;
 	private lastFlareParity: FlareParityReport | null = null;
@@ -590,6 +594,7 @@ class MockCluster {
 				utilization: util,
 				temperature: temp,
 				disk_free: Math.round((2100 + i * 320) * GIB),
+				agent: createMockNodeAgent(name, this.flareReleaseVersion),
 				host: {
 					cpu_pct: cpuPct,
 					mem_used_bytes: memTotal - memFree,
@@ -3544,6 +3549,130 @@ class MockCluster {
 			});
 		}
 
+		if (subpath === 'catalog/models/search' && method === 'GET') {
+			const rawQ = event.url.searchParams.get('q');
+			let qTrimmed = '';
+			if (rawQ !== null) {
+				if (/[\x00-\x1f\x7f]/.test(rawQ)) {
+					return jsonRes({ error: 'search query must not contain control characters' }, 400);
+				}
+				qTrimmed = rawQ.trim();
+				if ([...qTrimmed].length > 128) {
+					return jsonRes({ error: 'search query must be at most 128 characters' }, 400);
+				}
+			}
+
+			const rawPlatform = (event.url.searchParams.get('platform') ?? '').trim();
+			let explicitPlatform: string | null = null;
+			if (rawPlatform) {
+				if (
+					rawPlatform.length > 32 ||
+					rawPlatform.startsWith('-') ||
+					!/^[A-Za-z0-9._-]+$/.test(rawPlatform)
+				) {
+					return jsonRes(
+						{
+							error: `invalid platform '${rawPlatform}' (expected 1..=32 chars matching [A-Za-z0-9._-])`
+						},
+						400
+					);
+				}
+				explicitPlatform = rawPlatform;
+			}
+
+			const rawTp = (event.url.searchParams.get('tp') ?? '').trim();
+			let explicitTp: number | null = null;
+			if (rawTp) {
+				if (!/^\d+$/.test(rawTp)) {
+					return jsonRes({ error: `invalid tp '${rawTp}' (expected integer 1..=64)` }, 400);
+				}
+				const parsedTp = Number(rawTp);
+				if (!Number.isInteger(parsedTp) || parsedTp < 1 || parsedTp > 64) {
+					return jsonRes({ error: 'tp must be between 1 and 64' }, 400);
+				}
+				explicitTp = parsedTp;
+			}
+
+			const rawTopology = (event.url.searchParams.get('topology') ?? '').trim();
+			let explicitTopology: 'single-host' | 'multi-host' | null = null;
+			if (rawTopology) {
+				if (rawTopology === 'single-host' || rawTopology === 'multi-host') {
+					explicitTopology = rawTopology;
+				} else {
+					return jsonRes(
+						{
+							error: `invalid topology '${rawTopology}' (expected 'single-host' or 'multi-host')`
+						},
+						400
+					);
+				}
+			}
+
+			const rawAll = (event.url.searchParams.get('all') ?? '').trim();
+			let showAll = false;
+			if (rawAll) {
+				const lowerAll = rawAll.toLowerCase();
+				if (lowerAll === 'true' || lowerAll === '1' || lowerAll === 'yes') {
+					showAll = true;
+				} else if (lowerAll === 'false' || lowerAll === '0' || lowerAll === 'no') {
+					showAll = false;
+				} else {
+					return jsonRes({ error: `invalid all '${rawAll}' (expected boolean true/false)` }, 400);
+				}
+			}
+
+			const effectivePlatform = explicitPlatform ?? 'gb10';
+			const effectiveTp = explicitTp ?? NODE_NAMES.length;
+			if (effectiveTp === 1 && explicitTopology === 'multi-host') {
+				return jsonRes({ error: "topology 'multi-host' is invalid when effective tp is 1" }, 400);
+			}
+			const effectiveTopology =
+				explicitTopology ?? (effectiveTp > 1 ? 'multi-host' : 'single-host');
+
+			const qLower = qTrimmed.toLowerCase();
+			const queryMatched = MOCK_HUB_SEARCH_CATALOG.filter((item) => {
+				if (!qLower) return true;
+				return (
+					item.id.toLowerCase().includes(qLower) ||
+					(item.title ?? '').toLowerCase().includes(qLower) ||
+					(item.publisher ?? '').toLowerCase().includes(qLower) ||
+					(item.description ?? '').toLowerCase().includes(qLower)
+				);
+			});
+
+			let hidden = 0;
+			const filteredModels = queryMatched.filter((item) => {
+				if (showAll) return true;
+				const platformOk = item.platforms.some(
+					(p) => p.toLowerCase() === effectivePlatform.toLowerCase()
+				);
+				const deployOk = item.deployments.some((d) => {
+					if (effectiveTopology === 'single-host') {
+						return d.topology === 'single-host' && d.tp <= effectiveTp;
+					}
+					return d.tp <= effectiveTp;
+				});
+				if (!platformOk || !deployOk) {
+					hidden += 1;
+					return false;
+				}
+				return true;
+			});
+
+			return jsonRes({
+				supported: true,
+				...(qTrimmed ? { query: qTrimmed } : {}),
+				platform: effectivePlatform,
+				single_gpu_only: effectiveTp === 1,
+				tensor_parallel: effectiveTp,
+				topology: effectiveTopology,
+				filtered: !showAll,
+				metadata: { source: 'mock-flare', matched: filteredModels.length },
+				hidden,
+				models: filteredModels
+			});
+		}
+
 		if (subpath === 'catalog/cores/inspect' && method === 'GET') {
 			const rawUrl = (event.url.searchParams.get('url') ?? '').trim();
 			if (!rawUrl) return jsonRes({ error: 'url query param is required' }, 400);
@@ -4067,8 +4196,25 @@ class MockCluster {
 				return jsonRes({ error: 'request body is required' }, 400);
 			}
 			const body = reqBody as Partial<FlareUpdateSettings>;
+			const rawChannel = body.channel ?? this.flareUpdateConfig.channel ?? 'source';
+			if (rawChannel !== 'source' && rawChannel !== 'release') {
+				return jsonRes(
+					{ error: `invalid channel '${String(rawChannel)}' (expected 'source' or 'release')` },
+					400
+				);
+			}
+			const rawTarget =
+				body.target_version !== undefined
+					? body.target_version
+					: (this.flareUpdateConfig.target_version ?? null);
+			const targetCheck = this.validateMockTargetVersion(rawTarget);
+			if (!targetCheck.ok) {
+				return jsonRes({ error: targetCheck.error }, 400);
+			}
 			const next: FlareUpdateSettings = {
 				enabled: Boolean(body.enabled ?? this.flareUpdateConfig.enabled),
+				channel: rawChannel,
+				target_version: targetCheck.value,
 				core_dir: String(body.core_dir ?? this.flareUpdateConfig.core_dir).trim(),
 				core_repo_url: String(body.core_repo_url ?? this.flareUpdateConfig.core_repo_url).trim(),
 				core_branch: String(body.core_branch ?? this.flareUpdateConfig.core_branch).trim(),
@@ -4112,6 +4258,8 @@ class MockCluster {
 				category: 'maintenance',
 				event: 'flare_update_config_updated',
 				key: 'operator',
+				channel: next.channel,
+				target_version: next.target_version,
 				core_repo_url: next.core_repo_url,
 				core_branch: next.core_branch
 			});
@@ -4120,6 +4268,8 @@ class MockCluster {
 
 		if (subpath === 'flare-update/verify' && method === 'POST') {
 			const body = reqBody as {
+				channel?: FlareUpdateChannel | string;
+				nodes?: string[];
 				check_remote?: boolean;
 				core_repo_url?: string;
 				core_branch?: string;
@@ -4128,7 +4278,50 @@ class MockCluster {
 				diffusion_recipes_repo_url?: string;
 				diffusion_recipes_branch?: string;
 			};
-			const order = ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
+			const effectiveChannel = body.channel ?? this.flareUpdateConfig.channel ?? 'source';
+			if (effectiveChannel !== 'source' && effectiveChannel !== 'release') {
+				return jsonRes(
+					{
+						error: `invalid channel '${String(effectiveChannel)}' (expected 'source' or 'release')`
+					},
+					400
+				);
+			}
+			const order =
+				Array.isArray(body.nodes) && body.nodes.length > 0
+					? body.nodes.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+					: ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
+			if (effectiveChannel === 'release') {
+				const nodes: Record<string, FlareNodeParity> = {};
+				const mismatches: string[] = [];
+				const expectedNorm = this.flareUpdateConfig.target_version
+					? this.flareUpdateConfig.target_version.replace(/^v/i, '')
+					: null;
+				for (const n of order) {
+					nodes[n] = {
+						flare_version: this.flareReleaseVersion,
+						agent_state: 'active'
+					};
+					if (
+						expectedNorm &&
+						expectedNorm.toLowerCase() !== this.flareReleaseVersion.toLowerCase()
+					) {
+						mismatches.push(
+							`${n}: installed flare version '${this.flareReleaseVersion}' does not match target '${expectedNorm}'`
+						);
+					}
+				}
+				this.lastFlareParity = {
+					checked_at: Date.now(),
+					channel: 'release',
+					parity_ok: mismatches.length === 0,
+					mismatches,
+					order,
+					nodes,
+					remote: null
+				};
+				return jsonRes({ parity: this.lastFlareParity });
+			}
 			const nodes: Record<string, FlareNodeParity> = {};
 			for (const n of order) {
 				const inScope = this.flareUpdateConfig.recipes_nodes === 'all' || n === 'spark-0';
@@ -4161,6 +4354,7 @@ class MockCluster {
 			const diffEnabled = this.flareUpdateConfig.update_diffusion_recipes;
 			this.lastFlareParity = {
 				checked_at: Date.now(),
+				channel: 'source',
 				parity_ok: true,
 				mismatches: [],
 				order,
@@ -4197,6 +4391,9 @@ class MockCluster {
 
 		if (subpath === 'flare-update/start' && method === 'POST') {
 			const body = reqBody as {
+				channel?: FlareUpdateChannel | string;
+				target_version?: string | null;
+				nodes?: string[];
 				core_repo_url?: string;
 				core_branch?: string;
 				recipes_branch?: string;
@@ -4229,7 +4426,36 @@ class MockCluster {
 					409
 				);
 			}
-			const order = ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
+			const effectiveChannel = body.channel ?? this.flareUpdateConfig.channel ?? 'source';
+			if (effectiveChannel !== 'source' && effectiveChannel !== 'release') {
+				return jsonRes(
+					{
+						error: `invalid channel '${String(effectiveChannel)}' (expected 'source' or 'release')`
+					},
+					400
+				);
+			}
+			if (effectiveChannel === 'release' && Array.isArray(body.nodes) && body.nodes.length > 0) {
+				return jsonRes(
+					{
+						error:
+							'release channel updates the cluster atomically via `flare orbit update`; omit `nodes` (or pass an empty list) instead of selecting a subset'
+					},
+					400
+				);
+			}
+			const rawTarget =
+				body.target_version !== undefined
+					? body.target_version
+					: (this.flareUpdateConfig.target_version ?? null);
+			const targetCheck = this.validateMockTargetVersion(rawTarget);
+			if (!targetCheck.ok) {
+				return jsonRes({ error: targetCheck.error }, 400);
+			}
+			const order =
+				effectiveChannel === 'source' && Array.isArray(body.nodes) && body.nodes.length > 0
+					? body.nodes.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+					: ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
 			const cfg = this.flareUpdateConfig;
 			const coreBranch = (body.core_branch || cfg.core_branch).trim();
 			const coreUrl = (body.core_repo_url || cfg.core_repo_url).trim();
@@ -4254,6 +4480,8 @@ class MockCluster {
 				started_at: Date.now(),
 				finished_at: null,
 				target: {
+					channel: effectiveChannel,
+					target_version: targetCheck.value,
 					core_dir: cfg.core_dir,
 					core_repo_url: coreUrl,
 					core_branch: coreBranch,
@@ -4299,6 +4527,8 @@ class MockCluster {
 				category: 'maintenance',
 				event: 'flare_update_started',
 				key: 'operator',
+				channel: effectiveChannel,
+				target_version: targetCheck.value,
 				core_branch: coreBranch
 			});
 			void this.runMockFlareUpdate(job);
@@ -4939,7 +5169,124 @@ class MockCluster {
 		this.emitFlareUpdate('line', { job: job.id, node, stream: 'stdout', line });
 	}
 
+	private validateMockTargetVersion(
+		raw: unknown
+	): { ok: true; value: string | null } | { ok: false; error: string } {
+		if (raw === undefined || raw === null) return { ok: true, value: null };
+		if (typeof raw !== 'string') {
+			return { ok: false, error: 'target_version must be a string' };
+		}
+		const trimmed = raw.trim();
+		if (!trimmed) return { ok: true, value: null };
+		if (trimmed.length > 64) {
+			return { ok: false, error: 'target_version must be 1..=64 characters' };
+		}
+		const body = trimmed.startsWith('v') ? trimmed.slice(1) : trimmed;
+		const match = /^([0-9]+\.[0-9]+\.[0-9]+)(?:([.-])([0-9A-Za-z.-]+))?$/.exec(body);
+		if (!match) {
+			return {
+				ok: false,
+				error: `invalid target_version '${trimmed}' (expected semver tag like v0.7.11)`
+			};
+		}
+		const suffix = match[3];
+		if (
+			suffix !== undefined &&
+			(suffix.startsWith('.') ||
+				suffix.startsWith('-') ||
+				suffix.endsWith('.') ||
+				suffix.endsWith('-') ||
+				body.includes('..'))
+		) {
+			return {
+				ok: false,
+				error: `invalid target_version '${trimmed}' (expected semver tag like v0.7.11)`
+			};
+		}
+		return { ok: true, value: trimmed };
+	}
+
 	private async runMockFlareUpdate(job: FlareUpdateJob) {
+		if (job.target.channel === 'release') {
+			const tag = job.target.target_version;
+			const nextVer = (tag ?? '0.7.11').replace(/^v/i, '');
+			await new Promise((r) => setTimeout(r, 150));
+			if (this.flareUpdateCancelRequested) {
+				job.state = 'cancelled';
+				job.finished_at = Date.now();
+				this.emitFlareUpdate('state', job);
+				return;
+			}
+			job.state = 'installing';
+			job.agents_untouched = false;
+			for (const n of job.order) job.nodes[n].status = 'installing';
+			this.emitFlareUpdate('state', job);
+
+			const cmdLabel = tag ? `flare orbit update --version ${tag}` : 'flare orbit update';
+			const steps = [
+				`[flare-update] running \`${cmdLabel}\` via Orbit wire`,
+				`[flare-update] checking release ${tag ?? `v${nextVer}`} for linux/aarch64...`,
+				`[flare-update] downloading signed binary archive flare-${nextVer}-aarch64-linux.tar.gz`,
+				`[flare-update] swapping flare binary and restarting flare-agent (${nextVer})`
+			];
+			for (const step of steps) {
+				if (this.flareUpdateCancelRequested) {
+					job.state = 'cancelled';
+					job.finished_at = Date.now();
+					this.emitFlareUpdate('state', job);
+					return;
+				}
+				for (const n of job.order) {
+					this.appendFlareUpdateLog(n, `[${n}] ${step}`);
+				}
+				await new Promise((r) => setTimeout(r, 140));
+			}
+
+			this.flareReleaseVersion = nextVer;
+			for (const n of job.order) {
+				job.nodes[n].status = 'installed';
+				job.nodes[n].exit_code = 0;
+			}
+			job.state = 'verifying';
+			for (const n of job.order) job.nodes[n].status = 'verifying';
+			this.emitFlareUpdate('state', job);
+			await new Promise((r) => setTimeout(r, 120));
+
+			const parityNodes: Record<string, FlareNodeParity> = {};
+			for (const n of job.order) {
+				const p: FlareNodeParity = {
+					flare_version: nextVer,
+					agent_state: 'active'
+				};
+				job.nodes[n].parity = p;
+				job.nodes[n].status = 'verified';
+				parityNodes[n] = p;
+			}
+			this.lastFlareParity = {
+				checked_at: Date.now(),
+				channel: 'release',
+				parity_ok: true,
+				mismatches: [],
+				order: [...job.order],
+				nodes: parityNodes,
+				remote: null
+			};
+			job.parity_ok = true;
+			job.parity_mismatches = [];
+			job.state = 'succeeded';
+			job.finished_at = Date.now();
+			this.emitFlareUpdate('state', job);
+			this.pushAudit({
+				category: 'maintenance',
+				event: 'flare_update_finished',
+				key: 'operator',
+				channel: 'release',
+				target_version: tag ?? nextVer,
+				parity_ok: true
+			});
+			return;
+		}
+
 		const coreSha = 'b9e31f4';
 		const recSha = '7c1d8a2';
 		await new Promise((r) => setTimeout(r, 250));
@@ -5026,6 +5373,7 @@ class MockCluster {
 		}
 		this.lastFlareParity = {
 			checked_at: Date.now(),
+			channel: 'source',
 			parity_ok: true,
 			mismatches: [],
 			order: [...job.order],

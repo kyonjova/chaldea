@@ -33,6 +33,31 @@
 		(gpu?.throttle ?? []).filter((t) => !(gpuPct < 5 && t.toLowerCase().includes('idle')))
 	);
 
+	let agent = $derived(node.agent ?? null);
+	let agentVersionLabel = $derived.by(() => {
+		const raw = agent?.cli_version?.trim();
+		if (!raw) return null;
+		return raw.startsWith('v') || raw.startsWith('V') ? raw : `v${raw}`;
+	});
+	let agentSummary = $derived.by(() => {
+		const parts: string[] = [];
+		if (agentVersionLabel) parts.push(agentVersionLabel);
+		if (agent?.roce_transport) parts.push('RoCE');
+		return parts.join(' · ');
+	});
+	let agentTooltip = $derived.by(() => {
+		if (!agent) return '';
+		const lines: string[] = [];
+		if (agent.cli_version) lines.push(`Orbit CLI: ${agent.cli_version}`);
+		if (agent.os || agent.arch) {
+			lines.push(`Platform: ${[agent.os, agent.arch].filter(Boolean).join('/')}`);
+		}
+		lines.push(`RoCE transport: ${agent.roce_transport ? 'enabled' : 'disabled'}`);
+		lines.push(`Self-update: ${agent.self_update ? 'supported' : 'unsupported (pre-v0.7.11)'}`);
+		if (agent.instance_id) lines.push(`Instance ID: ${agent.instance_id}`);
+		return lines.join('\n');
+	});
+
 	let theme = $derived(cluster.activeTheme);
 </script>
 
@@ -62,6 +87,15 @@
 			{#if gpu}
 				<span class="truncate text-xs" style="color: var(--c-muted)">
 					· {gpu.revision?.toUpperCase() || gpu.name.replace('NVIDIA ', '')}
+				</span>
+			{/if}
+			{#if agentSummary}
+				<span
+					class="truncate font-mono text-[11px]"
+					style="color: var(--c-muted)"
+					title={agentTooltip}
+				>
+					· {agentSummary}
 				</span>
 			{/if}
 		</div>

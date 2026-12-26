@@ -11,6 +11,7 @@
 	} from '$lib/components/catalog/CoreInspectorCard.svelte';
 	import CoresTab from '$lib/components/catalog/CoresTab.svelte';
 	import DownloadsStorageTab from '$lib/components/catalog/DownloadsStorageTab.svelte';
+	import HubSearchDrawer from '$lib/components/catalog/HubSearchDrawer.svelte';
 	import IgniteCoreModal from '$lib/components/catalog/IgniteCoreModal.svelte';
 	import IgnitionValidatorCard from '$lib/components/catalog/IgnitionValidatorCard.svelte';
 	import RecipesTab from '$lib/components/catalog/RecipesTab.svelte';
@@ -53,6 +54,8 @@
 	let relocateDeleteSrc = $state<boolean>(true);
 	let relocatingDir = $state<string | null>(null);
 	let inspector = $state<ReturnType<typeof CoreInspectorCard> | null>(null);
+	let inspectorEl = $state<HTMLDivElement | null>(null);
+	let hubSearchOpen = $state(false);
 
 	let allClusterNodes = $derived(cluster.sortedNodes.map(([n]) => n));
 
@@ -469,6 +472,26 @@
 		}
 	}
 
+	function handleHubInspect(repoId: string) {
+		hubSearchOpen = false;
+		inspectorEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+		void inspector?.inspect(repoId);
+	}
+
+	async function handleHubDownload(repoId: string) {
+		hubSearchOpen = false;
+		const existing = coresData?.repos.find((r) => r.repository === repoId);
+		const matchedVariant =
+			existing?.variants.find((v) => v.matches_cluster) ?? existing?.variants[0];
+		const revision = matchedVariant?.revision || 'main';
+		await startDownload({
+			repository: repoId,
+			revision,
+			mode: 'flare',
+			target: 'cores'
+		});
+	}
+
 	async function startDownload(payload: DownloadRequest) {
 		const res = await apiPost<{ job?: DownloadJob }>('/api/downloads', payload, {
 			fallbackError: 'Download failed'
@@ -558,18 +581,31 @@
 			</p>
 		</div>
 
-		<button
-			type="button"
-			class="inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs font-medium transition hover:underline"
-			style="color: var(--c-subtext)"
-			onclick={() => loadAll(true)}
-		>
-			<RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
-			Refresh
-		</button>
+		<div class="flex items-center gap-2">
+			<button
+				type="button"
+				class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+				style="border-color: var(--c-border); color: var(--c-text)"
+				onclick={() => (hubSearchOpen = true)}
+			>
+				<Search class="h-3.5 w-3.5" style="color: var(--c-cyan)" />
+				Search Hub
+			</button>
+			<button
+				type="button"
+				class="inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs font-medium transition hover:underline"
+				style="color: var(--c-subtext)"
+				onclick={() => loadAll(true)}
+			>
+				<RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
+				Refresh
+			</button>
+		</div>
 	</div>
 
-	<CoreInspectorCard bind:this={inspector} {allClusterNodes} onDownload={startDownload} />
+	<div bind:this={inspectorEl}>
+		<CoreInspectorCard bind:this={inspector} {allClusterNodes} onDownload={startDownload} />
+	</div>
 
 	<!-- Canvas-first Underline Tabs + Search -->
 	<div
@@ -995,6 +1031,14 @@
 		</div>
 	</ModalShell>
 {/if}
+
+<HubSearchDrawer
+	bind:open={hubSearchOpen}
+	clusterPlatform={coresData?.cluster_platform ?? null}
+	clusterGpus={coresData?.cluster_gpus ?? null}
+	onInspect={handleHubInspect}
+	onDownload={handleHubDownload}
+/>
 
 <IgniteCoreModal
 	bind:open={igniteOpen}

@@ -73,6 +73,15 @@ export interface NodeSeries {
 	temperature: (number | null)[];
 }
 
+export interface NodeAgentInfo {
+	cli_version?: string;
+	os?: string;
+	arch?: string;
+	instance_id?: string;
+	self_update: boolean;
+	roce_transport: boolean;
+}
+
 export interface NodeLive {
 	reachable: boolean;
 	error?: string | null;
@@ -83,6 +92,7 @@ export interface NodeLive {
 	temperature?: number | null;
 	disk_free?: number | null;
 	host?: HostSample | null;
+	agent?: NodeAgentInfo | null;
 	gpus: GpuReading[];
 	series?: NodeSeries;
 }
@@ -1300,6 +1310,36 @@ export interface CoreCatalogResponse {
 	repos: CoreRepoEntry[];
 }
 
+export interface CatalogSearchModelItem {
+	id: string;
+	title?: string;
+	publisher?: string;
+	downloads?: number;
+	likes?: number;
+	last_modified?: string;
+	tags?: string[];
+	platforms?: string[];
+	deployments?: unknown[];
+	verified?: boolean;
+	gated?: boolean;
+	description?: string;
+	[key: string]: unknown;
+}
+
+export interface CatalogModelSearchResponse {
+	supported: boolean;
+	reason?: string;
+	query?: string;
+	platform?: string;
+	single_gpu_only?: boolean;
+	tensor_parallel?: number;
+	topology?: string;
+	filtered?: boolean;
+	metadata?: Record<string, unknown>;
+	hidden?: number;
+	models: CatalogSearchModelItem[];
+}
+
 export interface CoreInspectResponse {
 	cluster_platform?: string | null;
 	cluster_gpus: number;
@@ -1788,8 +1828,12 @@ export interface AuroraPowerStatus {
 
 export type FlareRecipesNodeScope = 'all' | 'controller';
 
+export type FlareUpdateChannel = 'source' | 'release';
+
 export interface FlareUpdateSettings {
 	enabled: boolean;
+	channel?: FlareUpdateChannel;
+	target_version?: string | null;
 	core_dir: string;
 	core_repo_url: string;
 	core_branch: string;
@@ -1839,6 +1883,8 @@ export interface NodeFlareState {
 }
 
 export interface FlareUpdateTarget {
+	channel?: FlareUpdateChannel;
+	target_version?: string | null;
 	core_dir: string;
 	core_repo_url: string;
 	core_branch: string;
@@ -1857,6 +1903,40 @@ export interface FlareUpdateTarget {
 	diffusion_recipes_branch?: string;
 	pinned_diffusion_recipes_sha?: string | null;
 	clean_dirty: boolean;
+}
+
+export interface StartFlareUpdateRequest {
+	channel?: FlareUpdateChannel;
+	target_version?: string | null;
+	core_repo_url?: string;
+	core_branch?: string;
+	core_dir?: string;
+	update_recipes?: boolean;
+	recipes_nodes?: FlareRecipesNodeScope;
+	recipes_repo_url?: string;
+	recipes_branch?: string;
+	recipes_dir?: string;
+	update_diffusion_recipes?: boolean;
+	diffusion_recipes_repo_url?: string;
+	diffusion_recipes_branch?: string;
+	diffusion_recipes_dir?: string;
+	build_selene?: boolean;
+	install_agent?: boolean;
+	clean_dirty?: boolean;
+	force?: boolean;
+	nodes?: string[];
+}
+
+export interface VerifyFlareRequest {
+	channel?: FlareUpdateChannel;
+	nodes?: string[];
+	check_remote?: boolean;
+	core_repo_url?: string;
+	core_branch?: string;
+	recipes_repo_url?: string;
+	recipes_branch?: string;
+	diffusion_recipes_repo_url?: string;
+	diffusion_recipes_branch?: string;
 }
 
 export interface FlareUpdateJob {
@@ -1903,6 +1983,7 @@ export interface FlareRemoteRevisionStatus {
 
 export interface FlareParityReport {
 	checked_at: number;
+	channel?: FlareUpdateChannel;
 	parity_ok: boolean;
 	mismatches: string[];
 	order: string[];

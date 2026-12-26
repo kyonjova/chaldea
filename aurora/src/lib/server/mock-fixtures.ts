@@ -1,7 +1,9 @@
 import type {
 	BenchmarkCatalog,
 	BenchmarkRun,
+	CatalogSearchModelItem,
 	FlareUpdateSettings,
+	NodeAgentInfo,
 	QuietHoursConfig,
 	RequestMetricsDetail,
 	ServiceStatus
@@ -752,9 +754,126 @@ export function createInitialMockQuietHours(): QuietHoursConfig {
 	};
 }
 
+export function createMockNodeAgent(nodeName: string, cliVersion = '0.7.11'): NodeAgentInfo {
+	return {
+		cli_version: cliVersion,
+		os: 'linux',
+		arch: 'aarch64',
+		instance_id: `inst-${nodeName}`,
+		self_update: true,
+		roce_transport: true
+	};
+}
+
+export interface MockHubSearchDeployment {
+	id: string;
+	tp: number;
+	topology: 'single-host' | 'multi-host';
+}
+
+export interface MockHubSearchEntry extends CatalogSearchModelItem {
+	platforms: string[];
+	deployments: MockHubSearchDeployment[];
+}
+
+export const MOCK_HUB_SEARCH_CATALOG: MockHubSearchEntry[] = [
+	{
+		id: 'NVIDIA/Qwen3.8-Next-FLARE',
+		title: 'Qwen3.8-Next',
+		publisher: 'NVIDIA',
+		downloads: 42_100,
+		likes: 215,
+		last_modified: '2026-12-20T14:30:00Z',
+		tags: ['flare', 'fp4', 'llm'],
+		platforms: ['gb10', 'gb202'],
+		deployments: [
+			{ id: 'gb10-tp2', tp: 2, topology: 'multi-host' },
+			{ id: 'gb10-tp4', tp: 4, topology: 'multi-host' }
+		],
+		verified: true,
+		gated: false,
+		description: 'FP4 FLARE core for Qwen3.8-Next multi-host GB10 serving.'
+	},
+	{
+		id: 'NVIDIA/Nemotron-3.5-Super-FLARE',
+		title: 'Nemotron-3.5-Super',
+		publisher: 'NVIDIA',
+		downloads: 28_640,
+		likes: 164,
+		last_modified: '2026-12-18T11:15:00Z',
+		tags: ['flare', 'mamba', 'llm'],
+		platforms: ['gb10', 'gb300'],
+		deployments: [{ id: 'gb10-tp4', tp: 4, topology: 'multi-host' }],
+		verified: true,
+		gated: false,
+		description: 'Hybrid Mamba-Transformer FLARE core optimized for 4-Spark GB10 rings.'
+	},
+	{
+		id: 'NVIDIA/FLUX.2-dev-FLARE',
+		title: 'FLUX.2-dev',
+		publisher: 'NVIDIA',
+		downloads: 31_900,
+		likes: 198,
+		last_modified: '2026-12-19T09:40:00Z',
+		tags: ['flare', 'diffusion', 'image'],
+		platforms: ['gb10', 'gb202'],
+		deployments: [{ id: 'gb10-tp1', tp: 1, topology: 'single-host' }],
+		verified: true,
+		gated: true,
+		description: 'Single-Spark diffusion FLARE core for FLUX.2-dev image generation.'
+	},
+	{
+		id: 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE',
+		title: 'DeepSeek-V4.1-Flash-1017',
+		publisher: 'local-inference-lab',
+		downloads: 18_420,
+		likes: 84,
+		last_modified: '2026-12-17T22:05:00Z',
+		tags: ['flare', 'engram', 'llm'],
+		platforms: ['gb10', 'gb202', 'gb300'],
+		deployments: [{ id: 'gb10-tp4', tp: 4, topology: 'multi-host' }],
+		verified: true,
+		gated: false,
+		description: 'TP4 Engram-enabled FLARE core for DeepSeek-V4.1-Flash.'
+	},
+	{
+		id: 'JMNI-Labs/GLM-5.3-Flash-FLARE',
+		title: 'GLM-5.3-Flash',
+		publisher: 'JMNI-Labs',
+		downloads: 12_450,
+		likes: 89,
+		last_modified: '2026-12-15T18:20:00Z',
+		tags: ['flare', 'llm'],
+		platforms: ['gb10', 'gb202'],
+		deployments: [
+			{ id: 'gb10-tp1', tp: 1, topology: 'single-host' },
+			{ id: 'gb10-tp2', tp: 2, topology: 'multi-host' }
+		],
+		verified: false,
+		gated: false,
+		description: 'Compact FLARE core tuned for 1-Spark and 2-Spark GB10 deployments.'
+	},
+	{
+		id: 'NVIDIA/Llama-4-Behemoth-GB300-FLARE',
+		title: 'Llama-4-Behemoth',
+		publisher: 'NVIDIA',
+		downloads: 9_120,
+		likes: 73,
+		last_modified: '2026-12-14T16:00:00Z',
+		tags: ['flare', 'llm', 'gb300'],
+		platforms: ['gb300'],
+		deployments: [{ id: 'gb300-tp8', tp: 8, topology: 'multi-host' }],
+		verified: true,
+		gated: true,
+		description: 'GB300-only TP8 FLARE core (filtered out on GB10 unless --all is enabled).'
+	}
+];
+
 export function createInitialMockFlareUpdateConfig(): FlareUpdateSettings {
 	return {
 		enabled: true,
+		channel: 'source',
+		target_version: null,
 		core_dir: '~/hyperflare/repos/hyperflare-inference',
 		core_repo_url: 'https://github.com/NVIDIA/hyperflare-inference.git',
 		core_branch: 'main',
