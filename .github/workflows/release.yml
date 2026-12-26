@@ -223,8 +223,8 @@ jobs:
       - name: Build and push linux/arm64 + linux/amd64 image
         uses: docker/build-push-action@v7
         with:
-          context: ./aurora
-          file: ./aurora/Dockerfile
+          context: .
+          file: aurora/Dockerfile
           platforms: linux/arm64,linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}

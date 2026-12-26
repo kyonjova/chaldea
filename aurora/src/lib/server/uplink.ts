@@ -40,6 +40,13 @@ export async function proxyToUplink(event: RequestEvent, subpath: string): Promi
 		});
 	}
 
+	if (segments[0] === 'inference') {
+		return new Response(JSON.stringify({ error: 'Unknown inference API route' }), {
+			status: 404,
+			headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+		});
+	}
+
 	if (isMockMode()) {
 		const { handleMockApi } = await import('./mock');
 		return handleMockApi(event, segments.join('/'));

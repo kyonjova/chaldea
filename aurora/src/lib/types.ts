@@ -1916,3 +1916,133 @@ export interface FlareUpdateSnapshot {
 	job: FlareUpdateJob | null;
 	parity: FlareParityReport | null;
 }
+
+export interface GatewayStatus {
+	state: 'running' | 'standby' | 'degraded';
+	listen_addr: string | null;
+	model_prefix: string;
+	active_streams: number;
+	active_keys: number;
+	total_keys: number;
+	log_dropped_total: number;
+	store_errors_total: number;
+	parse_fallbacks_total: number;
+	retention_days: number;
+	uptime_secs: number;
+	last_error?: string | null;
+	restart_count?: number;
+}
+
+export interface VirtualKeyRecord {
+	id: string;
+	name: string;
+	key_prefix: string;
+	enabled: boolean;
+	notes: string;
+	created_at_ms: number;
+	updated_at_ms: number;
+	rotated_at_ms: number | null;
+	revoked_at_ms: number | null;
+	last_used_at_ms: number | null;
+}
+
+export interface VirtualKeySecretResponse {
+	key: VirtualKeyRecord;
+	secret: string;
+}
+
+export interface GatewayRequestLog {
+	id: number;
+	request_id: string;
+	cluster_id: string;
+	started_at_ms: number;
+	ended_at_ms: number;
+	duration_ms: number;
+	ttft_ms: number | null;
+	key_id: string;
+	key_name_snapshot: string | null;
+	endpoint: string;
+	protocol: string;
+	requested_model: string | null;
+	served_model: string | null;
+	chaldea_group: string | null;
+	streaming: boolean;
+	status: number;
+	error_code: string | null;
+	prompt_tokens: number | null;
+	completion_tokens: number | null;
+	total_tokens: number | null;
+	cached_tokens: number | null;
+	reasoning_tokens: number | null;
+	bytes_in: number;
+	bytes_out: number;
+	media_kind: string | null;
+	media_meta_json: string | null;
+}
+
+export interface GatewayRequestsPage {
+	requests: GatewayRequestLog[];
+	next_cursor: string | null;
+}
+
+export interface GatewayUsageTotals {
+	requests: number;
+	errors: number;
+	prompt_tokens: number;
+	completion_tokens: number;
+	cached_tokens: number;
+	reasoning_tokens: number;
+	total_tokens: number;
+	bytes_in: number;
+	bytes_out: number;
+	ttft_sum_ms: number;
+	ttft_count: number;
+	duration_sum_ms: number;
+}
+
+export interface GatewayUsageBucket {
+	hour_bucket_ms: number;
+	requests: number;
+	errors: number;
+	prompt_tokens: number;
+	completion_tokens: number;
+	cached_tokens: number;
+	reasoning_tokens: number;
+	total_tokens: number;
+	bytes_in: number;
+	bytes_out: number;
+	ttft_sum_ms: number;
+	ttft_count: number;
+	duration_sum_ms: number;
+}
+
+export interface GatewayUsageByModel {
+	model: string;
+	requests: number;
+	errors: number;
+	total_tokens: number;
+	cached_tokens: number;
+	bytes_out: number;
+	duration_sum_ms: number;
+}
+
+export interface GatewayUsageByKey {
+	key_id: string;
+	key_name: string | null;
+	key_prefix: string | null;
+	requests: number;
+	errors: number;
+	total_tokens: number;
+	cached_tokens: number;
+	bytes_out: number;
+	duration_sum_ms: number;
+}
+
+export interface GatewayUsageSummary {
+	from_ms: number;
+	to_ms: number;
+	totals: GatewayUsageTotals;
+	buckets: GatewayUsageBucket[];
+	top_models: GatewayUsageByModel[];
+	top_keys: GatewayUsageByKey[];
+}

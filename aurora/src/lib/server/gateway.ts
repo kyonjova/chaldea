@@ -1,0 +1,211 @@
+import type { RequestEvent } from '@sveltejs/kit';
+import type { GatewayStatus } from '../types.ts';
+import { isMockMode } from './auth.ts';
+import { handleMockGatewayApi } from './mock-gateway.ts';
+
+export const GATEWAY_BRIDGE_SYMBOL = Symbol.for('chaldea.aurora.gatewayBridge');
+
+export type GatewayBridgeMode = 'running' | 'degraded' | 'standby' | 'external';
+
+export interface GatewayBridgeState {
+	mode: GatewayBridgeMode;
+	adminUrl: string | null;
+	adminToken: string | null;
+	listenAddr: string | null;
+	lastError: string | null;
+	restartCount: number;
+}
+
+interface GatewayBridge {
+	getState(): GatewayBridgeState;
+}
+
+const DEFAULT_ADMIN_TIMEOUT_MS = 10_000;
+const KEY_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function validateGatewayKeyId(id: string): boolean {
+	return KEY_ID_PATTERN.test(id);
+}
+
+function isLoopbackAdminUrl(raw: string): boolean {
+	try {
+		const url = new URL(raw);
+		if (url.protocol !== 'http:') return false;
+		const host = url.hostname.toLowerCase();
+		return host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === 'localhost';
+	} catch {
+		return false;
+	}
+}
+
+function readBridgeStatePerRequest(): GatewayBridgeState {
+	const bridge = (globalThis as Record<PropertyKey, unknown>)[GATEWAY_BRIDGE_SYMBOL] as
+		GatewayBridge | undefined;
+	if (bridge && typeof bridge.getState === 'function') {
+		return bridge.getState();
+	}
+
+	const envAdminUrl = process.env.CHALDEA_GATEWAY_ADMIN_URL?.trim() || '';
+	if (envAdminUrl) {
+		return {
+			mode: 'external',
+			adminUrl: envAdminUrl.replace(/\/+$/, ''),
+			adminToken: process.env.CHALDEA_GATEWAY_ADMIN_TOKEN?.trim() || null,
+			listenAddr: null,
+			lastError: null,
+			restartCount: 0
+		};
+	}
+
+	return {
+		mode: 'standby',
+		adminUrl: null,
+		adminToken: null,
+		listenAddr: null,
+		lastError: null,
+		restartCount: 0
+	};
+}
+
+function configuredRetentionDays(): number {
+	const raw = process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS?.trim() ?? '';
+	if (/^\d+$/.test(raw)) {
+		const parsed = Number.parseInt(raw, 10);
+		if (parsed >= 1 && parsed <= 3650) return parsed;
+	}
+	return 30;
+}
+
+function buildOfflineStatus(
+	state: 'standby' | 'degraded',
+	lastError: string | null = null,
+	restartCount = 0
+): GatewayStatus {
+	return {
+		state,
+		listen_addr: null,
+		model_prefix: process.env.CHALDEA_GATEWAY_MODEL_PREFIX?.trim() ?? '',
+		active_streams: 0,
+		active_keys: 0,
+		total_keys: 0,
+		log_dropped_total: 0,
+		store_errors_total: 0,
+		parse_fallbacks_total: 0,
+		retention_days: configuredRetentionDays(),
+		uptime_secs: 0,
+		...(lastError !== null ? { last_error: lastError } : {}),
+		...(restartCount > 0 ? { restart_count: restartCount } : {})
+	};
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: {
+			'Content-Type': 'application/json',
+			'Cache-Control': 'no-store'
+		}
+	});
+}
+
+export interface ProxyGatewayAdminOptions {
+	isStatus?: boolean;
+	timeoutMs?: number;
+}
+
+/**
+ * Forward a session-authenticated `/api/inference/*` request to `chaldea-gateway`'s
+ * loopback admin API (or `AURORA_MOCK=1` simulator). Reads `globalThis` bridge state
+ * on every request so post-boot gateway respawns with new ephemeral ports work seamlessly.
+ */
+export async function proxyGatewayAdmin(
+	event: RequestEvent,
+	adminPath: string,
+	options: ProxyGatewayAdminOptions = {}
+): Promise<Response> {
+	const cleanPath = adminPath.replace(/^\/+/, '');
+	if (isMockMode()) {
+		return handleMockGatewayApi(event, cleanPath);
+	}
+
+	const bridge = readBridgeStatePerRequest();
+	if (bridge.mode === 'standby') {
+		if (options.isStatus) {
+			return jsonResponse(buildOfflineStatus('standby'), 200);
+		}
+		return jsonResponse(
+			{ error: 'Inference gateway is in standby mode (UPLINK_INFERENCE_URL is not configured)' },
+			503
+		);
+	}
+
+	if (
+		bridge.mode === 'degraded' ||
+		!bridge.adminUrl ||
+		!bridge.adminToken ||
+		!isLoopbackAdminUrl(bridge.adminUrl)
+	) {
+		const reason = bridge.lastError ?? 'Inference gateway admin endpoint is unavailable';
+		if (options.isStatus) {
+			return jsonResponse(buildOfflineStatus('degraded', reason, bridge.restartCount), 200);
+		}
+		return jsonResponse({ error: 'Inference gateway is temporarily unavailable' }, 503);
+	}
+
+	const baseUrl = new URL(`${bridge.adminUrl}/admin/`);
+	const target = new URL(cleanPath, baseUrl);
+	if (!target.pathname.startsWith(baseUrl.pathname)) {
+		return jsonResponse({ error: 'Invalid gateway admin path' }, 400);
+	}
+	target.search = event.url.search || '';
+
+	const headers = new Headers();
+	headers.set('X-Chaldea-Admin-Token', bridge.adminToken);
+	const contentType = event.request.headers.get('content-type');
+	if (contentType) headers.set('Content-Type', contentType);
+	const accept = event.request.headers.get('accept');
+	if (accept) headers.set('Accept', accept);
+
+	const method = event.request.method;
+	const hasBody = method !== 'GET' && method !== 'HEAD';
+	const body = hasBody ? await event.request.arrayBuffer() : undefined;
+
+	const timeoutMs = options.timeoutMs ?? DEFAULT_ADMIN_TIMEOUT_MS;
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	timer.unref?.();
+	const onRequestAbort = () => controller.abort();
+	event.request.signal.addEventListener('abort', onRequestAbort, { once: true });
+
+	let upstream: Response;
+	try {
+		upstream = await fetch(target.toString(), {
+			method,
+			headers,
+			body,
+			signal: controller.signal
+		});
+	} catch {
+		console.warn(`[aurora] Gateway admin request failed (${method} /admin/${cleanPath})`);
+		if (options.isStatus) {
+			return jsonResponse(
+				buildOfflineStatus('degraded', 'Gateway admin endpoint unreachable', bridge.restartCount),
+				200
+			);
+		}
+		return jsonResponse({ error: 'Inference gateway is temporarily unavailable' }, 503);
+	} finally {
+		clearTimeout(timer);
+		event.request.signal.removeEventListener('abort', onRequestAbort);
+	}
+
+	const responseText = await upstream.text();
+	const upstreamCt = upstream.headers.get('content-type') || 'application/json';
+	return new Response(responseText, {
+		status: upstream.status,
+		headers: {
+			'Content-Type': upstreamCt,
+			'Cache-Control': 'no-store'
+		}
+	});
+}

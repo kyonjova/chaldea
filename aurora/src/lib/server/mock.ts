@@ -63,6 +63,7 @@ import { simulateMockJob, sleepCancelable } from './mock-simulation.ts';
 import { jsonRes, sseRes } from './mock-http.ts';
 import { buildMockIgnitionNodes, buildMockIgnitionPlacements } from './mock-ignition.ts';
 import { buildQuietHoursStatus } from './mock-quiet-hours.ts';
+import { handleMockGatewayApi, resetMockGatewayForTests } from './mock-gateway.ts';
 
 function buildMockDoctorReport(fabricMode?: string) {
 	const checks = [
@@ -5056,7 +5057,10 @@ function getMock(): MockCluster {
 export function resetMockForTests() {
 	singleton?.dispose();
 	singleton = null;
+	resetMockGatewayForTests();
 }
+
+export { handleMockGatewayApi };
 
 /** Test helper: seed or clear `last_crash` on the active mock cluster. */
 export function setMockCrashForTests(crash: GroupCrash | null) {
@@ -5064,6 +5068,9 @@ export function setMockCrashForTests(crash: GroupCrash | null) {
 }
 
 export async function handleMockApi(event: RequestEvent, subpath: string): Promise<Response> {
+	if (subpath === 'inference' || subpath.startsWith('inference/')) {
+		return handleMockGatewayApi(event, subpath.slice('inference/'.length));
+	}
 	let parsedBody: Record<string, unknown> | null = null;
 	if (event.request.method !== 'GET' && event.request.method !== 'HEAD') {
 		const text = await event.request.text();

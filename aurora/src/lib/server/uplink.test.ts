@@ -199,3 +199,43 @@ test('proxyToUplink forwards Content-Length only when Content-Encoding is absent
 		else process.env.UPLINK_URL = origUrl;
 	}
 });
+
+test('proxyToUplink rejects /api/inference/* locally with 404 so unmatched inference paths never reach Uplink', async () => {
+	const origFetch = globalThis.fetch;
+	const origMock = process.env.AURORA_MOCK;
+	const origUrl = process.env.UPLINK_URL;
+	let fetchCalls = 0;
+	try {
+		process.env.UPLINK_URL = 'http://192.0.2.10:7575';
+		globalThis.fetch = (async () => {
+			fetchCalls += 1;
+			return new Response('{}', { status: 200 });
+		}) as unknown as typeof fetch;
+
+		const mkEvent = (subpath: string) =>
+			({
+				url: new URL(`http://aurora.local/api/${subpath}`),
+				request: new Request(`http://aurora.local/api/${subpath}`, { method: 'GET' })
+			}) as unknown as Parameters<typeof proxyToUplink>[0];
+
+		delete process.env.AURORA_MOCK;
+		const resLive = await proxyToUplink(mkEvent('inference/unknown'), 'inference/unknown');
+		assert.equal(resLive.status, 404);
+		assert.equal(fetchCalls, 0);
+
+		const resNested = await proxyToUplink(mkEvent('inference/keys/foo/bar'), 'inference/keys/foo/bar');
+		assert.equal(resNested.status, 404);
+		assert.equal(fetchCalls, 0);
+
+		process.env.AURORA_MOCK = '1';
+		const resMock = await proxyToUplink(mkEvent('inference/unknown'), 'inference/unknown');
+		assert.equal(resMock.status, 404);
+		assert.equal(fetchCalls, 0);
+	} finally {
+		globalThis.fetch = origFetch;
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+		if (origUrl === undefined) delete process.env.UPLINK_URL;
+		else process.env.UPLINK_URL = origUrl;
+	}
+});

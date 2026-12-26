@@ -12,12 +12,12 @@
     "dev:mock": "AURORA_MOCK=1 vite dev --host 0.0.0.0",
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0",
-    "start": "node build",
-    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-    "test": "node --test src/lib/*.test.ts src/lib/server/*.test.ts",
+    "start": "node server.ts",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && tsc -p ./tsconfig.server.json",
+    "test": "node --test src/lib/*.test.ts src/lib/server/*.test.ts server.test.ts",
     "test:e2e": "node e2e/smoke.mjs",
-    "format": "prettier --write src e2e",
-    "format:check": "prettier --check src e2e"
+    "format": "prettier --write src e2e server.ts server.test.ts",
+    "format:check": "prettier --check src e2e server.ts server.test.ts"
   },
   "dependencies": {
     "@lucide/svelte": "^1.96.0",
