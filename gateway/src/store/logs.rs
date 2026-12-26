@@ -1,0 +1,1306 @@
+//! Batched `LogWriter` thread (`gateway-logs.db`), hourly rollup aggregation,
+//! retention pruning, and bounded read-only WAL query pool (`LogsReadPool`).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, TransactionBehavior, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+
+use super::keys::AdminCmd;
+use super::migrations::{
+    WalCheckpointMode, checkpoint_wal, incremental_vacuum, open_and_migrate_logs_db,
+    open_readonly_logs_conn,
+};
+use super::{StoreError, now_unix_ms};
+
+pub const LOG_CHANNEL_CAPACITY: usize = 4096;
+pub const LOG_BATCH_MAX: usize = 128;
+pub const LOG_READ_POOL_SIZE: usize = 4;
+pub const PRUNE_BATCH_LIMIT: usize = 5000;
+pub const HOUR_MS: i64 = 3_600_000;
+const MAX_REQUEST_LIMIT: usize = 200;
+const TOP_BREAKDOWN_LIMIT: usize = 20;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestLogEvent {
+    pub request_id: String,
+    pub cluster_id: String,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub duration_ms: i64,
+    pub ttft_ms: Option<i64>,
+    pub key_id: String,
+    pub key_name_snapshot: Option<String>,
+    pub endpoint: String,
+    pub protocol: String,
+    pub requested_model: Option<String>,
+    pub served_model: Option<String>,
+    pub chaldea_group: Option<String>,
+    pub streaming: bool,
+    pub status: u16,
+    pub error_code: Option<String>,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+    pub cached_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub media_kind: Option<String>,
+    pub media_meta_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestLogRecord {
+    pub id: i64,
+    pub request_id: String,
+    pub cluster_id: String,
+    pub started_at_ms: i64,
+    pub ended_at_ms: i64,
+    pub duration_ms: i64,
+    pub ttft_ms: Option<i64>,
+    pub key_id: String,
+    pub key_name_snapshot: Option<String>,
+    pub endpoint: String,
+    pub protocol: String,
+    pub requested_model: Option<String>,
+    pub served_model: Option<String>,
+    pub chaldea_group: Option<String>,
+    pub streaming: bool,
+    pub status: u16,
+    pub error_code: Option<String>,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+    pub cached_tokens: Option<i64>,
+    pub reasoning_tokens: Option<i64>,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub media_kind: Option<String>,
+    pub media_meta_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestCursor {
+    pub started_at_ms: i64,
+    pub id: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestLogFilter {
+    pub key_id: Option<String>,
+    pub model: Option<String>,
+    pub status: Option<u16>,
+    pub errors_only: bool,
+    pub protocol: Option<String>,
+    pub endpoint: Option<String>,
+    pub from_ms: Option<i64>,
+    pub to_ms: Option<i64>,
+    pub cursor: Option<RequestCursor>,
+    pub limit: usize,
+}
+
+impl Default for RequestLogFilter {
+    fn default() -> Self {
+        Self {
+            key_id: None,
+            model: None,
+            status: None,
+            errors_only: false,
+            protocol: None,
+            endpoint: None,
+            from_ms: None,
+            to_ms: None,
+            cursor: None,
+            limit: 50,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestLogPage {
+    pub items: Vec<RequestLogRecord>,
+    pub next_cursor: Option<RequestCursor>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageFilter {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub key_id: Option<String>,
+    pub model: Option<String>,
+    pub cluster_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageTotals {
+    pub requests: i64,
+    pub errors: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cached_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub total_tokens: i64,
+    pub bytes_in: i64,
+    pub bytes_out: i64,
+    pub ttft_sum_ms: i64,
+    pub ttft_count: i64,
+    pub duration_sum_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageBucket {
+    pub hour_bucket_ms: i64,
+    pub requests: i64,
+    pub errors: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cached_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub total_tokens: i64,
+    pub bytes_in: i64,
+    pub bytes_out: i64,
+    pub ttft_sum_ms: i64,
+    pub ttft_count: i64,
+    pub duration_sum_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageByModel {
+    pub model: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub total_tokens: i64,
+    pub cached_tokens: i64,
+    pub bytes_out: i64,
+    pub duration_sum_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageByKey {
+    pub key_id: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub total_tokens: i64,
+    pub cached_tokens: i64,
+    pub bytes_out: i64,
+    pub duration_sum_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageSummary {
+    pub totals: UsageTotals,
+    pub buckets: Vec<UsageBucket>,
+    pub top_models: Vec<UsageByModel>,
+    pub top_keys: Vec<UsageByKey>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PruneReport {
+    pub deleted_rows: usize,
+    pub cutoff_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogWriterConfig {
+    pub retention_days: u32,
+    pub last_used_flush_interval: Duration,
+    pub prune_interval: Duration,
+}
+
+impl Default for LogWriterConfig {
+    fn default() -> Self {
+        Self {
+            retention_days: 30,
+            last_used_flush_interval: Duration::from_secs(10),
+            prune_interval: Duration::from_secs(3600),
+        }
+    }
+}
+
+enum LogControlCmd {
+    Flush {
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    Prune {
+        cutoff_ms: i64,
+        reply: oneshot::Sender<Result<PruneReport, StoreError>>,
+    },
+}
+
+#[derive(Clone)]
+pub struct LogHandle {
+    event_tx: mpsc::Sender<RequestLogEvent>,
+    ctrl_tx: mpsc::Sender<LogControlCmd>,
+    dropped_total: Arc<AtomicU64>,
+    store_errors_total: Arc<AtomicU64>,
+}
+
+#[derive(Clone)]
+pub struct LogsReadPool {
+    db_path: PathBuf,
+    max_conns: usize,
+    permits: Arc<Semaphore>,
+    conns: Arc<Mutex<Vec<Connection>>>,
+    closed: Arc<AtomicBool>,
+}
+
+pub fn hour_bucket_ms(started_at_ms: i64) -> i64 {
+    started_at_ms.max(0).div_euclid(HOUR_MS) * HOUR_MS
+}
+
+fn canonical_cluster_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "default"
+    } else {
+        trimmed
+    }
+}
+
+fn canonical_model<'a>(served: Option<&'a str>, requested: Option<&'a str>) -> &'a str {
+    served
+        .filter(|s| !s.is_empty())
+        .or_else(|| requested.filter(|s| !s.is_empty()))
+        .unwrap_or("_unknown")
+}
+
+fn clamp_u64_to_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn merge_last_used(
+    pending: &mut HashMap<String, i64>,
+    entries: impl IntoIterator<Item = (String, i64)>,
+) {
+    for (key_id, ts_ms) in entries {
+        pending
+            .entry(key_id)
+            .and_modify(|cur| {
+                if ts_ms > *cur {
+                    *cur = ts_ms;
+                }
+            })
+            .or_insert(ts_ms);
+    }
+}
+
+fn try_flush_last_used(
+    admin_tx: &std_mpsc::SyncSender<AdminCmd>,
+    pending: &mut HashMap<String, i64>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let batch: Vec<(String, i64)> = pending.drain().collect();
+    match admin_tx.try_send(AdminCmd::FlushLastUsed { batch }) {
+        Ok(()) => {}
+        Err(std_mpsc::TrySendError::Full(AdminCmd::FlushLastUsed { batch })) => {
+            merge_last_used(pending, batch);
+        }
+        Err(std_mpsc::TrySendError::Full(_)) | Err(std_mpsc::TrySendError::Disconnected(_)) => {}
+    }
+}
+
+fn flush_last_used_blocking(
+    admin_tx: &std_mpsc::SyncSender<AdminCmd>,
+    pending: &mut HashMap<String, i64>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let batch: Vec<(String, i64)> = pending.drain().collect();
+    let _ = admin_tx.send(AdminCmd::FlushLastUsed { batch });
+}
+
+fn commit_event_batch(
+    conn: &mut Connection,
+    batch: &[RequestLogEvent],
+    pending_last_used: &mut HashMap<String, i64>,
+) -> Result<(), StoreError> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut newly_used: Vec<(String, i64)> = Vec::new();
+    {
+        let mut insert_log = tx.prepare_cached(
+            "INSERT OR IGNORE INTO request_logs (
+                request_id, cluster_id, started_at_ms, ended_at_ms, duration_ms, ttft_ms,
+                key_id, key_name_snapshot, endpoint, protocol, requested_model, served_model,
+                chaldea_group, streaming, status, error_code,
+                prompt_tokens, completion_tokens, total_tokens, cached_tokens, reasoning_tokens,
+                bytes_in, bytes_out, media_kind, media_meta_json
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24, ?25
+             )",
+        )?;
+        let mut upsert_hourly = tx.prepare_cached(
+            "INSERT INTO usage_hourly (
+                hour_bucket_ms, cluster_id, key_id, model, endpoint,
+                requests, errors, prompt_tokens, completion_tokens, cached_tokens,
+                reasoning_tokens, total_tokens, bytes_in, bytes_out,
+                ttft_sum_ms, ttft_count, duration_sum_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                1, ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16
+             )
+             ON CONFLICT(hour_bucket_ms, cluster_id, key_id, model, endpoint) DO UPDATE SET
+                requests = requests + 1,
+                errors = errors + excluded.errors,
+                prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+                completion_tokens = completion_tokens + excluded.completion_tokens,
+                cached_tokens = cached_tokens + excluded.cached_tokens,
+                reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
+                total_tokens = total_tokens + excluded.total_tokens,
+                bytes_in = bytes_in + excluded.bytes_in,
+                bytes_out = bytes_out + excluded.bytes_out,
+                ttft_sum_ms = ttft_sum_ms + excluded.ttft_sum_ms,
+                ttft_count = ttft_count + excluded.ttft_count,
+                duration_sum_ms = duration_sum_ms + excluded.duration_sum_ms",
+        )?;
+
+        for ev in batch {
+            let cluster_id = canonical_cluster_id(&ev.cluster_id);
+            let bytes_in = clamp_u64_to_i64(ev.bytes_in);
+            let bytes_out = clamp_u64_to_i64(ev.bytes_out);
+
+            let inserted = insert_log.execute(params![
+                ev.request_id,
+                cluster_id,
+                ev.started_at_ms,
+                ev.ended_at_ms,
+                ev.duration_ms,
+                ev.ttft_ms,
+                ev.key_id,
+                ev.key_name_snapshot,
+                ev.endpoint,
+                ev.protocol,
+                ev.requested_model,
+                ev.served_model,
+                ev.chaldea_group,
+                i64::from(ev.streaming),
+                i64::from(ev.status),
+                ev.error_code,
+                ev.prompt_tokens,
+                ev.completion_tokens,
+                ev.total_tokens,
+                ev.cached_tokens,
+                ev.reasoning_tokens,
+                bytes_in,
+                bytes_out,
+                ev.media_kind,
+                ev.media_meta_json,
+            ])?;
+
+            if inserted > 0 {
+                let bucket = hour_bucket_ms(ev.started_at_ms);
+                let model =
+                    canonical_model(ev.served_model.as_deref(), ev.requested_model.as_deref());
+                let is_error: i64 = if ev.status >= 400 || ev.error_code.is_some() {
+                    1
+                } else {
+                    0
+                };
+                let (ttft_sum, ttft_count) = match ev.ttft_ms {
+                    Some(v) => (v.max(0), 1i64),
+                    None => (0i64, 0i64),
+                };
+
+                upsert_hourly.execute(params![
+                    bucket,
+                    cluster_id,
+                    ev.key_id,
+                    model,
+                    ev.endpoint,
+                    is_error,
+                    ev.prompt_tokens.unwrap_or(0).max(0),
+                    ev.completion_tokens.unwrap_or(0).max(0),
+                    ev.cached_tokens.unwrap_or(0).max(0),
+                    ev.reasoning_tokens.unwrap_or(0).max(0),
+                    ev.total_tokens.unwrap_or(0).max(0),
+                    bytes_in,
+                    bytes_out,
+                    ttft_sum,
+                    ttft_count,
+                    ev.duration_ms.max(0),
+                ])?;
+
+                newly_used.push((ev.key_id.clone(), ev.started_at_ms));
+            }
+        }
+    }
+    tx.commit()?;
+    merge_last_used(pending_last_used, newly_used);
+    Ok(())
+}
+
+fn prune_older_than_conn(conn: &mut Connection, cutoff_ms: i64) -> Result<PruneReport, StoreError> {
+    let deleted_rows = conn.execute(
+        "DELETE FROM request_logs WHERE id IN (
+            SELECT id FROM request_logs WHERE started_at_ms < ?1 LIMIT ?2
+         )",
+        params![cutoff_ms, PRUNE_BATCH_LIMIT as i64],
+    )?;
+    incremental_vacuum(conn, 200)?;
+    checkpoint_wal(conn, WalCheckpointMode::Passive)?;
+    Ok(PruneReport {
+        deleted_rows,
+        cutoff_ms,
+    })
+}
+
+fn drain_queued_events(
+    conn: &mut Connection,
+    event_rx: &mut mpsc::Receiver<RequestLogEvent>,
+    pending_last_used: &mut HashMap<String, i64>,
+    store_errors_total: &AtomicU64,
+    first: Option<RequestLogEvent>,
+) {
+    let mut batch = Vec::with_capacity(LOG_BATCH_MAX);
+    if let Some(ev) = first {
+        batch.push(ev);
+    }
+
+    loop {
+        while batch.len() < LOG_BATCH_MAX {
+            match event_rx.try_recv() {
+                Ok(ev) => batch.push(ev),
+                Err(_) => break,
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        if let Err(err) = commit_event_batch(conn, &batch, pending_last_used) {
+            store_errors_total.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(error = %err, batch_len = batch.len(), "failed to commit request log batch");
+        }
+        let full_batch = batch.len() == LOG_BATCH_MAX;
+        batch.clear();
+        if !full_batch {
+            break;
+        }
+    }
+}
+
+/// Opens and migrates `gateway-logs.db`, then spawns the dedicated `LogWriter` OS thread.
+pub fn spawn_log_writer(
+    data_dir: &Path,
+    admin_tx: std_mpsc::SyncSender<AdminCmd>,
+    cfg: LogWriterConfig,
+) -> Result<(LogHandle, JoinHandle<Result<(), StoreError>>), StoreError> {
+    let mut conn = open_and_migrate_logs_db(data_dir)?;
+    let (event_tx, mut event_rx) = mpsc::channel::<RequestLogEvent>(LOG_CHANNEL_CAPACITY);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<LogControlCmd>(16);
+    let dropped_total = Arc::new(AtomicU64::new(0));
+    let store_errors_total = Arc::new(AtomicU64::new(0));
+    let thread_errors = Arc::clone(&store_errors_total);
+
+    let join_handle = thread::Builder::new()
+        .name("gateway-log-writer".to_string())
+        .spawn(move || -> Result<(), StoreError> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            rt.block_on(async {
+                let mut pending_last_used: HashMap<String, i64> = HashMap::new();
+                let flush_every = cfg.last_used_flush_interval.max(Duration::from_millis(50));
+                let prune_every = cfg.prune_interval.max(Duration::from_secs(1));
+
+                let mut last_used_tick = tokio::time::interval(flush_every);
+                last_used_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                last_used_tick.tick().await;
+
+                let mut prune_tick = tokio::time::interval(prune_every);
+                prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                prune_tick.tick().await;
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_ev = event_rx.recv() => {
+                            match maybe_ev {
+                                Some(first) => {
+                                    drain_queued_events(
+                                        &mut conn,
+                                        &mut event_rx,
+                                        &mut pending_last_used,
+                                        &thread_errors,
+                                        Some(first),
+                                    );
+                                }
+                                None => break,
+                            }
+                        }
+                        maybe_ctrl = ctrl_rx.recv() => {
+                            match maybe_ctrl {
+                                Some(LogControlCmd::Flush { reply }) => {
+                                    drain_queued_events(
+                                        &mut conn,
+                                        &mut event_rx,
+                                        &mut pending_last_used,
+                                        &thread_errors,
+                                        None,
+                                    );
+                                    try_flush_last_used(&admin_tx, &mut pending_last_used);
+                                    let _ = reply.send(Ok(()));
+                                }
+                                Some(LogControlCmd::Prune { cutoff_ms, reply }) => {
+                                    drain_queued_events(
+                                        &mut conn,
+                                        &mut event_rx,
+                                        &mut pending_last_used,
+                                        &thread_errors,
+                                        None,
+                                    );
+                                    let res = prune_older_than_conn(&mut conn, cutoff_ms);
+                                    if res.is_err() {
+                                        thread_errors.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    let _ = reply.send(res);
+                                }
+                                None => {}
+                            }
+                        }
+                        _ = last_used_tick.tick() => {
+                            try_flush_last_used(&admin_tx, &mut pending_last_used);
+                        }
+                        _ = prune_tick.tick() => {
+                            if cfg.retention_days > 0 {
+                                let retention_ms = i64::from(cfg.retention_days).saturating_mul(86_400_000);
+                                let cutoff_ms = now_unix_ms().saturating_sub(retention_ms);
+                                if let Err(err) = prune_older_than_conn(&mut conn, cutoff_ms) {
+                                    thread_errors.fetch_add(1, Ordering::Relaxed);
+                                    tracing::warn!(error = %err, "periodic request_logs retention prune failed");
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Final drain and reliable last_used flush before closing gateway-logs.db.
+                drain_queued_events(
+                    &mut conn,
+                    &mut event_rx,
+                    &mut pending_last_used,
+                    &thread_errors,
+                    None,
+                );
+                flush_last_used_blocking(&admin_tx, &mut pending_last_used);
+            });
+
+            if let Err(err) = checkpoint_wal(&conn, WalCheckpointMode::Truncate) {
+                tracing::warn!(error = %err, "gateway-logs.db WAL truncate checkpoint failed on shutdown");
+            }
+            if let Err((_, err)) = conn.close() {
+                return Err(StoreError::Sqlite(err));
+            }
+            Ok(())
+        })?;
+
+    Ok((
+        LogHandle {
+            event_tx,
+            ctrl_tx,
+            dropped_total,
+            store_errors_total,
+        },
+        join_handle,
+    ))
+}
+
+impl LogHandle {
+    #[cfg(test)]
+    fn from_parts_for_channel(event_tx: mpsc::Sender<RequestLogEvent>) -> Self {
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(1);
+        Self {
+            event_tx,
+            ctrl_tx,
+            dropped_total: Arc::new(AtomicU64::new(0)),
+            store_errors_total: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Enqueues an authenticated request log event without blocking.
+    /// Increments `dropped_total` and returns `false` if the bounded queue is full or closed.
+    pub fn record(&self, event: RequestLogEvent) -> bool {
+        match self.event_tx.try_send(event) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.dropped_total.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    pub fn dropped_total(&self) -> u64 {
+        self.dropped_total.load(Ordering::Relaxed)
+    }
+
+    pub fn store_errors_total(&self) -> u64 {
+        self.store_errors_total.load(Ordering::Relaxed)
+    }
+
+    pub async fn flush(&self) -> Result<(), StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(LogControlCmd::Flush { reply })
+            .await
+            .map_err(|_| StoreError::Closed)?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn prune_older_than(&self, cutoff_ms: i64) -> Result<PruneReport, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(LogControlCmd::Prune { cutoff_ms, reply })
+            .await
+            .map_err(|_| StoreError::Closed)?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+}
+
+impl LogsReadPool {
+    /// Opens the read-only WAL query pool for `gateway-logs.db`.
+    /// Must be called only after `open_and_migrate_logs_db` has succeeded.
+    pub fn open(db_path: &Path) -> Result<Self, StoreError> {
+        let initial = open_readonly_logs_conn(db_path)?;
+        Ok(Self {
+            db_path: db_path.to_path_buf(),
+            max_conns: LOG_READ_POOL_SIZE,
+            permits: Arc::new(Semaphore::new(LOG_READ_POOL_SIZE)),
+            conns: Arc::new(Mutex::new(vec![initial])),
+            closed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    async fn with_conn<F, R>(&self, f: F) -> Result<R, StoreError>
+    where
+        F: FnOnce(&Connection) -> Result<R, StoreError> + Send + 'static,
+        R: Send + 'static,
+    {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(StoreError::Closed);
+        }
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| StoreError::Closed)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(StoreError::Closed);
+        }
+
+        let db_path = self.db_path.clone();
+        let conns = Arc::clone(&self.conns);
+        let closed = Arc::clone(&self.closed);
+
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let conn = {
+                let mut guard = conns.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pop()
+            };
+            let conn = match conn {
+                Some(c) => c,
+                None => open_readonly_logs_conn(&db_path)?,
+            };
+
+            let result = f(&conn);
+
+            if closed.load(Ordering::Acquire) {
+                let _ = conn.close();
+            } else {
+                let mut guard = conns.lock().unwrap_or_else(|e| e.into_inner());
+                if closed.load(Ordering::Acquire) {
+                    drop(guard);
+                    let _ = conn.close();
+                } else {
+                    guard.push(conn);
+                }
+            }
+            result
+        })
+        .await
+        .map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn query_requests(
+        &self,
+        filter: RequestLogFilter,
+    ) -> Result<RequestLogPage, StoreError> {
+        self.with_conn(move |conn| query_requests_sync(conn, &filter))
+            .await
+    }
+
+    pub async fn query_usage(&self, filter: UsageFilter) -> Result<UsageSummary, StoreError> {
+        self.with_conn(move |conn| query_usage_sync(conn, &filter))
+            .await
+    }
+
+    /// Closes all pooled read-only connections and waits for any active queries to finish.
+    /// Must be called before `LogWriter` runs `PRAGMA wal_checkpoint(TRUNCATE)`.
+    pub async fn close_all(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _all = self.permits.acquire_many(self.max_conns as u32).await.ok();
+        let drained = {
+            let mut guard = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for conn in drained {
+            let _ = conn.close();
+        }
+        self.permits.close();
+    }
+}
+
+fn row_to_request_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<RequestLogRecord> {
+    let streaming_int: i64 = row.get(14)?;
+    let status_int: i64 = row.get(15)?;
+    let bytes_in_int: i64 = row.get(22)?;
+    let bytes_out_int: i64 = row.get(23)?;
+    Ok(RequestLogRecord {
+        id: row.get(0)?,
+        request_id: row.get(1)?,
+        cluster_id: row.get(2)?,
+        started_at_ms: row.get(3)?,
+        ended_at_ms: row.get(4)?,
+        duration_ms: row.get(5)?,
+        ttft_ms: row.get(6)?,
+        key_id: row.get(7)?,
+        key_name_snapshot: row.get(8)?,
+        endpoint: row.get(9)?,
+        protocol: row.get(10)?,
+        requested_model: row.get(11)?,
+        served_model: row.get(12)?,
+        chaldea_group: row.get(13)?,
+        streaming: streaming_int != 0,
+        status: u16::try_from(status_int.clamp(0, i64::from(u16::MAX))).unwrap_or(0),
+        error_code: row.get(16)?,
+        prompt_tokens: row.get(17)?,
+        completion_tokens: row.get(18)?,
+        total_tokens: row.get(19)?,
+        cached_tokens: row.get(20)?,
+        reasoning_tokens: row.get(21)?,
+        bytes_in: u64::try_from(bytes_in_int.max(0)).unwrap_or(0),
+        bytes_out: u64::try_from(bytes_out_int.max(0)).unwrap_or(0),
+        media_kind: row.get(24)?,
+        media_meta_json: row.get(25)?,
+    })
+}
+
+fn query_requests_sync(
+    conn: &Connection,
+    filter: &RequestLogFilter,
+) -> Result<RequestLogPage, StoreError> {
+    let limit = filter.limit.clamp(1, MAX_REQUEST_LIMIT);
+    let mut sql = String::from(
+        "SELECT id, request_id, cluster_id, started_at_ms, ended_at_ms, duration_ms, ttft_ms,
+                key_id, key_name_snapshot, endpoint, protocol, requested_model, served_model,
+                chaldea_group, streaming, status, error_code,
+                prompt_tokens, completion_tokens, total_tokens, cached_tokens, reasoning_tokens,
+                bytes_in, bytes_out, media_kind, media_meta_json
+         FROM request_logs
+         WHERE 1 = 1",
+    );
+    let mut values: Vec<SqlValue> = Vec::new();
+
+    if let Some(ref key_id) = filter.key_id {
+        values.push(SqlValue::Text(key_id.clone()));
+        sql.push_str(&format!(" AND key_id = ?{}", values.len()));
+    }
+    if let Some(ref model) = filter.model {
+        values.push(SqlValue::Text(model.clone()));
+        let idx = values.len();
+        sql.push_str(&format!(
+            " AND COALESCE(NULLIF(served_model, ''), NULLIF(requested_model, ''), '_unknown') = ?{idx}"
+        ));
+    }
+    if let Some(status) = filter.status {
+        values.push(SqlValue::Integer(i64::from(status)));
+        sql.push_str(&format!(" AND status = ?{}", values.len()));
+    }
+    if filter.errors_only {
+        sql.push_str(" AND (status >= 400 OR error_code IS NOT NULL)");
+    }
+    if let Some(ref protocol) = filter.protocol {
+        values.push(SqlValue::Text(protocol.clone()));
+        sql.push_str(&format!(" AND protocol = ?{}", values.len()));
+    }
+    if let Some(ref endpoint) = filter.endpoint {
+        values.push(SqlValue::Text(endpoint.clone()));
+        sql.push_str(&format!(" AND endpoint = ?{}", values.len()));
+    }
+    if let Some(from_ms) = filter.from_ms {
+        values.push(SqlValue::Integer(from_ms));
+        sql.push_str(&format!(" AND started_at_ms >= ?{}", values.len()));
+    }
+    if let Some(to_ms) = filter.to_ms {
+        values.push(SqlValue::Integer(to_ms));
+        sql.push_str(&format!(" AND started_at_ms <= ?{}", values.len()));
+    }
+    if let Some(cursor) = filter.cursor {
+        values.push(SqlValue::Integer(cursor.started_at_ms));
+        let ts_idx = values.len();
+        values.push(SqlValue::Integer(cursor.id));
+        let id_idx = values.len();
+        sql.push_str(&format!(
+            " AND (started_at_ms < ?{ts_idx} OR (started_at_ms = ?{ts_idx} AND id < ?{id_idx}))"
+        ));
+    }
+
+    values.push(SqlValue::Integer((limit + 1) as i64));
+    sql.push_str(&format!(
+        " ORDER BY started_at_ms DESC, id DESC LIMIT ?{}",
+        values.len()
+    ));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(values.iter()), row_to_request_log)?;
+    let mut items = Vec::with_capacity(limit + 1);
+    for row in rows {
+        items.push(row?);
+    }
+
+    let next_cursor = if items.len() > limit {
+        items.truncate(limit);
+        items.last().map(|last| RequestCursor {
+            started_at_ms: last.started_at_ms,
+            id: last.id,
+        })
+    } else {
+        None
+    };
+
+    Ok(RequestLogPage { items, next_cursor })
+}
+
+fn build_usage_where(filter: &UsageFilter) -> (String, Vec<SqlValue>) {
+    let from_bucket = hour_bucket_ms(filter.from_ms);
+    let mut clause = String::from("WHERE hour_bucket_ms >= ?1 AND hour_bucket_ms <= ?2");
+    let mut values = vec![
+        SqlValue::Integer(from_bucket),
+        SqlValue::Integer(filter.to_ms),
+    ];
+
+    if let Some(ref key_id) = filter.key_id {
+        values.push(SqlValue::Text(key_id.clone()));
+        clause.push_str(&format!(" AND key_id = ?{}", values.len()));
+    }
+    if let Some(ref model) = filter.model {
+        values.push(SqlValue::Text(model.clone()));
+        clause.push_str(&format!(" AND model = ?{}", values.len()));
+    }
+    if let Some(ref cluster_id) = filter.cluster_id {
+        values.push(SqlValue::Text(cluster_id.clone()));
+        clause.push_str(&format!(" AND cluster_id = ?{}", values.len()));
+    }
+
+    (clause, values)
+}
+
+fn query_usage_sync(conn: &Connection, filter: &UsageFilter) -> Result<UsageSummary, StoreError> {
+    let (where_clause, values) = build_usage_where(filter);
+
+    let totals_sql = format!(
+        "SELECT
+            COALESCE(SUM(requests), 0),
+            COALESCE(SUM(errors), 0),
+            COALESCE(SUM(prompt_tokens), 0),
+            COALESCE(SUM(completion_tokens), 0),
+            COALESCE(SUM(cached_tokens), 0),
+            COALESCE(SUM(reasoning_tokens), 0),
+            COALESCE(SUM(total_tokens), 0),
+            COALESCE(SUM(bytes_in), 0),
+            COALESCE(SUM(bytes_out), 0),
+            COALESCE(SUM(ttft_sum_ms), 0),
+            COALESCE(SUM(ttft_count), 0),
+            COALESCE(SUM(duration_sum_ms), 0)
+         FROM usage_hourly
+         {where_clause}"
+    );
+    let totals = conn.query_row(&totals_sql, params_from_iter(values.iter()), |r| {
+        Ok(UsageTotals {
+            requests: r.get(0)?,
+            errors: r.get(1)?,
+            prompt_tokens: r.get(2)?,
+            completion_tokens: r.get(3)?,
+            cached_tokens: r.get(4)?,
+            reasoning_tokens: r.get(5)?,
+            total_tokens: r.get(6)?,
+            bytes_in: r.get(7)?,
+            bytes_out: r.get(8)?,
+            ttft_sum_ms: r.get(9)?,
+            ttft_count: r.get(10)?,
+            duration_sum_ms: r.get(11)?,
+        })
+    })?;
+
+    let buckets_sql = format!(
+        "SELECT
+            hour_bucket_ms,
+            SUM(requests),
+            SUM(errors),
+            SUM(prompt_tokens),
+            SUM(completion_tokens),
+            SUM(cached_tokens),
+            SUM(reasoning_tokens),
+            SUM(total_tokens),
+            SUM(bytes_in),
+            SUM(bytes_out),
+            SUM(ttft_sum_ms),
+            SUM(ttft_count),
+            SUM(duration_sum_ms)
+         FROM usage_hourly
+         {where_clause}
+         GROUP BY hour_bucket_ms
+         ORDER BY hour_bucket_ms ASC"
+    );
+    let mut bucket_stmt = conn.prepare(&buckets_sql)?;
+    let bucket_rows = bucket_stmt.query_map(params_from_iter(values.iter()), |r| {
+        Ok(UsageBucket {
+            hour_bucket_ms: r.get(0)?,
+            requests: r.get(1)?,
+            errors: r.get(2)?,
+            prompt_tokens: r.get(3)?,
+            completion_tokens: r.get(4)?,
+            cached_tokens: r.get(5)?,
+            reasoning_tokens: r.get(6)?,
+            total_tokens: r.get(7)?,
+            bytes_in: r.get(8)?,
+            bytes_out: r.get(9)?,
+            ttft_sum_ms: r.get(10)?,
+            ttft_count: r.get(11)?,
+            duration_sum_ms: r.get(12)?,
+        })
+    })?;
+    let mut buckets = Vec::new();
+    for row in bucket_rows {
+        buckets.push(row?);
+    }
+
+    let models_sql = format!(
+        "SELECT
+            model,
+            SUM(requests) AS reqs,
+            SUM(errors),
+            SUM(total_tokens) AS toks,
+            SUM(cached_tokens),
+            SUM(bytes_out),
+            SUM(duration_sum_ms)
+         FROM usage_hourly
+         {where_clause}
+         GROUP BY model
+         ORDER BY reqs DESC, toks DESC, model ASC
+         LIMIT {TOP_BREAKDOWN_LIMIT}"
+    );
+    let mut model_stmt = conn.prepare(&models_sql)?;
+    let model_rows = model_stmt.query_map(params_from_iter(values.iter()), |r| {
+        Ok(UsageByModel {
+            model: r.get(0)?,
+            requests: r.get(1)?,
+            errors: r.get(2)?,
+            total_tokens: r.get(3)?,
+            cached_tokens: r.get(4)?,
+            bytes_out: r.get(5)?,
+            duration_sum_ms: r.get(6)?,
+        })
+    })?;
+    let mut top_models = Vec::new();
+    for row in model_rows {
+        top_models.push(row?);
+    }
+
+    let keys_sql = format!(
+        "SELECT
+            key_id,
+            SUM(requests) AS reqs,
+            SUM(errors),
+            SUM(total_tokens) AS toks,
+            SUM(cached_tokens),
+            SUM(bytes_out),
+            SUM(duration_sum_ms)
+         FROM usage_hourly
+         {where_clause}
+         GROUP BY key_id
+         ORDER BY reqs DESC, toks DESC, key_id ASC
+         LIMIT {TOP_BREAKDOWN_LIMIT}"
+    );
+    let mut key_stmt = conn.prepare(&keys_sql)?;
+    let key_rows = key_stmt.query_map(params_from_iter(values.iter()), |r| {
+        Ok(UsageByKey {
+            key_id: r.get(0)?,
+            requests: r.get(1)?,
+            errors: r.get(2)?,
+            total_tokens: r.get(3)?,
+            cached_tokens: r.get(4)?,
+            bytes_out: r.get(5)?,
+            duration_sum_ms: r.get(6)?,
+        })
+    })?;
+    let mut top_keys = Vec::new();
+    for row in key_rows {
+        top_keys.push(row?);
+    }
+
+    Ok(UsageSummary {
+        totals,
+        buckets,
+        top_models,
+        top_keys,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::keys::{CreateKeyInput, spawn_admin_writer};
+    use crate::store::migrations::GATEWAY_LOGS_DB_FILENAME;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "chaldea-gw-logs-{prefix}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_event(
+        request_id: &str,
+        key_id: &str,
+        started_at_ms: i64,
+        status: u16,
+        error_code: Option<&str>,
+    ) -> RequestLogEvent {
+        RequestLogEvent {
+            request_id: request_id.to_string(),
+            cluster_id: "default".to_string(),
+            started_at_ms,
+            ended_at_ms: started_at_ms + 120,
+            duration_ms: 120,
+            ttft_ms: Some(25),
+            key_id: key_id.to_string(),
+            key_name_snapshot: Some("test-key".to_string()),
+            endpoint: "/v1/chat/completions".to_string(),
+            protocol: "openai".to_string(),
+            requested_model: Some("qwen3-32b".to_string()),
+            served_model: Some("qwen3-32b".to_string()),
+            chaldea_group: Some("chat".to_string()),
+            streaming: true,
+            status,
+            error_code: error_code.map(str::to_string),
+            prompt_tokens: Some(100),
+            completion_tokens: Some(50),
+            total_tokens: Some(150),
+            cached_tokens: Some(40),
+            reasoning_tokens: Some(10),
+            bytes_in: 512,
+            bytes_out: 1024,
+            media_kind: None,
+            media_meta_json: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_logs_dedup_rollups_grpc_errors_pagination_and_pruning() {
+        let dir = TempDir::new("rollups");
+        let (admin, admin_thread) = spawn_admin_writer(dir.path()).unwrap();
+        let created = admin
+            .create_key(CreateKeyInput {
+                name: "logs-test".to_string(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let key_id = created.key.id.clone();
+
+        let (logs, log_thread) = spawn_log_writer(
+            dir.path(),
+            admin.sender(),
+            LogWriterConfig {
+                retention_days: 30,
+                last_used_flush_interval: Duration::from_secs(60),
+                prune_interval: Duration::from_secs(3600),
+            },
+        )
+        .expect("spawn log writer");
+        let pool =
+            LogsReadPool::open(&dir.path().join(GATEWAY_LOGS_DB_FILENAME)).expect("open read pool");
+
+        let h1 = 1_700_000_000_000i64 - (1_700_000_000_000i64 % HOUR_MS);
+        let h2 = h1 + HOUR_MS;
+
+        // 1) Normal success event in hour 1 (older timestamp sent AFTER newer timestamp to test MAX).
+        assert!(logs.record(sample_event("req_h2_newer", &key_id, h2 + 5_000, 200, None)));
+        assert!(logs.record(sample_event("req_h1_older", &key_id, h1 + 1_000, 200, None)));
+
+        // 2) Exact duplicate request_id MUST NOT double-count usage_hourly.
+        assert!(logs.record(sample_event("req_h1_older", &key_id, h1 + 1_000, 200, None)));
+
+        // 3) gRPC HTTP 200 OK with error_code MUST increment `errors` in usage_hourly.
+        let mut grpc_err = sample_event(
+            "req_grpc_err",
+            &key_id,
+            h1 + 2_000,
+            200,
+            Some("UNAVAILABLE"),
+        );
+        grpc_err.protocol = "continuations".to_string();
+        grpc_err.endpoint = "/flare.continuations.v1.ContinuationService/Session".to_string();
+        grpc_err.served_model = None;
+        grpc_err.requested_model = None;
+        assert!(logs.record(grpc_err));
+
+        // 4) HTTP 500 error in hour 2.
+        assert!(logs.record(sample_event("req_http_500", &key_id, h2 + 1_000, 500, None)));
+
+        logs.flush().await.expect("flush queued logs");
+
+        // Verify cursor pagination across all 4 unique rows (duplicate ignored).
+        let page1 = pool
+            .query_requests(RequestLogFilter {
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("page 1");
+        assert_eq!(page1.items.len(), 2);
+        assert_eq!(page1.items[0].request_id, "req_h2_newer");
+        assert_eq!(page1.items[1].request_id, "req_http_500");
+        assert!(page1.next_cursor.is_some());
+
+        let page2 = pool
+            .query_requests(RequestLogFilter {
+                cursor: page1.next_cursor,
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("page 2");
+        assert_eq!(page2.items.len(), 2);
+        assert_eq!(page2.items[0].request_id, "req_grpc_err");
+        assert_eq!(page2.items[1].request_id, "req_h1_older");
+        assert!(page2.next_cursor.is_none());
+
+        // Verify errors_only filter returns BOTH HTTP 500 and gRPC 200+error_code.
+        let errs = pool
+            .query_requests(RequestLogFilter {
+                errors_only: true,
+                ..Default::default()
+            })
+            .await
+            .expect("errors filter");
+        assert_eq!(errs.items.len(), 2);
+
+        // Verify usage_hourly totals: 4 unique requests (NO double-count!), 2 errors,
+        // 4 * 150 = 600 total_tokens, and `_unknown` sentinel model for the null-model gRPC row.
+        let usage = pool
+            .query_usage(UsageFilter {
+                from_ms: h1,
+                to_ms: h2 + HOUR_MS - 1,
+                key_id: Some(key_id.clone()),
+                model: None,
+                cluster_id: None,
+            })
+            .await
+            .expect("usage summary");
+        assert_eq!(usage.totals.requests, 4);
+        assert_eq!(usage.totals.errors, 2);
+        assert_eq!(usage.totals.total_tokens, 600);
+        assert_eq!(usage.totals.cached_tokens, 160);
+        assert_eq!(usage.buckets.len(), 2);
+        assert!(usage.top_models.iter().any(|m| m.model == "_unknown"));
+        assert!(usage.top_models.iter().any(|m| m.model == "qwen3-32b"));
+
+        // Prune rows older than h2 -> deletes the 2 hour-1 rows, keeps the 2 hour-2 rows.
+        let prune = logs.prune_older_than(h2).await.expect("prune old logs");
+        assert_eq!(prune.deleted_rows, 2);
+        let after_prune = pool
+            .query_requests(RequestLogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(after_prune.items.len(), 2);
+
+        // Shutdown cleanly: verify out-of-order last_used preserved h2 + 5_000 via MAX.
+        pool.close_all().await;
+        drop(logs);
+        log_thread.join().unwrap().unwrap();
+        let key_after = admin.get_key(&key_id).await.unwrap().unwrap();
+        assert_eq!(key_after.last_used_at_ms, Some(h2 + 5_000));
+        drop(admin);
+        admin_thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn bounded_mpsc_4096_overflow_increments_dropped_total() {
+        let (tx, _rx) = mpsc::channel::<RequestLogEvent>(LOG_CHANNEL_CAPACITY);
+        let handle = LogHandle::from_parts_for_channel(tx);
+        for i in 0..(LOG_CHANNEL_CAPACITY + 25) {
+            let ok = handle.record(sample_event(&format!("req_{i}"), "k1", 1000, 200, None));
+            if i < LOG_CHANNEL_CAPACITY {
+                assert!(ok);
+            } else {
+                assert!(!ok);
+            }
+        }
+        assert_eq!(handle.dropped_total(), 25);
+    }
+
+    #[test]
+    fn try_flush_last_used_remerges_when_admin_channel_is_full() {
+        let (tx, _rx) = std_mpsc::sync_channel::<AdminCmd>(1);
+        // Fill the 1-slot channel so subsequent try_send returns Full.
+        tx.try_send(AdminCmd::FlushLastUsed { batch: vec![] })
+            .unwrap();
+
+        let mut pending = HashMap::new();
+        pending.insert("k1".to_string(), 5_000);
+        pending.insert("k2".to_string(), 9_000);
+
+        try_flush_last_used(&tx, &mut pending);
+        assert_eq!(pending.get("k1"), Some(&5_000));
+        assert_eq!(pending.get("k2"), Some(&9_000));
+
+        // Merge with an older and a newer timestamp; MAX must be preserved.
+        merge_last_used(
+            &mut pending,
+            vec![("k1".to_string(), 3_000), ("k2".to_string(), 12_000)],
+        );
+        assert_eq!(pending.get("k1"), Some(&5_000));
+        assert_eq!(pending.get("k2"), Some(&12_000));
+    }
+}

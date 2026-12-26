@@ -1,0 +1,1166 @@
+//! Virtual key minting, fixed-offset parsing, constant-time verification,
+//! in-memory cache, and dedicated `AdminWriter` thread for `gateway.db` + `AuditLog`.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, RwLock, mpsc};
+use std::thread::{self, JoinHandle};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ring::digest::{SHA256, digest};
+use ring::rand::{SecureRandom, SystemRandom};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+
+use crate::fs_sec::{AuditEvent, AuditLog};
+
+use super::migrations::{WalCheckpointMode, checkpoint_wal, open_and_migrate_gateway_db};
+use super::{StoreError, now_unix_ms};
+
+pub const VIRTUAL_KEY_PREFIX: &str = "sk-chaldea-vk_";
+const VIRTUAL_KEY_ID_BYTES: usize = 9;
+const VIRTUAL_KEY_ID_LEN: usize = 12;
+const VIRTUAL_KEY_SECRET_BYTES: usize = 32;
+const VIRTUAL_KEY_SECRET_B64_LEN: usize = 43;
+const VIRTUAL_KEY_BODY_LEN: usize = VIRTUAL_KEY_ID_LEN + 1 + VIRTUAL_KEY_SECRET_B64_LEN;
+const ADMIN_CHANNEL_CAPACITY: usize = 256;
+const MAX_KEY_NAME_CHARS: usize = 80;
+const MAX_KEY_NOTES_CHARS: usize = 1024;
+const MAX_SETTING_KEY_LEN: usize = 128;
+const MAX_SETTING_JSON_BYTES: usize = 64 * 1024;
+
+const DUMMY_SECRET_RAW: [u8; 32] = [0x5au8; 32];
+const DUMMY_SECRET_HASH: [u8; 32] = [0xa5u8; 32];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedVirtualKey<'a> {
+    pub id: &'a str,
+    pub secret_raw: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedKey {
+    pub id: String,
+    pub name: String,
+    pub key_prefix: String,
+    pub secret_hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedKey {
+    pub id: String,
+    pub name: String,
+    pub key_prefix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VirtualKeyRecord {
+    pub id: String,
+    pub name: String,
+    pub key_prefix: String,
+    pub enabled: bool,
+    pub notes: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub rotated_at_ms: Option<i64>,
+    pub revoked_at_ms: Option<i64>,
+    pub last_used_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreatedVirtualKey {
+    pub key: VirtualKeyRecord,
+    pub secret: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CreateKeyInput {
+    pub name: String,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateKeyInput {
+    pub name: Option<String>,
+    pub notes: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GatewaySetting {
+    pub key: String,
+    pub value_json: String,
+    pub updated_at_ms: i64,
+}
+
+pub enum AdminCmd {
+    ListKeys {
+        reply: oneshot::Sender<Result<Vec<VirtualKeyRecord>, StoreError>>,
+    },
+    GetKey {
+        id: String,
+        reply: oneshot::Sender<Result<Option<VirtualKeyRecord>, StoreError>>,
+    },
+    CreateKey {
+        input: CreateKeyInput,
+        reply: oneshot::Sender<Result<CreatedVirtualKey, StoreError>>,
+    },
+    UpdateKey {
+        id: String,
+        input: UpdateKeyInput,
+        reply: oneshot::Sender<Result<VirtualKeyRecord, StoreError>>,
+    },
+    RotateKey {
+        id: String,
+        reply: oneshot::Sender<Result<CreatedVirtualKey, StoreError>>,
+    },
+    RevokeKey {
+        id: String,
+        reply: oneshot::Sender<Result<VirtualKeyRecord, StoreError>>,
+    },
+    FlushLastUsed {
+        batch: Vec<(String, i64)>,
+    },
+    GetSetting {
+        key: String,
+        reply: oneshot::Sender<Result<Option<GatewaySetting>, StoreError>>,
+    },
+    SetSetting {
+        key: String,
+        value_json: String,
+        reply: oneshot::Sender<Result<GatewaySetting, StoreError>>,
+    },
+}
+
+#[derive(Clone)]
+pub struct KeyVerifier {
+    cache: Arc<RwLock<Arc<HashMap<String, CachedKey>>>>,
+}
+
+#[derive(Clone)]
+pub struct AdminHandle {
+    tx: mpsc::SyncSender<AdminCmd>,
+    verifier: KeyVerifier,
+}
+
+/// Parses `sk-chaldea-vk_<12-char b64url id>_<43-char b64url secret>` strictly by
+/// fixed byte offsets because `base64url` allows `_` inside both `id` and `secret`.
+pub fn parse_virtual_key(token: &str) -> Option<ParsedVirtualKey<'_>> {
+    let rest = token.strip_prefix(VIRTUAL_KEY_PREFIX)?;
+    if rest.len() != VIRTUAL_KEY_BODY_LEN || !rest.is_ascii() {
+        return None;
+    }
+    if rest.as_bytes()[VIRTUAL_KEY_ID_LEN] != b'_' {
+        return None;
+    }
+
+    let id = &rest[..VIRTUAL_KEY_ID_LEN];
+    let secret_b64 = &rest[VIRTUAL_KEY_ID_LEN + 1..VIRTUAL_KEY_BODY_LEN];
+
+    let id_decoded = URL_SAFE_NO_PAD.decode(id).ok()?;
+    if id_decoded.len() != VIRTUAL_KEY_ID_BYTES {
+        return None;
+    }
+
+    let secret_decoded = URL_SAFE_NO_PAD.decode(secret_b64).ok()?;
+    let secret_raw: [u8; VIRTUAL_KEY_SECRET_BYTES] = secret_decoded.try_into().ok()?;
+
+    Some(ParsedVirtualKey { id, secret_raw })
+}
+
+fn sha256_32(input: &[u8]) -> [u8; 32] {
+    let d = digest(&SHA256, input);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+fn key_prefix_for_id(id: &str) -> String {
+    format!("{VIRTUAL_KEY_PREFIX}{id}")
+}
+
+fn format_virtual_key(id: &str, secret_raw: &[u8; 32]) -> String {
+    let secret_b64 = URL_SAFE_NO_PAD.encode(secret_raw);
+    format!("{VIRTUAL_KEY_PREFIX}{id}_{secret_b64}")
+}
+
+fn mint_secret(rng: &SystemRandom) -> Result<([u8; 32], [u8; 32]), StoreError> {
+    let mut secret_raw = [0u8; VIRTUAL_KEY_SECRET_BYTES];
+    rng.fill(&mut secret_raw)
+        .map_err(|_| StoreError::Crypto("failed to generate random key secret".to_string()))?;
+    let secret_hash = sha256_32(&secret_raw);
+    Ok((secret_raw, secret_hash))
+}
+
+fn mint_id(rng: &SystemRandom) -> Result<String, StoreError> {
+    let mut id_bytes = [0u8; VIRTUAL_KEY_ID_BYTES];
+    rng.fill(&mut id_bytes)
+        .map_err(|_| StoreError::Crypto("failed to generate random key id".to_string()))?;
+    Ok(URL_SAFE_NO_PAD.encode(id_bytes))
+}
+
+fn validate_key_name(raw: &str) -> Result<String, StoreError> {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count == 0 || count > MAX_KEY_NAME_CHARS {
+        return Err(StoreError::InvalidInput(format!(
+            "key name must be 1..={MAX_KEY_NAME_CHARS} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(StoreError::InvalidInput(
+            "key name must not contain control characters".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_key_notes(raw: &str) -> Result<String, StoreError> {
+    if raw.chars().count() > MAX_KEY_NOTES_CHARS {
+        return Err(StoreError::InvalidInput(format!(
+            "key notes must be at most {MAX_KEY_NOTES_CHARS} characters"
+        )));
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(StoreError::InvalidInput(
+            "key notes must not contain control characters".to_string(),
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn validate_setting_key(key: &str) -> Result<(), StoreError> {
+    if key.is_empty()
+        || key.len() > MAX_SETTING_KEY_LEN
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return Err(StoreError::InvalidInput(format!(
+            "setting key must be 1..={MAX_SETTING_KEY_LEN} ASCII [A-Za-z0-9._-] characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_setting_json(value_json: &str) -> Result<(), StoreError> {
+    if value_json.len() > MAX_SETTING_JSON_BYTES {
+        return Err(StoreError::InvalidInput(format!(
+            "setting value exceeds {MAX_SETTING_JSON_BYTES} bytes"
+        )));
+    }
+    serde_json::from_str::<serde_json::Value>(value_json)
+        .map_err(|e| StoreError::InvalidInput(format!("setting value is not valid JSON: {e}")))?;
+    Ok(())
+}
+
+#[allow(deprecated)]
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    ring::constant_time::verify_slices_are_equal(a, b).is_ok()
+}
+
+impl KeyVerifier {
+    /// Verifies a virtual key token against the lock-free snapshot of active keys using
+    /// SHA-256 and constant-time digest comparison. Always runs a SHA-256 + constant-time
+    /// comparison even when the token is malformed or the key ID is absent/inactive.
+    pub fn verify(&self, token: &str) -> Option<VerifiedKey> {
+        let snapshot = {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&guard)
+        };
+
+        let Some(parsed) = parse_virtual_key(token) else {
+            let dummy = sha256_32(&DUMMY_SECRET_RAW);
+            let _ = constant_time_eq_32(&dummy, &DUMMY_SECRET_HASH);
+            return None;
+        };
+
+        let computed = sha256_32(&parsed.secret_raw);
+        let Some(cached) = snapshot.get(parsed.id) else {
+            let _ = constant_time_eq_32(&computed, &DUMMY_SECRET_HASH);
+            return None;
+        };
+
+        if constant_time_eq_32(&computed, &cached.secret_hash) {
+            Some(VerifiedKey {
+                id: cached.id.clone(),
+                name: cached.name.clone(),
+                key_prefix: cached.key_prefix.clone(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+fn row_to_key_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<VirtualKeyRecord> {
+    let enabled_int: i64 = row.get(3)?;
+    Ok(VirtualKeyRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        key_prefix: row.get(2)?,
+        enabled: enabled_int != 0,
+        notes: row.get(4)?,
+        created_at_ms: row.get(5)?,
+        updated_at_ms: row.get(6)?,
+        rotated_at_ms: row.get(7)?,
+        revoked_at_ms: row.get(8)?,
+        last_used_at_ms: row.get(9)?,
+    })
+}
+
+fn load_active_cache(conn: &Connection) -> Result<HashMap<String, CachedKey>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, key_prefix, secret_hash
+         FROM virtual_keys
+         WHERE enabled = 1 AND revoked_at_ms IS NULL",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut map = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let key_prefix: String = row.get(2)?;
+        let hash_blob: Vec<u8> = row.get(3)?;
+        let secret_hash: [u8; 32] = hash_blob.try_into().map_err(|_| {
+            StoreError::InvalidInput(format!("corrupt secret_hash length for key id {id}"))
+        })?;
+        map.insert(
+            id.clone(),
+            CachedKey {
+                id,
+                name,
+                key_prefix,
+                secret_hash,
+            },
+        );
+    }
+    Ok(map)
+}
+
+fn swap_cache_entry(
+    cache: &Arc<RwLock<Arc<HashMap<String, CachedKey>>>>,
+    key_id: &str,
+    entry: Option<CachedKey>,
+) {
+    let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+    let mut next = (**guard).clone();
+    match entry {
+        Some(cached) => {
+            next.insert(key_id.to_string(), cached);
+        }
+        None => {
+            next.remove(key_id);
+        }
+    }
+    *guard = Arc::new(next);
+}
+
+fn query_key_by_id(conn: &Connection, id: &str) -> Result<Option<VirtualKeyRecord>, StoreError> {
+    conn.query_row(
+        "SELECT id, name, key_prefix, enabled, notes, created_at_ms, updated_at_ms,
+                rotated_at_ms, revoked_at_ms, last_used_at_ms
+         FROM virtual_keys
+         WHERE id = ?1",
+        [id],
+        row_to_key_record,
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+struct AdminWriterState {
+    conn: Connection,
+    audit: AuditLog,
+    cache: Arc<RwLock<Arc<HashMap<String, CachedKey>>>>,
+    rng: SystemRandom,
+}
+
+impl AdminWriterState {
+    fn handle_cmd(&mut self, cmd: AdminCmd) {
+        match cmd {
+            AdminCmd::ListKeys { reply } => {
+                let _ = reply.send(self.list_keys());
+            }
+            AdminCmd::GetKey { id, reply } => {
+                let _ = reply.send(query_key_by_id(&self.conn, &id));
+            }
+            AdminCmd::CreateKey { input, reply } => {
+                let _ = reply.send(self.create_key(input));
+            }
+            AdminCmd::UpdateKey { id, input, reply } => {
+                let _ = reply.send(self.update_key(&id, input));
+            }
+            AdminCmd::RotateKey { id, reply } => {
+                let _ = reply.send(self.rotate_key(&id));
+            }
+            AdminCmd::RevokeKey { id, reply } => {
+                let _ = reply.send(self.revoke_key(&id));
+            }
+            AdminCmd::FlushLastUsed { batch } => {
+                if let Err(err) = self.flush_last_used(&batch) {
+                    tracing::warn!(error = %err, count = batch.len(), "failed to flush virtual key last_used timestamps");
+                }
+            }
+            AdminCmd::GetSetting { key, reply } => {
+                let _ = reply.send(self.get_setting(&key));
+            }
+            AdminCmd::SetSetting {
+                key,
+                value_json,
+                reply,
+            } => {
+                let _ = reply.send(self.set_setting(&key, &value_json));
+            }
+        }
+    }
+
+    fn list_keys(&self) -> Result<Vec<VirtualKeyRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, key_prefix, enabled, notes, created_at_ms, updated_at_ms,
+                    rotated_at_ms, revoked_at_ms, last_used_at_ms
+             FROM virtual_keys
+             ORDER BY created_at_ms DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_key_record)?;
+        let mut keys = Vec::new();
+        for row in rows {
+            keys.push(row?);
+        }
+        Ok(keys)
+    }
+
+    fn create_key(&mut self, input: CreateKeyInput) -> Result<CreatedVirtualKey, StoreError> {
+        let name = validate_key_name(&input.name)?;
+        let notes = validate_key_notes(input.notes.as_deref().unwrap_or(""))?;
+        let id = mint_id(&self.rng)?;
+        let key_prefix = key_prefix_for_id(&id);
+        let (secret_raw, secret_hash) = mint_secret(&self.rng)?;
+        let secret = format_virtual_key(&id, &secret_raw);
+        let now = now_unix_ms();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO virtual_keys (
+                id, name, key_prefix, secret_hash, enabled, notes,
+                created_at_ms, updated_at_ms, rotated_at_ms, revoked_at_ms, last_used_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?6, NULL, NULL, NULL)",
+            params![id, name, key_prefix, secret_hash.as_slice(), notes, now],
+        )?;
+        tx.commit()?;
+
+        self.audit.append(&AuditEvent {
+            ts_ms: now,
+            action: "key.create".to_string(),
+            target_id: Some(id.clone()),
+            detail: serde_json::json!({
+                "name": name,
+                "key_prefix": key_prefix,
+            }),
+        })?;
+
+        swap_cache_entry(
+            &self.cache,
+            &id,
+            Some(CachedKey {
+                id: id.clone(),
+                name: name.clone(),
+                key_prefix: key_prefix.clone(),
+                secret_hash,
+            }),
+        );
+
+        let record = VirtualKeyRecord {
+            id,
+            name,
+            key_prefix,
+            enabled: true,
+            notes,
+            created_at_ms: now,
+            updated_at_ms: now,
+            rotated_at_ms: None,
+            revoked_at_ms: None,
+            last_used_at_ms: None,
+        };
+
+        Ok(CreatedVirtualKey {
+            key: record,
+            secret,
+        })
+    }
+
+    fn update_key(
+        &mut self,
+        id: &str,
+        input: UpdateKeyInput,
+    ) -> Result<VirtualKeyRecord, StoreError> {
+        let existing = query_key_by_id(&self.conn, id)?
+            .ok_or_else(|| StoreError::NotFound(format!("virtual key not found: {id}")))?;
+        if existing.revoked_at_ms.is_some() {
+            return Err(StoreError::InvalidInput(
+                "cannot modify a revoked virtual key".to_string(),
+            ));
+        }
+
+        let new_name = match input.name {
+            Some(ref n) => validate_key_name(n)?,
+            None => existing.name.clone(),
+        };
+        let new_notes = match input.notes {
+            Some(ref n) => validate_key_notes(n)?,
+            None => existing.notes.clone(),
+        };
+        let new_enabled = input.enabled.unwrap_or(existing.enabled);
+        let now = now_unix_ms();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE virtual_keys
+             SET name = ?2, notes = ?3, enabled = ?4, updated_at_ms = ?5
+             WHERE id = ?1",
+            params![id, new_name, new_notes, i64::from(new_enabled), now],
+        )?;
+        let secret_hash_blob: Vec<u8> = tx.query_row(
+            "SELECT secret_hash FROM virtual_keys WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+
+        let secret_hash: [u8; 32] = secret_hash_blob
+            .try_into()
+            .map_err(|_| StoreError::InvalidInput(format!("corrupt secret_hash for key {id}")))?;
+
+        self.audit.append(&AuditEvent {
+            ts_ms: now,
+            action: "key.update".to_string(),
+            target_id: Some(id.to_string()),
+            detail: serde_json::json!({
+                "name": new_name,
+                "enabled": new_enabled,
+            }),
+        })?;
+
+        if new_enabled {
+            swap_cache_entry(
+                &self.cache,
+                id,
+                Some(CachedKey {
+                    id: id.to_string(),
+                    name: new_name.clone(),
+                    key_prefix: existing.key_prefix.clone(),
+                    secret_hash,
+                }),
+            );
+        } else {
+            swap_cache_entry(&self.cache, id, None);
+        }
+
+        query_key_by_id(&self.conn, id)?
+            .ok_or_else(|| StoreError::NotFound(format!("virtual key disappeared: {id}")))
+    }
+
+    fn rotate_key(&mut self, id: &str) -> Result<CreatedVirtualKey, StoreError> {
+        let existing = query_key_by_id(&self.conn, id)?
+            .ok_or_else(|| StoreError::NotFound(format!("virtual key not found: {id}")))?;
+        if existing.revoked_at_ms.is_some() {
+            return Err(StoreError::InvalidInput(
+                "cannot rotate a revoked virtual key".to_string(),
+            ));
+        }
+
+        let (secret_raw, secret_hash) = mint_secret(&self.rng)?;
+        let secret = format_virtual_key(&existing.id, &secret_raw);
+        let now = now_unix_ms();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE virtual_keys
+             SET secret_hash = ?2, rotated_at_ms = ?3, updated_at_ms = ?3
+             WHERE id = ?1",
+            params![id, secret_hash.as_slice(), now],
+        )?;
+        tx.commit()?;
+
+        self.audit.append(&AuditEvent {
+            ts_ms: now,
+            action: "key.rotate".to_string(),
+            target_id: Some(existing.id.clone()),
+            detail: serde_json::json!({
+                "key_prefix": existing.key_prefix,
+            }),
+        })?;
+
+        if existing.enabled {
+            swap_cache_entry(
+                &self.cache,
+                id,
+                Some(CachedKey {
+                    id: existing.id.clone(),
+                    name: existing.name.clone(),
+                    key_prefix: existing.key_prefix.clone(),
+                    secret_hash,
+                }),
+            );
+        } else {
+            swap_cache_entry(&self.cache, id, None);
+        }
+
+        let record = query_key_by_id(&self.conn, id)?
+            .ok_or_else(|| StoreError::NotFound(format!("virtual key disappeared: {id}")))?;
+        Ok(CreatedVirtualKey {
+            key: record,
+            secret,
+        })
+    }
+
+    fn revoke_key(&mut self, id: &str) -> Result<VirtualKeyRecord, StoreError> {
+        let existing = query_key_by_id(&self.conn, id)?
+            .ok_or_else(|| StoreError::NotFound(format!("virtual key not found: {id}")))?;
+        let now = now_unix_ms();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE virtual_keys
+             SET revoked_at_ms = COALESCE(revoked_at_ms, ?2),
+                 enabled = 0,
+                 updated_at_ms = ?2
+             WHERE id = ?1",
+            params![id, now],
+        )?;
+        tx.commit()?;
+
+        self.audit.append(&AuditEvent {
+            ts_ms: now,
+            action: "key.revoke".to_string(),
+            target_id: Some(existing.id),
+            detail: serde_json::json!({
+                "key_prefix": existing.key_prefix,
+            }),
+        })?;
+
+        swap_cache_entry(&self.cache, id, None);
+
+        query_key_by_id(&self.conn, id)?
+            .ok_or_else(|| StoreError::NotFound(format!("virtual key disappeared: {id}")))
+    }
+
+    fn flush_last_used(&mut self, batch: &[(String, i64)]) -> Result<(), StoreError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE virtual_keys
+                 SET last_used_at_ms = MAX(COALESCE(last_used_at_ms, 0), ?2)
+                 WHERE id = ?1",
+            )?;
+            for (key_id, ts_ms) in batch {
+                stmt.execute(params![key_id, ts_ms])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn get_setting(&self, key: &str) -> Result<Option<GatewaySetting>, StoreError> {
+        validate_setting_key(key)?;
+        self.conn
+            .query_row(
+                "SELECT key, value_json, updated_at_ms
+                 FROM gateway_settings
+                 WHERE key = ?1",
+                [key],
+                |row| {
+                    Ok(GatewaySetting {
+                        key: row.get(0)?,
+                        value_json: row.get(1)?,
+                        updated_at_ms: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    fn set_setting(&mut self, key: &str, value_json: &str) -> Result<GatewaySetting, StoreError> {
+        validate_setting_key(key)?;
+        validate_setting_json(value_json)?;
+        let now = now_unix_ms();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO gateway_settings (key, value_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+               value_json = excluded.value_json,
+               updated_at_ms = excluded.updated_at_ms",
+            params![key, value_json, now],
+        )?;
+        tx.commit()?;
+
+        self.audit.append(&AuditEvent {
+            ts_ms: now,
+            action: "setting.update".to_string(),
+            target_id: Some(key.to_string()),
+            detail: serde_json::json!({ "key": key }),
+        })?;
+
+        Ok(GatewaySetting {
+            key: key.to_string(),
+            value_json: value_json.to_string(),
+            updated_at_ms: now,
+        })
+    }
+}
+
+/// Opens `gateway.db` and `gateway-audit.jsonl`, warms the in-memory virtual-key cache,
+/// and spawns the dedicated `AdminWriter` OS thread.
+pub fn spawn_admin_writer(
+    data_dir: &Path,
+) -> Result<(AdminHandle, JoinHandle<Result<(), StoreError>>), StoreError> {
+    let conn = open_and_migrate_gateway_db(data_dir)?;
+    let audit = AuditLog::open(data_dir)?;
+    let initial_cache = load_active_cache(&conn)?;
+    let cache = Arc::new(RwLock::new(Arc::new(initial_cache)));
+    let verifier = KeyVerifier {
+        cache: Arc::clone(&cache),
+    };
+
+    let (tx, rx) = mpsc::sync_channel::<AdminCmd>(ADMIN_CHANNEL_CAPACITY);
+    let mut state = AdminWriterState {
+        conn,
+        audit,
+        cache,
+        rng: SystemRandom::new(),
+    };
+
+    let join_handle = thread::Builder::new()
+        .name("gateway-admin-writer".to_string())
+        .spawn(move || -> Result<(), StoreError> {
+            while let Ok(cmd) = rx.recv() {
+                state.handle_cmd(cmd);
+            }
+            if let Err(err) = checkpoint_wal(&state.conn, WalCheckpointMode::Truncate) {
+                tracing::warn!(error = %err, "gateway.db WAL truncate checkpoint failed on shutdown");
+            }
+            if let Err((_, err)) = state.conn.close() {
+                return Err(StoreError::Sqlite(err));
+            }
+            Ok(())
+        })?;
+
+    Ok((AdminHandle { tx, verifier }, join_handle))
+}
+
+impl AdminHandle {
+    pub fn verifier(&self) -> KeyVerifier {
+        self.verifier.clone()
+    }
+
+    pub fn verify(&self, token: &str) -> Option<VerifiedKey> {
+        self.verifier.verify(token)
+    }
+
+    pub(crate) fn sender(&self) -> mpsc::SyncSender<AdminCmd> {
+        self.tx.clone()
+    }
+
+    async fn send_cmd(&self, cmd: AdminCmd) -> Result<(), StoreError> {
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || tx.send(cmd))
+            .await
+            .map_err(|_| StoreError::Closed)?
+            .map_err(|_| StoreError::Closed)
+    }
+
+    pub async fn list_keys(&self) -> Result<Vec<VirtualKeyRecord>, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(AdminCmd::ListKeys { reply }).await?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn get_key(
+        &self,
+        id: impl Into<String>,
+    ) -> Result<Option<VirtualKeyRecord>, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(AdminCmd::GetKey {
+            id: id.into(),
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn create_key(&self, input: CreateKeyInput) -> Result<CreatedVirtualKey, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(AdminCmd::CreateKey { input, reply }).await?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn update_key(
+        &self,
+        id: impl Into<String>,
+        input: UpdateKeyInput,
+    ) -> Result<VirtualKeyRecord, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(AdminCmd::UpdateKey {
+            id: id.into(),
+            input,
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn rotate_key(&self, id: impl Into<String>) -> Result<CreatedVirtualKey, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(AdminCmd::RotateKey {
+            id: id.into(),
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn revoke_key(&self, id: impl Into<String>) -> Result<VirtualKeyRecord, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(AdminCmd::RevokeKey {
+            id: id.into(),
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn flush_last_used(&self, batch: Vec<(String, i64)>) -> Result<(), StoreError> {
+        self.send_cmd(AdminCmd::FlushLastUsed { batch }).await
+    }
+
+    pub async fn get_setting(
+        &self,
+        key: impl Into<String>,
+    ) -> Result<Option<GatewaySetting>, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(AdminCmd::GetSetting {
+            key: key.into(),
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn set_setting(
+        &self,
+        key: impl Into<String>,
+        value_json: impl Into<String>,
+    ) -> Result<GatewaySetting, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.send_cmd(AdminCmd::SetSetting {
+            key: key.into(),
+            value_json: value_json.into(),
+            reply,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs_sec::{AUDIT_LOG_FILENAME, AuditEvent};
+    use crate::store::migrations::open_and_migrate_gateway_db;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::digest::{SHA256, digest};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "chaldea-gw-keys-{prefix}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fixed_offset_parser_handles_underscores_and_hyphens_in_id_and_secret() {
+        // 0xfb, 0xff, 0xfe encodes in base64url as "-__-" (contains both '-' and '_').
+        let id_bytes = [0xfb, 0xff, 0xfe, 0xfb, 0xff, 0xfe, 0xfb, 0xff, 0xfe];
+        let id = URL_SAFE_NO_PAD.encode(id_bytes);
+        assert_eq!(id.len(), 12);
+        assert!(id.contains('_') && id.contains('-'));
+
+        let mut secret_bytes = [0u8; 32];
+        for (i, b) in secret_bytes.iter_mut().enumerate() {
+            *b = match i % 3 {
+                0 => 0xfb,
+                1 => 0xff,
+                _ => 0xfe,
+            };
+        }
+        let secret_b64 = URL_SAFE_NO_PAD.encode(secret_bytes);
+        assert_eq!(secret_b64.len(), 43);
+        assert!(secret_b64.contains('_') && secret_b64.contains('-'));
+
+        let full = format!("{VIRTUAL_KEY_PREFIX}{id}_{secret_b64}");
+        let parsed = parse_virtual_key(&full).expect("fixed-offset parser must accept '_' and '-'");
+        assert_eq!(parsed.id, id);
+        assert_eq!(parsed.secret_raw, secret_bytes);
+
+        // Static / wrong-prefix / wrong-length keys must be rejected.
+        assert!(parse_virtual_key("sk-chaldea-static-key").is_none());
+        assert!(parse_virtual_key(&full[..full.len() - 1]).is_none());
+        assert!(parse_virtual_key(&format!("{full}A")).is_none());
+    }
+
+    #[tokio::test]
+    async fn virtual_key_lifecycle_audit_and_underscore_key_rotation() {
+        let dir = TempDir::new("lifecycle");
+
+        // Pre-seed a key whose id AND secret contain both '_' and '-' to verify
+        // reload-from-disk + constant-time verify + rotate end-to-end.
+        let seeded_id_bytes = [0xfb, 0xff, 0xfe, 0xfb, 0xff, 0xfe, 0xfb, 0xff, 0xfe];
+        let seeded_id = URL_SAFE_NO_PAD.encode(seeded_id_bytes);
+        assert!(seeded_id.contains('_') && seeded_id.contains('-'));
+        let mut seeded_secret_raw = [0u8; 32];
+        for (i, b) in seeded_secret_raw.iter_mut().enumerate() {
+            *b = match i % 3 {
+                0 => 0xfb,
+                1 => 0xff,
+                _ => 0xfe,
+            };
+        }
+        let seeded_secret_b64 = URL_SAFE_NO_PAD.encode(seeded_secret_raw);
+        assert!(seeded_secret_b64.contains('_') && seeded_secret_b64.contains('-'));
+        let seeded_token = format!("{VIRTUAL_KEY_PREFIX}{seeded_id}_{seeded_secret_b64}");
+        let seeded_hash = digest(&SHA256, &seeded_secret_raw);
+        {
+            let conn = open_and_migrate_gateway_db(dir.path()).unwrap();
+            conn.execute(
+                "INSERT INTO virtual_keys (id, name, key_prefix, secret_hash, enabled, notes, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 1, '', 1000, 1000)",
+                rusqlite::params![
+                    seeded_id,
+                    "seeded-underscore",
+                    format!("{VIRTUAL_KEY_PREFIX}{seeded_id}"),
+                    seeded_hash.as_ref()
+                ],
+            )
+            .unwrap();
+        }
+
+        let (admin, handle) = spawn_admin_writer(dir.path()).expect("spawn admin writer");
+
+        // Seeded key with '_' and '-' verifies cleanly and rotates cleanly.
+        let verified_seeded = admin
+            .verify(&seeded_token)
+            .expect("seeded key with '_' and '-' must verify");
+        assert_eq!(verified_seeded.id, seeded_id);
+
+        let rotated_seeded = admin
+            .rotate_key(&seeded_id)
+            .await
+            .expect("rotate seeded key");
+        assert_eq!(rotated_seeded.key.id, seeded_id);
+        assert!(rotated_seeded.key.rotated_at_ms.is_some());
+        assert!(
+            admin.verify(&seeded_token).is_none(),
+            "old secret must fail after rotation"
+        );
+        assert!(
+            admin.verify(&rotated_seeded.secret).is_some(),
+            "new secret must verify after rotation"
+        );
+
+        // Create a fresh key.
+        let created = admin
+            .create_key(CreateKeyInput {
+                name: "  operator-cli  ".to_string(),
+                notes: Some("local dev".to_string()),
+            })
+            .await
+            .expect("create key");
+        assert_eq!(created.key.name, "operator-cli");
+        assert_eq!(
+            created.key.key_prefix,
+            format!("{VIRTUAL_KEY_PREFIX}{}", created.key.id)
+        );
+        assert!(created.key.enabled);
+        assert!(created.key.revoked_at_ms.is_none());
+
+        // Verify valid secret, reject tampered secret and static keys.
+        let verified = admin.verify(&created.secret).expect("valid key verifies");
+        assert_eq!(verified.id, created.key.id);
+        assert_eq!(verified.name, "operator-cli");
+
+        let mut tampered = created.secret.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(admin.verify(&tampered).is_none());
+        assert!(admin.verify("sk-uplink-static-token").is_none());
+
+        // Disable -> verify fails; re-enable -> verify succeeds.
+        let updated = admin
+            .update_key(
+                &created.key.id,
+                UpdateKeyInput {
+                    name: Some("operator-cli-v2".to_string()),
+                    notes: Some("disabled temporarily".to_string()),
+                    enabled: Some(false),
+                },
+            )
+            .await
+            .expect("disable key");
+        assert!(!updated.enabled);
+        assert_eq!(updated.name, "operator-cli-v2");
+        assert!(admin.verify(&created.secret).is_none());
+
+        let reenabled = admin
+            .update_key(
+                &created.key.id,
+                UpdateKeyInput {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("re-enable key");
+        assert!(reenabled.enabled);
+        assert_eq!(
+            admin.verify(&created.secret).unwrap().name,
+            "operator-cli-v2"
+        );
+
+        // Out-of-order FlushLastUsed keeps MAX timestamp.
+        admin
+            .flush_last_used(vec![
+                (created.key.id.clone(), 20_000),
+                (created.key.id.clone(), 15_000),
+            ])
+            .await
+            .expect("flush last_used");
+        admin
+            .flush_last_used(vec![(created.key.id.clone(), 18_000)])
+            .await
+            .expect("older flush last_used");
+        let fetched = admin
+            .get_key(&created.key.id)
+            .await
+            .unwrap()
+            .expect("key exists");
+        assert_eq!(fetched.last_used_at_ms, Some(20_000));
+
+        // Revoke -> verify fails permanently, cannot rotate or re-enable.
+        let revoked = admin.revoke_key(&created.key.id).await.expect("revoke key");
+        assert!(revoked.revoked_at_ms.is_some());
+        assert!(!revoked.enabled);
+        assert!(admin.verify(&created.secret).is_none());
+        assert!(admin.rotate_key(&created.key.id).await.is_err());
+        assert!(
+            admin
+                .update_key(
+                    &created.key.id,
+                    UpdateKeyInput {
+                        enabled: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .is_err()
+        );
+
+        // Settings roundtrip.
+        let set = admin
+            .set_setting("retention_days", "30")
+            .await
+            .expect("set setting");
+        assert_eq!(set.value_json, "30");
+        let got = admin
+            .get_setting("retention_days")
+            .await
+            .unwrap()
+            .expect("setting exists");
+        assert_eq!(got.value_json, "30");
+
+        // Validation rejects empty/control-char names.
+        assert!(
+            admin
+                .create_key(CreateKeyInput {
+                    name: "   ".to_string(),
+                    notes: None,
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            admin
+                .create_key(CreateKeyInput {
+                    name: "bad\nname".to_string(),
+                    notes: None,
+                })
+                .await
+                .is_err()
+        );
+
+        // Audit trail contains every mutating action and zero raw secrets.
+        let audit_text = fs::read_to_string(dir.path().join(AUDIT_LOG_FILENAME)).unwrap();
+        assert!(!audit_text.contains(&created.secret));
+        assert!(!audit_text.contains(&rotated_seeded.secret));
+        let events: Vec<AuditEvent> = audit_text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let actions: Vec<&str> = events.iter().map(|e| e.action.as_str()).collect();
+        assert!(actions.contains(&"key.rotate"));
+        assert!(actions.contains(&"key.create"));
+        assert!(actions.contains(&"key.update"));
+        assert!(actions.contains(&"key.revoke"));
+        assert!(actions.contains(&"setting.update"));
+
+        // Clean shutdown.
+        drop(admin);
+        handle
+            .join()
+            .expect("join thread")
+            .expect("clean admin shutdown");
+    }
+}
