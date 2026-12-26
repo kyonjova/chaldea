@@ -536,3 +536,204 @@ process.stdin.resume();
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
 });
+
+test('immediate exit right after fd 3 ready line is detected and respawns cleanly', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-imm-exit-'));
+	const countFile = path.join(tmpDir, 'starts.txt');
+	const bin = writeFakeGatewayScript(
+		tmpDir,
+		'immediate-exit-gw.mjs',
+		`
+import fs from 'node:fs';
+import http from 'node:http';
+
+const prev = fs.existsSync(${JSON.stringify(countFile)})
+	? Number(fs.readFileSync(${JSON.stringify(countFile)}, 'utf8'))
+	: 0;
+const attempt = prev + 1;
+fs.writeFileSync(${JSON.stringify(countFile)}, String(attempt));
+
+if (attempt === 1) {
+	// Write ready line synchronously and exit immediately to exercise the ready-to-watcher gap.
+	fs.writeSync(
+		3,
+		JSON.stringify({
+			ready: true,
+			admin_url: 'http://127.0.0.1:49999',
+			listen_addr: '0.0.0.0:3001'
+		}) + '\\n'
+	);
+	process.exit(19);
+}
+
+const adminServer = http.createServer((_req, res) => {
+	res.statusCode = 200;
+	res.end(JSON.stringify({ attempt }));
+});
+adminServer.listen(0, '127.0.0.1', () => {
+	const addr = adminServer.address();
+	const fd3 = fs.createWriteStream(null, { fd: 3 });
+	fd3.end(
+		JSON.stringify({
+			ready: true,
+			admin_url: 'http://127.0.0.1:' + addr.port,
+			listen_addr: '0.0.0.0:3001'
+		}) + '\\n'
+	);
+});
+process.on('SIGTERM', () => adminServer.close(() => process.exit(0)));
+process.stdin.resume();
+process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
+`
+	);
+
+	const instance = await startAuroraServer({
+		env: {
+			HOST: '127.0.0.1',
+			PORT: '0',
+			UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+			UPLINK_INFERENCE_KEY: 'inf-key',
+			CHALDEA_GATEWAY_BIN: bin
+		},
+		handler: makeTestHandler(),
+		backoffBaseMs: 50,
+		backoffMaxMs: 200,
+		registerSignalHandlers: false
+	});
+
+	try {
+		const bridge = readGlobalBridge()!;
+		await waitForCondition(
+			() => bridge.getState().mode === 'running' && bridge.getState().restartCount >= 1,
+			4_000,
+			15
+		);
+		const recovered = bridge.getState();
+		assert.equal(recovered.mode, 'running');
+		assert.equal(recovered.restartCount, 1);
+		assert.ok(recovered.adminUrl && recovered.adminUrl !== 'http://127.0.0.1:49999');
+	} finally {
+		await instance.shutdown('SIGTERM');
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('shutdown terminates and awaits an in-flight booting respawn child promptly', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-inflight-'));
+	const countFile = path.join(tmpDir, 'starts.txt');
+	const respawnPidFile = path.join(tmpDir, 'respawn-pid.txt');
+	const respawnTerminatedFile = path.join(tmpDir, 'respawn-terminated.txt');
+	const bin = writeFakeGatewayScript(
+		tmpDir,
+		'inflight-respawn-gw.mjs',
+		`
+import fs from 'node:fs';
+import http from 'node:http';
+
+const prev = fs.existsSync(${JSON.stringify(countFile)})
+	? Number(fs.readFileSync(${JSON.stringify(countFile)}, 'utf8'))
+	: 0;
+const attempt = prev + 1;
+fs.writeFileSync(${JSON.stringify(countFile)}, String(attempt));
+
+if (attempt === 1) {
+	const adminServer = http.createServer((_req, res) => {
+		res.statusCode = 200;
+		res.end('{}');
+	});
+	adminServer.listen(0, '127.0.0.1', () => {
+		const addr = adminServer.address();
+		const fd3 = fs.createWriteStream(null, { fd: 3 });
+		fd3.end(
+			JSON.stringify({
+				ready: true,
+				admin_url: 'http://127.0.0.1:' + addr.port,
+				listen_addr: '0.0.0.0:3001'
+			}) + '\\n'
+		);
+		setTimeout(() => {
+			adminServer.close();
+			process.exit(17);
+		}, 60);
+	});
+	process.stdin.resume();
+} else {
+	// Respawn attempt #2 intentionally stalls before writing to fd 3.
+	fs.writeFileSync(${JSON.stringify(respawnPidFile)}, String(process.pid));
+	const exitClean = () => {
+		fs.writeFileSync(${JSON.stringify(respawnTerminatedFile)}, 'terminated');
+		process.exit(0);
+	};
+	process.on('SIGTERM', exitClean);
+	process.stdin.resume();
+	process.stdin.on('end', exitClean);
+	setInterval(() => {}, 10_000);
+}
+`
+	);
+
+	const instance = await startAuroraServer({
+		env: {
+			HOST: '127.0.0.1',
+			PORT: '0',
+			UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+			UPLINK_INFERENCE_KEY: 'inf-key',
+			CHALDEA_GATEWAY_BIN: bin
+		},
+		handler: makeTestHandler(),
+		readyTimeoutMs: 15_000,
+		backoffBaseMs: 50,
+		backoffMaxMs: 200,
+		registerSignalHandlers: false
+	});
+
+	try {
+		// Wait until attempt #2 has spawned and is actively booting (before fd 3 ready).
+		await waitForCondition(() => fs.existsSync(respawnPidFile), 4_000, 15);
+		const respawnPid = Number(fs.readFileSync(respawnPidFile, 'utf8'));
+		assert.ok(Number.isInteger(respawnPid) && respawnPid > 0);
+
+		const shutdownStart = Date.now();
+		await instance.shutdown('SIGTERM');
+		const elapsedMs = Date.now() - shutdownStart;
+
+		assert.ok(
+			elapsedMs < 3_000,
+			`shutdown must terminate in-flight respawn promptly, took ${elapsedMs}ms`
+		);
+		assert.equal(
+			fs.existsSync(respawnTerminatedFile),
+			true,
+			'in-flight booting respawn child must be terminated during shutdown'
+		);
+		assert.throws(
+			() => process.kill(respawnPid, 0),
+			'in-flight respawn process must not remain alive after shutdown'
+		);
+	} finally {
+		await instance.shutdown('SIGTERM');
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('missing gateway binary (ENOENT) fails fast without waiting for terminateChild grace timeout', async () => {
+	const startedAt = Date.now();
+	await assert.rejects(
+		() =>
+			startAuroraServer({
+				env: {
+					HOST: '127.0.0.1',
+					PORT: '0',
+					UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+					UPLINK_INFERENCE_KEY: 'inf-key',
+					CHALDEA_GATEWAY_BIN: '/nonexistent-chaldea-gateway-bin-enoent'
+				},
+				handler: makeTestHandler(),
+				readyTimeoutMs: 5_000,
+				registerSignalHandlers: false
+			}),
+		/failed to spawn chaldea-gateway/i
+	);
+	const elapsedMs = Date.now() - startedAt;
+	assert.ok(elapsedMs < 800, `ENOENT spawn failure must reject fast, took ${elapsedMs}ms`);
+});

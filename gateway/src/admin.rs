@@ -17,7 +17,7 @@ use serde_json::json;
 use tokio::net::{TcpListener, UnixListener};
 
 use crate::auth::verify_admin_token;
-use crate::fs_sec::{enforce_file_0600, reject_symlink};
+use crate::fs_sec::reject_symlink;
 use crate::metrics::GatewayMetrics;
 use crate::store::{
     AdminHandle, CreateKeyInput, LogHandle, LogsReadPool, RequestCursor, RequestLogFilter,
@@ -78,14 +78,12 @@ fn admin_error(status: StatusCode, message: impl Into<String>) -> Response {
 fn map_store_error(err: StoreError) -> Response {
     match err {
         StoreError::NotFound(msg) => admin_error(StatusCode::NOT_FOUND, msg),
-        StoreError::InvalidInput(msg) => {
-            if msg.contains("revoked") {
-                admin_error(StatusCode::CONFLICT, msg)
-            } else {
-                admin_error(StatusCode::BAD_REQUEST, msg)
-            }
+        StoreError::Conflict(msg) => admin_error(StatusCode::CONFLICT, msg),
+        StoreError::InvalidInput(msg) => admin_error(StatusCode::BAD_REQUEST, msg),
+        other => {
+            tracing::error!(error = %other, "gateway admin store error");
+            admin_error(StatusCode::INTERNAL_SERVER_ERROR, "internal storage error")
         }
-        other => admin_error(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
     }
 }
 
@@ -319,7 +317,7 @@ async fn handle_list_requests(
 ) -> Response {
     let limit = match parse_opt_usize(&params, "limit") {
         Ok(Some(0)) => return admin_error(StatusCode::BAD_REQUEST, "limit must be >= 1"),
-        Ok(Some(n)) => n,
+        Ok(Some(n)) => n.min(200),
         Ok(None) => 50,
         Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
     };
@@ -331,6 +329,12 @@ async fn handle_list_requests(
         None => None,
     };
     let status = match parse_opt_u16(&params, "status") {
+        Ok(Some(code)) if !(100..=599).contains(&code) => {
+            return admin_error(
+                StatusCode::BAD_REQUEST,
+                "status must be a valid HTTP status code (100-599)",
+            );
+        }
         Ok(v) => v,
         Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
     };
@@ -486,21 +490,198 @@ pub async fn bind_loopback_admin_tcp() -> std::io::Result<(TcpListener, String)>
 
 /// Bind a Unix domain socket for the admin API (bare-metal systemd deployment).
 pub fn bind_admin_unix_socket(path: &Path) -> std::io::Result<(UnixListener, String)> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "admin unix socket path has no parent directory: {}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    let parent_meta = reject_symlink(parent)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "admin unix socket parent directory does not exist: {}",
+                parent.display()
+            ),
+        )
+    })?;
+    if !parent_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "admin unix socket parent is not a directory: {}",
+                parent.display()
+            ),
+        ));
+    }
+
     if let Some(meta) = reject_symlink(path)? {
         use std::os::unix::fs::FileTypeExt;
-        if meta.file_type().is_socket() {
-            std::fs::remove_file(path)?;
-        } else {
+        if !meta.file_type().is_socket() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!("refusing to replace non-socket path at {}", path.display()),
             ));
         }
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!("admin unix socket is already active at {}", path.display()),
+                ));
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                if let Err(rm_err) = std::fs::remove_file(path)
+                    && rm_err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(rm_err);
+                }
+            }
+            Err(err) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    format!(
+                        "refusing to replace existing unix socket at {} (probe failed: {err})",
+                        path.display()
+                    ),
+                ));
+            }
+        }
     }
+
     let listener = UnixListener::bind(path)?;
-    // Ensure owner-only permissions on the socket file even if caller didn't set umask.
-    let _ = enforce_file_0600(path);
+    // Fail closed if strict owner-only permissions cannot be applied to the socket.
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
     Ok((listener, format!("unix://{}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "chaldea-gw-admin-{prefix}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_admin_unix_socket_enforces_0600_recovers_stale_and_protects_active_listener() {
+        let dir = TempDir::new("unix-sock");
+        let sock = dir.0.join("admin.sock");
+
+        // 1. Initial bind sets mode 0600.
+        let (listener, url) = bind_admin_unix_socket(&sock).expect("initial bind");
+        assert_eq!(url, format!("unix://{}", sock.display()));
+        let mode = fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // 2. Second bind while listener is active fails with AddrInUse and preserves active socket.
+        let err = bind_admin_unix_socket(&sock).expect_err("must refuse active socket");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(
+            std::os::unix::net::UnixStream::connect(&sock).is_ok(),
+            "active socket must remain connectable after refused bind"
+        );
+
+        // 3. Dropping the active listener leaves a stale socket; rebinding recovers it cleanly.
+        drop(listener);
+        let (rebound, _) = bind_admin_unix_socket(&sock).expect("stale socket recovery");
+        let mode2 = fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o600);
+        drop(rebound);
+    }
+
+    #[tokio::test]
+    async fn bind_admin_unix_socket_rejects_symlinks_and_non_sockets() {
+        let dir = TempDir::new("unix-reject");
+
+        // Reject regular file at target.
+        let regular = dir.0.join("not-a-socket");
+        fs::write(&regular, b"hello").unwrap();
+        let err = bind_admin_unix_socket(&regular).expect_err("must reject regular file");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(regular.exists());
+
+        // Reject symlink at target.
+        let sym = dir.0.join("sym.sock");
+        symlink(&regular, &sym).unwrap();
+        let err = bind_admin_unix_socket(&sym).expect_err("must reject symlink target");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Reject symlink parent directory.
+        let real_sub = dir.0.join("real_sub");
+        fs::create_dir(&real_sub).unwrap();
+        let sym_dir = dir.0.join("sym_sub");
+        symlink(&real_sub, &sym_dir).unwrap();
+        let err = bind_admin_unix_socket(&sym_dir.join("admin.sock"))
+            .expect_err("must reject symlink parent");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Reject nonexistent parent directory.
+        let err = bind_admin_unix_socket(&dir.0.join("missing/admin.sock"))
+            .expect_err("must reject missing parent");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn map_store_error_uses_conflict_and_redacts_internal_errors() {
+        let conflict = map_store_error(StoreError::Conflict(
+            "cannot rotate a revoked virtual key".to_owned(),
+        ));
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+        // InvalidInput mentioning "revoked" must map to 400, not 409.
+        let bad_req = map_store_error(StoreError::InvalidInput(
+            "key name 'revoked' is invalid".to_owned(),
+        ));
+        assert_eq!(bad_req.status(), StatusCode::BAD_REQUEST);
+
+        // Internal IO/SQLite errors must return generic 500 without leaking raw paths.
+        let internal = map_store_error(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/var/lib/chaldea-gateway/secret-path/gateway.db",
+        )));
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = internal.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert_eq!(text, r#"{"error":"internal storage error"}"#);
+        assert!(!text.contains("secret-path"));
+    }
 }

@@ -355,6 +355,39 @@ test('AURORA_MOCK=1 gateway simulator supports full key CRUD, rotate, revoke, re
 		assert.ok(errorsPage.requests.length >= 1);
 		assert.ok(errorsPage.requests.every((r) => r.status >= 400 || r.error_code !== null));
 
+		// Protocol parity for responses and media fixtures
+		const responsesRes = await proxyGatewayAdmin(
+			fakeEvent('GET', '/api/inference/requests?protocol=responses'),
+			'requests'
+		);
+		assert.equal(responsesRes.status, 200);
+		const responsesPage = (await responsesRes.json()) as GatewayRequestsPage;
+		assert.ok(responsesPage.requests.length >= 1);
+		assert.ok(responsesPage.requests.every((r) => r.endpoint === '/v1/responses'));
+
+		const mediaRes = await proxyGatewayAdmin(
+			fakeEvent('GET', '/api/inference/requests?protocol=media'),
+			'requests'
+		);
+		assert.equal(mediaRes.status, 200);
+		const mediaPage = (await mediaRes.json()) as GatewayRequestsPage;
+		assert.ok(mediaPage.requests.length >= 1);
+		assert.ok(mediaPage.requests.every((r) => r.endpoint === '/v1/images/generations'));
+
+		// Query validation parity: invalid errors_only / status / non-positive limit -> 400; limit > 200 clamps cleanly
+		for (const badQuery of ['errors_only=maybe', 'status=999', 'limit=0', 'limit=-5']) {
+			const badRes = await proxyGatewayAdmin(
+				fakeEvent('GET', `/api/inference/requests?${badQuery}`),
+				'requests'
+			);
+			assert.equal(badRes.status, 400, `expected 400 for query '${badQuery}'`);
+		}
+		const clampedLimitRes = await proxyGatewayAdmin(
+			fakeEvent('GET', '/api/inference/requests?limit=500'),
+			'requests'
+		);
+		assert.equal(clampedLimitRes.status, 200);
+
 		// Usage summary (totals, hourly buckets, top_models, top_keys enriched with key_name/key_prefix)
 		const usageRes = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/usage'), 'usage');
 		assert.equal(usageRes.status, 200);

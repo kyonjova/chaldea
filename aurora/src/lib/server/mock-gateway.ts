@@ -53,6 +53,21 @@ function parseOptionalInt(
 	return { ok: true, value: parsed };
 }
 
+function parseOptionalBool(
+	raw: string | null,
+	name: string
+): { ok: true; value: boolean } | { ok: false; error: string } {
+	if (raw === null) return { ok: true, value: false };
+	const normalized = raw.trim().toLowerCase();
+	if (normalized === '' || normalized === 'false' || normalized === '0') {
+		return { ok: true, value: false };
+	}
+	if (normalized === 'true' || normalized === '1') {
+		return { ok: true, value: true };
+	}
+	return { ok: false, error: `Invalid boolean query parameter '${name}'` };
+}
+
 function parseCursor(
 	raw: string | null
 ):
@@ -265,7 +280,7 @@ class MockGateway {
 				key_id: kClaudeCi.id,
 				key_name_snapshot: kClaudeCi.name,
 				endpoint: '/v1/responses',
-				protocol: 'openai',
+				protocol: 'responses',
 				requested_model: 'Qwen3.8-235B',
 				served_model: 'Qwen3.8-235B',
 				chaldea_group: 'qwen235b',
@@ -292,7 +307,7 @@ class MockGateway {
 				key_id: kWorkstation.id,
 				key_name_snapshot: kWorkstation.name,
 				endpoint: '/v1/images/generations',
-				protocol: 'openai',
+				protocol: 'media',
 				requested_model: 'FLUX.2-dev',
 				served_model: 'FLUX.2-dev',
 				chaldea_group: 'flux2',
@@ -490,13 +505,10 @@ class MockGateway {
 	private queryRequests(searchParams: URLSearchParams): Response {
 		const limitParsed = parseOptionalInt(searchParams.get('limit'), 'limit');
 		if (!limitParsed.ok) return jsonRes({ error: limitParsed.error }, 400);
-		if (
-			limitParsed.value !== null &&
-			(limitParsed.value < 1 || limitParsed.value > MAX_REQUEST_LIMIT)
-		) {
-			return jsonRes({ error: `limit must be between 1 and ${MAX_REQUEST_LIMIT}` }, 400);
+		if (limitParsed.value !== null && limitParsed.value < 1) {
+			return jsonRes({ error: 'limit must be >= 1' }, 400);
 		}
-		const limit = limitParsed.value ?? 50;
+		const limit = Math.min(limitParsed.value ?? 50, MAX_REQUEST_LIMIT);
 
 		const cursorParsed = parseCursor(searchParams.get('cursor'));
 		if (!cursorParsed.ok) return jsonRes({ error: cursorParsed.error }, 400);
@@ -517,8 +529,9 @@ class MockGateway {
 		const model = searchParams.get('model')?.trim() || null;
 		const protocol = searchParams.get('protocol')?.trim() || null;
 		const endpoint = searchParams.get('endpoint')?.trim() || null;
-		const errorsOnlyRaw = searchParams.get('errors_only')?.trim().toLowerCase() ?? '';
-		const errorsOnly = errorsOnlyRaw === 'true' || errorsOnlyRaw === '1';
+		const errorsOnlyParsed = parseOptionalBool(searchParams.get('errors_only'), 'errors_only');
+		if (!errorsOnlyParsed.ok) return jsonRes({ error: errorsOnlyParsed.error }, 400);
+		const errorsOnly = errorsOnlyParsed.value;
 
 		const filtered = this.logs
 			.filter((row) => {

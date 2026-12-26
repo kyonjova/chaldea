@@ -39,10 +39,10 @@ use crate::auth::{
     verify_bearer_token,
 };
 use crate::config::GatewayConfig;
-use crate::metrics::{GatewayMetrics, http_status_class};
+use crate::metrics::GatewayMetrics;
 use crate::prefix::{
-    CatalogRewriteKind, echo_prefix_in_json_response, rewrite_catalog_json, rewrite_json_request,
-    rewrite_model_path_id, rewrite_query_model_param,
+    CatalogRewriteKind, echo_prefix_in_json_response, percent_decode_utf8, rewrite_catalog_json,
+    rewrite_json_request, rewrite_model_path_id, rewrite_query_model_param,
 };
 use crate::store::{KeyVerifier, LogHandle};
 use crate::tap::{
@@ -639,6 +639,35 @@ fn is_stripped_grpc_request_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case(HEADER_CHALDEA_REQUEST_ID)
 }
 
+fn has_forbidden_path_byte(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\\' || b <= 0x1F || b == 0x7F)
+}
+
+/// Validate that neither raw path segments nor percent-decoded path segments contain
+/// `.`, `..`, `\`, or ASCII control characters (`0x00..=0x1F`, `0x7F`).
+fn validate_proxy_request_path(path: &str) -> Result<(), &'static str> {
+    if has_forbidden_path_byte(path) {
+        return Err("Request path contains forbidden backslash or control characters");
+    }
+    for raw_seg in path.split('/') {
+        if raw_seg == "." || raw_seg == ".." {
+            return Err("Request path contains dot-segment traversal");
+        }
+        let Some(decoded_seg) = percent_decode_utf8(raw_seg) else {
+            return Err("Request path contains invalid percent-encoding");
+        };
+        if has_forbidden_path_byte(&decoded_seg) {
+            return Err("Request path contains forbidden encoded characters");
+        }
+        for sub_seg in decoded_seg.split('/') {
+            if sub_seg == "." || sub_seg == ".." {
+                return Err("Request path contains encoded dot-segment traversal");
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -> Response {
     let started_at_ms = now_unix_ms();
     let started_instant = Instant::now();
@@ -674,6 +703,89 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
             Some(&request_id),
         );
     };
+
+    if let Err(reason) = validate_proxy_request_path(&path) {
+        let mut fin = RequestLogFinalizer {
+            request_id: request_id.clone(),
+            cluster_id: "default".to_owned(),
+            started_at_ms,
+            started_instant,
+            key_id: verified.id,
+            key_name_snapshot: Some(verified.name),
+            endpoint: route.endpoint.to_owned(),
+            protocol: route.protocol.to_owned(),
+            requested_model: None,
+            served_model: None,
+            chaldea_group: None,
+            streaming: false,
+            status: StatusCode::BAD_REQUEST.as_u16(),
+            error_code: Some("invalid_path".to_owned()),
+            ttft_ms: None,
+            usage: ExtractedUsage::default(),
+            bytes_in: 0,
+            bytes_out: 0,
+            media_kind: route.media_kind.map(str::to_owned),
+            media_meta_json: None,
+            logs: state.logs.clone(),
+            metrics: Arc::clone(&state.metrics),
+            emitted: false,
+        };
+        fin.emit();
+        return error_response(
+            err_fmt,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_path",
+            reason,
+            Some(&request_id),
+        );
+    }
+
+    if let Some(declared_len) = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && declared_len > state.config.max_body_bytes as u64
+    {
+        let mut fin = RequestLogFinalizer {
+            request_id: request_id.clone(),
+            cluster_id: "default".to_owned(),
+            started_at_ms,
+            started_instant,
+            key_id: verified.id,
+            key_name_snapshot: Some(verified.name),
+            endpoint: route.endpoint.to_owned(),
+            protocol: route.protocol.to_owned(),
+            requested_model: None,
+            served_model: None,
+            chaldea_group: None,
+            streaming: false,
+            status: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+            error_code: Some("payload_too_large".to_owned()),
+            ttft_ms: None,
+            usage: ExtractedUsage::default(),
+            bytes_in: 0,
+            bytes_out: 0,
+            media_kind: route.media_kind.map(str::to_owned),
+            media_meta_json: None,
+            logs: state.logs.clone(),
+            metrics: Arc::clone(&state.metrics),
+            emitted: false,
+        };
+        fin.emit();
+        return error_response(
+            err_fmt,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            "payload_too_large",
+            &format!(
+                "Request body exceeds maximum size of {} bytes",
+                state.config.max_body_bytes
+            ),
+            Some(&request_id),
+        );
+    }
 
     let raw_body = match read_body_limited(body, state.config.max_body_bytes).await {
         Ok(b) => b,
@@ -769,11 +881,50 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         .unwrap_or_else(|| path.clone());
     if let Some(base) = route.model_path_prefix_base
         && let Some(raw_tail) = path.strip_prefix(base)
-        && let Some(rw) = rewrite_model_path_id(raw_tail, prefix)
     {
-        requested_model = Some(rw.stripped_model);
-        client_sent_prefix |= rw.client_sent_prefix;
-        upstream_path = format!("{base}{}", rw.encoded_upstream_path_tail);
+        match rewrite_model_path_id(raw_tail, prefix) {
+            Ok(rw) => {
+                requested_model = Some(rw.stripped_model);
+                client_sent_prefix |= rw.client_sent_prefix;
+                upstream_path = format!("{base}{}", rw.encoded_upstream_path_tail);
+            }
+            Err(reason) => {
+                let mut fin = RequestLogFinalizer {
+                    request_id: request_id.clone(),
+                    cluster_id: "default".to_owned(),
+                    started_at_ms,
+                    started_instant,
+                    key_id: verified.id,
+                    key_name_snapshot: Some(verified.name),
+                    endpoint: route.endpoint.to_owned(),
+                    protocol: route.protocol.to_owned(),
+                    requested_model: None,
+                    served_model: None,
+                    chaldea_group: None,
+                    streaming: false,
+                    status: StatusCode::BAD_REQUEST.as_u16(),
+                    error_code: Some("invalid_model_id".to_owned()),
+                    ttft_ms: None,
+                    usage: ExtractedUsage::default(),
+                    bytes_in,
+                    bytes_out: 0,
+                    media_kind: route.media_kind.map(str::to_owned),
+                    media_meta_json: None,
+                    logs: state.logs.clone(),
+                    metrics: Arc::clone(&state.metrics),
+                    emitted: false,
+                };
+                fin.emit();
+                return error_response(
+                    err_fmt,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_model_id",
+                    &reason,
+                    Some(&request_id),
+                );
+            }
+        }
     }
 
     // 2. Query string `?model=` percent-decode / strip / re-encode.
@@ -1438,7 +1589,6 @@ where
     let _ = tokio::time::timeout(shutdown_grace, graceful.shutdown()).await;
     conn_tasks.abort_all();
     while conn_tasks.join_next().await.is_some() {}
-    let _ = http_status_class(200);
     Ok(())
 }
 

@@ -13,6 +13,7 @@ pub enum StoreError {
         latest: i32,
     },
     InvalidInput(String),
+    Conflict(String),
     NotFound(String),
     Closed,
     IntegrityCheckFailed(Vec<String>),
@@ -34,6 +35,7 @@ impl fmt::Display for StoreError {
                 "unsupported schema version for {db_name}: found user_version={found}, latest supported is {latest}"
             ),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::Conflict(msg) => write!(f, "conflict: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::Closed => write!(f, "gateway store is shut down"),
             Self::IntegrityCheckFailed(rows) => {

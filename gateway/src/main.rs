@@ -190,9 +190,10 @@ async fn run_serve(
 
     enum AdminListener {
         Tcp(TcpListener),
-        Unix(tokio::net::UnixListener, PathBuf),
+        Unix(tokio::net::UnixListener),
     }
 
+    let mut admin_unix_socket_path: Option<PathBuf> = None;
     let (admin_listener, admin_url) = match admin_unix_socket {
         Some(sock_path) => {
             let (listener, url) = bind_admin_unix_socket(&sock_path).map_err(|err| {
@@ -201,7 +202,8 @@ async fn run_serve(
                     sock_path.display()
                 )
             })?;
-            (AdminListener::Unix(listener, sock_path), url)
+            admin_unix_socket_path = Some(sock_path);
+            (AdminListener::Unix(listener), url)
         }
         None => {
             let (listener, url) = bind_loopback_admin_tcp()
@@ -265,7 +267,13 @@ async fn run_serve(
         });
     }
 
-    write_ready_payload(ready_fd, &admin_url, &actual_listen_addr)?;
+    if let Err(err) = write_ready_payload(ready_fd, &admin_url, &actual_listen_addr) {
+        drop(admin_listener);
+        if let Some(sock_path) = admin_unix_socket_path {
+            let _ = std::fs::remove_file(&sock_path);
+        }
+        return Err(err);
+    }
     tracing::info!(
         listen_addr = %actual_listen_addr,
         admin_url = %admin_url,
@@ -284,18 +292,17 @@ async fn run_serve(
     };
 
     let shutdown_grace = Duration::from_secs(config.shutdown_grace_secs);
-    let admin_task = tokio::spawn(async move {
+    let mut admin_task = tokio::spawn(async move {
         match admin_listener {
             AdminListener::Tcp(listener) => {
                 let _ = axum::serve(listener, admin_router)
                     .with_graceful_shutdown(admin_shutdown)
                     .await;
             }
-            AdminListener::Unix(listener, path) => {
+            AdminListener::Unix(listener) => {
                 let _ = axum::serve(listener, admin_router)
                     .with_graceful_shutdown(admin_shutdown)
                     .await;
-                let _ = std::fs::remove_file(&path);
             }
         }
     });
@@ -305,7 +312,17 @@ async fn run_serve(
     let proxy_res =
         serve_proxy_listener(proxy_listener, proxy_router, shutdown_grace, proxy_shutdown).await;
 
-    let _ = tokio::time::timeout(Duration::from_secs(5), admin_task).await;
+    if tokio::time::timeout(Duration::from_secs(5), &mut admin_task)
+        .await
+        .is_err()
+    {
+        admin_task.abort();
+        let _ = admin_task.await;
+    }
+
+    if let Some(sock_path) = admin_unix_socket_path {
+        let _ = std::fs::remove_file(&sock_path);
+    }
 
     if let Err(err) = store.shutdown().await {
         tracing::warn!(error = %err, "gateway SQLite store shutdown reported an error");

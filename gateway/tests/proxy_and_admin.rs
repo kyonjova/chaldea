@@ -1817,22 +1817,45 @@ async fn loopback_admin_api_crud_cursor_pagination_and_usage_key_enrichment() {
     assert_eq!(p2_json["requests"].as_array().unwrap().len(), 1);
     assert!(p2_json["next_cursor"].is_null());
 
-    // Invalid cursor returns 400.
-    let bad_cur = gw
+    // Invalid cursor, out-of-range status, invalid errors_only, and zero limit return 400;
+    // oversized limit clamps to 200.
+    for bad_query in [
+        "cursor=not-a-cursor",
+        "status=999",
+        "status=99",
+        "errors_only=maybe",
+        "limit=0",
+    ] {
+        let bad_resp = gw
+            .h1_client
+            .request(
+                hyper::Request::builder()
+                    .uri(format!("{}/admin/requests?{bad_query}", gw.admin_base))
+                    .header("x-chaldea-admin-token", ADMIN_TOKEN)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for query '{bad_query}'"
+        );
+    }
+
+    let clamped_limit = gw
         .h1_client
         .request(
             hyper::Request::builder()
-                .uri(format!(
-                    "{}/admin/requests?cursor=not-a-cursor",
-                    gw.admin_base
-                ))
+                .uri(format!("{}/admin/requests?limit=500", gw.admin_base))
                 .header("x-chaldea-admin-token", ADMIN_TOKEN)
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(bad_cur.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(clamped_limit.status(), StatusCode::OK);
 
     // 5. GET /admin/usage enriches top_keys with key_name and key_prefix!
     let usage = gw
@@ -1948,6 +1971,128 @@ async fn loopback_admin_api_crud_cursor_pagination_and_usage_key_enrichment() {
     assert_eq!(st_json["total_keys"], 1);
     assert_eq!(st_json["active_keys"], 0);
     assert_eq!(st_json["retention_days"], 30);
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn path_traversal_and_malformed_model_id_rejected_with_400() {
+    let gw = GatewayHarness::start(1024 * 1024).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "path-guard-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    let bad_paths = [
+        "/v1/models/spark%2F..%2F..%2Fhealth",
+        "/v1/models/..%2F..%2Fvideos%2Fvid123%2Fcontent",
+        "/v1/a/../../health",
+        "/v1/models/spark%2F%2FQwen3-32B",
+        "/v1/models/%2FQwen3-32B",
+        "/v1/models/Qwen3-32B%2F",
+        "/v1/models/spark%2Fmodel%5Cevil",
+        "/v1/models/spark%2Fmodel%00id",
+    ];
+
+    for bad_path in bad_paths {
+        let resp = gw
+            .h1_client
+            .request(
+                hyper::Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{}{bad_path}", gw.proxy_base))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 Bad Request for '{bad_path}'"
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["error"]["type"], "invalid_request_error");
+    }
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_declared_content_length_rejected_immediately_without_buffering_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let gw = GatewayHarness::start(2048).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "cl-precheck-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    let addr = gw.proxy_base.strip_prefix("http://").unwrap();
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+    // Send only HTTP/1.1 headers declaring a 100 MiB body and intentionally send 0 body bytes.
+    // The proxy must reject with 413 immediately without waiting to read the body.
+    let raw_req = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: {addr}\r\nx-api-key: {}\r\nContent-Type: application/json\r\nContent-Length: 104857600\r\nConnection: close\r\n\r\n",
+        key.secret
+    );
+    stream.write_all(raw_req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut resp_buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_and_body = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            resp_buf.extend_from_slice(&chunk[..n]);
+            if resp_buf.windows(4).any(|w| w == b"\r\n\r\n") && resp_buf.ends_with(b"}") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&resp_buf).into_owned()
+    })
+    .await
+    .expect("oversized Content-Length must return 413 immediately without reading body");
+
+    assert!(
+        header_and_body.starts_with("HTTP/1.1 413 "),
+        "expected HTTP/1.1 413, got: {header_and_body}"
+    );
+    let body_str = header_and_body.split_once("\r\n\r\n").unwrap().1;
+    let body_json: Value = serde_json::from_str(body_str).unwrap();
+    assert_eq!(body_json["type"], "error");
+    assert_eq!(body_json["error"]["type"], "invalid_request_error");
+
+    gw.store().logs().flush().await.unwrap();
+    let page = gw
+        .store()
+        .read_pool()
+        .query_requests(RequestLogFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].status, 413);
+    assert_eq!(
+        page.items[0].error_code.as_deref(),
+        Some("payload_too_large")
+    );
+    assert_eq!(page.items[0].bytes_in, 0);
 
     gw.shutdown().await;
 }

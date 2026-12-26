@@ -150,15 +150,18 @@ function parseReadyLine(line: string): ReadyPayload {
 
 function terminateChild(child: ChildProcess, graceMs = 2_000): Promise<void> {
 	return new Promise((resolve) => {
-		if (child.exitCode !== null || child.signalCode !== null) {
+		if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
 			resolve();
 			return;
 		}
 		let settled = false;
+		let killTimer: ReturnType<typeof setTimeout> | undefined;
 		const finish = () => {
 			if (settled) return;
 			settled = true;
-			clearTimeout(killTimer);
+			if (killTimer) clearTimeout(killTimer);
+			child.off('exit', finish);
+			child.off('error', finish);
 			resolve();
 		};
 		child.once('exit', finish);
@@ -169,12 +172,15 @@ function terminateChild(child: ChildProcess, graceMs = 2_000): Promise<void> {
 			// Ignore already-closed stdin pipe.
 		}
 		try {
-			child.kill('SIGTERM');
+			if (!child.kill('SIGTERM')) {
+				finish();
+				return;
+			}
 		} catch {
 			finish();
 			return;
 		}
-		const killTimer = setTimeout(() => {
+		killTimer = setTimeout(() => {
 			if (child.exitCode === null && child.signalCode === null) {
 				try {
 					child.kill('SIGKILL');
@@ -191,7 +197,8 @@ function terminateChild(child: ChildProcess, graceMs = 2_000): Promise<void> {
 function spawnGatewayOnce(
 	bin: string,
 	env: NodeJS.ProcessEnv,
-	readyTimeoutMs: number
+	readyTimeoutMs: number,
+	onSpawn?: (child: ChildProcess) => void
 ): Promise<{ child: ChildProcess; ready: ReadyPayload; adminToken: string }> {
 	return new Promise((resolve, reject) => {
 		const adminToken = crypto.randomBytes(32).toString('base64url');
@@ -205,6 +212,7 @@ function spawnGatewayOnce(
 			stdio: ['pipe', 'inherit', 'inherit', 'pipe'],
 			env: childEnv
 		});
+		onSpawn?.(child);
 
 		// Keep stdin open as the EOF lifeline; swallow EPIPE if the child exits abruptly.
 		child.stdin?.on('error', () => {});
@@ -365,6 +373,7 @@ export async function startAuroraServer(
 	(globalThis as Record<PropertyKey, unknown>)[GATEWAY_BRIDGE_SYMBOL] = bridge;
 
 	let activeChild: ChildProcess | null = null;
+	let inFlightChild: ChildProcess | null = null;
 	let respawnTimer: ReturnType<typeof setTimeout> | null = null;
 	let healthyResetTimer: ReturnType<typeof setTimeout> | null = null;
 	let consecutiveFailures = 0;
@@ -383,18 +392,23 @@ export async function startAuroraServer(
 		}
 	};
 
+	const stopAllGatewayChildren = (graceMs: number): Promise<void> => {
+		const childrenToStop: ChildProcess[] = [];
+		if (activeChild) {
+			childrenToStop.push(activeChild);
+			activeChild = null;
+		}
+		if (inFlightChild && !childrenToStop.includes(inFlightChild)) {
+			childrenToStop.push(inFlightChild);
+			inFlightChild = null;
+		}
+		return Promise.all(childrenToStop.map((c) => terminateChild(c, graceMs))).then(() => {});
+	};
+
 	const gatewayBin = resolveGatewayBin(env, options.gatewayBin);
 
 	const attachPostBootWatcher = (child: ChildProcess, generation: number) => {
-		if (healthyResetTimer) clearTimeout(healthyResetTimer);
-		healthyResetTimer = setTimeout(() => {
-			if (!shuttingDown && childGeneration === generation && activeChild === child) {
-				consecutiveFailures = 0;
-			}
-		}, healthyResetMs);
-		healthyResetTimer.unref?.();
-
-		child.once('exit', (code, signal) => {
+		const handleUnexpectedExit = (code: number | null, signal: NodeJS.Signals | null) => {
 			if (activeChild === child) {
 				activeChild = null;
 			}
@@ -413,7 +427,22 @@ export async function startAuroraServer(
 			bridgeState.lastError = errorMsg;
 			logger.warn(`[aurora] ${errorMsg}; scheduling respawn`);
 			scheduleRespawn();
-		});
+		};
+
+		if (child.exitCode !== null || child.signalCode !== null) {
+			handleUnexpectedExit(child.exitCode, child.signalCode);
+			return;
+		}
+
+		if (healthyResetTimer) clearTimeout(healthyResetTimer);
+		healthyResetTimer = setTimeout(() => {
+			if (!shuttingDown && childGeneration === generation && activeChild === child) {
+				consecutiveFailures = 0;
+			}
+		}, healthyResetMs);
+		healthyResetTimer.unref?.();
+
+		child.once('exit', handleUnexpectedExit);
 	};
 
 	const scheduleRespawn = () => {
@@ -427,8 +456,18 @@ export async function startAuroraServer(
 			if (shuttingDown) return;
 
 			const generation = ++childGeneration;
-			void spawnGatewayOnce(gatewayBin, env, readyTimeoutMs)
+			let spawnedChild: ChildProcess | null = null;
+			void spawnGatewayOnce(gatewayBin, env, readyTimeoutMs, (child) => {
+				spawnedChild = child;
+				inFlightChild = child;
+				if (shuttingDown) {
+					void terminateChild(child, 2_000);
+				}
+			})
 				.then(({ child, ready, adminToken }) => {
+					if (inFlightChild === child) {
+						inFlightChild = null;
+					}
 					if (shuttingDown) {
 						void terminateChild(child, 2_000);
 						return;
@@ -446,6 +485,9 @@ export async function startAuroraServer(
 					attachPostBootWatcher(child, generation);
 				})
 				.catch((err) => {
+					if (spawnedChild && inFlightChild === spawnedChild) {
+						inFlightChild = null;
+					}
 					if (shuttingDown) return;
 					const message = err instanceof Error ? err.message : String(err);
 					bridgeState.mode = 'degraded';
@@ -492,10 +534,7 @@ export async function startAuroraServer(
 	} catch (err) {
 		shuttingDown = true;
 		clearSupervisionTimers();
-		if (activeChild) {
-			await terminateChild(activeChild, 2_000);
-			activeChild = null;
-		}
+		await stopAllGatewayChildren(2_000);
 		throw err;
 	}
 
@@ -553,10 +592,7 @@ export async function startAuroraServer(
 	} catch (err) {
 		shuttingDown = true;
 		clearSupervisionTimers();
-		if (activeChild) {
-			await terminateChild(activeChild, 2_000);
-			activeChild = null;
-		}
+		await stopAllGatewayChildren(2_000);
 		throw err;
 	}
 
@@ -600,11 +636,7 @@ export async function startAuroraServer(
 			});
 		});
 
-		const childToStop = activeChild;
-		activeChild = null;
-		const shutdownGateway = childToStop
-			? terminateChild(childToStop, gatewayShutdownTimeoutMs)
-			: Promise.resolve();
+		const shutdownGateway = stopAllGatewayChildren(gatewayShutdownTimeoutMs);
 
 		// Drain HTTP and stop chaldea-gateway in parallel so open SSE connections
 		// never stall chaldea-gateway's graceful SQLite WAL truncation.

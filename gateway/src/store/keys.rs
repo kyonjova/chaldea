@@ -538,7 +538,7 @@ impl AdminWriterState {
         let existing = query_key_by_id(&self.conn, id)?
             .ok_or_else(|| StoreError::NotFound(format!("virtual key not found: {id}")))?;
         if existing.revoked_at_ms.is_some() {
-            return Err(StoreError::InvalidInput(
+            return Err(StoreError::Conflict(
                 "cannot modify a revoked virtual key".to_string(),
             ));
         }
@@ -610,7 +610,7 @@ impl AdminWriterState {
         let existing = query_key_by_id(&self.conn, id)?
             .ok_or_else(|| StoreError::NotFound(format!("virtual key not found: {id}")))?;
         if existing.revoked_at_ms.is_some() {
-            return Err(StoreError::InvalidInput(
+            return Err(StoreError::Conflict(
                 "cannot rotate a revoked virtual key".to_string(),
             ));
         }
@@ -1147,8 +1147,11 @@ mod tests {
         assert!(revoked.revoked_at_ms.is_some());
         assert!(!revoked.enabled);
         assert!(admin.verify(&created.secret).is_none());
-        assert!(admin.rotate_key(&created.key.id).await.is_err());
-        assert!(
+        assert!(matches!(
+            admin.rotate_key(&created.key.id).await,
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
             admin
                 .update_key(
                     &created.key.id,
@@ -1157,9 +1160,9 @@ mod tests {
                         ..Default::default()
                     },
                 )
-                .await
-                .is_err()
-        );
+                .await,
+            Err(StoreError::Conflict(_))
+        ));
 
         // Settings roundtrip.
         let set = admin

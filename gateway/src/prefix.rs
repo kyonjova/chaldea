@@ -85,16 +85,36 @@ pub struct ModelPathRewrite {
     pub encoded_upstream_path_tail: String,
 }
 
-/// Percent-decode a raw `{*id}` path tail, strip at most one leading `prefix`, and
-/// percent-encode non-unreserved bytes per path segment for the upstream URI.
-pub fn rewrite_model_path_id(raw_tail: &str, prefix: &str) -> Option<ModelPathRewrite> {
-    let decoded = percent_decode_utf8(raw_tail)?;
-    if decoded.is_empty() {
-        return None;
+fn validate_model_path_segments(model: &str) -> Result<(), String> {
+    if model.is_empty() {
+        return Err("model id must not be empty".to_owned());
     }
+    if model.bytes().any(|b| b == b'\\' || b <= 0x1F || b == 0x7F) {
+        return Err("model id contains forbidden backslash or control characters".to_owned());
+    }
+    for seg in model.split('/') {
+        if seg.is_empty() {
+            return Err("model id must not contain empty path segments".to_owned());
+        }
+        if seg == "." || seg == ".." {
+            return Err("model id must not contain dot-segment traversal".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Percent-decode a raw `{*id}` path tail, validate that neither the decoded nor
+/// prefix-stripped model ID contains empty segments, `.`/`..` traversal, `\`, or
+/// ASCII control characters, strip at most one leading `prefix`, and percent-encode
+/// non-unreserved bytes per path segment for the upstream URI.
+pub fn rewrite_model_path_id(raw_tail: &str, prefix: &str) -> Result<ModelPathRewrite, String> {
+    let decoded = percent_decode_utf8(raw_tail)
+        .ok_or_else(|| "invalid percent-encoding in model id".to_owned())?;
+    validate_model_path_segments(&decoded)?;
     let (stripped, client_sent_prefix) = strip_model_prefix(&decoded, prefix);
+    validate_model_path_segments(&stripped)?;
     let encoded_upstream_path_tail = percent_encode_path_segments(&stripped);
-    Some(ModelPathRewrite {
+    Ok(ModelPathRewrite {
         requested_model: decoded,
         stripped_model: stripped,
         client_sent_prefix,
@@ -354,6 +374,31 @@ mod tests {
         let rw3 = rewrite_model_path_id("Qwen%2FQwen3-32B", "spark/").unwrap();
         assert!(!rw3.client_sent_prefix);
         assert_eq!(rw3.stripped_model, "Qwen/Qwen3-32B");
+    }
+
+    #[test]
+    fn model_path_rewriting_rejects_traversal_empty_segments_and_control_chars() {
+        for bad in [
+            "",
+            "spark%2F..%2F..%2Fhealth",
+            "..%2F..%2Fvideos%2Fvid123%2Fcontent",
+            "spark%2F.%2Fmodel",
+            ".",
+            "..",
+            "%2FQwen%2FQwen3-32B",
+            "Qwen%2FQwen3-32B%2F",
+            "spark%2F%2FQwen3-32B",
+            "spark%2Fmodel%5Cevil",
+            "spark%2Fmodel%00id",
+            "spark%2Fmodel%0Aid",
+            "spark%2Fmodel%7Fid",
+            "spark%ZZbad",
+        ] {
+            assert!(
+                rewrite_model_path_id(bad, "spark/").is_err(),
+                "expected rewrite_model_path_id to reject '{bad}'"
+            );
+        }
     }
 
     #[test]

@@ -191,3 +191,116 @@ fn serve_fails_closed_when_inference_key_equals_api_key() {
         "unexpected stderr: {stderr}"
     );
 }
+
+#[tokio::test]
+async fn admin_unix_socket_enforces_0600_protects_active_socket_and_removes_on_shutdown() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("unix-admin");
+    let data_dir = dir.0.join("data");
+    let sock_path = dir.0.join("admin.sock");
+    let (read_fd, write_fd) = make_cloexec_pipe();
+    let write_raw = write_fd.as_raw_fd();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_chaldea-gateway"));
+    cmd.args(["serve", "--ready-fd", "3", "--lifecycle-stdin"])
+        .arg("--admin-unix-socket")
+        .arg(&sock_path)
+        .env("CHALDEA_GATEWAY_DATA_DIR", &data_dir)
+        .env("CHALDEA_GATEWAY_BIND", "127.0.0.1")
+        .env("CHALDEA_GATEWAY_PORT", "0")
+        .env("UPLINK_INFERENCE_URL", "http://192.0.2.10:7979/v1")
+        .env("UPLINK_INFERENCE_KEY", "sk-inf-only")
+        .env("CHALDEA_GATEWAY_ADMIN_TOKEN", "unix-test-admin-token")
+        .env("CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS", "5")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+
+    unsafe {
+        cmd.pre_exec(move || {
+            if write_raw != 3 && libc::dup2(write_raw, 3) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(3, libc::F_GETFD);
+            if flags == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().expect("spawn chaldea-gateway");
+    drop(write_fd);
+
+    let ready_line = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || {
+            let mut reader = File::from(read_fd);
+            let mut s = String::new();
+            reader.read_to_string(&mut s).unwrap();
+            s
+        }),
+    )
+    .await
+    .expect("timed out waiting for --ready-fd 3 on unix admin socket")
+    .unwrap();
+
+    let ready: Value = serde_json::from_str(ready_line.trim()).expect("valid readiness JSON");
+    assert_eq!(ready["ready"], true);
+    assert_eq!(
+        ready["admin_url"].as_str(),
+        Some(format!("unix://{}", sock_path.display()).as_str())
+    );
+
+    // Verify socket file exists with strict 0600 permissions.
+    let mode = fs::symlink_metadata(&sock_path)
+        .expect("unix socket must exist")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Second instance targeting the same active socket must fail closed without clobbering it.
+    let conflict_data = dir.0.join("data2");
+    let conflict_out = Command::new(env!("CARGO_BIN_EXE_chaldea-gateway"))
+        .args(["serve", "--admin-unix-socket"])
+        .arg(&sock_path)
+        .env("CHALDEA_GATEWAY_DATA_DIR", &conflict_data)
+        .env("CHALDEA_GATEWAY_BIND", "127.0.0.1")
+        .env("CHALDEA_GATEWAY_PORT", "0")
+        .env("UPLINK_INFERENCE_URL", "http://192.0.2.10:7979/v1")
+        .env("UPLINK_INFERENCE_KEY", "sk-inf-only")
+        .env("CHALDEA_GATEWAY_ADMIN_TOKEN", "unix-test-admin-token-2")
+        .output()
+        .expect("spawn second chaldea-gateway");
+    assert!(
+        !conflict_out.status.success(),
+        "second gateway must refuse to clobber active unix socket"
+    );
+    assert!(
+        std::os::unix::net::UnixStream::connect(&sock_path).is_ok(),
+        "active unix socket must remain intact after refused bind"
+    );
+
+    // Close stdin -> clean shutdown removes the unix socket file.
+    drop(child.stdin.take());
+    let exit_status = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || child.wait().unwrap()),
+    )
+    .await
+    .expect("child must shut down cleanly on stdin EOF")
+    .unwrap();
+    assert!(
+        exit_status.success(),
+        "expected clean exit, got {exit_status}"
+    );
+    assert!(
+        !sock_path.exists(),
+        "unix socket file must be removed on clean shutdown"
+    );
+}

@@ -9,7 +9,7 @@ internal/
 .env.*
 aurora/.env
 aurora/.env.*
-aurora/certs/*.pem
+aurora/certs/
 *.log
 aurora/node_modules/
 aurora/.svelte-kit/
