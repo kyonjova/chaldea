@@ -514,6 +514,17 @@ multi-model Spark coexistence and prepared core rebuilds.
       with `core` persisted since `v1.4.0` -> `recipe-inferred` -> `unknown`,
       never inventing context limits) and add override editing with provenance
       indicators on the Models page.
+- [ ] **Pi and DeepSeek Harness (`dsh`) client extensions** (`extensions/pi/`,
+      `extensions/dsh/`, `gateway/`, `docs/guides/`): ship lightweight Chaldea
+      provider/extension packages for **Pi** and **DeepSeek Harness (`dsh`)**
+      backed by `chaldea-gateway`'s enriched model metadata (`/v1/models`,
+      `/v1/model/info`, and merged provenance/overrides)—supporting automatic
+      model-list discovery (live + dormant hotswap-eligible groups, context
+      windows, vision/`Video-In`, and tool capabilities), pulling each model's
+      declared `reasoning_effort` vocabulary and default level automatically
+      (avoiding manual per-model config files), virtual-key authentication,
+      cold-hotswap/wake retry handling (`Retry-After`), `x-chaldea-group`
+      visibility, and optional `Cache-Control: no-store` for one-shot tasks.
 - [ ] **Gateway `ntfy` alerting and operator test playground**
       (`gateway/`, `aurora/src/routes/gateway/`): add optional `ntfy`
       webhook alerts for gateway 5xx spikes, store/drop failures, and quota
