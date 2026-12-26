@@ -268,7 +268,11 @@
 	color: var(--c-text);
 }
 
-/* Mobile bottom nav safe-area padding */
+/* Mobile safe-area padding */
+.pt-safe {
+	padding-top: env(safe-area-inset-top, 0px);
+}
+
 .pb-safe {
 	padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
 }

@@ -6,7 +6,7 @@ import {
 	isRequestHttps,
 	isSetupRequired,
 	readSessionUser
-} from '$lib/server/auth';
+} from './lib/server/auth.ts';
 
 const CONTENT_SECURITY_POLICY = [
 	"default-src 'self'",
@@ -15,8 +15,7 @@ const CONTENT_SECURITY_POLICY = [
 	"img-src 'self' data: blob:",
 	"font-src 'self' data:",
 	"connect-src 'self'",
-	"frame-src 'self'",
-	"frame-ancestors 'self'",
+	"frame-ancestors 'none'",
 	"base-uri 'self'",
 	"form-action 'self'",
 	"object-src 'none'"
@@ -27,9 +26,8 @@ function applySecurityHeaders(response: Response, https: boolean): Response {
 		if (!headers.has('Content-Security-Policy')) {
 			headers.set('Content-Security-Policy', CONTENT_SECURITY_POLICY);
 		}
-		// SAMEORIGIN (not DENY) is required because `/mobile` embeds `<iframe src="/">`.
 		if (!headers.has('X-Frame-Options')) {
-			headers.set('X-Frame-Options', 'SAMEORIGIN');
+			headers.set('X-Frame-Options', 'DENY');
 		}
 		if (!headers.has('X-Content-Type-Options')) {
 			headers.set('X-Content-Type-Options', 'nosniff');

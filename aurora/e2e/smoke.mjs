@@ -78,6 +78,17 @@ async function waitForServer(url, timeoutMs = 30_000) {
 	throw new Error(`Aurora dev server did not become ready at ${url}`);
 }
 
+async function assertNoHorizontalOverflow(page, routeLabel) {
+	const { scrollWidth, innerWidth } = await page.evaluate(() => ({
+		scrollWidth: document.documentElement.scrollWidth,
+		innerWidth: window.innerWidth
+	}));
+	assert.ok(
+		scrollWidth <= innerWidth,
+		`${routeLabel} has horizontal overflow (${scrollWidth}px > ${innerWidth}px)`
+	);
+}
+
 async function main() {
 	if (!externalBase) {
 		server = spawn(
@@ -218,6 +229,69 @@ async function main() {
 	);
 	await drawer.getByRole('button', { name: 'Close logs' }).click();
 
+	// 3b. Desktop /gateway flow (MUST run BEFORE Step 4 installs fake timers):
+	// Overview & Usage KPI band + charts, Virtual Keys mint/rotate/revoke, and Requests protocol filter.
+	await page
+		.getByRole('navigation', { name: 'Main navigation' })
+		.getByRole('link', { name: 'Gateway', exact: true })
+		.click();
+	await page.getByRole('heading', { name: 'Inference Gateway', exact: true }).waitFor();
+	const usageSummary = page.getByRole('region', { name: 'Gateway usage summary' });
+	await usageSummary.waitFor();
+	for (const kpi of ['Total Requests', 'Total Tokens', 'KV Prefix Reuse', 'Active Streams']) {
+		await usageSummary.getByText(kpi, { exact: true }).waitFor();
+	}
+	await page.getByText('Requests / Hour', { exact: true }).waitFor();
+	await page.getByText('Tokens / Hour', { exact: true }).waitFor();
+	await page.locator('.uplot canvas').first().waitFor({ state: 'visible' });
+	await assertNoHorizontalOverflow(page, 'desktop /gateway (usage)');
+
+	const gatewayTabs = page.getByRole('navigation', { name: 'Gateway sections' });
+	await gatewayTabs.getByRole('button', { name: /Virtual Keys/ }).click();
+	await page.getByRole('button', { name: 'Mint Virtual Key', exact: true }).click();
+	const mintDialog = page.getByRole('dialog', { name: 'Mint virtual key' });
+	await mintDialog.waitFor();
+	await mintDialog.getByPlaceholder(/open-webui/).fill('e2e-smoke-key');
+	await mintDialog.getByPlaceholder(/Optional owner/).fill('Playwright smoke key');
+	await mintDialog.getByRole('button', { name: 'Mint Key', exact: true }).click();
+
+	const secretDialog = page.getByRole('dialog', { name: 'Virtual key secret' });
+	await secretDialog.waitFor();
+	await secretDialog.getByText('Virtual Key Minted', { exact: true }).waitFor();
+	const mintedSecret = await secretDialog.getByText(/sk-chaldea-vk_/).textContent();
+	assert.match(mintedSecret ?? '', /sk-chaldea-vk_[A-Za-z0-9_-]+_[A-Za-z0-9_-]+/);
+	await secretDialog.getByRole('button', { name: 'I have saved this key', exact: true }).click();
+	await secretDialog.waitFor({ state: 'detached' });
+
+	const smokeKeyRow = page.locator('li').filter({ hasText: 'e2e-smoke-key' }).first();
+	await smokeKeyRow.waitFor();
+	await smokeKeyRow.getByRole('button', { name: 'Rotate', exact: true }).click();
+	const rotateDialog = page.getByRole('dialog', { name: 'Rotate e2e-smoke-key' });
+	await rotateDialog.waitFor();
+	await rotateDialog.getByRole('button', { name: 'Rotate Secret', exact: true }).click();
+	await secretDialog.waitFor();
+	await secretDialog.getByText('Virtual Key Rotated', { exact: true }).waitFor();
+	const rotatedSecret = await secretDialog.getByText(/sk-chaldea-vk_/).textContent();
+	assert.match(rotatedSecret ?? '', /sk-chaldea-vk_[A-Za-z0-9_-]+_[A-Za-z0-9_-]+/);
+	await secretDialog.getByRole('button', { name: 'I have saved this key', exact: true }).click();
+	await secretDialog.waitFor({ state: 'detached' });
+
+	await smokeKeyRow.getByRole('button', { name: 'Revoke', exact: true }).click();
+	const revokeDialog = page.getByRole('dialog', { name: 'Revoke e2e-smoke-key' });
+	await revokeDialog.waitFor();
+	await revokeDialog.getByRole('button', { name: 'Revoke Permanently', exact: true }).click();
+	await smokeKeyRow.getByText('Revoked', { exact: true }).waitFor();
+	assert.equal(
+		await smokeKeyRow.getByRole('button', { name: 'Rotate', exact: true }).count(),
+		0,
+		'Revoked keys must not expose Rotate action'
+	);
+
+	await gatewayTabs.getByRole('button', { name: 'Requests', exact: true }).click();
+	await page.getByLabel('Filter by protocol').selectOption('continuations');
+	await page.getByText('/flare.continuations.v1.ContinuationService/').first().waitFor();
+	await assertNoHorizontalOverflow(page, 'desktop /gateway (requests)');
+
 	// 4. Finished Flare-update logs auto-collapse five minutes after the server finish time.
 	await page.goto(`${baseUrl}/system`, { waitUntil: 'networkidle' });
 	await page.getByText('FLEET HYPERFLARE UPDATE', { exact: false }).waitFor();
@@ -247,6 +321,61 @@ async function main() {
 
 	assert.deepEqual(pageErrors, [], `page errors: ${pageErrors.join('; ')}`);
 	await context.close();
+
+	// 5. Mobile 390x844 smoke pass in an isolated context (real timers, /mobile 404, 0 overflow, More drawer & Settings jump-bar).
+	const mobileContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+	try {
+		const mobilePage = await mobileContext.newPage();
+		const mobilePageErrors = [];
+		mobilePage.on('pageerror', (err) => mobilePageErrors.push(err.message));
+
+		const legacyMobileRes = await mobilePage.goto(`${baseUrl}/mobile`, {
+			waitUntil: 'networkidle'
+		});
+		assert.equal(
+			legacyMobileRes?.status(),
+			404,
+			'Legacy /mobile iframe route must be removed and return 404'
+		);
+
+		for (const route of ['/', '/models', '/services', '/gateway', '/system']) {
+			await mobilePage.goto(`${baseUrl}${route}`, { waitUntil: 'networkidle' });
+			await mobilePage.getByRole('navigation', { name: 'Primary navigation' }).waitFor();
+			await assertNoHorizontalOverflow(mobilePage, `mobile 390x844 ${route}`);
+		}
+
+		// Open mobile "More" drawer and verify /gateway + version/CHANGELOG footer links.
+		await mobilePage.getByRole('button', { name: 'More', exact: true }).click();
+		const moreDrawer = mobilePage.getByRole('dialog', { name: 'More Tools' });
+		await moreDrawer.waitFor();
+		const drawerGatewayLink = moreDrawer.locator('a[href="/gateway"]');
+		await drawerGatewayLink.waitFor({ state: 'visible' });
+		await moreDrawer.locator('a[href*="CHANGELOG.md"]').waitFor({ state: 'visible' });
+		await drawerGatewayLink.click();
+		await mobilePage.getByRole('heading', { name: 'Inference Gateway', exact: true }).waitFor();
+		await assertNoHorizontalOverflow(mobilePage, 'mobile 390x844 /gateway via More drawer');
+
+		// Navigate to /system Settings and verify the mobile jump-bar expands sections without overflow.
+		await mobilePage.goto(`${baseUrl}/system`, { waitUntil: 'networkidle' });
+		await mobilePage.getByRole('button', { name: 'Settings', exact: true }).click();
+		await mobilePage.getByText('Validated Uplink Settings').waitFor();
+		const jumpSelect = mobilePage.getByLabel('Jump to settings section');
+		await jumpSelect.waitFor({ state: 'visible' });
+		await jumpSelect.selectOption('settings-group-openai-router');
+		const mobileOpenaiToggle = mobilePage.locator(
+			'#settings-group-openai-router button[aria-expanded]'
+		);
+		assert.equal(
+			await mobileOpenaiToggle.getAttribute('aria-expanded'),
+			'true',
+			'Mobile Settings jump-bar must expand the selected section'
+		);
+		await assertNoHorizontalOverflow(mobilePage, 'mobile 390x844 /system (settings)');
+
+		assert.deepEqual(mobilePageErrors, [], `mobile page errors: ${mobilePageErrors.join('; ')}`);
+	} finally {
+		await mobileContext.close();
+	}
 }
 
 try {

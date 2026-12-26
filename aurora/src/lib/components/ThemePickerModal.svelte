@@ -23,7 +23,7 @@
 				</div>
 				<button
 					type="button"
-					class="rounded-lg p-1.5 transition hover:bg-white/10"
+					class="rounded-lg p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 					onclick={() => cluster.cancelThemePicker()}
 					aria-label="Close"
 				>
@@ -31,16 +31,19 @@
 				</button>
 			</div>
 
-			<div class="grid grid-cols-1 gap-2.5 overflow-x-hidden overflow-y-auto p-3 sm:grid-cols-2 sm:p-4">
+			<div
+				class="grid grid-cols-1 divide-y overflow-x-hidden overflow-y-auto sm:grid-cols-2 sm:gap-1 sm:divide-y-0 sm:p-2"
+				style="--tw-divide-color: color-mix(in srgb, var(--c-border) 28%, transparent)"
+			>
 				{#each THEMES as theme (theme.name)}
 					{@const isSelected = (cluster.previewThemeName ?? cluster.themeName) === theme.name}
 					{@const isSaved = cluster.themeName === theme.name}
 					<button
 						type="button"
-						class="flex min-w-0 w-full flex-col justify-between gap-2 rounded-xl border p-3 text-left transition"
+						class="flex min-w-0 w-full flex-col justify-between gap-1.5 border-l-2 px-4 py-3 text-left transition sm:rounded-lg sm:border-l-0 sm:px-3.5"
 						style="
-							background: {isSelected ? 'var(--c-surface-alt)' : 'color-mix(in srgb, var(--c-bg) 55%, transparent)'};
-							border-color: {isSelected ? 'var(--c-accent)' : 'color-mix(in srgb, var(--c-border) 35%, transparent)'};
+							border-left-color: {isSelected ? 'var(--c-accent)' : 'transparent'};
+							background: {isSelected ? 'color-mix(in srgb, var(--c-accent) 11%, var(--c-surface-alt))' : 'transparent'};
 						"
 						onmouseenter={() => cluster.setPreviewTheme(theme.name)}
 						onfocus={() => cluster.setPreviewTheme(theme.name)}
@@ -48,24 +51,27 @@
 					>
 						<div class="flex min-w-0 items-center justify-between gap-2">
 							<div class="flex min-w-0 items-center gap-2">
-								<span class="truncate text-sm font-semibold" style="color: var(--c-text)">
+								<span
+									class="truncate text-sm font-semibold"
+									style="color: {isSelected ? 'var(--c-accent)' : 'var(--c-text)'}"
+								>
 									{theme.label}
 								</span>
 								{#if isSaved}
 									<span
-										class="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium uppercase"
-										style="background: color-mix(in srgb, var(--c-accent) 20%, transparent); color: var(--c-accent)"
+										class="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium"
+										style="color: var(--c-accent)"
 									>
 										<Check class="h-3 w-3" /> Active
 									</span>
 								{/if}
 							</div>
 							<div
-								class="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1"
-								style="background: {theme.bg}; border: 1px solid {theme.border}55"
+								class="flex shrink-0 items-center gap-1 rounded px-1.5 py-1"
+								style="background: {theme.bg}"
 							>
 								{#each theme.swatches as swatch}
-									<span class="h-3.5 w-3.5 rounded-sm" style="background: {swatch}"></span>
+									<span class="h-3 w-3 rounded-[3px]" style="background: {swatch}"></span>
 								{/each}
 							</div>
 						</div>
@@ -80,11 +86,11 @@
 				class="pb-safe flex items-center justify-between border-t px-4 py-2.5 text-xs"
 				style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent); color: var(--c-muted)"
 			>
-				<span>Hover to preview live · Click to save</span>
+				<span>Select a theme to apply</span>
 				<button
 					type="button"
-					class="rounded-lg border px-3 py-1.5 font-medium transition hover:bg-white/5"
-					style="border-color: var(--c-border); color: var(--c-text)"
+					class="min-h-8 rounded-md px-3 py-1 font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+					style="color: var(--c-subtext)"
 					onclick={() => cluster.cancelThemePicker()}
 				>
 					Cancel

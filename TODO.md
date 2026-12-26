@@ -42,7 +42,7 @@ browser cockpit; `chaldea top` is the terminal cockpit.
   `[[gateway_hook]]` editor, draft/saved `ntfy` test, and Save & Restart
   Uplink), de-boxed single-border UI hierarchy across Overview/Models/Services/
   Catalog/System/Benchmarks, dismissible/auto-expiring alert banners &
-  `last_crash` dismissal, mobile view, mock mode, and Docker Compose.
+  `last_crash` dismissal, mock mode, and Docker Compose.
 - **Verification:** **397 Rust tests** and **108 Aurora Node tests** pass
   (`cargo fmt`, `cargo clippy -D warnings`, `pnpm --dir aurora check`, Vite
   build, Prettier, release-metadata checks, and the Playwright smoke test).

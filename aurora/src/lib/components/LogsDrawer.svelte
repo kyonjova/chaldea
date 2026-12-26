@@ -189,7 +189,7 @@
 			<div class="flex items-center gap-1">
 				<button
 					type="button"
-					class="rounded-lg p-1.5 transition hover:bg-white/10"
+					class="rounded-lg p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 					style="color: var(--c-subtext)"
 					onclick={copyLogs}
 					title="Copy logs"
@@ -199,7 +199,7 @@
 				</button>
 				<button
 					type="button"
-					class="rounded-lg p-1.5 transition hover:bg-white/10"
+					class="rounded-lg p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 					style="color: var(--c-subtext)"
 					onclick={() => cluster.closeLogs()}
 					aria-label="Close logs"
@@ -290,7 +290,7 @@
 				{#if cluster.operation?.state === 'running'}
 					<button
 						type="button"
-						class="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition hover:bg-white/10"
+						class="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 						style="border-color: var(--c-crimson); color: var(--c-crimson)"
 						onclick={() => cluster.cancelOperation()}
 					>
@@ -306,7 +306,7 @@
 				</label>
 				<button
 					type="button"
-					class="rounded-lg p-1.5 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+					class="rounded-lg p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
 					style="color: var(--c-subtext)"
 					disabled={activeLines.length === 0}
 					onclick={() => cluster.clearLogBuffer()}
@@ -321,7 +321,7 @@
 		<!-- Log Output -->
 		<div
 			use:autoScroll={{ watch: activeLines.length, enabled: followTail }}
-			class="flex-1 overflow-y-auto p-3 font-mono text-[11.5px] leading-relaxed"
+			class="pb-safe flex-1 overflow-y-auto p-3 font-mono text-[11.5px] leading-relaxed"
 			style="background: var(--c-bg); color: var(--c-subtext)"
 		>
 			{#if activeLines.length === 0}
@@ -341,7 +341,7 @@
 
 <style>
 	.logs-drawer {
-		height: var(--drawer-h);
+		height: min(var(--drawer-h), calc(100dvh - env(safe-area-inset-top, 0px)));
 	}
 	@media (min-width: 768px) {
 		.logs-drawer {

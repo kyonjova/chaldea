@@ -22,7 +22,7 @@ agents working in this repository.
   - `src/lib/server/` — Server-side Uplink proxy (`uplink.ts`), scrypt session auth (`auth.ts`), NUT/webhook power controller (`power.ts`, `nut.ts`), full mock backend (`mock.ts`, `mock-fixtures.ts`).
   - `src/lib/stores/cluster.svelte.ts` — Live 1 Hz SSE telemetry store & history buffers.
   - `src/lib/api.ts`, `src/lib/sse.ts`, `src/lib/format.ts`, `src/lib/types.ts` — Shared client fetch, managed EventSource/job stream helpers, and wire types.
-  - `src/routes/` & `src/lib/components/` — Overview, Models, Services, Catalog (Cores, Recipes, Ignition, Downloads/Storage), Benchmarks, System (Maintenance, Quiet Hours, UPS, Doctor/Tools/Audit/Config), and `/mobile`.
+  - `src/routes/` & `src/lib/components/` — Overview, Models, Services, Catalog (Cores, Recipes, Ignition, Downloads/Storage), Benchmarks, System (Maintenance, Quiet Hours, UPS, Doctor/Tools/Audit/Config), and Gateway.
 - **`docs/`** — Authoritative specs (`api.md`, `design.md`, `gateways.md`, `operations.md`, `multi-node.md`, `aux-services.md`, `orca-server.md`, `comfyui.md`).
 
 ## Verification Commands

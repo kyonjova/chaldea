@@ -18,21 +18,11 @@
 		panelClass="p-5 sm:max-w-md"
 	>
 			<div class="flex items-start justify-between gap-3">
-				<div class="flex items-center gap-2.5">
+				<div class="flex items-start gap-2.5">
 					{#if modal.kind === 'busy-stop' || (modal.kind === 'switch' && modal.busy)}
-						<div
-							class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
-							style="background: color-mix(in srgb, var(--c-crimson) 18%, transparent); color: var(--c-crimson)"
-						>
-							<OctagonAlert class="h-5 w-5" />
-						</div>
+						<OctagonAlert class="mt-0.5 h-5 w-5 shrink-0" style="color: var(--c-crimson)" />
 					{:else}
-						<div
-							class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
-							style="background: color-mix(in srgb, var(--c-amber) 18%, transparent); color: var(--c-amber)"
-						>
-							<ArrowRightLeft class="h-5 w-5" />
-						</div>
+						<ArrowRightLeft class="mt-0.5 h-5 w-5 shrink-0" style="color: var(--c-amber)" />
 					{/if}
 					<div>
 						<h2 class="text-base font-semibold" style="color: var(--c-text)">
@@ -53,7 +43,7 @@
 				</div>
 				<button
 					type="button"
-					class="rounded-lg p-1 transition hover:bg-white/10"
+					class="rounded-lg p-1 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 					onclick={close}
 					aria-label="Close"
 				>
@@ -69,10 +59,10 @@
 					</p>
 					{#if modal.busy}
 						<div
-							class="flex items-start gap-2.5 rounded-xl border p-3 text-xs"
+							class="flex items-start gap-2.5 border-l-2 py-2 pl-3 text-xs"
 							style="
-								background: color-mix(in srgb, var(--c-crimson) 12%, transparent);
-								border-color: color-mix(in srgb, var(--c-crimson) 45%, transparent);
+								background: color-mix(in srgb, var(--c-crimson) 8%, transparent);
+								border-left-color: var(--c-crimson);
 								color: var(--c-text);
 							"
 						>
@@ -88,10 +78,10 @@
 					{/if}
 				{:else}
 					<div
-						class="flex items-start gap-2.5 rounded-xl border p-3 text-xs"
+						class="flex items-start gap-2.5 border-l-2 py-2 pl-3 text-xs"
 						style="
-							background: color-mix(in srgb, var(--c-crimson) 12%, transparent);
-							border-color: color-mix(in srgb, var(--c-crimson) 45%, transparent);
+							background: color-mix(in srgb, var(--c-crimson) 8%, transparent);
+							border-left-color: var(--c-crimson);
 							color: var(--c-text);
 						"
 					>
@@ -105,11 +95,14 @@
 				{/if}
 			</div>
 
-			<div class="pb-safe mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+			<div
+				class="pb-safe mt-5 flex flex-col-reverse gap-2 border-t pt-3 sm:flex-row sm:items-center sm:justify-end"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+			>
 				<button
 					type="button"
-					class="min-h-11 rounded-xl border px-4 py-2 text-sm font-medium transition hover:bg-white/5 sm:min-h-9"
-					style="border-color: var(--c-border); color: var(--c-subtext)"
+					class="min-h-11 rounded-lg px-3.5 py-2 text-sm font-medium transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] sm:min-h-9"
+					style="color: var(--c-subtext)"
 					disabled={cluster.actionBusy}
 					onclick={close}
 				>
@@ -120,12 +113,8 @@
 					{#if modal.busy}
 						<button
 							type="button"
-							class="min-h-11 rounded-xl border px-4 py-2 text-sm font-semibold transition hover:brightness-110 sm:min-h-9"
-							style="
-								background: color-mix(in srgb, var(--c-crimson) 20%, transparent);
-								border-color: var(--c-crimson);
-								color: var(--c-crimson);
-							"
+							class="min-h-11 rounded-lg px-4 py-2 text-sm font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-crimson)_14%,transparent)] sm:min-h-9"
+							style="color: var(--c-crimson)"
 							disabled={cluster.actionBusy}
 							onclick={() => cluster.switchGroup(modal.targetGroup, { force: true })}
 						>
@@ -133,7 +122,7 @@
 						</button>
 						<button
 							type="button"
-							class="min-h-11 rounded-xl px-4 py-2 text-sm font-semibold transition hover:brightness-110 sm:min-h-9"
+							class="min-h-11 rounded-lg px-4 py-2 text-sm font-semibold transition hover:brightness-110 sm:min-h-9"
 							style="background: var(--c-accent); color: var(--c-bg)"
 							disabled={cluster.actionBusy}
 							onclick={() => cluster.switchGroup(modal.targetGroup, { drain: true })}
@@ -143,7 +132,7 @@
 					{:else}
 						<button
 							type="button"
-							class="min-h-11 rounded-xl px-4 py-2 text-sm font-semibold transition hover:brightness-110 sm:min-h-9"
+							class="min-h-11 rounded-lg px-4 py-2 text-sm font-semibold transition hover:brightness-110 sm:min-h-9"
 							style="background: var(--c-accent); color: var(--c-bg)"
 							disabled={cluster.actionBusy}
 							onclick={() => cluster.switchGroup(modal.targetGroup, { drain: true })}
@@ -154,12 +143,8 @@
 				{:else}
 					<button
 						type="button"
-						class="min-h-11 rounded-xl border px-4 py-2 text-sm font-semibold transition hover:brightness-110 sm:min-h-9"
-						style="
-							background: color-mix(in srgb, var(--c-crimson) 20%, transparent);
-							border-color: var(--c-crimson);
-							color: var(--c-crimson);
-						"
+						class="min-h-11 rounded-lg px-4 py-2 text-sm font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-crimson)_14%,transparent)] sm:min-h-9"
+						style="color: var(--c-crimson)"
 						disabled={cluster.actionBusy}
 						onclick={() => cluster.stopGroup(modal.targetGroup, { force: true })}
 					>
@@ -167,7 +152,7 @@
 					</button>
 					<button
 						type="button"
-						class="min-h-11 rounded-xl px-4 py-2 text-sm font-semibold transition hover:brightness-110 sm:min-h-9"
+						class="min-h-11 rounded-lg px-4 py-2 text-sm font-semibold transition hover:brightness-110 sm:min-h-9"
 						style="background: var(--c-accent); color: var(--c-bg)"
 						disabled={cluster.actionBusy}
 						onclick={() => cluster.stopGroup(modal.targetGroup, { drain: true })}

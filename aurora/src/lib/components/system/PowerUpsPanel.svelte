@@ -154,12 +154,13 @@
 								UPS Battery Protection &amp; Wake ({model || primaryPowerTarget?.ups_name || uplinkUps?.ups_name || 'NUT'})
 							</span>
 							<span
-								class="rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold"
-								style="
-									background: color-mix(in srgb, {isOnBatt ? 'var(--c-crimson)' : isStaleOrDown ? 'var(--c-amber)' : 'var(--c-ok)'} 18%, transparent);
-									color: {isOnBatt ? 'var(--c-crimson)' : isStaleOrDown ? 'var(--c-amber)' : 'var(--c-ok)'};
-								"
+								class="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold"
+								style="color: {isOnBatt ? 'var(--c-crimson)' : isStaleOrDown ? 'var(--c-amber)' : 'var(--c-ok)'}"
 							>
+								<span
+									class="h-1.5 w-1.5 rounded-full"
+									style="background: {isOnBatt ? 'var(--c-crimson)' : isStaleOrDown ? 'var(--c-amber)' : 'var(--c-ok)'}"
+								></span>
 								{statusText}
 							</span>
 						</div>
@@ -257,8 +258,8 @@
 							</button>
 							<button
 								type="button"
-								class="inline-flex min-h-8 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition hover:brightness-110 disabled:opacity-50"
-								style="background: var(--c-crimson); color: var(--c-bg)"
+								class="inline-flex min-h-8 items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-crimson)_14%,transparent)] disabled:opacity-50"
+								style="color: var(--c-crimson)"
 								disabled={upsBusy}
 								onclick={() => triggerGracefulPowerCycle({ forceShutdown: true })}
 							>

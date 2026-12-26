@@ -1,5 +1,26 @@
 <script lang="ts" module>
 	const openStack: symbol[] = [];
+	let bodyLockCount = 0;
+	let savedBodyOverflow: string | null = null;
+
+	export function lockBodyScroll(): () => void {
+		if (typeof document === 'undefined') return () => {};
+		if (bodyLockCount === 0) {
+			savedBodyOverflow = document.body.style.overflow;
+			document.body.style.overflow = 'hidden';
+		}
+		bodyLockCount += 1;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			bodyLockCount = Math.max(0, bodyLockCount - 1);
+			if (bodyLockCount === 0) {
+				document.body.style.overflow = savedBodyOverflow ?? '';
+				savedBodyOverflow = null;
+			}
+		};
+	}
 </script>
 
 <script lang="ts">
@@ -25,6 +46,9 @@
 
 	const modalId = Symbol('modal');
 	let panelEl = $state<HTMLDivElement | null>(null);
+	let defaultSizingClass = $derived(
+		/\bmax-h-/.test(panelClass) ? '' : 'max-h-[92dvh] overflow-y-auto'
+	);
 
 	const FOCUSABLE_SELECTOR =
 		'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -34,6 +58,7 @@
 		const opener =
 			typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
 		openStack.push(modalId);
+		const releaseScrollLock = lockBodyScroll();
 		queueMicrotask(() => {
 			if (openStack.at(-1) === modalId && panelEl && !panelEl.contains(document.activeElement)) {
 				panelEl.focus();
@@ -42,6 +67,7 @@
 		return () => {
 			const idx = openStack.lastIndexOf(modalId);
 			if (idx !== -1) openStack.splice(idx, 1);
+			releaseScrollLock();
 			opener?.focus?.();
 		};
 	});
@@ -103,7 +129,7 @@
 		<div
 			bind:this={panelEl}
 			tabindex="-1"
-			class="cockpit-card relative z-10 w-full rounded-t-2xl outline-none sm:rounded-xl {panelClass}"
+			class="cockpit-card relative z-10 w-full rounded-t-2xl outline-none sm:rounded-xl {defaultSizingClass} {panelClass}"
 		>
 			{@render children()}
 		</div>

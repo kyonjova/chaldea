@@ -432,7 +432,7 @@
 {#snippet pinButton(name: string)}
 	<button
 		type="button"
-		class="inline-flex h-6 w-6 shrink-0 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+		class="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] sm:min-h-7 sm:min-w-7"
 		style="color: {isPinned(name) ? 'var(--c-amber)' : 'var(--c-muted)'}"
 		title={isPinned(name) ? 'Unpin favorite' : 'Pin favorite to top'}
 		aria-label={isPinned(name) ? `Unpin ${name}` : `Pin ${name}`}
@@ -886,11 +886,11 @@
 			class="flex flex-wrap items-end justify-between gap-3 border-b pb-2.5 text-xs"
 			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 		>
-			<div class="flex flex-wrap items-center gap-4">
+			<div class="flex max-w-full flex-nowrap items-center gap-4 overflow-x-auto">
 				{#each [{ id: 'all', label: `All (${cluster.groups.length})` }, { id: 'running', label: `Running (${cluster.groups.filter((g) => g.state === 'running').length})` }, { id: 'stopped', label: `Stopped (${cluster.groups.filter((g) => g.state !== 'running').length})` }, ...(hotswapAllowedSet.size > 0 ? [{ id: 'hotswap', label: `Hotswap (${cluster.groups.filter((g) => hotswapAllowedSet.has(g.name)).length})` }] : [])] as chip (chip.id)}
 					<button
 						type="button"
-						class="tabular -mb-[11px] border-b-2 pb-2.5 font-medium transition"
+						class="tabular shrink-0 border-b-2 pb-2 font-medium whitespace-nowrap transition"
 						style="
 							border-color: {modelFilter === chip.id ? 'var(--c-accent)' : 'transparent'};
 							color: {modelFilter === chip.id ? 'var(--c-accent)' : 'var(--c-muted)'};
@@ -998,7 +998,7 @@
 							{@render deleteControls(g.name, true)}
 							<button
 								type="button"
-								class="inline-flex h-7 w-7 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+								class="inline-flex min-h-9 min-w-9 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] sm:min-h-7 sm:min-w-7"
 								style="color: var(--c-muted)"
 								title="Show model card"
 								aria-label={`Show ${g.name}`}
@@ -1070,7 +1070,7 @@
 
 									<button
 										type="button"
-										class="inline-flex h-6 w-6 shrink-0 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+										class="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] sm:min-h-7 sm:min-w-7"
 										style="color: {isHidden(g.name)
 											? 'var(--c-accent)'
 											: 'var(--c-muted)'}; opacity: {isHidden(g.name) ? 1 : 0.55}"

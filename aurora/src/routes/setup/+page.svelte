@@ -38,7 +38,7 @@
 	}
 </script>
 
-<div class="flex min-h-dvh items-center justify-center p-4">
+<div class="pt-safe flex min-h-dvh items-center justify-center p-4">
 	<div class="cockpit-card w-full max-w-md p-6 sm:p-8">
 		<div class="flex items-center gap-3">
 			<div
@@ -72,7 +72,7 @@
 					autocomplete="username"
 					bind:value={email}
 					placeholder="operator@example.com"
-					class="min-h-11 w-full rounded-xl border px-3.5 text-sm outline-none focus:ring-2"
+					class="min-h-11 w-full rounded-xl border px-3.5 text-sm"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</div>
@@ -88,7 +88,7 @@
 					minlength={8}
 					autocomplete="new-password"
 					bind:value={password}
-					class="min-h-11 w-full rounded-xl border px-3.5 text-sm outline-none focus:ring-2"
+					class="min-h-11 w-full rounded-xl border px-3.5 text-sm"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</div>
@@ -104,7 +104,7 @@
 					minlength={8}
 					autocomplete="new-password"
 					bind:value={confirm}
-					class="min-h-11 w-full rounded-xl border px-3.5 text-sm outline-none focus:ring-2"
+					class="min-h-11 w-full rounded-xl border px-3.5 text-sm"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				/>
 			</div>
