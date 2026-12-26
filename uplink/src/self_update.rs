@@ -81,23 +81,34 @@ fn git_output(repo: &Path, args: &[&str]) -> Result<String, Failure> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+fn resolve_install_target_for(
+    exe: Option<&Path>,
+    repo: Option<&Path>,
+    default_local: PathBuf,
+) -> PathBuf {
+    if let Some(exe) = exe {
+        if let Some(r) = repo {
+            let workspace_target = r.join("target");
+            let legacy_target = r.join("uplink/target");
+            // If invoked directly from a workspace or legacy Cargo target directory,
+            // install to `~/.local/bin/chaldea`; otherwise atomically replace the
+            // installed executable in-place.
+            if !exe.starts_with(&workspace_target) && !exe.starts_with(&legacy_target) {
+                return exe.to_path_buf();
+            }
+        } else {
+            return exe.to_path_buf();
+        }
+    }
+    default_local
+}
+
 fn resolve_install_target(repo: Option<&Path>) -> PathBuf {
     let default_local = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join(".local/bin/chaldea"))
         .unwrap_or_else(|| PathBuf::from("/usr/local/bin/chaldea"));
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(r) = repo {
-            let target_dir = r.join("uplink/target");
-            // If invoked directly from `target/release/chaldea`, install to `~/.local/bin/chaldea`;
-            // otherwise atomically replace the installed executable in-place.
-            if !exe.starts_with(&target_dir) {
-                return exe;
-            }
-        } else {
-            return exe;
-        }
-    }
-    default_local
+    let exe = std::env::current_exe().ok();
+    resolve_install_target_for(exe.as_deref(), repo, default_local)
 }
 
 pub(crate) fn text_mentions_legacy_defaults(text: &str) -> bool {
@@ -601,13 +612,13 @@ fn run_git_update(config_dir: &Path, repo: &Path, args: &UpdateArgs) -> Result<(
         println!("Updated git HEAD: {before_sha} -> {after_sha}");
     }
 
-    let manifest = repo.join("uplink/Cargo.toml");
-    let target_dir = repo.join("uplink/target");
+    let manifest = repo.join("Cargo.toml");
+    let target_dir = repo.join("target");
     println!("Building release binary ({})...", manifest.display());
     let build_status = std::process::Command::new("cargo")
         .args(["build", "--release", "--locked", "--manifest-path"])
         .arg(&manifest)
-        .arg("--target-dir")
+        .args(["-p", "chaldea-uplink", "--target-dir"])
         .arg(&target_dir)
         .status()?;
     if !build_status.success() {
@@ -1042,5 +1053,50 @@ mod tests {
         assert!(git_update_requires_ownership_check("abc", "abc", false));
         assert!(git_update_requires_ownership_check("abc", "def", true));
         assert!(git_update_requires_ownership_check("abc", "def", false));
+    }
+
+    #[test]
+    fn resolve_install_target_handles_workspace_and_legacy_target_dirs() {
+        let repo = Path::new("/srv/chaldea");
+        let default_local = PathBuf::from("/home/operator/.local/bin/chaldea");
+
+        // Workspace target binary installs to ~/.local/bin/chaldea.
+        assert_eq!(
+            resolve_install_target_for(
+                Some(Path::new("/srv/chaldea/target/release/chaldea")),
+                Some(repo),
+                default_local.clone()
+            ),
+            default_local
+        );
+
+        // Legacy uplink/target binary also installs to ~/.local/bin/chaldea.
+        assert_eq!(
+            resolve_install_target_for(
+                Some(Path::new("/srv/chaldea/uplink/target/release/chaldea")),
+                Some(repo),
+                default_local.clone()
+            ),
+            default_local
+        );
+
+        // Installed executable outside Cargo target directories is replaced in-place.
+        let installed = Path::new("/usr/local/bin/chaldea");
+        assert_eq!(
+            resolve_install_target_for(Some(installed), Some(repo), default_local.clone()),
+            installed
+        );
+
+        // Release-mode update (no repo) replaces the current executable in-place.
+        assert_eq!(
+            resolve_install_target_for(Some(installed), None, default_local.clone()),
+            installed
+        );
+
+        // Missing current_exe falls back to default_local.
+        assert_eq!(
+            resolve_install_target_for(None, Some(repo), default_local.clone()),
+            default_local
+        );
     }
 }

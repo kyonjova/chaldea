@@ -8,8 +8,8 @@ host.
 ## 1. Install & First-Run Setup
 
 ```sh
-cargo build --release --manifest-path uplink/Cargo.toml
-install -Dm755 uplink/target/release/chaldea ~/.local/bin/chaldea
+cargo build --release -p chaldea-uplink
+install -Dm755 target/release/chaldea ~/.local/bin/chaldea
 
 # Interactive wizard: configures uplink.toml, API key, optional TLS, systemd (+ lingering),
 # passwordless cache-purge & spark-update helpers (local + peer SSH), ntfy, and ComfyUI.
@@ -77,8 +77,8 @@ chaldea update
 
 # Or manually:
 git pull --ff-only
-cargo build --release --manifest-path uplink/Cargo.toml
-install -Dm755 uplink/target/release/chaldea ~/.local/bin/chaldea
+cargo build --release -p chaldea-uplink
+install -Dm755 target/release/chaldea ~/.local/bin/chaldea
 chaldea restart
 ```
 

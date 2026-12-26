@@ -13,13 +13,13 @@ DGX Spark hardware.
 
 ```sh
 # 1. Run Uplink against the built-in fake-flare simulator
-cargo run --manifest-path uplink/Cargo.toml -- --config-dir /tmp/chaldea-dev key new dev --scope admin
+cargo run -p chaldea-uplink -- --config-dir /tmp/chaldea-dev key new dev --scope admin
 FAKE_FLARE_STATE=/tmp/chaldea-fake-state FAKE_FLARE_PERIOD=1 \
-  cargo run --manifest-path uplink/Cargo.toml -- --config-dir /tmp/chaldea-dev \
+  cargo run -p chaldea-uplink -- --config-dir /tmp/chaldea-dev \
   uplink --flare "$PWD/uplink/tests/fake-flare"
 
 # 2. Try `chaldea top` offline demo mode
-cargo run --manifest-path uplink/Cargo.toml -- top --demo
+cargo run -p chaldea-uplink -- top --demo
 
 # 3. Run Aurora with its built-in 4-Spark simulator
 pnpm --dir aurora install
@@ -31,9 +31,9 @@ pnpm --dir aurora dev:mock
 Run the full verification suite locally:
 
 ```sh
-cargo fmt --manifest-path uplink/Cargo.toml --check
-cargo clippy --manifest-path uplink/Cargo.toml --all-targets -- -D warnings
-cargo test --manifest-path uplink/Cargo.toml
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 
 pnpm --dir aurora check
 pnpm --dir aurora test
@@ -75,15 +75,20 @@ Before tagging a release:
    counts in `README.md` and `TODO.md`.
 2. Move `CHANGELOG.md` entries into the dated version section and add or
    update `docs/release-notes/vX.Y.Z.md`.
-3. Set the same version in `uplink/Cargo.toml`, the `chaldea-uplink` package
-   in `uplink/Cargo.lock`, and `aurora/package.json`.
+3. Set the same version in root `Cargo.toml` (`[workspace.package]`), the
+   workspace packages (`chaldea-uplink`, `chaldea-prism`, `chaldea-gateway`) in
+   root `Cargo.lock`, and `aurora/package.json`.
 4. Commit, tag `vX.Y.Z`, and push the tag. The release workflow builds the
-   Uplink tarballs, publishes checksums and the Aurora container image, and
-   creates the GitHub Release. Tags containing `-` are published as
-   prereleases.
+   `chaldea` and `chaldea-gateway` tarballs, publishes checksums and the Aurora
+   container image, and creates the GitHub Release. Tags containing `-` are
+   published as prereleases.
 
 CI runs `.github/scripts/check-release-metadata.sh` on every push/PR and in
 the release workflow's `verify` job. It checks that the version is identical
-in `uplink/Cargo.toml`, `uplink/Cargo.lock`, and `aurora/package.json`, that
-`CHANGELOG.md` has a matching section, and (for tag builds) that the tag is
-`v<version>` with a non-empty `docs/release-notes/<tag>.md` file.
+in root `Cargo.toml`, root `Cargo.lock` (`chaldea-uplink`, `chaldea-prism`,
+`chaldea-gateway`), and `aurora/package.json`, that root `Cargo.toml`
+`[profile.release]` sets `panic = "unwind"` with zero `[profile.*]` sections in
+member manifests, that `chaldea-uplink` does not pull in `rusqlite` or
+`libsqlite3-sys`, that `CHANGELOG.md` has a matching section, and (for tag
+builds) that the tag is `v<version>` with a non-empty
+`docs/release-notes/<tag>.md` file.

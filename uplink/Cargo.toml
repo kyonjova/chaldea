@@ -1,8 +1,8 @@
 [package]
 name = "chaldea-uplink"
-version = "1.4.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Uplink: the Chaldea backend, an HTTP API over the flare orbit CLI"
 
 [[bin]]
@@ -11,39 +11,32 @@ path = "src/main.rs"
 
 [dependencies]
 axum = "0.8"
-clap = { version = "4", features = ["derive"] }
+chaldea-prism = { path = "../crates/chaldea-prism" }
+clap.workspace = true
 futures-util = "0.3"
 getrandom = "0.4"
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio", "http1", "http2"] }
-libc = "0.2"
+libc.workspace = true
 rcgen = "0.14"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
-ring = "0.17"
+ring.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
-serde = { version = "1", features = ["derive"] }
+serde.workspace = true
 serde_ignored = "0.1"
-serde_json = "1"
+serde_json.workspace = true
 sha2 = "0.11"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "net", "sync", "time", "signal", "fs"] }
+tokio.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 toml = "1.2"
 toml_edit = "0.25"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
 webpki-roots = "1"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
-
-[profile.release]
-opt-level = "s"
-lto = "thin"
-codegen-units = 1
-strip = "symbols"
-# Required so `spawn_supervised` can catch background-task panics and restart them cleanly.
-panic = "unwind"

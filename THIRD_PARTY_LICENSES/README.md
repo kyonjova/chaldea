@@ -13,13 +13,17 @@ Chaldea itself is licensed under the [MIT License](../LICENSE).
 
 ## Bundled Dependency Licenses
 
-### Uplink (`uplink/Cargo.toml`, Rust)
+### Rust Workspace (`Cargo.toml`, `uplink/`, `gateway/`, `crates/chaldea-prism/`)
 Direct dependencies are permissively licensed under MIT, Apache-2.0, ISC,
-BSD-3-Clause, or MPL-2.0 (`webpki-roots`), including:
-- `axum`, `tokio`, `tokio-stream`, `tokio-rustls`, `serde`, `serde_json`,
-  `serde_ignored`, `clap`, `futures-util`, `getrandom`, `libc`, `rcgen`,
-  `reqwest`, `rustls`, `rustls-pki-types`, `sha2`, `toml`, `tracing`,
-  `tracing-subscriber` (MIT / Apache-2.0)
+BSD-3-Clause, MPL-2.0 (`webpki-roots`), or Public Domain (bundled SQLite),
+including:
+- `axum`, `base64`, `bytes`, `clap`, `futures-util`, `getrandom`, `http`,
+  `http-body`, `http-body-util`, `hyper`, `hyper-util`, `libc`, `rcgen`,
+  `reqwest`, `rustls`, `rustls-pki-types`, `serde`, `serde_ignored`,
+  `serde_json`, `sha2`, `tokio`, `tokio-rustls`, `tokio-stream`, `toml`,
+  `toml_edit`, `tracing`, `tracing-subscriber` (MIT / Apache-2.0)
+- `rusqlite` (`gateway/` only) (MIT)
+- Bundled SQLite C amalgamation via `libsqlite3-sys` (`gateway/` only) (Public Domain)
 - `ring` (ISC / OpenSSL / BoringSSL permissive license)
 - `webpki-roots` (MPL-2.0)
 

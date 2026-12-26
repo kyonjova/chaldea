@@ -183,8 +183,8 @@ Run on your **Orbit controller** host (the machine that holds `~/.config/flare/o
 
 ```sh
 # 1. Build the release binary
-cargo build --release --manifest-path uplink/Cargo.toml
-install -Dm755 uplink/target/release/chaldea ~/.local/bin/chaldea
+cargo build --release -p chaldea-uplink
+install -Dm755 target/release/chaldea ~/.local/bin/chaldea
 
 # 2. Run the interactive setup wizard (writes uplink.toml, API key, optional TLS & systemd)
 chaldea init

@@ -17,8 +17,8 @@ groups, and streams a launch's log. Remaining work is in
 ## Build and run
 
 ```sh
-cargo build --release --manifest-path uplink/Cargo.toml
-install -Dm755 uplink/target/release/chaldea ~/.local/bin/chaldea
+cargo build --release -p chaldea-uplink
+install -Dm755 target/release/chaldea ~/.local/bin/chaldea
 chaldea init                                       # writes uplink.toml, API key, optional TLS & systemd
 chaldea doctor                                     # verifies Flare, Orbit, SSH, RDMA, TLS, storage
 chaldea uplink --detach
@@ -306,7 +306,7 @@ since Uplink first saw it.
 groups can be started and stopped:
 
 ```sh
-cargo test --manifest-path uplink/Cargo.toml
+cargo test -p chaldea-uplink
 chaldea --config-dir /tmp/chaldea key new
 FAKE_FLARE_PERIOD=1 chaldea --config-dir /tmp/chaldea uplink --flare "$PWD/uplink/tests/fake-flare"
 ```

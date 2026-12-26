@@ -15,13 +15,10 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify Uplink & Aurora
+    name: Verify Rust Workspace & Aurora
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-
-      - name: Verify release metadata
-        run: ./.github/scripts/check-release-metadata.sh
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -29,13 +26,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: uplink
+          workspaces: .
+
+      - name: Verify release metadata
+        run: ./.github/scripts/check-release-metadata.sh
 
       - name: Rust format, clippy, and tests
         run: |
-          cargo fmt --manifest-path uplink/Cargo.toml --check
-          cargo clippy --manifest-path uplink/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path uplink/Cargo.toml --locked
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
 
       - uses: pnpm/action-setup@v6
         with:
@@ -76,7 +76,7 @@ jobs:
         run: pnpm test:e2e
 
   build-uplink:
-    name: Build Uplink (${{ matrix.arch }})
+    name: Build Rust binaries (${{ matrix.arch }})
     needs: [verify]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -96,15 +96,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: uplink
+          workspaces: .
           key: release-${{ matrix.arch }}
 
-      - name: Build release binary
+      - name: Build release binaries
         env:
           CHALDEA_RELEASE_REPO: ${{ github.repository }}
-        run: cargo build --release --locked --manifest-path uplink/Cargo.toml
+        run: cargo build --release --locked -p chaldea-uplink -p chaldea-gateway
 
-      - name: Package tarball & SHA-256
+      - name: Package tarballs & SHA-256
         env:
           ARCH: ${{ matrix.arch }}
           REF_NAME: ${{ github.ref_name }}
@@ -114,17 +114,31 @@ jobs:
           if [ "$REF_TYPE" != "tag" ]; then
             VERSION="dev-$(git rev-parse --short HEAD)"
           fi
-          STAGE="dist/stage"
-          mkdir -p "$STAGE" dist/out
-          install -m 0755 uplink/target/release/chaldea "$STAGE/chaldea"
-          install -m 0644 LICENSE "$STAGE/LICENSE"
-          install -m 0644 README.md "$STAGE/README.md"
-          install -m 0644 THIRD_PARTY_LICENSES/README.md "$STAGE/THIRD_PARTY_LICENSES.md"
-          TARBALL="chaldea-${VERSION}-${ARCH}.tar.gz"
-          tar -C "$STAGE" -czf "dist/out/${TARBALL}" chaldea LICENSE README.md THIRD_PARTY_LICENSES.md
-          (cd dist/out && sha256sum "${TARBALL}" > "${TARBALL}.sha256")
+          STAGE_UPLINK="dist/stage-uplink"
+          STAGE_GATEWAY="dist/stage-gateway"
+          mkdir -p "$STAGE_UPLINK" "$STAGE_GATEWAY" dist/out
+
+          install -m 0755 target/release/chaldea "$STAGE_UPLINK/chaldea"
+          install -m 0644 LICENSE "$STAGE_UPLINK/LICENSE"
+          install -m 0644 README.md "$STAGE_UPLINK/README.md"
+          install -m 0644 THIRD_PARTY_LICENSES/README.md "$STAGE_UPLINK/THIRD_PARTY_LICENSES.md"
+          UPLINK_TARBALL="chaldea-${VERSION}-${ARCH}.tar.gz"
+          tar -C "$STAGE_UPLINK" -czf "dist/out/${UPLINK_TARBALL}" chaldea LICENSE README.md THIRD_PARTY_LICENSES.md
+
+          install -m 0755 target/release/chaldea-gateway "$STAGE_GATEWAY/chaldea-gateway"
+          install -m 0644 LICENSE "$STAGE_GATEWAY/LICENSE"
+          install -m 0644 README.md "$STAGE_GATEWAY/README.md"
+          install -m 0644 THIRD_PARTY_LICENSES/README.md "$STAGE_GATEWAY/THIRD_PARTY_LICENSES.md"
+          GATEWAY_TARBALL="chaldea-gateway-${VERSION}-${ARCH}.tar.gz"
+          tar -C "$STAGE_GATEWAY" -czf "dist/out/${GATEWAY_TARBALL}" chaldea-gateway LICENSE README.md THIRD_PARTY_LICENSES.md
+
+          (
+            cd dist/out
+            sha256sum "${UPLINK_TARBALL}" > "${UPLINK_TARBALL}.sha256"
+            sha256sum "${GATEWAY_TARBALL}" > "${GATEWAY_TARBALL}.sha256"
+          )
           ls -lh dist/out
-          cat "dist/out/${TARBALL}.sha256"
+          cat "dist/out/${UPLINK_TARBALL}.sha256" "dist/out/${GATEWAY_TARBALL}.sha256"
 
       - uses: actions/upload-artifact@v7
         with:

@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/chaldea-prism",
+    "uplink",
+    "gateway",
+]
+
+[workspace.package]
+version = "1.4.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+base64 = "0.23"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+http = "1"
+libc = "0.2"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "net", "sync", "time", "signal", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# Required so `spawn_supervised` can catch background-task panics and restart them cleanly.
+panic = "unwind"
