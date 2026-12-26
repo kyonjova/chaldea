@@ -539,8 +539,9 @@
 	</div>
 
 	<!-- Unified OpenAI Router, Standalone Idle Unload & Gateway Sync Bar (Hairline on Canvas) -->
-	{#if gateway && (gateway.openai?.enabled || (gateway.openai?.hotswap.idle_unload_minutes_config ?? gateway.openai?.hotswap.idle_unload_minutes ?? 0) > 0 || (gateway.openai?.hotswap.idle_unload_minutes_override ?? null) !== null || gateway.hooks.length > 0)}
+	{#if gateway && (gateway.openai?.enabled || (gateway.openai?.hotswap.idle_unload_minutes_config ?? gateway.openai?.hotswap.idle_unload_minutes ?? 0) > 0 || (gateway.openai?.hotswap.idle_unload_minutes_override ?? null) !== null || gateway.hooks.some((h) => h.enabled))}
 		{@const oa = gateway.openai}
+		{@const enabledHooks = gateway.hooks.filter((h) => h.enabled)}
 		{@const endpointUrl = resolveOpenAiEndpoint(oa)}
 		{@const maxReplicas = Math.max(0, ...(oa?.routes.map((r) => r.replicas) ?? [0]))}
 		{@const idleUnloadMinutes = oa?.hotswap.idle_unload_minutes ?? 0}
@@ -550,9 +551,7 @@
 		{@const idleUnloadAction = oa?.hotswap.idle_unload_action ?? 'stop'}
 		{@const idleReturnGroup =
 			oa?.enabled && oa.hotswap.enabled ? oa.hotswap.idle_return_group : null}
-		{@const failedHooks = gateway.hooks.filter(
-			(h) => h.enabled && h.last_ok === false && h.last_error
-		)}
+		{@const failedHooks = enabledHooks.filter((h) => h.last_ok === false && h.last_error)}
 		{@const visibleFailedHooks = failedHooks.filter(
 			(fh) =>
 				!isSignatureDismissed(
@@ -645,7 +644,7 @@
 							{oa.active_streams} stream{#if (oa.active_video_jobs ?? 0) > 0}
 								· {oa.active_video_jobs} vid{/if} · {oa.requests_total} req
 						</span>
-					{:else if gateway.hooks.length > 0}
+					{:else if enabledHooks.length > 0}
 						<span
 							class="inline-flex items-center gap-1.5 font-semibold"
 							style="color: var(--c-text)"
@@ -663,54 +662,42 @@
 						</span>
 					{/if}
 
-					{#if gateway.hooks.length > 0}
+					{#if enabledHooks.length > 0}
 						<span style="color: var(--c-muted)">·</span>
 						<span
 							class="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px]"
 						>
 							<span style="color: var(--c-muted)">hook:</span>
-							{#each gateway.hooks as h, idx (`${idx}:${h.name}`)}
-								{@const hookColor = !h.enabled
-									? 'var(--c-muted)'
-									: h.last_ok === false
+							{#each enabledHooks as h, idx (`${idx}:${h.name}`)}
+								{@const hookColor =
+									h.last_ok === false
 										? 'var(--c-crimson)'
 										: h.last_ok === true
 											? 'var(--c-ok)'
 											: 'var(--c-subtext)'}
 								{#if idx > 0}<span style="color: var(--c-muted)">,</span>{/if}
-								{#if h.enabled}
-									<button
-										type="button"
-										disabled={syncingGateways}
-										class="inline-flex items-center gap-1 transition hover:underline disabled:opacity-50"
-										style="color: {hookColor}"
-										title={h.last_error
-											? `${h.last_error} (click to retry)`
-											: `Click to sync ${h.name}${h.url ? ` (${h.url})` : ''}`}
-										onclick={() => syncGateways(h.name)}
-									>
-										{#if h.last_ok === true}
-											<CheckCircle2 class="h-3 w-3" />
-										{:else if h.last_ok === false}
-											<XCircle class="h-3 w-3" />
-										{:else}
-											<Webhook class="h-3 w-3" />
-										{/if}
-										<span>{h.name}</span>
-										{#if h.last_latency_ms != null}
-											<span style="color: var(--c-muted)">({h.last_latency_ms}ms)</span>
-										{/if}
-									</button>
-								{:else}
-									<span
-										class="inline-flex items-center gap-1 opacity-70"
-										style="color: {hookColor}"
-										title={`Disabled (${h.url || h.kind})`}
-									>
-										<span>{h.name}</span>
-										<span style="color: var(--c-muted)">(off)</span>
-									</span>
-								{/if}
+								<button
+									type="button"
+									disabled={syncingGateways}
+									class="inline-flex items-center gap-1 transition hover:underline disabled:opacity-50"
+									style="color: {hookColor}"
+									title={h.last_error
+										? `${h.last_error} (click to retry)`
+										: `Click to sync ${h.name}${h.url ? ` (${h.url})` : ''}`}
+									onclick={() => syncGateways(h.name)}
+								>
+									{#if h.last_ok === true}
+										<CheckCircle2 class="h-3 w-3" />
+									{:else if h.last_ok === false}
+										<XCircle class="h-3 w-3" />
+									{:else}
+										<Webhook class="h-3 w-3" />
+									{/if}
+									<span>{h.name}</span>
+									{#if h.last_latency_ms != null}
+										<span style="color: var(--c-muted)">({h.last_latency_ms}ms)</span>
+									{/if}
+								</button>
 							{/each}
 						</span>
 					{/if}
@@ -809,7 +796,7 @@
 					</div>
 				{/if}
 
-				{#if gateway.hooks.some((h) => h.enabled)}
+				{#if enabledHooks.length > 0}
 					<button
 						type="button"
 						disabled={syncingGateways}
