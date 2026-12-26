@@ -992,13 +992,38 @@ class ClusterStore {
 		this.pushToast('warn', 'Cancellation requested');
 	}
 
-	async copyText(text: string, label: string): Promise<void> {
-		try {
-			await navigator.clipboard.writeText(text);
-			this.pushToast('ok', label);
-		} catch {
-			this.pushToast('err', 'Clipboard copy failed');
+	async copyText(text: string, label: string): Promise<boolean> {
+		if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+			try {
+				await navigator.clipboard.writeText(text);
+				this.pushToast('ok', label);
+				return true;
+			} catch {
+				// Fall through to execCommand fallback on clipboard permission or focus errors.
+			}
 		}
+		if (typeof document !== 'undefined') {
+			try {
+				const textarea = document.createElement('textarea');
+				textarea.value = text;
+				textarea.setAttribute('readonly', '');
+				textarea.style.position = 'fixed';
+				textarea.style.opacity = '0';
+				document.body.appendChild(textarea);
+				textarea.focus();
+				textarea.select();
+				const ok = document.execCommand('copy');
+				document.body.removeChild(textarea);
+				if (ok) {
+					this.pushToast('ok', label);
+					return true;
+				}
+			} catch {
+				// Fall through to failure toast below.
+			}
+		}
+		this.pushToast('err', 'Clipboard copy failed — select and copy manually');
+		return false;
 	}
 
 	async purgeCaches() {

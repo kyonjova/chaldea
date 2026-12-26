@@ -1144,7 +1144,7 @@
 		<FlareParityTable
 			parity={flareParity}
 			targetVersion={flareParity.channel === 'release'
-				? effectiveTargetVersion || flareUpdateActiveSettings.target_version || null
+				? flareUpdateActiveSettings.target_version || null
 				: null}
 			targetChangedSummary={flareParity.channel === 'release'
 				? ''

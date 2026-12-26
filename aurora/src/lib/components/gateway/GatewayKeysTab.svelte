@@ -100,32 +100,7 @@
 	async function copyRevealedSecret() {
 		const secret = revealedSecret;
 		if (!secret) return;
-		if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
-			await cluster.copyText(secret, 'Copied virtual key to clipboard');
-			copiedSecret = true;
-			return;
-		}
-		// Fallback for plain HTTP LAN sessions where navigator.clipboard is unavailable.
-		try {
-			const textarea = document.createElement('textarea');
-			textarea.value = secret;
-			textarea.setAttribute('readonly', '');
-			textarea.style.position = 'fixed';
-			textarea.style.opacity = '0';
-			document.body.appendChild(textarea);
-			textarea.focus();
-			textarea.select();
-			const ok = document.execCommand('copy');
-			document.body.removeChild(textarea);
-			if (ok) {
-				cluster.pushToast('ok', 'Copied virtual key to clipboard');
-				copiedSecret = true;
-			} else {
-				cluster.pushToast('err', 'Clipboard copy failed — select and copy manually');
-			}
-		} catch {
-			cluster.pushToast('err', 'Clipboard copy failed — select and copy manually');
-		}
+		copiedSecret = await cluster.copyText(secret, 'Copied virtual key to clipboard');
 	}
 
 	async function submitForm(e: SubmitEvent) {

@@ -962,12 +962,22 @@ async fn run_fleet_flare_release_update(
 
     let (parity_inputs, parity_map) =
         collect_release_parity(&app, Some(job_id), &all_nodes, &orbit_addrs, true).await;
+    let expected_norm = target
+        .target_version
+        .as_deref()
+        .and_then(parity::normalize_release_version);
     for (node, parity) in &parity_map {
         let p = parity.clone();
+        let node_err = release_node_verify_error(&p, expected_norm.as_deref());
         app.flare_update.update_job(job_id, |j| {
             if let Some(ns) = j.nodes.get_mut(node) {
                 ns.parity = p;
-                ns.status = FlareNodeStatus::Verified;
+                if let Some(err) = node_err {
+                    ns.status = FlareNodeStatus::Failed;
+                    ns.error = Some(err);
+                } else {
+                    ns.status = FlareNodeStatus::Verified;
+                }
             }
         });
     }
@@ -1824,4 +1834,76 @@ pub async fn verify_fleet_parity(
     }
     app.flare_update.persist_latest();
     Ok(report)
+}
+
+fn release_node_verify_error(p: &FlareNodeParity, expected_norm: Option<&str>) -> Option<String> {
+    if p.agent_state.as_deref() != Some("active") {
+        return Some(format!(
+            "flare-agent is {}",
+            p.agent_state.as_deref().unwrap_or("unknown")
+        ));
+    }
+    let Some(ver) = p
+        .flare_version
+        .as_deref()
+        .and_then(parity::normalize_release_version)
+    else {
+        return Some("flare version missing or unreadable".to_owned());
+    };
+    if let Some(exp) = expected_norm
+        && !ver.eq_ignore_ascii_case(exp)
+    {
+        return Some(format!(
+            "installed flare version '{ver}' does not match target '{exp}'"
+        ));
+    }
+    None
+}
+
+#[cfg(test)]
+mod release_verify_tests {
+    use super::*;
+
+    #[test]
+    fn release_node_verify_error_flags_unreachable_missing_and_mismatched_nodes() {
+        let ok_node = FlareNodeParity {
+            flare_version: Some("v0.7.11".into()),
+            agent_state: Some("active".into()),
+            ..Default::default()
+        };
+        assert_eq!(release_node_verify_error(&ok_node, Some("0.7.11")), None);
+
+        let unreachable = FlareNodeParity {
+            flare_version: None,
+            agent_state: Some("unreachable".into()),
+            ..Default::default()
+        };
+        assert!(
+            release_node_verify_error(&unreachable, Some("0.7.11"))
+                .expect("unreachable must fail")
+                .contains("unreachable")
+        );
+
+        let missing_ver = FlareNodeParity {
+            flare_version: None,
+            agent_state: Some("active".into()),
+            ..Default::default()
+        };
+        assert!(
+            release_node_verify_error(&missing_ver, None)
+                .expect("missing version must fail")
+                .contains("missing")
+        );
+
+        let wrong_ver = FlareNodeParity {
+            flare_version: Some("0.7.10".into()),
+            agent_state: Some("active".into()),
+            ..Default::default()
+        };
+        assert!(
+            release_node_verify_error(&wrong_ver, Some("0.7.11"))
+                .expect("mismatched version must fail")
+                .contains("does not match target")
+        );
+    }
 }

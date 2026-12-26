@@ -145,7 +145,7 @@ OpenAI router is enabled with its own distinct inference key in
 `~/.config/chaldea/uplink.env`:
 
 ```sh
-# Must be distinct from CHALDEA_API_KEY (used for :7575 control/telemetry)
+# Must be distinct from your :7575 control key in ~/.config/chaldea/keys.toml (UPLINK_API_KEY in Aurora)
 CHALDEA_OPENAI_API_KEY="<generate-32-byte-secret>"
 ```
 

@@ -172,7 +172,12 @@
 				<span>TP:</span>
 				<select
 					bind:value={tpFilter}
-					onchange={() => void runSearch()}
+					onchange={() => {
+						if (tpFilter === '1' && topologyFilter === 'multi-host') {
+							topologyFilter = '';
+						}
+						void runSearch();
+					}}
 					class="min-h-7 rounded-md border px-2 font-mono text-[11px]"
 					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				>
@@ -193,7 +198,7 @@
 				>
 					<option value="">Auto</option>
 					<option value="single-host">single-host</option>
-					<option value="multi-host">multi-host</option>
+					<option value="multi-host" disabled={tpFilter === '1'}>multi-host</option>
 				</select>
 			</label>
 			<label class="flex cursor-pointer items-center gap-1.5 select-none">
