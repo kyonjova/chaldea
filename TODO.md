@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink usage:
-[uplink/README.md](uplink/README.md). Updated 2026-12-25.
+[uplink/README.md](uplink/README.md). Updated 2026-12-26.
 
 ## State
 
@@ -48,10 +48,10 @@ browser cockpit; `chaldea top` is the terminal cockpit.
   `tsc -p tsconfig.gateway.json`, Vite build, Prettier, release-metadata
   checks, and the Playwright smoke test).
 - **Hardware status:** core Uplink control/telemetry/TLS/cache/benchmark paths
-  are verified on a 4-Spark GB10 cluster. The v1.2/v1.3 hardware paths still
-  awaiting a physical Spark pass are listed in [Testing](#testing).
-- **Release status:** v1.3.0 shipped (see
-  [docs/release-notes/v1.3.0.md](docs/release-notes/v1.3.0.md)), with
+  are verified on a 4-Spark GB10 cluster. The hardware paths still awaiting a
+  physical Spark pass are listed in [Testing](#testing).
+- **Release status:** v1.4.0 shipped (see
+  [docs/release-notes/v1.4.0.md](docs/release-notes/v1.4.0.md)), with
   physical-Spark hardware qualification items tracked under [Testing](#testing).
   Aurora has a single-admin trust model; see [Security](#security).
 
@@ -97,6 +97,19 @@ browser cockpit; `chaldea top` is the terminal cockpit.
   dismissible/auto-expiring banners & `last_crash` lifecycle, pre-existing
   config visibility in `init`/`doctor --fix`, power-path fault-injection
   matrices, and Aurora mock contract-shape tests.
+- [x] **v1.4.0 implementation:** Aurora 80-20 UI visual declutter across every
+  route and sub-component, Settings sticky left TOC and collapsed-by-default
+  drawers, sidebar version changelog link, global `:focus-visible` outlines,
+  Uplink `:7979` HTTP/2 (`h2c`) gRPC `flare.continuations.v1` multiplexing,
+  browser `Origin`/`Sec-Fetch-*` stripping and `--allow-origin`, multi-host
+  Ignition `PROTOCOL 7` ephemeral `0600` `--checkpoint-token-file` staging,
+  single-host `POST /api/groups/plan` preview and `POST /api/catalog/cores/describe`
+  offline `Specs` (`reasoning_effort` + `--unverified` multi-deployment
+  fallback), `video_url` `Video-In` capability badges, saved-group `core`
+  provenance in `group-models.json`, `ntfy` topic-path/token validation and
+  redacted JSON error surfacing, Node 24 LTS upgrade, `rustls` `0.23.49` with
+  explicit `ring` provider, Dependabot grouping, and step-by-step operator
+  setup guides under `docs/guides/`.
 - [x] **4-Spark hardware validation:** Uplink control/SSE, TP4 launch and MTP/
   Engram metrics, TLS, cache purge, benchmarks, native Orbit wire, ComfyUI +
   full-stack control, hotswap/idle unload, Bifrost gateway sync, `orca-server`
@@ -167,185 +180,6 @@ browser cockpit; `chaldea top` is the terminal cockpit.
   execution, opt-in proxy header trust, and release metadata guards.
 
 ## Release Items
-
-### v1.4.0
-
-UI visual declutter, Settings navigation overhaul, HyperFlare `v0.7.9`/`v0.7.10`
-compatibility and planning features, protected-group scheduling guards, and
-Node 24 / infrastructure groundwork for the Aurora inference gateway.
-
-- [x] **Aurora UI visual declutter (80-20 hierarchy pass)**
-      (`aurora/src/lib/components/FlareHeroCard.svelte`,
-      `aurora/src/lib/components/NodeCard.svelte`,
-      `aurora/src/routes/models/+page.svelte`,
-      `aurora/src/routes/services/+page.svelte`,
-      `aurora/src/lib/components/CommandBuilderModal.svelte`,
-      `aurora/src/lib/components/system/SettingsPanel.svelte`,
-      `aurora/src/lib/components/system/FlareUpdatePanel.svelte`,
-      `aurora/src/lib/components/system/DoctorToolsPanel.svelte`,
-      `aurora/src/lib/components/system/QuietHoursPanel.svelte`,
-      `aurora/src/lib/components/system/FleetMaintTab.svelte`,
-      `aurora/src/routes/system/+page.svelte`,
-      `aurora/src/routes/catalog/+page.svelte`,
-      `aurora/src/lib/components/catalog/`,
-      `aurora/src/routes/benchmarks/+page.svelte`): eliminated nested rounded
-      rectangles and colorful pill clutter while preserving every metric,
-      control, and information hierarchy across all 9 Corona themes—capped card
-      nesting at one outer container with hairline dividers/whitespace/
-      typography inside, replaced decorative colored badge clusters with quiet
-      inline metadata (`·`-separated tabular text), flattened canvas tab bars
-      and router strips, and reserved saturated color strictly for live status
-      indicators and primary actions.
-- [x] **Aurora Settings navigation and collapsible drawers**
-      (`aurora/src/lib/settingsNav.ts`, `aurora/src/lib/settingsNav.test.ts`,
-      `aurora/src/lib/components/system/SettingsPanel.svelte`,
-      `aurora/e2e/smoke.mjs`): replaced the long expanded settings wall with a
-      sticky left-side table-of-contents browsing bar (section list, unsaved/
-      error count indicators, quick filter, expand/collapse all, mobile jump
-      bar) and hairline-separated collapsible settings drawers collapsed by
-      default (auto-expanding on selection, validation errors, or search
-      matches).
-- [x] **Node 24 runtime and gateway TypeScript groundwork** (`aurora/Dockerfile`,
-      `.github/workflows/ci.yml`, `.github/workflows/release.yml`,
-      `aurora/package.json`, `aurora/tsconfig.gateway.json`,
-      `aurora/gateway/runtime.ts`): Aurora's Docker, CI, Release, and TypeScript
-      runtime (`@types/node` `^24`) target Node 24 LTS with
-      `tsconfig.gateway.json` (`erasableSyntaxOnly: true`, `noEmit: true`) and
-      `node:sqlite` runtime checks verified in `pnpm check`, `pnpm test`, and
-      `pnpm format:check`, preparing for native TypeScript and built-in
-      `node:sqlite` in `v1.5.0`.
-- [x] **`x-chaldea-group` response header** (`uplink/src/openai/proxy.rs`,
-      `uplink/src/openai/videos.rs`): emitted and unit-tested across all `:7979`
-      routes (chat, completions, responses, images, videos, audio/voices,
-      tokenize, and hotswap).
-- [x] **`core` ID persistence in `state/group-models.json`**
-      (`uplink/src/metrics.rs`, `uplink/src/openai/`): persist each saved
-      group's `core` identifier (`core: Option<String>`) alongside remembered
-      model records in `state/group-models.json` so dormant saved groups retain
-      core provenance ahead of `v1.5.0`/`v1.6.0`.
-- [x] **`ntfy` topic-path validation and error-body diagnostics**
-      (`uplink/src/notify.rs`, `uplink/src/settings.rs`, `uplink/src/init/`,
-      `uplink/src/api/system.rs`, `aurora/src/lib/settingsForm.ts`,
-      `aurora/src/lib/components/system/SettingsPanel.svelte`, `docs/api.md`):
-      validates `ntfy` topic URLs (requiring a valid topic path and rejecting
-      bare server roots, trailing slashes, and empty/dot segments while
-      permitting reverse-proxy subpaths, with `https://ntfy.example/chaldea`
-      placeholders/help), rejects a leading `Bearer ` prefix on Settings/draft
-      input while defensively normalizing hand-edited tokens at runtime, and
-      parses/surfaces a sanitized, secret- and topic-redacted summary of
-      `ntfy`'s JSON `error` field on non-2xx responses.
-- [x] **`rustls` 0.23.49+ crypto provider & Dependabot grouping**
-      (`uplink/Cargo.lock`, `uplink/src/http.rs`, `uplink/src/tls.rs`,
-      `.github/dependabot.yml`): bumped `rustls` to `0.23.49` while retaining
-      the explicit `ring` provider (avoiding `aws-lc-sys` C/CMake build
-      dependencies on ARM64 Sparks and CI runners) and grouped weekly
-      Dependabot updates per ecosystem (`cargo`, `npm`, `github-actions`).
-- [x] **Strip browser `Origin` and `Sec-Fetch-Site` on OpenAI proxy (Flare `v0.7.10` / `#1326`, breaking compatibility fix)**
-      (`uplink/src/openai/proxy.rs`,
-      `aurora/src/lib/components/CommandBuilderModal.svelte`, `docs/api.md`):
-      Helios `v0.7.10` enforces fail-closed `Origin` and `Sec-Fetch-Site` checks
-      (`403 Forbidden`) on unauthenticated non-safe HTTP methods and all
-      WebSocket upgrades. Because Uplink `:7979` terminates client auth and
-      strips `Authorization` / `x-api-key` before forwarding to unauthenticated
-      LAN Helios, forwarding browser `Origin` / `Sec-Fetch-Site` headers causes
-      browser-based OpenAI clients (Open WebUI, playgrounds, etc.) to fail with
-      `403`. Strip `origin` and `sec-fetch-site` in `is_hop_by_hop_or_stripped`
-      on `:7979`, add regression tests, and optionally expose validated
-      `--allow-origin` in Command Builder for direct Helios access.
-- [x] **Multi-host Ignition rendezvous authentication (Flare `v0.7.10` / `#1324`, breaking compatibility fix)**
-      (`uplink/src/catalog/ignition.rs`, `uplink/src/catalog/ignition_runner.rs`,
-      `docs/operations.md`): Multi-host Ignition
-      `v0.7.10` bumped `PROTOCOL` `6 -> 7` (requiring matching Ignition versions
-      across all participating hosts) and requires a mode-`0600` >= 32-byte
-      shared token file (`--checkpoint-token-file` / `[preparation]
-      checkpoint_token_file`, default `~/.config/flare/agent.token`) on Rank 0
-      and every peer before admitting `ignition export --ranks N --rendezvous
-      ...` and `ignition join ...`. Generates an ephemeral 32-byte `0600` token
-      per multi-node Ignition build, stages it atomically (`0600`) on Rank 0 and
-      peer hosts over SSH `stdin` with guaranteed cleanup on completion/cancel/
-      drop, passes `--checkpoint-token-file <path>` to both `ignition export`
-      and `ignition join` (matching `flare orbit prepare`), and omits the flag
-      when `--help` lacks it on older installations.
-- [x] **`flare plan` single-host serving-plan preview (Flare `v0.7.10` / `#1348`)**
-      (`uplink/src/api/groups.rs`, `uplink/src/control/topology.rs`,
-      `aurora/src/lib/components/CommandBuilderModal.svelte`,
-      `aurora/src/lib/server/mock.ts`, `docs/api.md`): Read-scoped
-      `POST /api/groups/plan` endpoint wrapping
-      `flare plan CORE --offline --json` with validated Command Builder
-      placement, memory, and policy flags (rejecting launch-only/peer flags and
-      leaving trust stores, downloads, and listeners untouched), paired with a
-      single-host **Preview Plan** action in Aurora's Command Builder
-      displaying the chosen deployment, rejected candidates with reasons,
-      per-rank pool bytes, estimated concurrency, and device/host KV token
-      budgets before launch.
-- [x] **Native `video_url` input capability and badges (Flare `v0.7.9` / `#1316`)**
-      (`uplink/src/prom.rs`, `uplink/src/openai/models.rs`,
-      `uplink/src/tui/render/flare.rs`, `aurora/src/lib/types.ts`,
-      `aurora/src/lib/components/FlareHeroCard.svelte`,
-      `aurora/src/routes/models/+page.svelte`,
-      `aurora/src/lib/server/mock.ts`, `docs/api.md`):
-      `ModelMetadata::accepts_video()` alongside `accepts_image()` for cores
-      declaring `input_modalities` containing `"video"` (keeping video input
-      strictly distinct from `/v1/videos` generation via `produces_video()`),
-      exposes `supports_video_input` on `/v1/model/info` and `input_modalities`
-      on `GET /api/metrics`, and displays a quiet `Video-In` indicator in Aurora
-      model cards/hero and `chaldea top` (existing `32 MiB`
-      `openai.max_body_bytes` default matches Helios).
-- [x] **Core metadata & `reasoning_effort` vocabulary inspection (Flare `v0.7.9` / `#1336`)**
-      (`uplink/src/catalog/mod.rs`, `uplink/src/catalog/types.rs`,
-      `uplink/src/api/cores.rs`,
-      `aurora/src/lib/components/catalog/CoresTab.svelte`,
-      `aurora/src/lib/server/mock.ts`, `docs/api.md`): Read-scoped
-      `POST /api/catalog/cores/describe` endpoint wrapping offline
-      `flare inspect CORE --frontend --json` so Catalog Cores displays declared
-      `reasoning_effort` values and default level alongside reasoning parser,
-      deployments, and speech metadata (OpenAI `/v1/models` remains unchanged
-      and arbitrary `reasoning_effort` passes through `:7979` verbatim).
-- [x] **Multi-host and diffusion VMM GPU sleep/wake docs refresh (Flare `v0.7.9` / `#1268`, `#1314`)**
-      (`docs/`, `TODO.md`): updated docs and checklists that previously
-      described multi-host `Execution.async_transfers` or pure-diffusion
-      `--sleep-on-idle` / `--wake-on-request` as unsupported (Uplink
-      `control/ops.rs` and Command Builder permit them while keeping Level 1
-      blocked on unified memory); 4-Spark hardware qualification remains
-      tracked as open under [4-Spark Hardware Qualification (open)](#4-spark-hardware-qualification-open).
-- [x] **Uplink `:7979` HTTP/2 gRPC Continuations (`flare.continuations.v1` for `flare code`, Flare `v0.7.9` / `#1294`, `#1336`, `v0.7.10` / `#1358`)**
-      (`uplink/Cargo.toml`, `uplink/src/main.rs`, `uplink/src/openai/`):
-      multiplex HTTP/1.1 and HTTP/2 (`h2c`) gRPC
-      `flare.continuations.v1.ContinuationService` (`GetCapabilities`,
-      `CreateContinuation`, `GetContinuation`, `DeleteContinuation`, streaming
-      `Append`, and bidirectional `Session`) onto Uplink's `:7979` listener
-      via `hyper-util` `server-auto` and opaque gRPC frame pass-through with
-      minimal protobuf wire-tag peeking (zero `protoc` build dependency, full
-      forward-compatibility with future proto fields, preserving `:7979`
-      listener isolation and returning `grpc-status: 16` `UNAUTHENTICATED` on
-      bad Bearer keys). Route `GetCapabilities`, `CreateContinuation`, and root
-      `StartTurn` via optional `x-chaldea-model` gRPC metadata (falling back to
-      `active_model_alias` or the sole active text group so unmodified remote
-      `flare code` works out of the box) through `rank_targets`, opt-in
-      wake-before-routing, and single-flight hotswap. Add a bounded,
-      TTL-evicted in-memory `ContinuationRegistry` (never locked across
-      `.await`) pinning follow-up `Append`, `StartTurn(parent_continuation_id)`,
-      `GetContinuation`, and `DeleteContinuation` to the owning rank-0 replica
-      (returning gRPC `NOT_FOUND` on restart/hotswap for transparent client
-      re-hydration) and hold `ActiveStreamGuard` / `InflightGuard` across open
-      `Session` and `Append` streams so idle unload and `fleet_down` cannot
-      interrupt active turns or background prefills.
-- [ ] **Protected groups and hard-conflict guards**
-      (`uplink/src/control/ops.rs`, `uplink/src/openai/hotswap.rs`,
-      `uplink/src/settings.rs`, `aurora/src/lib/types.ts`,
-      `aurora/src/lib/server/mock.ts`, `docs/api.md`): add an opt-in
-      `protected_groups` policy guaranteeing always-on groups (such as a 24/7
-      TP2 background model) cannot be displaced by automatic hotswap (both
-      overlapping holders and LRU victims), automatic `idle_unload` (`stop` and
-      `idle_unload_action = "sleep"`), or `idle_return`. Validate the complete
-      `stops` union atomically inside `request_inner` under `FleetLease` before
-      draining or stopping any holder/victim; return `409 Conflict`
-      (`hotswap_protected_conflict`, non-retryable) vs. `503 Service
-      Unavailable` + `Retry-After` for transient busy states; document Quiet
-      Hours handling while preserving explicit operator override and emergency
-      UPS shutdown; cover `max_loaded_groups = 0/1/2`, mixed protected +
-      unprotected plans, stale-state rechecks, empty `saved.nodes` fleet
-      overlap, and exact `fake-flare` command assertions.
 
 ### v1.5.0
 
@@ -454,6 +288,22 @@ database or key store), paired with advisory placement previews and HyperFlare
       key into Aurora only, document firewalling Uplink `:7979` to the Aurora
       host (keeping `:7979` as operator break-glass only), and retire external
       inference gateway requirements.
+- [ ] **Protected groups and hard-conflict guards**
+      (`uplink/src/control/ops.rs`, `uplink/src/openai/hotswap.rs`,
+      `uplink/src/settings.rs`, `aurora/src/lib/types.ts`,
+      `aurora/src/lib/server/mock.ts`, `docs/api.md`): add an opt-in
+      `protected_groups` policy guaranteeing always-on groups (such as a 24/7
+      TP2 background model) cannot be displaced by automatic hotswap (both
+      overlapping holders and LRU victims), automatic `idle_unload` (`stop` and
+      `idle_unload_action = "sleep"`), or `idle_return`. Validate the complete
+      `stops` union atomically inside `request_inner` under `FleetLease` before
+      draining or stopping any holder/victim; return `409 Conflict`
+      (`hotswap_protected_conflict`, non-retryable) vs. `503 Service
+      Unavailable` + `Retry-After` for transient busy states; document Quiet
+      Hours handling while preserving explicit operator override and emergency
+      UPS shutdown; cover `max_loaded_groups = 0/1/2`, mixed protected +
+      unprotected plans, stale-state rechecks, empty `saved.nodes` fleet
+      overlap, and exact `fake-flare` command assertions.
 - [ ] **Placement preview and explicit wait reasons**
       (`uplink/src/control/ops.rs`, `uplink/src/openai/hotswap.rs`,
       `uplink/src/api/`, `aurora/src/routes/models/`, `aurora/src/lib/types.ts`,
@@ -582,6 +432,28 @@ routing layer.
       (aggregating `/v1/models*` and routing HTTP `/v1/*` and gRPC
       `flare.continuations.v1` traffic to the owning Uplink cluster with
       cluster-scoped cockpit switching and per-key cluster/model allowlists).
+
+### v1.4.0
+
+Shipped. Release notes: [docs/release-notes/v1.4.0.md](docs/release-notes/v1.4.0.md).
+
+- Delivery includes the Aurora 80-20 UI visual declutter across every route and
+  panel, Settings sticky left-side TOC navigation and collapsed-by-default
+  drawers, sidebar version changelog link, global `:focus-visible` outlines,
+  Uplink `:7979` HTTP/2 (`h2c`) gRPC `flare.continuations.v1` multiplexing for
+  remote `flare code`, HyperFlare `v0.7.9`/`v0.7.10`/`v0.7.11` compatibility
+  (browser `Origin`/`Sec-Fetch-*` stripping, `--allow-origin`, multi-host
+  Ignition `PROTOCOL 7` ephemeral `0600` `--checkpoint-token-file` staging,
+  single-host `POST /api/groups/plan` **Preview Plan**, offline
+  `POST /api/catalog/cores/describe` **Specs** with `reasoning_effort` and
+  `--unverified` multi-deployment discovery, `video_url` `Video-In` indicators,
+  saved-group `core` provenance in `group-models.json`), `ntfy` topic-path and
+  Bearer-prefix validation with redacted JSON error surfacing, Node 24 LTS
+  upgrade, `rustls` `0.23.49` with explicit `ring` provider, grouped Dependabot
+  updates, and step-by-step operator setup guides under `docs/guides/`.
+- Outstanding qualification: complete the remaining physical-Spark items in
+  [Testing](#testing).
+- Trust boundary: single-admin Aurora; see [Security](#security).
 
 ### v1.3.0
 
