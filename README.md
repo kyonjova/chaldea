@@ -249,6 +249,7 @@ checklist in `TODO.md` tracks live hardware qualification.
 
 | Document | Contents |
 |---|---|
+| **[docs/guides/](docs/guides/README.md)** | **Step-by-step setup guides:** Getting Started, Inference Clients & `flare code`, Models & Ignition, Alerts / Quiet Hours / UPS, and Fleet Maintenance |
 | [uplink/README.md](uplink/README.md) | CLI commands, core `uplink.toml` configuration reference (see [docs/gateways.md](docs/gateways.md) for `[openai]`/`[[gateway_hook]]`), and development without a cluster |
 | [aurora/README.md](aurora/README.md) | Aurora web dashboard local mock demo, Docker Compose deployment, reverse-proxy header configuration, and NUT/webhook power backend |
 | [docs/api.md](docs/api.md) | Complete HTTP & SSE API specification with payload examples (the backend contract for Aurora) |
