@@ -459,8 +459,8 @@
 					Validated Uplink Settings
 				</h2>
 				<p class="mt-0.5 max-w-[68ch] text-xs" style="color: var(--c-muted)">
-					Whitelisted <code class="font-mono">uplink.toml</code> fields validated before atomic mode
-					0600 write and applied on Uplink restart.
+					Whitelisted <code class="font-mono">uplink.toml</code> fields validated before atomic mode 0600
+					write and applied on Uplink restart.
 				</p>
 			</div>
 			{#if view}

@@ -127,9 +127,9 @@
 		const el = untrack(() => rootEl);
 		isFocused = Boolean(
 			el &&
-				typeof document !== 'undefined' &&
-				document.activeElement &&
-				el.contains(document.activeElement)
+			typeof document !== 'undefined' &&
+			document.activeElement &&
+			el.contains(document.activeElement)
 		);
 		if (duration > 0) {
 			scheduleTimer();

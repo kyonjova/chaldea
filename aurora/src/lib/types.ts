@@ -678,12 +678,7 @@ export interface SettingsTableColumn {
 }
 
 export type SettingsStringFormat =
-	| 'hhmm'
-	| 'ups_name'
-	| 'url'
-	| 'ntfy_topic_url'
-	| 'bearer_token'
-	| 'absolute_path';
+	'hhmm' | 'ups_name' | 'url' | 'ntfy_topic_url' | 'bearer_token' | 'absolute_path';
 
 export interface SettingsFieldView {
 	key: string;
@@ -1009,8 +1004,10 @@ export interface OrbitRunSpec {
 	extra_args?: string[];
 }
 
-export interface GroupPlanRequest
-	extends Omit<OrbitRunSpec, 'nodes' | 'persistent' | 'dry_run' | 'read_in_place'> {
+export interface GroupPlanRequest extends Omit<
+	OrbitRunSpec,
+	'nodes' | 'persistent' | 'dry_run' | 'read_in_place'
+> {
 	nodes?: string[];
 	node?: string | null;
 	gpus?: string | null;
@@ -1476,12 +1473,7 @@ export interface IgnitionValidateResponse {
 	cluster_platform?: string | null;
 	recommended_tp?: number | null;
 	fit_verdict:
-		| 'fits_single_node'
-		| 'fits_multi_node'
-		| 'tight'
-		| 'exceeds_cluster'
-		| 'unknown'
-		| string;
+		'fits_single_node' | 'fits_multi_node' | 'tight' | 'exceeds_cluster' | 'unknown' | string;
 	tp_estimates?: IgnitionTpEstimate[];
 	local_checkpoint_dir?: string | null;
 	models_dir_shared?: boolean;
@@ -1870,13 +1862,7 @@ export interface FlareUpdateTarget {
 export interface FlareUpdateJob {
 	id: number;
 	state:
-		| 'resolving'
-		| 'building'
-		| 'installing'
-		| 'verifying'
-		| 'succeeded'
-		| 'failed'
-		| 'cancelled';
+		'resolving' | 'building' | 'installing' | 'verifying' | 'succeeded' | 'failed' | 'cancelled';
 	requested_by: string;
 	started_at: number;
 	finished_at?: number | null;

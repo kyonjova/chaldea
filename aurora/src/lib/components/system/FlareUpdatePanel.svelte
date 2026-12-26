@@ -111,24 +111,24 @@
 	let flareCoreTargetMatches = $derived(
 		Boolean(
 			flareParity?.remote &&
-				flareParity.remote.core_repo_url === effectiveFlareCoreRepo &&
-				flareParity.remote.core_branch === effectiveFlareCoreBranch
+			flareParity.remote.core_repo_url === effectiveFlareCoreRepo &&
+			flareParity.remote.core_branch === effectiveFlareCoreBranch
 		)
 	);
 	let flareRecipesTargetMatches = $derived(
 		Boolean(
 			!flareParity?.remote?.recipes_checked ||
-				!flareUpdateActiveSettings.update_recipes ||
-				((flareParity.remote.recipes_repo_url ?? '') === effectiveFlareRecipesRepo &&
-					(flareParity.remote.recipes_branch ?? '') === effectiveFlareRecipesBranch)
+			!flareUpdateActiveSettings.update_recipes ||
+			((flareParity.remote.recipes_repo_url ?? '') === effectiveFlareRecipesRepo &&
+				(flareParity.remote.recipes_branch ?? '') === effectiveFlareRecipesBranch)
 		)
 	);
 	let flareDiffusionTargetMatches = $derived(
 		Boolean(
 			!flareParity?.remote?.diffusion_recipes_checked ||
-				!flareUpdateActiveSettings.update_diffusion_recipes ||
-				((flareParity.remote.diffusion_recipes_repo_url ?? '') === effectiveFlareDiffusionRepo &&
-					(flareParity.remote.diffusion_recipes_branch ?? '') === effectiveFlareDiffusionBranch)
+			!flareUpdateActiveSettings.update_diffusion_recipes ||
+			((flareParity.remote.diffusion_recipes_repo_url ?? '') === effectiveFlareDiffusionRepo &&
+				(flareParity.remote.diffusion_recipes_branch ?? '') === effectiveFlareDiffusionBranch)
 		)
 	);
 
@@ -157,7 +157,7 @@
 	let flareUpdateActive = $derived(
 		Boolean(
 			flareUpdateJob &&
-				['resolving', 'building', 'installing', 'verifying'].includes(flareUpdateJob.state)
+			['resolving', 'building', 'installing', 'verifying'].includes(flareUpdateJob.state)
 		)
 	);
 	let currentLogsKey = $derived(
@@ -495,8 +495,8 @@
 			{#if flareUpdateDirty}
 				<div class="flex flex-wrap items-center gap-2 text-[11px]" style="color: var(--c-amber)">
 					<span>
-						Unsaved Fork &amp; Branch Settings changes — click <strong>Save Defaults</strong> before
-						checking parity or starting an update.
+						Unsaved Fork &amp; Branch Settings changes — click <strong>Save Defaults</strong> before checking
+						parity or starting an update.
 					</span>
 					<button
 						type="button"
