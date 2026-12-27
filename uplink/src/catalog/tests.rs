@@ -2400,5 +2400,146 @@ async fn search_flare_models_returns_gateway_timeout_and_bad_gateway_on_invalid_
         "expected BadGateway, got {err2:?}"
     );
 
+    // 3. clap exit code 2 for an invalid `--platform` value maps to BadRequest (HTTP 400).
+    let bad_plat_flare = dir.join("bad-plat-flare.sh");
+    fs::write(
+        &bad_plat_flare,
+        "#!/bin/sh\necho \"error: invalid value 'bogus' for '--platform <PLATFORM>'\" >&2\nexit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&bad_plat_flare, fs::Permissions::from_mode(0o755)).unwrap();
+    let keys3 = crate::keys::Keys::open(&dir).unwrap();
+    let app_bad_plat = Arc::new(App::new(
+        crate::config::Config::default(),
+        crate::flare::Flare::cli(bad_plat_flare, None, vec![]),
+        Arc::new(Store::new()),
+        keys3,
+        None,
+        dir.join("state3"),
+    ));
+    let err3 = search_flare_models(
+        &app_bad_plat,
+        Some("qwen"),
+        Some("bogus"),
+        None,
+        None,
+        false,
+    )
+    .await
+    .expect_err("invalid --platform exit 2 must return BadRequest");
+    assert!(
+        matches!(err3, CatalogError::BadRequest(_)),
+        "expected BadRequest, got {err3:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn classify_core_branch_recognizes_ad102_variants() {
+    let ad1 = classify_core_branch("ad102").expect("ad102 branch must classify");
+    assert_eq!(ad1.platform, "ad102");
+    assert_eq!(ad1.tp_size, None);
+    assert!(!ad1.archive);
+
+    let ad2 = classify_core_branch("ad102-tp2").expect("ad102-tp2 branch must classify");
+    assert_eq!(ad2.platform, "ad102");
+    assert_eq!(ad2.tp_size, Some(2));
+    assert!(!ad2.archive);
+}
+
+#[tokio::test]
+async fn warm_core_cache_refreshes_local_status_verified_and_commit() {
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-core-cache-refresh-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let cores_dir = dir.join("cores");
+    fs::create_dir_all(&cores_dir).unwrap();
+    let keys = crate::keys::Keys::open(&dir).unwrap();
+    let mut cfg = crate::config::Config::default();
+    cfg.catalog.cores_dir = Some(cores_dir.clone());
+    let app = Arc::new(App::new(
+        cfg,
+        crate::flare::Flare::cli(PathBuf::from("/nonexistent/flare"), None, vec![]),
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+
+    let dir_name = "test-core-gb10".to_owned();
+    let remote_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+    let variant = CoreBranchVariant {
+        revision: "gb10".into(),
+        platform: "gb10".into(),
+        tp_size: Some(1),
+        archive: false,
+        target_commit: remote_commit.clone(),
+        matches_cluster: true,
+        compat_note: None,
+        total_bytes: None,
+        file_count: None,
+        has_engram: None,
+        has_publisher_json: None,
+        dir_name: dir_name.clone(),
+        local_status: "not_downloaded",
+        local_status_verified: false,
+        local_commit: None,
+        cached_on_nodes: Vec::new(),
+        flare_command: String::new(),
+        hf_command: String::new(),
+    };
+    *app.catalog.core_cache.lock().await = Some(CachedCoreCatalog {
+        at: Instant::now(),
+        fetched_at: crate::util::now_millis(),
+        sources: Vec::new(),
+        repos: vec![CoreRepoEntry {
+            repository: "org/test-core".into(),
+            source_name: "test".into(),
+            requested_revision: None,
+            base_model: None,
+            license: None,
+            last_modified: None,
+            likes: 1,
+            gated: false,
+            tags: Vec::new(),
+            modality: None,
+            platforms: vec!["gb10".into()],
+            variants: vec![variant],
+        }],
+    });
+
+    // Write a downloaded directory with matching sidecar commit AFTER the cache was populated.
+    let variant_dir = cores_dir.join(&dir_name);
+    fs::create_dir_all(&variant_dir).unwrap();
+    let sidecar = DownloadSidecar {
+        repository: "org/test-core".into(),
+        revision: "gb10".into(),
+        commit: Some(remote_commit.clone()),
+        downloaded_at: crate::util::now_millis(),
+        source: Some("hf".into()),
+    };
+    fs::write(
+        variant_dir.join(SIDECAR_FILE),
+        serde_json::to_vec(&sidecar).unwrap(),
+    )
+    .unwrap();
+
+    let resp = get_core_catalog(&app, false).await;
+    let v = &resp.repos[0].variants[0];
+    assert_eq!(v.local_status, "up_to_date");
+    assert!(
+        v.local_status_verified,
+        "warm cache hit must update local_status_verified"
+    );
+    assert_eq!(
+        v.local_commit.as_deref(),
+        Some(remote_commit.as_str()),
+        "warm cache hit must update local_commit"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

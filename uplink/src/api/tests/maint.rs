@@ -1415,7 +1415,10 @@ async fn flare_update_release_channel_guards_orbit_update_and_invalidates_versio
         .flare(Flare {
             program: fake_flare_path(),
             cluster: Some("sparks".into()),
-            environment: vec![("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string())],
+            environment: vec![
+                ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
+                ("FAKE_FLARE_NODES".into(), local.clone()),
+            ],
             backend: crate::config::OrbitBackend::Cli,
             wire: None,
         })
@@ -1532,6 +1535,41 @@ async fn flare_update_release_channel_guards_orbit_update_and_invalidates_versio
     assert_eq!(ver["parity"]["channel"], "release", "{ver}");
     assert_eq!(ver["parity"]["parity_ok"], true, "{ver}");
 
+    // 6. Cold Store + Cli backend (wire == None, no agent telemetry) fails closed with 409 Conflict.
+    let ta_cold_cli = TestApp::builder("flare-release-cold-cli")
+        .dir(dir.join("cold-cli"))
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![
+                ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
+                ("FAKE_FLARE_NODES".into(), local.clone()),
+            ],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|config| {
+            config.maintenance.nodes = vec![local.clone()];
+            config.flare_update.enabled = true;
+            config.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+        })
+        .build();
+    let (st_cold, cold_refused) = post_json(
+        &ta_cold_cli.router,
+        "/api/flare-update/start",
+        &ta_cold_cli.key,
+        r#"{"channel":"release","target_version":"v0.7.11"}"#,
+    )
+    .await;
+    assert_eq!(st_cold, StatusCode::CONFLICT, "{cold_refused}");
+    assert!(
+        cold_refused["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cannot verify self_update"),
+        "{cold_refused}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1640,7 +1678,7 @@ async fn flare_update_release_channel_cold_store_probes_orbit_wire_hello_for_pre
             backend: crate::config::OrbitBackend::Wire,
             wire: Some(crate::orbit::OrbitWire {
                 orbit_config: Some(new_cfg),
-                controller_key: Some(key_path),
+                controller_key: Some(key_path.clone()),
                 cluster: Some("sparks".into()),
                 protocol_version: Some(7),
             }),
@@ -1665,6 +1703,256 @@ async fn flare_update_release_channel_cold_store_probes_orbit_wire_hello_for_pre
     assert_eq!(ver["parity"]["nodes"][&local]["flare_version"], "0.7.11");
     assert_eq!(ver["parity"]["nodes"][&local]["agent_state"], "active");
     assert!(ver["parity"]["nodes"][&local]["core_sha"].is_null());
+
+    // 3. Cold Store + empty `[maintenance].nodes` resolves targets directly from `orbit.toml`
+    //    (without blind `local_short` injection), and subset `[maintenance].nodes` returns 400.
+    let peer_seed = [0x83u8; 32];
+    let peer_kp = Ed25519KeyPair::from_seed_unchecked(&peer_seed).unwrap();
+    let peer_pk_hex = crate::orbit::tests::hex_bytes(peer_kp.public_key().as_ref());
+    let peer_a_addr = crate::orbit::tests::spawn_mock_agent_with_hello(
+        7,
+        node_seed,
+        controller_pk,
+        "spark-a".into(),
+        Some(crate::flare::NodeAgentInfo {
+            cli_version: Some("0.7.11".into()),
+            os: Some("linux".into()),
+            arch: Some("aarch64".into()),
+            instance_id: Some("inst-a".into()),
+            self_update: true,
+            roce_transport: true,
+        }),
+        4,
+    );
+    let peer_b_addr = crate::orbit::tests::spawn_mock_agent_with_hello(
+        7,
+        peer_seed,
+        controller_pk,
+        "spark-b".into(),
+        Some(crate::flare::NodeAgentInfo {
+            cli_version: Some("0.7.11".into()),
+            os: Some("linux".into()),
+            arch: Some("aarch64".into()),
+            instance_id: Some("inst-b".into()),
+            self_update: true,
+            roce_transport: true,
+        }),
+        4,
+    );
+    let two_node_cfg = dir.join("orbit-two.toml");
+    std::fs::write(
+        &two_node_cfg,
+        format!(
+            "[[node]]\nname = \"spark-a\"\npublic_key = \"{node_pk_hex}\"\naddress = \"{peer_a_addr}\"\n\
+             [[node]]\nname = \"spark-b\"\npublic_key = \"{peer_pk_hex}\"\naddress = \"{peer_b_addr}\"\n\
+             [cluster.sparks]\nnodes = [\"spark-a\", \"spark-b\"]\n"
+        ),
+    )
+    .unwrap();
+    let wire_two = crate::orbit::OrbitWire {
+        orbit_config: Some(two_node_cfg),
+        controller_key: Some(key_path.clone()),
+        cluster: Some("sparks".into()),
+        protocol_version: Some(7),
+    };
+    assert_eq!(
+        wire_two.cluster_node_names().unwrap(),
+        vec!["spark-a".to_owned(), "spark-b".to_owned()]
+    );
+
+    // 3a. Empty `[maintenance].nodes` verifies both Orbit nodes (never injecting `local`).
+    let ta_orbit_derived = TestApp::builder("flare-release-orbit-derived")
+        .dir(dir.join("orbit-derived"))
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![],
+            backend: crate::config::OrbitBackend::Wire,
+            wire: Some(wire_two.clone()),
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes.clear();
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.target_version = Some("v0.7.11".into());
+        })
+        .build();
+    let (vst2, ver2) = post_json(
+        &ta_orbit_derived.router,
+        "/api/flare-update/verify",
+        &ta_orbit_derived.key,
+        r#"{"channel":"release"}"#,
+    )
+    .await;
+    assert_eq!(vst2, StatusCode::OK, "{ver2}");
+    assert_eq!(ver2["parity"]["parity_ok"], true, "{ver2}");
+    assert!(ver2["parity"]["nodes"]["spark-a"].is_object(), "{ver2}");
+    assert!(ver2["parity"]["nodes"]["spark-b"].is_object(), "{ver2}");
+    assert!(
+        ver2["parity"]["nodes"].get(&local).is_none() || local == "spark-a" || local == "spark-b",
+        "must not blindly inject local_short when OrbitWire is active: {ver2}"
+    );
+
+    // 3b. `[maintenance].nodes` restricting to a subset of `orbit.toml` is rejected with 400.
+    let ta_subset = TestApp::builder("flare-release-subset")
+        .dir(dir.join("subset"))
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![],
+            backend: crate::config::OrbitBackend::Wire,
+            wire: Some(wire_two.clone()),
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec!["spark-a".into()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+        })
+        .build();
+    let (st_sub, sub_err) = post_json(
+        &ta_subset.router,
+        "/api/flare-update/start",
+        &ta_subset.key,
+        r#"{"channel":"release"}"#,
+    )
+    .await;
+    assert_eq!(st_sub, StatusCode::BAD_REQUEST, "{sub_err}");
+    assert!(
+        sub_err["error"].as_str().unwrap_or("").contains("spark-b"),
+        "{sub_err}"
+    );
+
+    // 3c. `[maintenance].nodes` listing a ghost node absent from `orbit.toml` fails closed (409).
+    let ta_ghost = TestApp::builder("flare-release-ghost")
+        .dir(dir.join("ghost"))
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![],
+            backend: crate::config::OrbitBackend::Wire,
+            wire: Some(wire_two),
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec!["spark-a".into(), "spark-b".into(), "spark-ghost".into()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+        })
+        .build();
+    let (st_ghost, ghost_err) = post_json(
+        &ta_ghost.router,
+        "/api/flare-update/start",
+        &ta_ghost.key,
+        r#"{"channel":"release"}"#,
+    )
+    .await;
+    assert_eq!(st_ghost, StatusCode::CONFLICT, "{ghost_err}");
+    assert!(
+        ghost_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("spark-ghost"),
+        "{ghost_err}"
+    );
+
+    // 4. Post-update restart retry (`collect_release_parity`):
+    //    Connection 1 (precheck): 0.7.10 with self_update=true.
+    //    Connection 2 (1st verify probe, agent still restarting): 0.7.10.
+    //    Connection 3 (2nd verify probe, agent restarted): 0.7.11 -> succeeds & syncs Store!
+    let mk_agent = |ver: &str, inst: &str| {
+        Some(crate::flare::NodeAgentInfo {
+            cli_version: Some(ver.to_owned()),
+            os: Some("linux".into()),
+            arch: Some("aarch64".into()),
+            instance_id: Some(inst.to_owned()),
+            self_update: true,
+            roce_transport: true,
+        })
+    };
+    let restart_addr = crate::orbit::tests::spawn_mock_agent_sequence(
+        7,
+        node_seed,
+        controller_pk,
+        "spark-r".into(),
+        vec![
+            crate::orbit::tests::MockAgentPhase {
+                agent: mk_agent("0.7.10", "pre-inst"),
+                max_frames: None,
+            },
+            crate::orbit::tests::MockAgentPhase {
+                agent: mk_agent("0.7.10", "pre-inst"),
+                max_frames: None,
+            },
+            crate::orbit::tests::MockAgentPhase {
+                agent: mk_agent("0.7.11", "post-inst"),
+                max_frames: None,
+            },
+            crate::orbit::tests::MockAgentPhase {
+                agent: mk_agent("0.7.11", "post-inst"),
+                max_frames: None,
+            },
+        ],
+        false,
+    );
+    let restart_cfg = dir.join("orbit-restart.toml");
+    std::fs::write(
+        &restart_cfg,
+        format!(
+            "[[node]]\nname = \"spark-r\"\npublic_key = \"{node_pk_hex}\"\naddress = \"{restart_addr}\"\n\
+             [cluster.sparks]\nnodes = [\"spark-r\"]\n"
+        ),
+    )
+    .unwrap();
+    let restart_store = Arc::new(crate::metrics::Store::new());
+    let ta_restart = TestApp::builder("flare-release-restart")
+        .dir(dir.join("restart"))
+        .store(restart_store.clone())
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![],
+            backend: crate::config::OrbitBackend::Wire,
+            wire: Some(crate::orbit::OrbitWire {
+                orbit_config: Some(restart_cfg),
+                controller_key: Some(key_path),
+                cluster: Some("sparks".into()),
+                protocol_version: Some(7),
+            }),
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes.clear();
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+        })
+        .build();
+    let (st_r, started_r) = post_json(
+        &ta_restart.router,
+        "/api/flare-update/start",
+        &ta_restart.key,
+        r#"{"channel":"release","target_version":"v0.7.11"}"#,
+    )
+    .await;
+    assert_eq!(st_r, StatusCode::ACCEPTED, "{started_r}");
+    let done_r = wait_for_json(
+        &ta_restart.router,
+        "/api/flare-update",
+        Some(&ta_restart.key),
+        |cur| cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed",
+    )
+    .await["job"]
+        .clone();
+    assert_eq!(done_r["state"], "succeeded", "{done_r}");
+    assert_eq!(done_r["parity_ok"], true, "{done_r}");
+    assert_eq!(
+        done_r["nodes"]["spark-r"]["parity"]["flare_version"],
+        "0.7.11"
+    );
+    let synced_agents = restart_store.node_agents();
+    let synced = synced_agents
+        .get("spark-r")
+        .and_then(|o| o.as_ref())
+        .expect("post-verify Orbit HELLO must sync into Store");
+    assert_eq!(synced.cli_version.as_deref(), Some("0.7.11"));
+    assert_eq!(synced.instance_id.as_deref(), Some("post-inst"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

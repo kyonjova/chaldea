@@ -212,6 +212,15 @@ pub enum MemoryKind {
     Device,
 }
 
+/// Detected live cluster GPU hardware summary (platform revision, total reachable GPUs, and
+/// count of reachable GPU-bearing nodes so 1-node multi-GPU hosts infer `single-host`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClusterHardware {
+    pub platform: Option<String>,
+    pub gpus: usize,
+    pub reachable_gpu_nodes: usize,
+}
+
 struct NodeHistory {
     reachable: bool,
     error: Option<String>,
@@ -1778,6 +1787,54 @@ impl Store {
             .collect()
     }
 
+    /// Read the cluster's GPU hardware revision (e.g. `"gb10"`), total reachable GPU count, and
+    /// reachable GPU-bearing node count directly from `inner.nodes` without JSON serialization.
+    pub fn cluster_hardware(&self) -> ClusterHardware {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut platform: Option<String> = None;
+        let mut gpus = 0usize;
+        let mut reachable_gpu_nodes = 0usize;
+        for node in inner.nodes.values() {
+            if node.gpus.is_empty() {
+                continue;
+            }
+            if node.reachable {
+                gpus += node.gpus.len();
+                reachable_gpu_nodes += 1;
+            }
+            if platform.is_none() {
+                for g in &node.gpus {
+                    if !g.revision.is_empty() {
+                        platform = Some(g.revision.to_ascii_lowercase());
+                        break;
+                    }
+                }
+            }
+        }
+        ClusterHardware {
+            platform,
+            gpus,
+            reachable_gpu_nodes,
+        }
+    }
+
+    /// Names of reachable cluster nodes whose GPUs are not currently held by any running group.
+    pub fn free_node_names(&self) -> Vec<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.reachable
+                    && !node
+                        .gpus
+                        .iter()
+                        .any(|g| g.group.as_deref().is_some_and(|s| !s.is_empty()))
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Cached Orbit `HELLO` agent telemetry per node name (cleared when a node goes unreachable).
     pub fn node_agents(&self) -> BTreeMap<String, Option<NodeAgentInfo>> {
         self.inner
@@ -1787,6 +1844,32 @@ impl Store {
             .iter()
             .map(|(name, h)| (name.clone(), h.agent.clone()))
             .collect()
+    }
+
+    /// Update cached Orbit `HELLO` agent metadata from a direct peer probe.
+    /// Clears stale cached agent info when a peer is unreachable or omits v0.7.11+ telemetry.
+    pub fn sync_node_agents(&self, agents: &[(String, Option<NodeAgentInfo>)]) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, agent) in agents {
+            match agent {
+                Some(info) => {
+                    let history = inner.nodes.entry(name.clone()).or_insert(NodeHistory {
+                        reachable: true,
+                        error: None,
+                        memory_kind: MemoryKind::Unknown,
+                        gpus: Vec::new(),
+                        points: VecDeque::new(),
+                        agent: None,
+                    });
+                    history.agent = Some(info.clone());
+                }
+                None => {
+                    if let Some(history) = inner.nodes.get_mut(name) {
+                        history.agent = None;
+                    }
+                }
+            }
+        }
     }
 
     /// Merge Orbit `HELLO` agent metadata observed on `flare orbit ls` (`LsNode.agent`) into the

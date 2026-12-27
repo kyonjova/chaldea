@@ -843,12 +843,12 @@ fn release_channel_parity_passes_on_binary_only_nodes_and_checks_target_version(
 }
 
 #[test]
-fn helper_verify_recognizes_release_built_sha_marker_without_binary_modified() {
+fn unlink_stale_built_sha_marker_prevents_false_binary_modified_in_verify() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     let root = std::env::temp_dir().join(format!(
-        "chaldea-helper-release-marker-{}-{}",
+        "chaldea-helper-unlink-marker-{}-{}",
         std::process::id(),
         crate::util::now_millis()
     ));
@@ -858,9 +858,10 @@ fn helper_verify_recognizes_release_built_sha_marker_without_binary_modified() {
     let fake_flare = bin_dir.join("flare");
     std::fs::write(&fake_flare, "#!/bin/sh\necho 'flare 0.7.11'\n").unwrap();
     std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Simulate a prior source build marker whose recorded sha256 no longer matches the upgraded release binary.
     std::fs::write(
         bin_dir.join(".chaldea-flare-built-sha"),
-        "release:v0.7.11\n",
+        "a1b2c3d 0000000000000000000000000000000000000000000000000000000000000000\n",
     )
     .unwrap();
 
@@ -871,6 +872,10 @@ fn helper_verify_recognizes_release_built_sha_marker_without_binary_modified() {
     )
     .unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Unlink stale marker as release upgrade does on controller.
+    runner::unlink_stale_built_sha_marker(&root);
+    assert!(!bin_dir.join(".chaldea-flare-built-sha").exists());
 
     let out = Command::new(&helper)
         .args([
@@ -895,7 +900,6 @@ fn helper_verify_recognizes_release_built_sha_marker_without_binary_modified() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<String> = stdout.lines().map(str::to_owned).collect();
     let parsed = parse_verify_output(&lines);
-    assert_eq!(parsed.built_core_sha.as_deref(), Some("release:v0.7.11"));
-    assert_ne!(parsed.built_core_sha.as_deref(), Some("binary-modified"));
+    assert_eq!(parsed.built_core_sha, None);
     let _ = std::fs::remove_dir_all(&root);
 }

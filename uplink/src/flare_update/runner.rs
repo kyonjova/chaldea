@@ -351,9 +351,163 @@ fn find_node_entry<'a, T>(map: &'a BTreeMap<String, T>, node: &str) -> Option<&'
     })
 }
 
+fn reject_overrides_when_disabled(
+    enabled: bool,
+    overrides: &[Option<&str>],
+    err_msg: &str,
+) -> Result<(), MaintError> {
+    if !enabled
+        && overrides
+            .iter()
+            .any(|o| o.is_some_and(|s| !s.trim().is_empty()))
+    {
+        return Err(MaintError::BadRequest(err_msg.to_owned()));
+    }
+    Ok(())
+}
+
+fn resolve_validated_override(
+    field: &str,
+    raw: Option<&str>,
+    fallback: &str,
+    validate: fn(&str, &str) -> Result<String, String>,
+) -> Result<String, MaintError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(val) => validate(field, val).map_err(MaintError::BadRequest),
+        None => Ok(fallback.to_owned()),
+    }
+}
+
+fn record_parity_report(app: &App, report: ParityReport) -> ParityReport {
+    {
+        let mut guard = app
+            .flare_update
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.last_parity = Some(report.clone());
+    }
+    app.flare_update.persist_latest();
+    report
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_verified_job(
+    app: &App,
+    job_id: u64,
+    channel: FlareUpdateChannel,
+    order: Vec<String>,
+    parity_map: BTreeMap<String, FlareNodeParity>,
+    parity_ok: bool,
+    mismatches: Vec<String>,
+    extra_failures: Vec<String>,
+) {
+    record_parity_report(
+        app,
+        ParityReport {
+            checked_at: now_millis(),
+            channel,
+            parity_ok,
+            mismatches: mismatches.clone(),
+            order,
+            nodes: parity_map,
+            remote: None,
+        },
+    );
+    if !extra_failures.is_empty() || !parity_ok {
+        let mut reasons = extra_failures;
+        if !parity_ok {
+            reasons.extend(mismatches.clone());
+        }
+        let err = reasons.join("; ");
+        if let Some(snap) = app.flare_update.update_job(job_id, |j| {
+            j.state = FlareUpdateState::Failed;
+            j.any_failed = true;
+            j.parity_ok = Some(parity_ok);
+            j.parity_mismatches = mismatches;
+            j.error = Some(err.clone());
+            j.finished_at = Some(now_millis());
+        }) {
+            audit_flare_update(app, &snap, "flare_update_failed").await;
+            notify_flare_update(app, &snap).await;
+        }
+    } else if let Some(snap) = app.flare_update.update_job(job_id, |j| {
+        j.state = FlareUpdateState::Succeeded;
+        j.parity_ok = Some(true);
+        j.parity_mismatches.clear();
+        j.finished_at = Some(now_millis());
+    }) {
+        audit_flare_update(app, &snap, "flare_update_finished").await;
+        notify_flare_update(app, &snap).await;
+    }
+}
+
+/// Remove a stale source-build marker from `<home>/.local/bin/.chaldea-flare-built-sha` after a
+/// successful `release` upgrade so a subsequent source-mode verify does not report false
+/// `binary-modified` drift against an old source checkout.
+pub(super) fn unlink_stale_built_sha_marker(home: &std::path::Path) {
+    let marker = home.join(".local/bin/.chaldea-flare-built-sha");
+    let _ = fs::remove_file(marker);
+}
+
+/// Resolve target nodes for `release` channel operations.
+///
+/// When `OrbitWire` is available and `[maintenance].nodes` is empty, derives the cluster nodes
+/// directly from `orbit.toml` instead of relying on a cold `Store` or injecting `local_short`.
+/// In `start_update` (`reject_subset = true`), rejects a `[maintenance].nodes` configuration that
+/// omits any node present in `orbit.toml` because `flare orbit update` upgrades the entire cluster.
+fn resolve_release_target_nodes(
+    app: &App,
+    requested: &[String],
+    local_short: &str,
+    reject_subset: bool,
+) -> Result<(Vec<String>, Option<String>), MaintError> {
+    if requested.is_empty()
+        && let Some(wire) = app.flare.wire.as_ref().filter(|w| w.is_available())
+    {
+        let orbit_nodes = wire.cluster_node_names().map_err(|e| {
+            MaintError::Conflict(format!(
+                "cannot read Orbit cluster nodes from orbit.toml: {e}"
+            ))
+        })?;
+        if orbit_nodes.is_empty() {
+            return Err(MaintError::BadRequest(
+                "no cluster nodes configured in orbit.toml".into(),
+            ));
+        }
+        if app.config.maintenance.nodes.is_empty() {
+            let (peers, controller) = plan_node_order(&orbit_nodes, local_short);
+            if peers.is_empty() && controller.is_none() {
+                return Err(MaintError::BadRequest("no cluster nodes selected".into()));
+            }
+            return Ok((peers, controller));
+        }
+        if reject_subset {
+            let missing: Vec<&str> = orbit_nodes
+                .iter()
+                .filter(|on| {
+                    !app.config
+                        .maintenance
+                        .nodes
+                        .iter()
+                        .any(|mn| crate::sys::same_spark_node(on, mn))
+                })
+                .map(String::as_str)
+                .collect();
+            if !missing.is_empty() {
+                return Err(MaintError::BadRequest(format!(
+                    "release channel updates the entire Orbit cluster via `flare orbit update`, but [maintenance].nodes omits cluster node(s) {}; clear [maintenance].nodes or list all Orbit cluster nodes",
+                    missing.join(", ")
+                )));
+            }
+        }
+    }
+    resolve_target_nodes(app, requested, local_short)
+}
+
 /// Precheck `self_update == true` across all target nodes before starting a `release` upgrade.
-/// Uses cached `Store` `NodeAgentInfo` first, falling back to a direct Orbit wire `HELLO` probe
-/// when any target node lacks cached agent info and `OrbitWire` is available.
+/// Fails closed (`409 Conflict`) whenever any target node lacks positive `self_update == true`
+/// confirmation from cached `Store` `NodeAgentInfo` or a fresh Orbit wire `HELLO` probe.
 async fn precheck_release_self_update(
     app: &App,
     target_nodes: &[String],
@@ -379,6 +533,7 @@ async fn precheck_release_self_update(
 
     let mut unsupported = Vec::new();
     let mut unreachable = Vec::new();
+    let mut unverified = Vec::new();
     for node in target_nodes {
         if let Some(Some(agent)) = find_node_entry(&cached_agents, node) {
             if !agent.self_update {
@@ -394,8 +549,10 @@ async fn precheck_release_self_update(
                     }
                 }
                 Some(Err(err)) => unreachable.push(format!("{node} ({err})")),
-                None => {}
+                None => unverified.push(format!("{node} (not listed in orbit.toml)")),
             }
+        } else {
+            unverified.push(format!("{node} (no Orbit agent telemetry available)"));
         }
     }
 
@@ -411,7 +568,83 @@ async fn precheck_release_self_update(
             unreachable.join("; ")
         )));
     }
+    if !unverified.is_empty() {
+        return Err(MaintError::Conflict(format!(
+            "cannot verify self_update support on node(s): {} — ensure Orbit wire telemetry is available or switch the update channel to `source`",
+            unverified.join("; ")
+        )));
+    }
     Ok(())
+}
+
+const REMOTE_VERSION_AND_AGENT_CMD: &str = "ver=''; \
+    if [ -x \"$HOME/.local/bin/flare\" ]; then ver=\"$(\"$HOME/.local/bin/flare\" --version 2>/dev/null | head -n 1)\"; \
+    elif command -v flare >/dev/null 2>&1; then ver=\"$(flare --version 2>/dev/null | head -n 1)\"; fi; \
+    st='unknown'; \
+    if command -v systemctl >/dev/null 2>&1; then \
+      if systemctl --user is-active --quiet flare-agent.service 2>/dev/null; then st='active'; \
+      elif systemctl --user list-unit-files flare-agent.service 2>/dev/null | grep -q flare-agent; then \
+        st=\"$(systemctl --user is-active flare-agent.service 2>/dev/null || true)\"; \
+        [ -z \"$st\" ] && st='inactive'; \
+      fi; \
+    fi; \
+    printf 'VER=%s\\nAGENT=%s\\n' \"$ver\" \"$st\"";
+
+fn normalize_agent_state(raw: &str) -> String {
+    match raw.trim() {
+        "active" => "active".to_owned(),
+        "inactive" => "inactive".to_owned(),
+        "failed" => "failed".to_owned(),
+        "activating" => "activating".to_owned(),
+        "deactivating" => "deactivating".to_owned(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+pub(super) fn parse_fallback_probe_output(stdout: &str) -> FlareNodeParity {
+    let mut flare_version = None;
+    let mut agent_state = "unknown".to_owned();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("VER=") {
+            let clean = v.trim();
+            if !clean.is_empty() {
+                flare_version = Some(clean.to_owned());
+            }
+        } else if let Some(st) = trimmed.strip_prefix("AGENT=") {
+            agent_state = normalize_agent_state(st);
+        }
+    }
+    FlareNodeParity {
+        flare_version,
+        agent_state: Some(agent_state),
+        ..FlareNodeParity::default()
+    }
+}
+
+async fn probe_local_systemd_agent_state() -> String {
+    let mut cmd = Command::new("systemctl");
+    cmd.args(["--user", "is-active", "flare-agent.service"]);
+    if let Ok(crate::proc_runner::BoundedOutcome::Exited(out)) =
+        crate::proc_runner::run_bounded_output(cmd, Duration::from_secs(5), 4096).await
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let state = stdout.lines().next().map(str::trim).unwrap_or("");
+        if matches!(state, "active" | "failed" | "activating" | "deactivating") {
+            return state.to_owned();
+        }
+        if state == "inactive" {
+            let mut list_cmd = Command::new("systemctl");
+            list_cmd.args(["--user", "list-unit-files", "flare-agent.service"]);
+            if let Ok(crate::proc_runner::BoundedOutcome::Exited(lout)) =
+                crate::proc_runner::run_bounded_output(list_cmd, Duration::from_secs(5), 4096).await
+                && String::from_utf8_lossy(&lout.stdout).contains("flare-agent")
+            {
+                return "inactive".to_owned();
+            }
+        }
+    }
+    "unknown".to_owned()
 }
 
 async fn probe_node_flare_version_fallback(
@@ -422,31 +655,37 @@ async fn probe_node_flare_version_fallback(
 ) -> FlareNodeParity {
     if role == MaintRole::Controller {
         let ver = app.flare.version().await;
+        let agent_state = if ver.is_none() {
+            "unknown".to_owned()
+        } else if let Ok(ls) = app.flare.ls().await
+            && let Some(ls_node) = ls
+                .nodes
+                .iter()
+                .find(|n| crate::sys::same_spark_node(&n.name, node))
+        {
+            if ls_node.reachable {
+                "active".to_owned()
+            } else {
+                "unreachable".to_owned()
+            }
+        } else {
+            probe_local_systemd_agent_state().await
+        };
         return FlareNodeParity {
             flare_version: ver,
-            agent_state: Some("active".to_owned()),
+            agent_state: Some(agent_state),
             ..FlareNodeParity::default()
         };
     }
     let cands = candidate_targets(node, &app.config.ssh, orbit_addrs);
-    let remote_cmd = "if [ -x \"$HOME/.local/bin/flare\" ]; then \"$HOME/.local/bin/flare\" --version; else flare --version; fi";
     for target in cands {
-        let cmd = crate::ssh::build_peer_ssh_command(&target, remote_cmd, 5, false);
+        let cmd =
+            crate::ssh::build_peer_ssh_command(&target, REMOTE_VERSION_AND_AGENT_CMD, 5, false);
         if let Ok(crate::proc_runner::BoundedOutcome::Exited(out)) =
             crate::proc_runner::run_bounded_output(cmd, VERIFY_TIMEOUT, 16 * 1024).await
             && out.status.success()
         {
-            let ver = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            return FlareNodeParity {
-                flare_version: ver,
-                agent_state: Some("active".to_owned()),
-                ..FlareNodeParity::default()
-            };
+            return parse_fallback_probe_output(&String::from_utf8_lossy(&out.stdout));
         }
     }
     FlareNodeParity {
@@ -464,6 +703,7 @@ async fn collect_release_parity(
     all_nodes: &[(String, MaintRole)],
     orbit_addrs: &HashMap<String, String>,
     retry_for_restart: bool,
+    expected_norm: Option<&str>,
 ) -> (
     Vec<(String, MaintRole, FlareNodeParity)>,
     BTreeMap<String, FlareNodeParity>,
@@ -474,17 +714,38 @@ async fn collect_release_parity(
             None;
         for attempt in 0..attempts {
             if let Ok(map) = wire.probe_all_hellos().await {
-                let all_reached = all_nodes
-                    .iter()
-                    .all(|(n, _)| matches!(find_node_entry(&map, n), Some(Ok(_))));
+                let all_ready = all_nodes.iter().all(|(n, _)| {
+                    matches!(find_node_entry(&map, n), Some(Ok(hello)) if !retry_for_restart
+                    || expected_norm.is_none_or(|exp| {
+                        hello
+                            .cli_version
+                            .as_deref()
+                            .and_then(parity::normalize_release_version)
+                            .is_some_and(|v| v.eq_ignore_ascii_case(exp))
+                    }))
+                });
                 last_probe = Some(map);
-                if all_reached || attempt + 1 >= attempts {
+                if all_ready {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            if attempt + 1 < attempts {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
         let probed = last_probe.unwrap_or_default();
+        let probed_agents: Vec<(String, Option<crate::flare::NodeAgentInfo>)> = all_nodes
+            .iter()
+            .map(|(node, _)| {
+                let agent = match find_node_entry(&probed, node) {
+                    Some(Ok(hello)) => crate::flare::NodeAgentInfo::from_orbit_hello(hello),
+                    _ => None,
+                };
+                (node.clone(), agent)
+            })
+            .collect();
+        app.store.sync_node_agents(&probed_agents);
+
         let mut inputs = Vec::with_capacity(all_nodes.len());
         let mut map = BTreeMap::new();
         for (node, role) in all_nodes {
@@ -604,47 +865,27 @@ pub async fn start_update(
         None => saved.target_version.clone(),
     };
     let effective_update_recipes = req.update_recipes.unwrap_or(saved.update_recipes);
-    if !effective_update_recipes
-        && (req
-            .recipes_repo_url
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || req
-                .recipes_branch
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            || req
-                .recipes_dir
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()))
-    {
-        return Err(MaintError::BadRequest(
-            "recipes_repo_url/recipes_branch/recipes_dir overrides require update_recipes = true"
-                .into(),
-        ));
-    }
+    reject_overrides_when_disabled(
+        effective_update_recipes,
+        &[
+            req.recipes_repo_url.as_deref(),
+            req.recipes_branch.as_deref(),
+            req.recipes_dir.as_deref(),
+        ],
+        "recipes_repo_url/recipes_branch/recipes_dir overrides require update_recipes = true",
+    )?;
     let effective_update_diffusion = req
         .update_diffusion_recipes
         .unwrap_or(saved.update_diffusion_recipes);
-    if !effective_update_diffusion
-        && (req
-            .diffusion_recipes_repo_url
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || req
-                .diffusion_recipes_branch
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            || req
-                .diffusion_recipes_dir
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()))
-    {
-        return Err(MaintError::BadRequest(
-            "diffusion_recipes_repo_url/diffusion_recipes_branch/diffusion_recipes_dir overrides require update_diffusion_recipes = true"
-                .into(),
-        ));
-    }
+    reject_overrides_when_disabled(
+        effective_update_diffusion,
+        &[
+            req.diffusion_recipes_repo_url.as_deref(),
+            req.diffusion_recipes_branch.as_deref(),
+            req.diffusion_recipes_dir.as_deref(),
+        ],
+        "diffusion_recipes_repo_url/diffusion_recipes_branch/diffusion_recipes_dir overrides require update_diffusion_recipes = true",
+    )?;
     let merged = FlareUpdateSettings {
         enabled: saved.enabled,
         channel: effective_channel,
@@ -674,7 +915,11 @@ pub async fn start_update(
     let valid = validate_settings(&merged).map_err(MaintError::BadRequest)?;
 
     let local_short = hostname_short();
-    let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
+    let (peers, controller) = if valid.channel == FlareUpdateChannel::Release {
+        resolve_release_target_nodes(app, &req.nodes, &local_short, true)?
+    } else {
+        resolve_target_nodes(app, &req.nodes, &local_short)?
+    };
 
     let mut order = Vec::new();
     let mut nodes = BTreeMap::new();
@@ -868,14 +1113,16 @@ async fn run_fleet_flare_release_update(
     }
 
     let cmd = app.flare.orbit_update(target.target_version.as_deref());
-    let collected = Arc::new(Mutex::new(Vec::<String>::new()));
+    let last_non_empty = Arc::new(Mutex::new(None::<String>));
     let make_sink = |stream: &'static str| {
         let app_s = app.clone();
         let node_s = log_anchor.clone();
-        let col = collected.clone();
+        let last = last_non_empty.clone();
         move |line: String| {
-            if let Ok(mut buf) = col.lock() {
-                buf.push(line.clone());
+            if !line.trim().is_empty()
+                && let Ok(mut slot) = last.lock()
+            {
+                *slot = Some(line.clone());
             }
             app_s
                 .flare_update
@@ -890,10 +1137,15 @@ async fn run_fleet_flare_release_update(
         make_sink("stderr"),
     )
     .await;
-    let lines = collected.lock().map(|g| g.clone()).unwrap_or_default();
 
     match outcome {
         Ok(RunOutcome::Exited(status)) if status.success() => {
+            if controller.is_some()
+                && app.flare.program.file_name().and_then(|s| s.to_str()) == Some("flare")
+                && let Some(home) = crate::util::home_dir_opt()
+            {
+                unlink_stale_built_sha_marker(&home);
+            }
             app.flare_update.update_job(job_id, |j| {
                 for ns in j.nodes.values_mut() {
                     ns.status = FlareNodeStatus::Installed;
@@ -918,11 +1170,10 @@ async fn run_fleet_flare_release_update(
         }
         Ok(RunOutcome::Exited(status)) => {
             let code = status.code();
-            let tail = lines
-                .iter()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .cloned()
+            let tail = last_non_empty
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
                 .unwrap_or_else(|| format!("{cmd_label} exited with status {code:?}"));
             app.flare_update.update_job(job_id, |j| {
                 for ns in j.nodes.values_mut() {
@@ -947,12 +1198,8 @@ async fn run_fleet_flare_release_update(
         }
     }
 
-    // Refresh cached flare version, tool version cache, and Orbit listings immediately.
-    app.invalidate_flare_version().await;
-    app.tool_cache.invalidate("flare").await;
-    app.invalidate().await;
-
-    // Verify fleet release parity across all Sparks.
+    // Verify fleet release parity across all Sparks (retrying briefly while agents restart),
+    // then refresh cached flare version, tool cache, and Orbit listings once peers settle.
     app.flare_update.update_job(job_id, |j| {
         j.state = FlareUpdateState::Verifying;
         for ns in j.nodes.values_mut() {
@@ -960,15 +1207,27 @@ async fn run_fleet_flare_release_update(
         }
     });
 
-    let (parity_inputs, parity_map) =
-        collect_release_parity(&app, Some(job_id), &all_nodes, &orbit_addrs, true).await;
     let expected_norm = target
         .target_version
         .as_deref()
         .and_then(parity::normalize_release_version);
+    let (parity_inputs, parity_map) = collect_release_parity(
+        &app,
+        Some(job_id),
+        &all_nodes,
+        &orbit_addrs,
+        true,
+        expected_norm.as_deref(),
+    )
+    .await;
+
+    app.invalidate_flare_version().await;
+    app.tool_cache.invalidate("flare").await;
+    app.invalidate().await;
+
     for (node, parity) in &parity_map {
         let p = parity.clone();
-        let node_err = release_node_verify_error(&p, expected_norm.as_deref());
+        let node_err = parity::check_release_node_parity(&p, expected_norm.as_deref()).err();
         app.flare_update.update_job(job_id, |j| {
             if let Some(ns) = j.nodes.get_mut(node) {
                 ns.parity = p;
@@ -984,47 +1243,17 @@ async fn run_fleet_flare_release_update(
 
     let (parity_ok, mismatches) =
         compute_release_fleet_parity(&parity_inputs, target.target_version.as_deref());
-    let report = ParityReport {
-        checked_at: now_millis(),
-        channel: FlareUpdateChannel::Release,
+    finalize_verified_job(
+        &app,
+        job_id,
+        FlareUpdateChannel::Release,
+        all_nodes.iter().map(|(n, _)| n.clone()).collect(),
+        parity_map,
         parity_ok,
-        mismatches: mismatches.clone(),
-        order: all_nodes.iter().map(|(n, _)| n.clone()).collect(),
-        nodes: parity_map,
-        remote: None,
-    };
-    {
-        let mut guard = app
-            .flare_update
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.last_parity = Some(report);
-    }
-    app.flare_update.persist_latest();
-
-    if !parity_ok {
-        let err = mismatches.join("; ");
-        if let Some(snap) = app.flare_update.update_job(job_id, |j| {
-            j.state = FlareUpdateState::Failed;
-            j.any_failed = true;
-            j.parity_ok = Some(false);
-            j.parity_mismatches = mismatches;
-            j.error = Some(err.clone());
-            j.finished_at = Some(now_millis());
-        }) {
-            audit_flare_update(&app, &snap, "flare_update_failed").await;
-            notify_flare_update(&app, &snap).await;
-        }
-    } else if let Some(snap) = app.flare_update.update_job(job_id, |j| {
-        j.state = FlareUpdateState::Succeeded;
-        j.parity_ok = Some(true);
-        j.parity_mismatches.clear();
-        j.finished_at = Some(now_millis());
-    }) {
-        audit_flare_update(&app, &snap, "flare_update_finished").await;
-        notify_flare_update(&app, &snap).await;
-    }
+        mismatches,
+        Vec::new(),
+    )
+    .await;
 }
 
 async fn run_fleet_flare_update(
@@ -1390,51 +1619,17 @@ async fn run_fleet_flare_update(
         target.build_selene,
         target.install_agent,
     );
-    let report = ParityReport {
-        checked_at: now_millis(),
-        channel: FlareUpdateChannel::Source,
+    finalize_verified_job(
+        &app,
+        job_id,
+        FlareUpdateChannel::Source,
+        all_nodes.iter().map(|(n, _)| n.clone()).collect(),
+        parity_map,
         parity_ok,
-        mismatches: mismatches.clone(),
-        order: all_nodes.iter().map(|(n, _)| n.clone()).collect(),
-        nodes: parity_map,
-        remote: None,
-    };
-    {
-        let mut guard = app
-            .flare_update
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.last_parity = Some(report);
-    }
-    app.flare_update.persist_latest();
-
-    if !install_failed.is_empty() || !parity_ok {
-        let mut reasons = install_failed;
-        if !parity_ok {
-            reasons.extend(mismatches.clone());
-        }
-        let err = reasons.join("; ");
-        if let Some(snap) = app.flare_update.update_job(job_id, |j| {
-            j.state = FlareUpdateState::Failed;
-            j.any_failed = true;
-            j.parity_ok = Some(parity_ok);
-            j.parity_mismatches = mismatches;
-            j.error = Some(err.clone());
-            j.finished_at = Some(now_millis());
-        }) {
-            audit_flare_update(&app, &snap, "flare_update_failed").await;
-            notify_flare_update(&app, &snap).await;
-        }
-    } else if let Some(snap) = app.flare_update.update_job(job_id, |j| {
-        j.state = FlareUpdateState::Succeeded;
-        j.parity_ok = Some(true);
-        j.parity_mismatches.clear();
-        j.finished_at = Some(now_millis());
-    }) {
-        audit_flare_update(&app, &snap, "flare_update_finished").await;
-        notify_flare_update(&app, &snap).await;
-    }
+        mismatches,
+        install_failed,
+    )
+    .await;
 }
 
 async fn finish_failed(app: &App, job_id: u64, err: String) {
@@ -1538,139 +1733,97 @@ pub async fn verify_fleet_parity(
     let effective_channel = req.channel.unwrap_or(settings.channel);
     if effective_channel == FlareUpdateChannel::Release {
         let local_short = hostname_short();
-        let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
+        let (peers, controller) =
+            resolve_release_target_nodes(app, &req.nodes, &local_short, false)?;
         let orbit_addrs = load_orbit_addresses(app.config.effective_orbit_config());
         let mut all_nodes: Vec<(String, MaintRole)> =
             peers.into_iter().map(|n| (n, MaintRole::Peer)).collect();
         if let Some(ctrl) = controller {
             all_nodes.push((ctrl, MaintRole::Controller));
         }
-        let (inputs, nodes_map) =
-            collect_release_parity(app, None, &all_nodes, &orbit_addrs, false).await;
+        let expected_norm = settings
+            .target_version
+            .as_deref()
+            .and_then(parity::normalize_release_version);
+        let (inputs, nodes_map) = collect_release_parity(
+            app,
+            None,
+            &all_nodes,
+            &orbit_addrs,
+            false,
+            expected_norm.as_deref(),
+        )
+        .await;
         let (parity_ok, mismatches) =
             compute_release_fleet_parity(&inputs, settings.target_version.as_deref());
-        let report = ParityReport {
-            checked_at: now_millis(),
-            channel: FlareUpdateChannel::Release,
-            parity_ok,
-            mismatches,
-            order: all_nodes.into_iter().map(|(n, _)| n).collect(),
-            nodes: nodes_map,
-            remote: None,
-        };
-        {
-            let mut guard = app
-                .flare_update
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.last_parity = Some(report.clone());
-        }
-        app.flare_update.persist_latest();
+        let report = record_parity_report(
+            app,
+            ParityReport {
+                checked_at: now_millis(),
+                channel: FlareUpdateChannel::Release,
+                parity_ok,
+                mismatches,
+                order: all_nodes.into_iter().map(|(n, _)| n).collect(),
+                nodes: nodes_map,
+                remote: None,
+            },
+        );
         return Ok(report);
     }
 
-    let core_repo_url = match req
-        .core_repo_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(url) => {
-            validate_repo_url("core_repo_url", url).map_err(MaintError::BadRequest)?;
-            url.to_owned()
-        }
-        None => settings.core_repo_url.clone(),
-    };
-    let core_branch = match req
-        .core_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(br) => {
-            validate_branch_name("core_branch", br).map_err(MaintError::BadRequest)?;
-            br.to_owned()
-        }
-        None => settings.core_branch.clone(),
-    };
-    let recipes_repo_url = match req
-        .recipes_repo_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(url) => {
-            validate_repo_url("recipes_repo_url", url).map_err(MaintError::BadRequest)?;
-            url.to_owned()
-        }
-        None => settings.recipes_repo_url.clone(),
-    };
-    if !settings.update_recipes
-        && (req
-            .recipes_repo_url
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || req
-                .recipes_branch
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()))
-    {
-        return Err(MaintError::BadRequest(
-            "recipes_repo_url/recipes_branch overrides require update_recipes = true".into(),
-        ));
-    }
-    let recipes_branch = match req
-        .recipes_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(br) => {
-            validate_branch_name("recipes_branch", br).map_err(MaintError::BadRequest)?;
-            br.to_owned()
-        }
-        None => settings.recipes_branch.clone(),
-    };
-    if !settings.update_diffusion_recipes
-        && (req
-            .diffusion_recipes_repo_url
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || req
-                .diffusion_recipes_branch
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()))
-    {
-        return Err(MaintError::BadRequest(
-            "diffusion_recipes_repo_url/diffusion_recipes_branch overrides require update_diffusion_recipes = true"
-                .into(),
-        ));
-    }
-    let diffusion_recipes_repo_url = match req
-        .diffusion_recipes_repo_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(url) => {
-            validate_repo_url("diffusion_recipes_repo_url", url).map_err(MaintError::BadRequest)?;
-            url.to_owned()
-        }
-        None => settings.diffusion_recipes_repo_url.clone(),
-    };
-    let diffusion_recipes_branch = match req
-        .diffusion_recipes_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(br) => {
-            validate_branch_name("diffusion_recipes_branch", br).map_err(MaintError::BadRequest)?;
-            br.to_owned()
-        }
-        None => settings.diffusion_recipes_branch.clone(),
-    };
+    reject_overrides_when_disabled(
+        settings.update_recipes,
+        &[
+            req.recipes_repo_url.as_deref(),
+            req.recipes_branch.as_deref(),
+        ],
+        "recipes_repo_url/recipes_branch overrides require update_recipes = true",
+    )?;
+    reject_overrides_when_disabled(
+        settings.update_diffusion_recipes,
+        &[
+            req.diffusion_recipes_repo_url.as_deref(),
+            req.diffusion_recipes_branch.as_deref(),
+        ],
+        "diffusion_recipes_repo_url/diffusion_recipes_branch overrides require update_diffusion_recipes = true",
+    )?;
+
+    let core_repo_url = resolve_validated_override(
+        "core_repo_url",
+        req.core_repo_url.as_deref(),
+        &settings.core_repo_url,
+        validate_repo_url,
+    )?;
+    let core_branch = resolve_validated_override(
+        "core_branch",
+        req.core_branch.as_deref(),
+        &settings.core_branch,
+        validate_branch_name,
+    )?;
+    let recipes_repo_url = resolve_validated_override(
+        "recipes_repo_url",
+        req.recipes_repo_url.as_deref(),
+        &settings.recipes_repo_url,
+        validate_repo_url,
+    )?;
+    let recipes_branch = resolve_validated_override(
+        "recipes_branch",
+        req.recipes_branch.as_deref(),
+        &settings.recipes_branch,
+        validate_branch_name,
+    )?;
+    let diffusion_recipes_repo_url = resolve_validated_override(
+        "diffusion_recipes_repo_url",
+        req.diffusion_recipes_repo_url.as_deref(),
+        &settings.diffusion_recipes_repo_url,
+        validate_repo_url,
+    )?;
+    let diffusion_recipes_branch = resolve_validated_override(
+        "diffusion_recipes_branch",
+        req.diffusion_recipes_branch.as_deref(),
+        &settings.diffusion_recipes_branch,
+        validate_branch_name,
+    )?;
 
     let local_short = hostname_short();
     let (peers, controller) = resolve_target_nodes(app, &req.nodes, &local_short)?;
@@ -1815,49 +1968,19 @@ pub async fn verify_fleet_parity(
         None
     };
 
-    let report = ParityReport {
-        checked_at: now_millis(),
-        channel: FlareUpdateChannel::Source,
-        parity_ok,
-        mismatches,
-        order: all_nodes.into_iter().map(|(n, _)| n).collect(),
-        nodes: nodes_map,
-        remote,
-    };
-    {
-        let mut guard = app
-            .flare_update
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.last_parity = Some(report.clone());
-    }
-    app.flare_update.persist_latest();
+    let report = record_parity_report(
+        app,
+        ParityReport {
+            checked_at: now_millis(),
+            channel: FlareUpdateChannel::Source,
+            parity_ok,
+            mismatches,
+            order: all_nodes.into_iter().map(|(n, _)| n).collect(),
+            nodes: nodes_map,
+            remote,
+        },
+    );
     Ok(report)
-}
-
-fn release_node_verify_error(p: &FlareNodeParity, expected_norm: Option<&str>) -> Option<String> {
-    if p.agent_state.as_deref() != Some("active") {
-        return Some(format!(
-            "flare-agent is {}",
-            p.agent_state.as_deref().unwrap_or("unknown")
-        ));
-    }
-    let Some(ver) = p
-        .flare_version
-        .as_deref()
-        .and_then(parity::normalize_release_version)
-    else {
-        return Some("flare version missing or unreadable".to_owned());
-    };
-    if let Some(exp) = expected_norm
-        && !ver.eq_ignore_ascii_case(exp)
-    {
-        return Some(format!(
-            "installed flare version '{ver}' does not match target '{exp}'"
-        ));
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1865,13 +1988,16 @@ mod release_verify_tests {
     use super::*;
 
     #[test]
-    fn release_node_verify_error_flags_unreachable_missing_and_mismatched_nodes() {
+    fn check_release_node_parity_flags_unreachable_missing_and_mismatched_nodes() {
         let ok_node = FlareNodeParity {
             flare_version: Some("v0.7.11".into()),
             agent_state: Some("active".into()),
             ..Default::default()
         };
-        assert_eq!(release_node_verify_error(&ok_node, Some("0.7.11")), None);
+        assert_eq!(
+            parity::check_release_node_parity(&ok_node, Some("0.7.11")).as_deref(),
+            Ok("0.7.11")
+        );
 
         let unreachable = FlareNodeParity {
             flare_version: None,
@@ -1879,8 +2005,8 @@ mod release_verify_tests {
             ..Default::default()
         };
         assert!(
-            release_node_verify_error(&unreachable, Some("0.7.11"))
-                .expect("unreachable must fail")
+            parity::check_release_node_parity(&unreachable, Some("0.7.11"))
+                .expect_err("unreachable must fail")
                 .contains("unreachable")
         );
 
@@ -1890,8 +2016,8 @@ mod release_verify_tests {
             ..Default::default()
         };
         assert!(
-            release_node_verify_error(&missing_ver, None)
-                .expect("missing version must fail")
+            parity::check_release_node_parity(&missing_ver, None)
+                .expect_err("missing version must fail")
                 .contains("missing")
         );
 
@@ -1901,9 +2027,27 @@ mod release_verify_tests {
             ..Default::default()
         };
         assert!(
-            release_node_verify_error(&wrong_ver, Some("0.7.11"))
-                .expect("mismatched version must fail")
+            parity::check_release_node_parity(&wrong_ver, Some("0.7.11"))
+                .expect_err("mismatched version must fail")
                 .contains("does not match target")
         );
+    }
+
+    #[test]
+    fn parse_fallback_probe_output_reports_honest_agent_states() {
+        let active = parse_fallback_probe_output("VER=flare 0.7.11\nAGENT=active\n");
+        assert_eq!(active.flare_version.as_deref(), Some("flare 0.7.11"));
+        assert_eq!(active.agent_state.as_deref(), Some("active"));
+
+        let inactive = parse_fallback_probe_output("VER=flare 0.7.11\nAGENT=inactive\n");
+        assert_eq!(inactive.flare_version.as_deref(), Some("flare 0.7.11"));
+        assert_eq!(inactive.agent_state.as_deref(), Some("inactive"));
+
+        let failed = parse_fallback_probe_output("VER=flare 0.7.11\nAGENT=failed\n");
+        assert_eq!(failed.agent_state.as_deref(), Some("failed"));
+
+        let unknown = parse_fallback_probe_output("VER=\nAGENT=garbage\n");
+        assert_eq!(unknown.flare_version, None);
+        assert_eq!(unknown.agent_state.as_deref(), Some("unknown"));
     }
 }

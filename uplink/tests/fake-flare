@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-NODES = ["spark-0", "spark-1"]
+NODES = [n.strip() for n in os.environ.get("FAKE_FLARE_NODES", "spark-0,spark-1").split(",") if n.strip()]
 SAVED = {
     "mimo26f": "MiMo-V2.6-Flash-RL",
     "dsv4f": "DeepSeek-V4-Flash-Vision",
@@ -29,6 +29,10 @@ GPUS = {
     "spark-0": "GPU-75889e02-0b4d-9fb1-ecd7-dc31620c8965",
     "spark-1": "GPU-7d63b1d9-2fae-5860-562f-ac40978dc063",
 }
+
+
+def node_gpu(node):
+    return GPUS.get(node, f"GPU-{node}")
 PERIOD = float(os.environ.get("FAKE_FLARE_PERIOD", "1"))
 LOAD = float(os.environ.get("FAKE_FLARE_LOAD", "0.5"))
 
@@ -81,7 +85,7 @@ def ls_document(state):
         entry = {
             "name": node, "reachable": True, "groups": [
                 {"id": launch["id"], "name": launch["name"], "rank": rank,
-                 "core": f"/cores/{launch['name']}/model.safetensors", "gpus": [GPUS[node]],
+                 "core": f"/cores/{launch['name']}/model.safetensors", "gpus": [node_gpu(node)],
                  "running": launch["exit"] is None, "exit": launch["exit"],
                  "uptime_seconds": int(time.time() - launch["started"]),
                  "model": SAVED.get(launch["name"])}
@@ -114,7 +118,7 @@ def metrics_sample(state):
             serving = launch["exit"] is None and rank == 0 and age >= LOAD
             tokens = int(max(age - LOAD, 0) * 50)
             groups.append({
-                "id": launch["id"], "name": launch["name"], "rank": rank, "gpus": [GPUS[node]],
+                "id": launch["id"], "name": launch["name"], "rank": rank, "gpus": [node_gpu(node)],
                 "running": launch["exit"] is None, "exit": launch["exit"],
                 "uptime_seconds": int(age), "metrics_at": now if serving else None,
                 "metrics": {"prefill_tokens": tokens * 10, "generated_tokens": tokens,
@@ -125,7 +129,7 @@ def metrics_sample(state):
             })
         entry = {
             "name": node, "reachable": True, "at": now, "gpus_at": now,
-            "gpus": [{"index": 0, "uuid": GPUS[node], "name": "NVIDIA GB10", "revision": "gb10",
+            "gpus": [{"index": 0, "uuid": node_gpu(node), "name": "NVIDIA GB10", "revision": "gb10",
                       "memory_total": 130661068800,
                       "memory_free": 12000000000 if holder else 125000000000,
                       "utilization": 0, "memory_utilization": 0, "temperature": 50,

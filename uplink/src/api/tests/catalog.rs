@@ -3399,6 +3399,26 @@ async fn catalog_models_search_enforces_hardware_defaults_guards_flag_injection_
         "0 GPUs must omit --topology: {logged_0:?}"
     );
 
+    // 3b. On a 0-GPU store, `?topology=multi-host` and `?tp=2` (without `platform`) return 400.
+    for bad_0gpu_uri in [
+        "/api/catalog/models/search?topology=multi-host",
+        "/api/catalog/models/search?tp=2",
+        "/api/catalog/models/search?tp=2&topology=multi-host",
+    ] {
+        let (st, err) = get_json(&ta_0.router, bad_0gpu_uri, Some(&ta_0.key)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_0gpu_uri}: {err}");
+    }
+    // Specifying `platform` alongside `tp=2` on a 0-GPU store succeeds.
+    let (st, ok_0gpu) = get_json(
+        &ta_0.router,
+        "/api/catalog/models/search?platform=ad102&tp=2",
+        Some(&ta_0.key),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_0gpu}");
+    assert_eq!(ok_0gpu["platform"], "ad102");
+    assert_eq!(ok_0gpu["tensor_parallel"], 2);
+
     // 4. Pre-v0.7.11 fallback (`unrecognized subcommand 'search'`) returns 200 `{ supported: false }`.
     let ta_old = TestApp::builder("models-search-old")
         .dir(dir.join("old"))

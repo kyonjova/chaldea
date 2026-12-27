@@ -26,7 +26,7 @@ use tokio::sync::{Semaphore, broadcast, watch};
 
 use crate::api::App;
 use crate::config::write_atomic_json_0600;
-use crate::maint::{MaintError, MaintRole, resolve_target_nodes};
+use crate::maint::{MaintError, MaintRole, plan_node_order, resolve_target_nodes};
 use crate::proc_runner::{RunError, RunOutcome, run_streaming_split};
 use crate::ssh::{candidate_targets, load_orbit_addresses};
 use crate::sys::hostname_short;

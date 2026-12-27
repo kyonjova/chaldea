@@ -114,31 +114,26 @@ jobs:
           if [ "$REF_TYPE" != "tag" ]; then
             VERSION="dev-$(git rev-parse --short HEAD)"
           fi
-          STAGE_UPLINK="dist/stage-uplink"
-          STAGE_GATEWAY="dist/stage-gateway"
-          mkdir -p "$STAGE_UPLINK" "$STAGE_GATEWAY" dist/out
+          mkdir -p dist/out
 
-          install -m 0755 target/release/chaldea "$STAGE_UPLINK/chaldea"
-          install -m 0644 LICENSE "$STAGE_UPLINK/LICENSE"
-          install -m 0644 README.md "$STAGE_UPLINK/README.md"
-          install -m 0644 THIRD_PARTY_LICENSES/README.md "$STAGE_UPLINK/THIRD_PARTY_LICENSES.md"
-          UPLINK_TARBALL="chaldea-${VERSION}-${ARCH}.tar.gz"
-          tar -C "$STAGE_UPLINK" -czf "dist/out/${UPLINK_TARBALL}" chaldea LICENSE README.md THIRD_PARTY_LICENSES.md
-
-          install -m 0755 target/release/chaldea-gateway "$STAGE_GATEWAY/chaldea-gateway"
-          install -m 0644 LICENSE "$STAGE_GATEWAY/LICENSE"
-          install -m 0644 README.md "$STAGE_GATEWAY/README.md"
-          install -m 0644 THIRD_PARTY_LICENSES/README.md "$STAGE_GATEWAY/THIRD_PARTY_LICENSES.md"
-          GATEWAY_TARBALL="chaldea-gateway-${VERSION}-${ARCH}.tar.gz"
-          tar -C "$STAGE_GATEWAY" -czf "dist/out/${GATEWAY_TARBALL}" chaldea-gateway LICENSE README.md THIRD_PARTY_LICENSES.md
-
-          (
-            cd dist/out
-            sha256sum "${UPLINK_TARBALL}" > "${UPLINK_TARBALL}.sha256"
-            sha256sum "${GATEWAY_TARBALL}" > "${GATEWAY_TARBALL}.sha256"
-          )
+          for bin in chaldea chaldea-gateway; do
+            stage="dist/stage-${bin}"
+            mkdir -p "$stage/THIRD_PARTY_LICENSES"
+            install -m 0755 "target/release/${bin}" "$stage/${bin}"
+            install -m 0644 LICENSE "$stage/LICENSE"
+            install -m 0644 README.md "$stage/README.md"
+            install -m 0644 THIRD_PARTY_LICENSES/README.md "$stage/THIRD_PARTY_LICENSES.md"
+            install -m 0644 THIRD_PARTY_LICENSES/APACHE-2.0.txt "$stage/THIRD_PARTY_LICENSES/APACHE-2.0.txt"
+            tarball="${bin}-${VERSION}-${ARCH}.tar.gz"
+            tar -C "$stage" -czf "dist/out/${tarball}" \
+              "${bin}" LICENSE README.md THIRD_PARTY_LICENSES.md THIRD_PARTY_LICENSES/APACHE-2.0.txt
+            (
+              cd dist/out
+              sha256sum "${tarball}" > "${tarball}.sha256"
+            )
+          done
           ls -lh dist/out
-          cat "dist/out/${UPLINK_TARBALL}.sha256" "dist/out/${GATEWAY_TARBALL}.sha256"
+          cat dist/out/*.sha256
 
       - uses: actions/upload-artifact@v7
         with:

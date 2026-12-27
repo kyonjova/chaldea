@@ -222,13 +222,24 @@ impl OrbitWire {
         self.config_path().is_file() && self.key_path().is_file()
     }
 
-    fn load(&self) -> Result<LoadedOrbit, FlareError> {
+    fn load_orbit_file(&self) -> Result<OrbitFile, FlareError> {
         let cfg_path = self.config_path();
-        let key_path = self.key_path();
         let text = fs::read_to_string(&cfg_path)
             .map_err(|e| FlareError(format!("cannot read {}: {e}", cfg_path.display())))?;
-        let file: OrbitFile = toml::from_str(&text)
-            .map_err(|e| FlareError(format!("invalid {}: {e}", cfg_path.display())))?;
+        toml::from_str(&text)
+            .map_err(|e| FlareError(format!("invalid {}: {e}", cfg_path.display())))
+    }
+
+    /// Return the selected cluster's node names directly from `orbit.toml`.
+    pub fn cluster_node_names(&self) -> Result<Vec<String>, FlareError> {
+        let file = self.load_orbit_file()?;
+        let (_, nodes) = select_cluster(&file, self.cluster.as_deref())?;
+        Ok(nodes.into_iter().map(|n| n.name).collect())
+    }
+
+    fn load(&self) -> Result<LoadedOrbit, FlareError> {
+        let file = self.load_orbit_file()?;
+        let key_path = self.key_path();
         let key_hex = fs::read_to_string(&key_path)
             .map_err(|e| FlareError(format!("cannot read {}: {e}", key_path.display())))?;
         let controller_seed = unhex32(key_hex.trim())
@@ -1076,35 +1087,53 @@ pub(crate) mod tests {
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
 
-    /// Minimal encrypted Orbit responder advertising custom `NodeAgentInfo` fields in its `HELLO`
-    /// handshake (for end-to-end wire + release-channel tests).
-    pub(crate) fn spawn_mock_agent_with_hello(
+    #[derive(Clone)]
+    pub(crate) struct MockAgentPhase {
+        pub(crate) agent: Option<NodeAgentInfo>,
+        /// Maximum post-`HELLO` request frames served on this connection (`None` = serve until EOF).
+        pub(crate) max_frames: Option<usize>,
+    }
+
+    /// Parameterized encrypted Orbit responder for wire and release-channel tests.
+    /// Each entry in `phases` handles one matching-version connection with mutual X25519 +
+    /// Ed25519 + HKDF-SHA256 authentication, `FRAME_HELLO`, and `FRAME_STATUS`/`FRAME_METRICS`.
+    pub(crate) fn spawn_mock_agent_sequence(
         expected_version: u32,
         node_seed: [u8; 32],
         controller_pk: [u8; 32],
         node_name: String,
-        agent: Option<NodeAgentInfo>,
-        accepts: usize,
+        phases: Vec<MockAgentPhase>,
+        rich_payloads: bool,
     ) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let node_kp = Ed25519KeyPair::from_seed_unchecked(&node_seed).unwrap();
-            for _ in 0..accepts {
+            let npk = node_kp.public_key().as_ref();
+            let mut phase_iter = phases.into_iter().peekable();
+            let mut rejected = 0usize;
+            while phase_iter.peek().is_some() {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
                 let mut msg1 = [0u8; 44];
-                if stream.read_exact(&mut msg1).is_err() {
-                    continue;
-                }
-                if &msg1[..8] != MAGIC {
+                if stream.read_exact(&mut msg1).is_err() || &msg1[..8] != MAGIC {
+                    rejected += 1;
+                    if rejected > 32 {
+                        break;
+                    }
                     continue;
                 }
                 let ver = u32::from_le_bytes(msg1[8..12].try_into().unwrap());
                 if ver != expected_version {
+                    // Reject mismatched protocol version by closing connection without consuming phase.
+                    rejected += 1;
+                    if rejected > 32 {
+                        break;
+                    }
                     continue;
                 }
+                let phase = phase_iter.next().unwrap();
                 let peer_eph = &msg1[12..44];
                 let rng = ring::rand::SystemRandom::new();
                 let my_eph = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
@@ -1132,123 +1161,6 @@ pub(crate) mod tests {
                 let mut recv = Direction::new(&i2r).unwrap();
                 let mut send = Direction::new(&r2i).unwrap();
 
-                let npk = node_kp.public_key().as_ref();
-                let auth_msg = [b"responder".as_slice(), &ephemerals, npk].concat();
-                let sig = node_kp.sign(&auth_msg);
-                let proof2 = [npk, sig.as_ref()].concat();
-                let record2 = send.seal(&proof2).unwrap();
-                write_record(&mut stream, &record2).unwrap();
-
-                let record3 = read_record(&mut stream).unwrap();
-                let proof3 = recv.open(record3).unwrap();
-                assert_eq!(&proof3[..32], &controller_pk);
-
-                let mut sess = OrbitSession {
-                    stream,
-                    send,
-                    receive: recv,
-                    peer_hello: OrbitHello::controller(
-                        expected_version,
-                        node_name.clone(),
-                        hex_bytes(npk),
-                    ),
-                };
-                let Ok((hello_tag, _)) = sess.read_frame() else {
-                    continue;
-                };
-                assert_eq!(hello_tag, FRAME_HELLO);
-                let agent_hello = OrbitHello {
-                    version: expected_version,
-                    kind: "node".to_owned(),
-                    name: node_name.clone(),
-                    public_key: hex_bytes(npk),
-                    controllers_revision: 1,
-                    free_bytes: 1_000_000,
-                    download_progress: true,
-                    roce_hairpin: true,
-                    cli_version: agent.as_ref().and_then(|a| a.cli_version.clone()),
-                    os: agent.as_ref().and_then(|a| a.os.clone()),
-                    arch: agent.as_ref().and_then(|a| a.arch.clone()),
-                    instance_id: agent.as_ref().and_then(|a| a.instance_id.clone()),
-                    self_update: agent.as_ref().is_some_and(|a| a.self_update),
-                    roce_transport: agent.as_ref().is_some_and(|a| a.roce_transport),
-                };
-                let _ = sess.write_frame(FRAME_HELLO, &serde_json::to_vec(&agent_hello).unwrap());
-                while let Ok((tag, _)) = sess.read_frame() {
-                    let reply = match tag {
-                        FRAME_STATUS => serde_json::json!({
-                            "free_bytes": 1_000_000u64,
-                            "groups": [],
-                            "cores": []
-                        }),
-                        FRAME_METRICS => serde_json::json!({
-                            "gpus": [],
-                            "groups": []
-                        }),
-                        _ => serde_json::json!({}),
-                    };
-                    let _ = sess.write_frame(FRAME_OK, reply.to_string().as_bytes());
-                }
-            }
-        });
-        addr
-    }
-
-    /// Minimal encrypted Orbit responder speaking `expected_version` for end-to-end wire tests.
-    fn spawn_mock_agent(
-        expected_version: u32,
-        node_seed: [u8; 32],
-        controller_pk: [u8; 32],
-        accepts: usize,
-    ) -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let node_kp = Ed25519KeyPair::from_seed_unchecked(&node_seed).unwrap();
-            for _ in 0..accepts {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                let mut msg1 = [0u8; 44];
-                if stream.read_exact(&mut msg1).is_err() {
-                    continue;
-                }
-                if &msg1[..8] != MAGIC {
-                    continue;
-                }
-                let ver = u32::from_le_bytes(msg1[8..12].try_into().unwrap());
-                if ver != expected_version {
-                    // Reject mismatched protocol version by closing connection.
-                    continue;
-                }
-                let peer_eph = &msg1[12..44];
-                let rng = ring::rand::SystemRandom::new();
-                let my_eph = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
-                let my_pub = my_eph.compute_public_key().unwrap();
-                stream.write_all(my_pub.as_ref()).unwrap();
-
-                let shared = agreement::agree_ephemeral(
-                    my_eph,
-                    &agreement::UnparsedPublicKey::new(&X25519, peer_eph),
-                    |s| s.to_vec(),
-                )
-                .unwrap();
-                let ephemerals = sha256_parts(&[&msg1, my_pub.as_ref()]);
-                let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &ephemerals).extract(&shared);
-                let mut i2r = [0u8; 32];
-                let mut r2i = [0u8; 32];
-                prk.expand(&[b"flare-fleet initiator"], Len(32))
-                    .unwrap()
-                    .fill(&mut i2r)
-                    .unwrap();
-                prk.expand(&[b"flare-fleet responder"], Len(32))
-                    .unwrap()
-                    .fill(&mut r2i)
-                    .unwrap();
-                let mut recv = Direction::new(&i2r).unwrap();
-                let mut send = Direction::new(&r2i).unwrap();
-
-                let npk = node_kp.public_key().as_ref();
                 let auth_msg = [b"responder".as_slice(), &ephemerals, npk].concat();
                 let sig = node_kp.sign(&auth_msg);
                 let proof2 = [npk, sig.as_ref()].concat();
@@ -1271,7 +1183,7 @@ pub(crate) mod tests {
                     receive: recv,
                     peer_hello: OrbitHello::controller(
                         expected_version,
-                        "spark-0".to_owned(),
+                        node_name.clone(),
                         hex_bytes(npk),
                     ),
                 };
@@ -1285,80 +1197,150 @@ pub(crate) mod tests {
                 let agent_hello = OrbitHello {
                     version: expected_version,
                     kind: "node".to_owned(),
-                    name: "spark-0".to_owned(),
+                    name: node_name.clone(),
                     public_key: hex_bytes(npk),
                     controllers_revision: 1,
                     free_bytes: 1_000_000,
                     download_progress: true,
                     roce_hairpin: true,
-                    cli_version: None,
-                    os: None,
-                    arch: None,
-                    instance_id: None,
-                    self_update: false,
-                    roce_transport: false,
+                    cli_version: phase.agent.as_ref().and_then(|a| a.cli_version.clone()),
+                    os: phase.agent.as_ref().and_then(|a| a.os.clone()),
+                    arch: phase.agent.as_ref().and_then(|a| a.arch.clone()),
+                    instance_id: phase.agent.as_ref().and_then(|a| a.instance_id.clone()),
+                    self_update: phase.agent.as_ref().is_some_and(|a| a.self_update),
+                    roce_transport: phase.agent.as_ref().is_some_and(|a| a.roce_transport),
                 };
                 let _ = sess.write_frame(FRAME_HELLO, &serde_json::to_vec(&agent_hello).unwrap());
-                while let Ok((tag, _)) = sess.read_frame() {
-                    let reply = match tag {
-                        FRAME_STATUS => serde_json::json!({
-                            "free_bytes": 1_395_673_260_032u64,
-                            "groups": [{
-                                "id": "glm53f-20261204T000000Z-abcd",
-                                "name": "glm53f",
-                                "rank": 0,
-                                "running": true,
-                                "exit": null,
-                                "uptime_seconds": 42
-                            }],
-                            "cores": [{
-                                "name": "core-1",
-                                "files": [{"name": "model.safetensors", "size": 1000}],
-                                "verified": true,
-                                "bytes": 1024
-                            }]
-                        }),
-                        FRAME_METRICS => serde_json::json!({
-                            "gpus": [{
-                                "index": 0,
-                                "name": "NVIDIA GB10",
-                                "revision": "gb10",
-                                "memory_total": 130_661_068_800u64,
-                                "memory_free": 11_186_102_272u64,
-                                "utilization": 75,
-                                "memory_utilization": 60,
-                                "temperature": 59,
-                                "clock_mhz": 2340,
-                                "group": "glm53f-20261204T000000Z-abcd"
-                            }],
-                            "groups": [{
-                                "id": "glm53f-20261204T000000Z-abcd",
-                                "name": "glm53f",
-                                "rank": 0,
-                                "running": true,
-                                "exit": null,
-                                "uptime_seconds": 42,
-                                "metrics_at": 1795048030000u64,
-                                "metrics": {
-                                    "prefill_tokens": 5000,
-                                    "generated_tokens": 1200,
-                                    "active": 1,
-                                    "pending": 0,
-                                    "completed": 7,
-                                    "total_pages": 4096,
-                                    "free_pages": 1024,
-                                    "cached_pages": 2048,
-                                    "page_tokens": 256
-                                }
-                            }]
-                        }),
-                        _ => serde_json::json!({}),
+                let mut served = 0usize;
+                while phase.max_frames.is_none_or(|limit| served < limit) {
+                    let Ok((tag, _)) = sess.read_frame() else {
+                        break;
+                    };
+                    served += 1;
+                    let reply = if rich_payloads {
+                        match tag {
+                            FRAME_STATUS => serde_json::json!({
+                                "free_bytes": 1_395_673_260_032u64,
+                                "groups": [{
+                                    "id": "glm53f-20261204T000000Z-abcd",
+                                    "name": "glm53f",
+                                    "rank": 0,
+                                    "running": true,
+                                    "exit": null,
+                                    "uptime_seconds": 42
+                                }],
+                                "cores": [{
+                                    "name": "core-1",
+                                    "files": [{"name": "model.safetensors", "size": 1000}],
+                                    "verified": true,
+                                    "bytes": 1024
+                                }]
+                            }),
+                            FRAME_METRICS => serde_json::json!({
+                                "gpus": [{
+                                    "index": 0,
+                                    "name": "NVIDIA GB10",
+                                    "revision": "gb10",
+                                    "memory_total": 130_661_068_800u64,
+                                    "memory_free": 11_186_102_272u64,
+                                    "utilization": 75,
+                                    "memory_utilization": 60,
+                                    "temperature": 59,
+                                    "clock_mhz": 2340,
+                                    "group": "glm53f-20261204T000000Z-abcd"
+                                }],
+                                "groups": [{
+                                    "id": "glm53f-20261204T000000Z-abcd",
+                                    "name": "glm53f",
+                                    "rank": 0,
+                                    "running": true,
+                                    "exit": null,
+                                    "uptime_seconds": 42,
+                                    "metrics_at": 1795048030000u64,
+                                    "metrics": {
+                                        "prefill_tokens": 5000,
+                                        "generated_tokens": 1200,
+                                        "active": 1,
+                                        "pending": 0,
+                                        "completed": 7,
+                                        "total_pages": 4096,
+                                        "free_pages": 1024,
+                                        "cached_pages": 2048,
+                                        "page_tokens": 256
+                                    }
+                                }]
+                            }),
+                            _ => serde_json::json!({}),
+                        }
+                    } else {
+                        match tag {
+                            FRAME_STATUS => serde_json::json!({
+                                "free_bytes": 1_000_000u64,
+                                "groups": [],
+                                "cores": []
+                            }),
+                            FRAME_METRICS => serde_json::json!({
+                                "gpus": [],
+                                "groups": []
+                            }),
+                            _ => serde_json::json!({}),
+                        }
                     };
                     let _ = sess.write_frame(FRAME_OK, reply.to_string().as_bytes());
                 }
             }
         });
         addr
+    }
+
+    /// Minimal encrypted Orbit responder advertising custom `NodeAgentInfo` fields in its `HELLO`
+    /// handshake (for end-to-end wire + release-channel tests).
+    pub(crate) fn spawn_mock_agent_with_hello(
+        expected_version: u32,
+        node_seed: [u8; 32],
+        controller_pk: [u8; 32],
+        node_name: String,
+        agent: Option<NodeAgentInfo>,
+        accepts: usize,
+    ) -> std::net::SocketAddr {
+        spawn_mock_agent_sequence(
+            expected_version,
+            node_seed,
+            controller_pk,
+            node_name,
+            vec![
+                MockAgentPhase {
+                    agent,
+                    max_frames: None,
+                };
+                accepts
+            ],
+            false,
+        )
+    }
+
+    /// Minimal encrypted Orbit responder speaking `expected_version` with rich status/metrics
+    /// fixtures for end-to-end wire tests.
+    fn spawn_mock_agent(
+        expected_version: u32,
+        node_seed: [u8; 32],
+        controller_pk: [u8; 32],
+        accepts: usize,
+    ) -> std::net::SocketAddr {
+        spawn_mock_agent_sequence(
+            expected_version,
+            node_seed,
+            controller_pk,
+            "spark-0".to_owned(),
+            vec![
+                MockAgentPhase {
+                    agent: None,
+                    max_frames: None,
+                };
+                accepts
+            ],
+            true,
+        )
     }
 
     #[tokio::test]
@@ -1628,106 +1610,42 @@ pub(crate) mod tests {
         let node_pk_hex = hex_bytes(node_kp.public_key().as_ref());
 
         // First connection serves v0.7.11 (inst-1) and drops after one metrics frame;
-        // second connection serves v0.7.12 (inst-2) to simulate an agent restart/upgrade.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let node_kp = Ed25519KeyPair::from_seed_unchecked(&node_seed).unwrap();
-            let npk = node_kp.public_key().as_ref();
-            let phases = [
-                ("0.7.11", "inst-1", true, true, 1usize),
-                ("0.7.12", "inst-2", true, true, 1usize),
-                ("0.7.12", "inst-2", true, true, 1usize),
-                ("0.7.12", "inst-2", true, true, 0usize),
-            ];
-            for (ver_str, inst_str, self_upd, roce, max_frames) in phases {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                let mut msg1 = [0u8; 44];
-                if stream.read_exact(&mut msg1).is_err() {
-                    continue;
-                }
-                let ver = u32::from_le_bytes(msg1[8..12].try_into().unwrap());
-                let peer_eph = &msg1[12..44];
-                let rng = ring::rand::SystemRandom::new();
-                let my_eph = EphemeralPrivateKey::generate(&X25519, &rng).unwrap();
-                let my_pub = my_eph.compute_public_key().unwrap();
-                stream.write_all(my_pub.as_ref()).unwrap();
-                let shared = agreement::agree_ephemeral(
-                    my_eph,
-                    &agreement::UnparsedPublicKey::new(&X25519, peer_eph),
-                    |s| s.to_vec(),
-                )
-                .unwrap();
-                let ephemerals = sha256_parts(&[&msg1, my_pub.as_ref()]);
-                let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &ephemerals).extract(&shared);
-                let mut i2r = [0u8; 32];
-                let mut r2i = [0u8; 32];
-                prk.expand(&[b"flare-fleet initiator"], Len(32))
-                    .unwrap()
-                    .fill(&mut i2r)
-                    .unwrap();
-                prk.expand(&[b"flare-fleet responder"], Len(32))
-                    .unwrap()
-                    .fill(&mut r2i)
-                    .unwrap();
-                let mut recv = Direction::new(&i2r).unwrap();
-                let mut send = Direction::new(&r2i).unwrap();
-                let auth_msg = [b"responder".as_slice(), &ephemerals, npk].concat();
-                let sig = node_kp.sign(&auth_msg);
-                let proof2 = [npk, sig.as_ref()].concat();
-                let record2 = send.seal(&proof2).unwrap();
-                write_record(&mut stream, &record2).unwrap();
-                let record3 = read_record(&mut stream).unwrap();
-                let proof3 = recv.open(record3).unwrap();
-                assert_eq!(&proof3[..32], &controller_pk);
-
-                let mut sess = OrbitSession {
-                    stream,
-                    send,
-                    receive: recv,
-                    peer_hello: OrbitHello::controller(ver, "spark-0".into(), hex_bytes(npk)),
-                };
-                let (hello_tag, _) = sess.read_frame().unwrap();
-                assert_eq!(hello_tag, FRAME_HELLO);
-                let agent_hello = OrbitHello {
-                    version: ver,
-                    kind: "node".to_owned(),
-                    name: "spark-0".to_owned(),
-                    public_key: hex_bytes(npk),
-                    controllers_revision: 2,
-                    free_bytes: 1_000_000,
-                    download_progress: true,
-                    roce_hairpin: true,
-                    cli_version: Some(ver_str.to_owned()),
-                    os: Some("linux".to_owned()),
-                    arch: Some("aarch64".to_owned()),
-                    instance_id: Some(inst_str.to_owned()),
-                    self_update: self_upd,
-                    roce_transport: roce,
-                };
-                let _ = sess.write_frame(FRAME_HELLO, &serde_json::to_vec(&agent_hello).unwrap());
-                for _ in 0..max_frames {
-                    let Ok((tag, _)) = sess.read_frame() else {
-                        break;
-                    };
-                    let reply = match tag {
-                        FRAME_STATUS => serde_json::json!({
-                            "free_bytes": 512,
-                            "groups": [],
-                            "cores": []
-                        }),
-                        FRAME_METRICS => serde_json::json!({
-                            "gpus": [],
-                            "groups": []
-                        }),
-                        _ => serde_json::json!({}),
-                    };
-                    let _ = sess.write_frame(FRAME_OK, reply.to_string().as_bytes());
-                }
-            }
-        });
+        // subsequent connections serve v0.7.12 (inst-2) to simulate an agent restart/upgrade.
+        let mk_agent = |ver: &str, inst: &str| {
+            Some(NodeAgentInfo {
+                cli_version: Some(ver.to_owned()),
+                os: Some("linux".to_owned()),
+                arch: Some("aarch64".to_owned()),
+                instance_id: Some(inst.to_owned()),
+                self_update: true,
+                roce_transport: true,
+            })
+        };
+        let addr = spawn_mock_agent_sequence(
+            7,
+            node_seed,
+            controller_pk,
+            "spark-0".to_owned(),
+            vec![
+                MockAgentPhase {
+                    agent: mk_agent("0.7.11", "inst-1"),
+                    max_frames: Some(1),
+                },
+                MockAgentPhase {
+                    agent: mk_agent("0.7.12", "inst-2"),
+                    max_frames: Some(1),
+                },
+                MockAgentPhase {
+                    agent: mk_agent("0.7.12", "inst-2"),
+                    max_frames: Some(1),
+                },
+                MockAgentPhase {
+                    agent: mk_agent("0.7.12", "inst-2"),
+                    max_frames: Some(0),
+                },
+            ],
+            false,
+        );
 
         let dir = std::env::temp_dir().join(format!(
             "chaldea-orbit-hello-reconnect-{}",

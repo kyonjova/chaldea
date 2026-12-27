@@ -196,7 +196,7 @@ pub(super) fn extract_hotswap_caller(
     }
 }
 
-fn is_hop_by_hop_or_stripped(name: &str) -> bool {
+pub(super) fn is_hop_by_hop_or_stripped(name: &str) -> bool {
     chaldea_prism::headers::is_hop_by_hop_header(name)
         || chaldea_prism::headers::is_request_framing_header(name)
         || chaldea_prism::headers::is_browser_origin_header(name)
@@ -1312,115 +1312,14 @@ async fn try_buffer_upstream_body_inner(
 /// Read a bounded upstream JSON body (supporting `Content-Length`, `Transfer-Encoding: chunked`,
 /// and close-delimited responses) without risking unbounded memory allocation.
 pub(super) async fn read_upstream_body_bounded(
-    mut upstream: UpstreamHttpResponse,
+    upstream: UpstreamHttpResponse,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    if matches!(
-        upstream.status,
-        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
-    ) {
-        return Ok(Vec::new());
-    }
-    if upstream.is_chunked {
-        let mut buf = upstream.leftover;
-        let mut out = Vec::new();
-        let mut scratch = [0u8; 4096];
-        loop {
-            let line_end = loop {
-                if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
-                    break pos;
-                }
-                if buf.len() > MAX_CHUNK_LINE_BYTES {
-                    return Err("upstream chunk size line exceeded 4 KiB".into());
-                }
-                let n = upstream
-                    .stream
-                    .read(&mut scratch)
-                    .await
-                    .map_err(|e| format!("upstream read error: {e}"))?;
-                if n == 0 {
-                    return Err("upstream closed before chunked body completed".into());
-                }
-                buf.extend_from_slice(&scratch[..n]);
-            };
-            let hex = String::from_utf8_lossy(&buf[..line_end])
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            let size = usize::from_str_radix(&hex, 16)
-                .map_err(|_| "malformed upstream chunk size".to_owned())?;
-            buf.drain(..line_end + 2);
-            if size == 0 {
-                return Ok(out);
-            }
-            if out.len().saturating_add(size) > max_bytes {
-                return Err(format!("upstream body exceeded {max_bytes} bytes"));
-            }
-            while buf.len() < size + 2 {
-                let n = upstream
-                    .stream
-                    .read(&mut scratch)
-                    .await
-                    .map_err(|e| format!("upstream read error: {e}"))?;
-                if n == 0 {
-                    return Err("upstream closed mid-chunk".into());
-                }
-                buf.extend_from_slice(&scratch[..n]);
-            }
-            if &buf[size..size + 2] != b"\r\n" {
-                return Err("malformed chunk terminator".into());
-            }
-            out.extend_from_slice(&buf[..size]);
-            buf.drain(..size + 2);
+    match try_buffer_upstream_body_inner(upstream, max_bytes).await? {
+        BufferedOrSpilled::Buffered(bytes) => Ok(bytes),
+        BufferedOrSpilled::Spilled { .. } => {
+            Err(format!("upstream body exceeded {max_bytes} bytes"))
         }
-    }
-
-    if let Some(expected) = upstream.content_length {
-        if expected > max_bytes as u64 {
-            return Err(format!("upstream body exceeded {max_bytes} bytes"));
-        }
-        let target = expected as usize;
-        let mut out = upstream.leftover;
-        if out.len() > target {
-            out.truncate(target);
-            return Ok(out);
-        }
-        let mut scratch = [0u8; 4096];
-        while out.len() < target {
-            let need = (target - out.len()).min(scratch.len());
-            let n = upstream
-                .stream
-                .read(&mut scratch[..need])
-                .await
-                .map_err(|e| format!("upstream read error: {e}"))?;
-            if n == 0 {
-                return Err("upstream closed before Content-Length completed".into());
-            }
-            out.extend_from_slice(&scratch[..n]);
-        }
-        return Ok(out);
-    }
-
-    let mut out = upstream.leftover;
-    if out.len() > max_bytes {
-        return Err(format!("upstream body exceeded {max_bytes} bytes"));
-    }
-    let mut scratch = [0u8; 4096];
-    loop {
-        let n = upstream
-            .stream
-            .read(&mut scratch)
-            .await
-            .map_err(|e| format!("upstream read error: {e}"))?;
-        if n == 0 {
-            return Ok(out);
-        }
-        if out.len().saturating_add(n) > max_bytes {
-            return Err(format!("upstream body exceeded {max_bytes} bytes"));
-        }
-        out.extend_from_slice(&scratch[..n]);
     }
 }
 

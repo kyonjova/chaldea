@@ -15,8 +15,8 @@ use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 
 use super::proxy::{
-    RouteKind, extract_hotswap_caller, parse_upstream_http_url, rank_active_alias_targets,
-    rank_post_wake_targets, rank_targets, upstream_request_target,
+    RouteKind, extract_hotswap_caller, is_hop_by_hop_or_stripped, parse_upstream_http_url,
+    rank_active_alias_targets, rank_post_wake_targets, rank_targets, upstream_request_target,
 };
 use super::*;
 
@@ -29,10 +29,7 @@ pub(super) use chaldea_prism::grpc::{
     GRPC_STATUS_RESOURCE_EXHAUSTED, GRPC_STATUS_UNAUTHENTICATED, GRPC_STATUS_UNAVAILABLE,
     GRPC_STATUS_UNIMPLEMENTED, GrpcFramePeek, is_grpc_content_type, peek_grpc_frame,
 };
-use chaldea_prism::headers::{
-    HEADER_CHALDEA_GROUP, HEADER_CHALDEA_MODEL, is_browser_origin_header, is_hop_by_hop_header,
-    is_request_framing_header,
-};
+use chaldea_prism::headers::{HEADER_CHALDEA_GROUP, HEADER_CHALDEA_MODEL, is_hop_by_hop_header};
 use chaldea_prism::proto::{
     is_valid_continuation_id, peek_create_response_id, peek_request_continuation_id,
 };
@@ -191,15 +188,6 @@ async fn http_error_response_to_grpc(resp: Response) -> Response {
 }
 
 // ---- RPC header filtering & routing ----
-
-fn is_stripped_grpc_request_header(name: &str) -> bool {
-    is_hop_by_hop_header(name)
-        || is_request_framing_header(name)
-        || is_browser_origin_header(name)
-        || name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("x-api-key")
-        || name.eq_ignore_ascii_case(HEADER_CHALDEA_MODEL)
-}
 
 fn is_stripped_grpc_response_header(name: &str) -> bool {
     is_hop_by_hop_header(name) || name.eq_ignore_ascii_case(HEADER_CHALDEA_GROUP)
@@ -577,6 +565,44 @@ impl HttpBody for ReplayGrpcBody {
     }
 }
 
+/// Upstream HTTP/2 request body shared across streaming (`ReplayGrpcBody`) and unary
+/// (`Full<Bytes>`) gRPC RPCs so both share one `h2c` handshake and dispatch path.
+enum GrpcUpstreamBody {
+    Streaming(ReplayGrpcBody),
+    Unary(Full<Bytes>),
+}
+
+impl HttpBody for GrpcUpstreamBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Streaming(body) => Pin::new(body).poll_frame(cx),
+            Self::Unary(body) => Pin::new(body)
+                .poll_frame(cx)
+                .map_err(|never| match never {}),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Streaming(_) => false,
+            Self::Unary(body) => body.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match self {
+            Self::Streaming(_) => http_body::SizeHint::default(),
+            Self::Unary(body) => body.size_hint(),
+        }
+    }
+}
+
 /// Abort-on-drop wrapper for the upstream HTTP/2 connection driver task so abrupt client
 /// disconnects immediately tear down the upstream stream and release `ActiveStreamGuard`.
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -801,7 +827,7 @@ fn build_upstream_grpc_request<B>(
     let mut has_content_type = false;
     for (k, v) in incoming_headers {
         let name = k.as_str();
-        if is_stripped_grpc_request_header(name) {
+        if is_hop_by_hop_or_stripped(name) {
             continue;
         }
         if name.eq_ignore_ascii_case("content-type") {
@@ -891,6 +917,46 @@ fn build_downstream_grpc_response<S: Unpin + Send + 'static>(
     resp
 }
 
+enum InitialGrpcPayload {
+    Streaming(FirstGrpcFrame),
+    Unary(Bytes),
+}
+
+fn extract_pinned_continuation_id(
+    rpc: ContinuationRpc,
+    frame_bytes: &[u8],
+) -> Result<Option<String>, Box<Response>> {
+    match rpc {
+        ContinuationRpc::Append
+        | ContinuationRpc::GetContinuation
+        | ContinuationRpc::DeleteContinuation => match peek_grpc_frame(frame_bytes) {
+            Some(GrpcFramePeek::Uncompressed(msg)) => {
+                match peek_request_continuation_id(rpc, msg) {
+                    Some(id) => Ok(Some(id)),
+                    None => Err(Box::new(grpc_error_response(
+                        GRPC_STATUS_NOT_FOUND,
+                        "continuation not found",
+                    ))),
+                }
+            }
+            Some(GrpcFramePeek::Compressed) => Ok(None),
+            None => Err(Box::new(grpc_error_response(
+                GRPC_STATUS_INVALID_ARGUMENT,
+                "malformed gRPC request frame",
+            ))),
+        },
+        ContinuationRpc::Session => match peek_grpc_frame(frame_bytes) {
+            Some(GrpcFramePeek::Uncompressed(msg)) => Ok(peek_request_continuation_id(rpc, msg)),
+            Some(GrpcFramePeek::Compressed) => Ok(None),
+            None => Err(Box::new(grpc_error_response(
+                GRPC_STATUS_INVALID_ARGUMENT,
+                "malformed initial gRPC frame",
+            ))),
+        },
+        ContinuationRpc::GetCapabilities | ContinuationRpc::CreateContinuation => Ok(None),
+    }
+}
+
 pub(super) async fn proxy_continuations_grpc(
     State(app): State<Arc<App>>,
     AxumPath(method): AxumPath<String>,
@@ -912,174 +978,34 @@ pub(super) async fn proxy_continuations_grpc(
     let headers = parts.headers;
     let uri = parts.uri;
 
-    if rpc.is_streaming() {
-        let first = match read_first_grpc_frame(body, MAX_GRPC_FIRST_FRAME_BYTES).await {
-            Ok(f) => f,
+    let payload = if rpc.is_streaming() {
+        match read_first_grpc_frame(body, MAX_GRPC_FIRST_FRAME_BYTES).await {
+            Ok(first) => InitialGrpcPayload::Streaming(first),
             Err(err_resp) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                 return *err_resp;
             }
-        };
-
-        let pinned_id: Option<String> = match peek_grpc_frame(&first.prefix) {
-            Some(GrpcFramePeek::Uncompressed(msg)) => match rpc {
-                ContinuationRpc::Append => match peek_request_continuation_id(rpc, msg) {
-                    Some(id) => Some(id),
-                    None => {
-                        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                        return grpc_error_response(
-                            GRPC_STATUS_NOT_FOUND,
-                            "continuation not found",
-                        );
-                    }
-                },
-                ContinuationRpc::Session => peek_request_continuation_id(rpc, msg),
-                _ => None,
-            },
-            Some(GrpcFramePeek::Compressed) => None,
-            None => {
-                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                return grpc_error_response(
-                    GRPC_STATUS_INVALID_ARGUMENT,
-                    "malformed initial gRPC frame",
-                );
-            }
-        };
-
-        let ranked = if let Some(ref cid) = pinned_id {
-            match resolve_pinned_target(&app, cid, &extensions, &headers, &uri).await {
-                Ok(r) => r,
-                Err(err_resp) => return *err_resp,
-            }
-        } else {
-            match resolve_unpinned_targets(&app, &extensions, &headers, &uri).await {
-                Ok(r) => r,
-                Err(err_resp) => return *err_resp,
-            }
-        };
-
-        let (target, tcp_stream, host, port, base_path, inflight_guard) =
-            match connect_first_h2c_target(&app, &ranked).await {
-                Ok(conn) => conn,
-                Err(err_resp) => {
-                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                    return *err_resp;
-                }
-            };
-        app.store.touch_group_activity(&target.group);
-
-        let (mut send_request, conn) =
-            match hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-                .adaptive_window(true)
-                .handshake(TokioIo::new(tcp_stream))
-                .await
-            {
-                Ok(pair) => pair,
-                Err(err) => {
-                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                    return grpc_error_response(
-                        GRPC_STATUS_UNAVAILABLE,
-                        &format!(
-                            "HTTP/2 handshake with upstream {} failed: {err}",
-                            target.group
-                        ),
-                    );
-                }
-            };
-        let conn_driver = AbortOnDrop(tokio::spawn(async move {
-            let _ = conn.await;
-        }));
-
-        app.openai.active_streams.fetch_add(1, Ordering::Relaxed);
-        let active_guard = Arc::new(ActiveStreamGuard {
-            active_streams: app.openai.active_streams.clone(),
-            last_activity_ms: app.openai.last_activity_ms.clone(),
-            store: app.store.clone(),
-            group: target.group.clone(),
-            touch_on_drop: true,
-            group_inflight: inflight_guard,
-        });
-
-        let replay_body = ReplayGrpcBody {
-            prefix: Some(first.prefix),
-            rest: first.rest,
-            _guard: active_guard.clone(),
-        };
-        let upstream_req = match build_upstream_grpc_request(
-            &host,
-            port,
-            &base_path,
-            &method,
-            &headers,
-            replay_body,
-        ) {
-            Ok(req) => req,
+        }
+    } else {
+        match read_body_bounded(body, MAX_GRPC_FIRST_FRAME_BYTES).await {
+            Ok(bytes) => InitialGrpcPayload::Unary(bytes),
             Err(err_resp) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                 return *err_resp;
             }
-        };
+        }
+    };
 
-        let upstream_resp = match send_request.send_request(upstream_req).await {
-            Ok(resp) => resp,
-            Err(err) => {
-                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                return grpc_error_response(
-                    GRPC_STATUS_UNAVAILABLE,
-                    &format!("upstream gRPC request to {} failed: {err}", target.group),
-                );
-            }
-        };
-
-        return build_downstream_grpc_response(
-            &app,
-            target,
-            rpc,
-            None,
-            upstream_resp,
-            UpstreamGrpcSession {
-                send_request,
-                conn_driver,
-                guard: GrpcLifecycleGuard::Streaming(active_guard),
-            },
-        );
-    }
-
-    // Unary RPC path: GetCapabilities, CreateContinuation, GetContinuation, DeleteContinuation.
-    let req_bytes = match read_body_bounded(body, MAX_GRPC_FIRST_FRAME_BYTES).await {
-        Ok(b) => b,
+    let peek_bytes = match &payload {
+        InitialGrpcPayload::Streaming(first) => first.prefix.as_ref(),
+        InitialGrpcPayload::Unary(bytes) => bytes.as_ref(),
+    };
+    let pinned_id = match extract_pinned_continuation_id(rpc, peek_bytes) {
+        Ok(id) => id,
         Err(err_resp) => {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
             return *err_resp;
         }
-    };
-
-    let pinned_id: Option<String> = match rpc {
-        ContinuationRpc::GetContinuation | ContinuationRpc::DeleteContinuation => {
-            match peek_grpc_frame(&req_bytes) {
-                Some(GrpcFramePeek::Uncompressed(msg)) => {
-                    match peek_request_continuation_id(rpc, msg) {
-                        Some(id) => Some(id),
-                        None => {
-                            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                            return grpc_error_response(
-                                GRPC_STATUS_NOT_FOUND,
-                                "continuation not found",
-                            );
-                        }
-                    }
-                }
-                Some(GrpcFramePeek::Compressed) => None,
-                None => {
-                    app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                    return grpc_error_response(
-                        GRPC_STATUS_INVALID_ARGUMENT,
-                        "malformed gRPC request frame",
-                    );
-                }
-            }
-        }
-        _ => None,
     };
 
     let ranked = if let Some(ref cid) = pinned_id {
@@ -1126,13 +1052,40 @@ pub(super) async fn proxy_continuations_grpc(
         let _ = conn.await;
     }));
 
+    let (upstream_body, guard) = match payload {
+        InitialGrpcPayload::Streaming(first) => {
+            app.openai.active_streams.fetch_add(1, Ordering::Relaxed);
+            let active_guard = Arc::new(ActiveStreamGuard {
+                active_streams: app.openai.active_streams.clone(),
+                last_activity_ms: app.openai.last_activity_ms.clone(),
+                store: app.store.clone(),
+                group: target.group.clone(),
+                touch_on_drop: true,
+                group_inflight: inflight_guard,
+            });
+            let replay_body = ReplayGrpcBody {
+                prefix: Some(first.prefix),
+                rest: first.rest,
+                _guard: active_guard.clone(),
+            };
+            (
+                GrpcUpstreamBody::Streaming(replay_body),
+                GrpcLifecycleGuard::Streaming(active_guard),
+            )
+        }
+        InitialGrpcPayload::Unary(req_bytes) => (
+            GrpcUpstreamBody::Unary(Full::new(req_bytes)),
+            GrpcLifecycleGuard::Unary(inflight_guard),
+        ),
+    };
+
     let upstream_req = match build_upstream_grpc_request(
         &host,
         port,
         &base_path,
         &method,
         &headers,
-        Full::new(req_bytes),
+        upstream_body,
     ) {
         Ok(req) => req,
         Err(err_resp) => {
@@ -1164,7 +1117,7 @@ pub(super) async fn proxy_continuations_grpc(
         UpstreamGrpcSession {
             send_request,
             conn_driver,
-            guard: GrpcLifecycleGuard::Unary(inflight_guard),
+            guard,
         },
     )
 }

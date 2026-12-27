@@ -190,6 +190,36 @@ pub(super) fn normalize_release_version(raw: &str) -> Option<String> {
     (!clean.is_empty()).then(|| clean.to_owned())
 }
 
+/// Validate a single node's release parity (`agent_state == "active"`, non-empty normalized
+/// version, matching `expected_norm` when specified). Returns `Ok(normalized_version)` or
+/// `Err(reason)` describing the per-node failure.
+pub(super) fn check_release_node_parity(
+    p: &FlareNodeParity,
+    expected_norm: Option<&str>,
+) -> Result<String, String> {
+    if p.agent_state.as_deref() != Some("active") {
+        return Err(format!(
+            "flare-agent is {}",
+            p.agent_state.as_deref().unwrap_or("unknown")
+        ));
+    }
+    let Some(ver) = p
+        .flare_version
+        .as_deref()
+        .and_then(normalize_release_version)
+    else {
+        return Err("flare version missing or unreadable".to_owned());
+    };
+    if let Some(exp) = expected_norm
+        && !ver.eq_ignore_ascii_case(exp)
+    {
+        return Err(format!(
+            "installed flare version '{ver}' does not match target '{exp}'"
+        ));
+    }
+    Ok(ver)
+}
+
 /// Evaluate fleet-wide parity for the `release` channel (binary-only Spark installs):
 /// skips git `core_sha` / `built_core_sha` / `selene` / recipes checks and verifies every target
 /// node reports a non-empty, matching `flare_version` (matching `target_version` when specified)
@@ -205,31 +235,15 @@ pub(super) fn compute_release_fleet_parity(
 
     let expected_norm = target_version.and_then(normalize_release_version);
     let mut normalized_vers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut missing_ver_nodes: Vec<String> = Vec::new();
     for (name, _, p) in nodes {
-        match p
-            .flare_version
-            .as_deref()
-            .and_then(normalize_release_version)
-        {
-            Some(ver) => {
-                if let Some(ref exp) = expected_norm
-                    && !ver.eq_ignore_ascii_case(exp)
-                {
-                    mismatches.push(format!(
-                        "{name}: installed flare version '{ver}' does not match target '{exp}'"
-                    ));
-                }
+        match check_release_node_parity(p, expected_norm.as_deref()) {
+            Ok(ver) => {
                 normalized_vers.entry(ver).or_default().push(name.clone());
             }
-            None => missing_ver_nodes.push(name.clone()),
+            Err(err) => {
+                mismatches.push(format!("{name}: {err}"));
+            }
         }
-    }
-    if !missing_ver_nodes.is_empty() {
-        mismatches.push(format!(
-            "flare version missing or unreadable on {}",
-            missing_ver_nodes.join(", ")
-        ));
     }
     if normalized_vers.len() > 1 {
         let detail = normalized_vers
@@ -238,15 +252,6 @@ pub(super) fn compute_release_fleet_parity(
             .collect::<Vec<_>>()
             .join(" vs ");
         mismatches.push(format!("flare version mismatch across fleet: {detail}"));
-    }
-
-    for (name, _, p) in nodes {
-        if p.agent_state.as_deref() != Some("active") {
-            mismatches.push(format!(
-                "{name}: flare-agent is {}",
-                p.agent_state.as_deref().unwrap_or("unknown")
-            ));
-        }
     }
 
     (mismatches.is_empty(), mismatches)
