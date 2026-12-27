@@ -481,19 +481,6 @@
 
 	async function handleHubDownload(repoId: string) {
 		hubSearchOpen = false;
-		const existing = coresData?.repos.find((r) => r.repository === repoId);
-		const matchedVariant =
-			existing?.variants.find((v) => v.matches_cluster) ?? existing?.variants[0];
-		if (existing && matchedVariant?.revision) {
-			await startDownload({
-				repository: repoId,
-				revision: matchedVariant.revision,
-				mode: 'flare',
-				target: 'cores'
-			});
-			return;
-		}
-
 		const res = await apiGet<CoreInspectResponse>(
 			`/api/catalog/cores/inspect?url=${encodeURIComponent(repoId)}`,
 			{ fallbackError: 'Inspect failed' }

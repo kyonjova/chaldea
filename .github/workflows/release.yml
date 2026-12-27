@@ -118,15 +118,15 @@ jobs:
 
           for bin in chaldea chaldea-gateway; do
             stage="dist/stage-${bin}"
-            mkdir -p "$stage/THIRD_PARTY_LICENSES"
+            mkdir -p "$stage"
             install -m 0755 "target/release/${bin}" "$stage/${bin}"
             install -m 0644 LICENSE "$stage/LICENSE"
             install -m 0644 README.md "$stage/README.md"
             install -m 0644 THIRD_PARTY_LICENSES/README.md "$stage/THIRD_PARTY_LICENSES.md"
-            install -m 0644 THIRD_PARTY_LICENSES/APACHE-2.0.txt "$stage/THIRD_PARTY_LICENSES/APACHE-2.0.txt"
+            install -m 0644 THIRD_PARTY_LICENSES/APACHE-2.0.txt "$stage/APACHE-2.0.txt"
             tarball="${bin}-${VERSION}-${ARCH}.tar.gz"
             tar -C "$stage" -czf "dist/out/${tarball}" \
-              "${bin}" LICENSE README.md THIRD_PARTY_LICENSES.md THIRD_PARTY_LICENSES/APACHE-2.0.txt
+              "${bin}" LICENSE README.md THIRD_PARTY_LICENSES.md APACHE-2.0.txt
             (
               cd dist/out
               sha256sum "${tarball}" > "${tarball}.sha256"

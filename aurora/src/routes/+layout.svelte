@@ -77,6 +77,20 @@
 		}
 	});
 
+	$effect(() => {
+		if (!mobileMoreOpen || typeof window === 'undefined') return;
+		const mq = window.matchMedia('(min-width: 768px)');
+		if (mq.matches) {
+			mobileMoreOpen = false;
+			return;
+		}
+		const onChange = (e: MediaQueryListEvent) => {
+			if (e.matches) mobileMoreOpen = false;
+		};
+		mq.addEventListener('change', onChange);
+		return () => mq.removeEventListener('change', onChange);
+	});
+
 	async function logout() {
 		cluster.stop();
 		await apiPost('/api/auth/logout');

@@ -226,6 +226,9 @@ pub fn rewrite_json_request(
     prefix: &str,
     inject_chat_stream_usage: bool,
 ) -> Option<JsonRequestRewrite> {
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
     let probe: JsonRequestProbe<'_> = serde_json::from_slice(body).ok()?;
 
     let mut stripped_model = None;

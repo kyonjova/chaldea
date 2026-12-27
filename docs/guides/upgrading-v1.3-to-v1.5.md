@@ -106,12 +106,12 @@ If you run Aurora via Docker Compose, also back up your Aurora volume or
 ## 4. Step 2 — Upgrade Uplink on `spark-0`
 
 ### Option A: Prebuilt Release Tarball (Recommended)
-Download the matching `chaldea-1.5.0-linux-<arch>.tar.gz` and `SHA256SUMS.txt`
+Download the matching `chaldea-v1.5.0-linux-<arch>.tar.gz` and `SHA256SUMS.txt`
 from the GitHub Release, verify the checksum, and replace `~/.local/bin/chaldea`:
 
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xzf chaldea-1.5.0-linux-arm64.tar.gz
+tar -xzf chaldea-v1.5.0-linux-arm64.tar.gz
 install -m 0755 chaldea ~/.local/bin/chaldea
 systemctl --user restart chaldea-uplink
 ```
@@ -174,8 +174,8 @@ enable `:3001`.
 
 ### Bare-Metal Node
 Ensure `node --version` is `>= 24.2.0`, install the `chaldea-gateway` binary on
-`PATH` (or set `CHALDEA_GATEWAY_BIN`), rebuild Aurora, and start via
-`node server.ts`:
+`PATH` (from `chaldea-gateway-v1.5.0-linux-<arch>.tar.gz` or `CHALDEA_GATEWAY_BIN`),
+rebuild Aurora, and start via `node server.ts`:
 
 ```sh
 pnpm --dir aurora install --frozen-lockfile
