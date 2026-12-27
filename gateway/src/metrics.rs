@@ -52,15 +52,15 @@ impl HistogramState {
 #[derive(Debug, Default)]
 struct MetricMaps {
     /// `(endpoint, protocol, status_class, outcome) -> count`
-    requests: BTreeMap<(String, String, String, String), u64>,
+    requests: BTreeMap<(&'static str, &'static str, &'static str, &'static str), u64>,
     /// `(endpoint, protocol) -> histogram`
-    duration: BTreeMap<(String, String), HistogramState>,
+    duration: BTreeMap<(&'static str, &'static str), HistogramState>,
     /// `(endpoint, protocol) -> histogram`
-    ttft: BTreeMap<(String, String), HistogramState>,
+    ttft: BTreeMap<(&'static str, &'static str), HistogramState>,
     /// `(protocol, kind) -> count`
-    tokens: BTreeMap<(String, &'static str), u64>,
+    tokens: BTreeMap<(&'static str, &'static str), u64>,
     /// `(media_kind, status_class) -> count`
-    media: BTreeMap<(String, String), u64>,
+    media: BTreeMap<(&'static str, &'static str), u64>,
 }
 
 /// Process-wide Prometheus metrics registry for `chaldea-gateway`.
@@ -98,72 +98,88 @@ impl GatewayMetrics {
 
     pub fn record_request(
         &self,
-        endpoint: &str,
-        protocol: &str,
-        status_class: &str,
-        outcome: &str,
+        endpoint: &'static str,
+        protocol: &'static str,
+        status_class: &'static str,
+        outcome: &'static str,
     ) {
         let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
         *guard
             .requests
-            .entry((
-                endpoint.to_owned(),
-                protocol.to_owned(),
-                status_class.to_owned(),
-                outcome.to_owned(),
-            ))
+            .entry((endpoint, protocol, status_class, outcome))
             .or_insert(0) += 1;
     }
 
-    pub fn observe_duration_ms(&self, endpoint: &str, protocol: &str, duration_ms: i64) {
-        let secs = (duration_ms.max(0) as f64) / 1000.0;
+    /// Record request counter, duration/TTFT histograms, token counters, and media
+    /// counter for one completed request under a single lock acquisition with zero
+    /// heap key allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_completed(
+        &self,
+        endpoint: &'static str,
+        protocol: &'static str,
+        status: u16,
+        has_error: bool,
+        duration_ms: i64,
+        ttft_ms: Option<i64>,
+        prompt_tokens: Option<i64>,
+        completion_tokens: Option<i64>,
+        cached_tokens: Option<i64>,
+        reasoning_tokens: Option<i64>,
+        media_kind: Option<&'static str>,
+    ) {
+        let status_class = if protocol == "continuations" {
+            if has_error || status >= 400 {
+                "grpc_err"
+            } else {
+                "grpc_ok"
+            }
+        } else {
+            http_status_class(status)
+        };
+        let outcome = if has_error || status >= 400 {
+            "error"
+        } else {
+            "ok"
+        };
+        let duration_secs = (duration_ms.max(0) as f64) / 1000.0;
+
         let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+        *guard
+            .requests
+            .entry((endpoint, protocol, status_class, outcome))
+            .or_insert(0) += 1;
         guard
             .duration
-            .entry((endpoint.to_owned(), protocol.to_owned()))
+            .entry((endpoint, protocol))
             .or_insert_with(|| HistogramState::new(DURATION_BUCKETS))
-            .observe(secs);
-    }
-
-    pub fn observe_ttft_ms(&self, endpoint: &str, protocol: &str, ttft_ms: i64) {
-        let secs = (ttft_ms.max(0) as f64) / 1000.0;
-        let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .ttft
-            .entry((endpoint.to_owned(), protocol.to_owned()))
-            .or_insert_with(|| HistogramState::new(TTFT_BUCKETS))
-            .observe(secs);
-    }
-
-    pub fn record_tokens(
-        &self,
-        protocol: &str,
-        prompt: Option<i64>,
-        completion: Option<i64>,
-        cached: Option<i64>,
-        reasoning: Option<i64>,
-    ) {
-        let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
+            .observe(duration_secs);
+        if let Some(ttft) = ttft_ms {
+            let ttft_secs = (ttft.max(0) as f64) / 1000.0;
+            guard
+                .ttft
+                .entry((endpoint, protocol))
+                .or_insert_with(|| HistogramState::new(TTFT_BUCKETS))
+                .observe(ttft_secs);
+        }
         for (kind, val) in [
-            ("prompt", prompt),
-            ("completion", completion),
-            ("cached", cached),
-            ("reasoning", reasoning),
+            ("prompt", prompt_tokens),
+            ("completion", completion_tokens),
+            ("cached", cached_tokens),
+            ("reasoning", reasoning_tokens),
         ] {
             if let Some(n) = val
                 && n > 0
             {
-                *guard.tokens.entry((protocol.to_owned(), kind)).or_insert(0) += n as u64;
+                *guard.tokens.entry((protocol, kind)).or_insert(0) += n as u64;
             }
         }
-    }
-
-    pub fn record_media(&self, media_kind: &str, status_class: &str) {
-        let mut guard = self.maps.lock().unwrap_or_else(|e| e.into_inner());
-        *guard
-            .media
-            .entry((media_kind.to_owned(), status_class.to_owned()))
-            .or_insert(0) += 1;
+        if let Some(mk) = media_kind {
+            *guard
+                .media
+                .entry((mk, http_status_class(status)))
+                .or_insert(0) += 1;
+        }
     }
 
     /// Render all metrics in Prometheus text exposition format 0.0.4.
@@ -361,12 +377,20 @@ mod tests {
         let m = GatewayMetrics::new();
         m.inc_active_streams();
         m.inc_parse_fallbacks();
-        m.record_request("/v1/chat/completions", "openai", "2xx", "ok");
+        m.record_completed(
+            "/v1/chat/completions",
+            "openai",
+            200,
+            false,
+            250,
+            Some(45),
+            Some(100),
+            Some(40),
+            Some(80),
+            Some(10),
+            Some("video"),
+        );
         m.record_request("/not_found", "other", "4xx", "not_found");
-        m.observe_duration_ms("/v1/chat/completions", "openai", 250);
-        m.observe_ttft_ms("/v1/chat/completions", "openai", 45);
-        m.record_tokens("openai", Some(100), Some(40), Some(80), Some(10));
-        m.record_media("video", "2xx");
 
         let text = m.render_prometheus(3, 1);
         assert!(text.contains(

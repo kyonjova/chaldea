@@ -189,6 +189,8 @@ async fn start_mock_uplink() -> (String, tokio::task::JoinHandle<()>) {
         .route("/v1/videos", post(mock_multipart_echo))
         .route("/v1/videos/{id}/content", get(mock_video_content))
         .route("/v1/large-json", get(mock_large_json))
+        .route("/v1/stream-error-429", post(mock_stream_error_429))
+        .route("/v1/stream-error-503", post(mock_stream_error_503))
         .route(
             "/flare.continuations.v1.ContinuationService/{method}",
             post(mock_grpc_continuations),
@@ -510,6 +512,30 @@ async fn mock_video_content(headers: HeaderMap) -> Response {
         .header(header::CONTENT_LENGTH, payload.len().to_string())
         .body(Body::from(&payload[..]))
         .unwrap()
+}
+
+async fn mock_stream_error_429(headers: HeaderMap) -> Response {
+    if let Err(r) = assert_uplink_auth(&headers) {
+        return *r;
+    }
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::CONTENT_TYPE, "application/json")],
+        r#"{"error":{"message":"rate limited","type":"rate_limit_error"}}"#,
+    )
+        .into_response()
+}
+
+async fn mock_stream_error_503(headers: HeaderMap) -> Response {
+    if let Err(r) = assert_uplink_auth(&headers) {
+        return *r;
+    }
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CONTENT_TYPE, "application/json")],
+        r#"{"error":{"message":"backend busy","type":"server_error"}}"#,
+    )
+        .into_response()
 }
 
 async fn mock_large_json(headers: HeaderMap) -> Response {
@@ -840,7 +866,7 @@ async fn listener_isolation_auth_precedence_and_zero_db_rows_on_rejects() {
         .unwrap();
     assert_eq!(api_resp.status(), StatusCode::NOT_FOUND);
 
-    // 2. /health returns 200 and logs 0 rows.
+    // 2. /health returns 200 with service identifier and logs 0 rows.
     let health = gw
         .h1_client
         .request(
@@ -852,6 +878,10 @@ async fn listener_isolation_auth_precedence_and_zero_db_rows_on_rejects() {
         .await
         .unwrap();
     assert_eq!(health.status(), StatusCode::OK);
+    let health_json: Value =
+        serde_json::from_slice(&health.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(health_json["status"], "ok");
+    assert_eq!(health_json["service"], "chaldea-gateway");
 
     // 3. Static uplink key rejected on OpenAI (401), Anthropic (401 Anthropic envelope), gRPC (200 + grpc-status: 16).
     let bad_openai = gw
@@ -2093,6 +2123,281 @@ async fn oversized_declared_content_length_rejected_immediately_without_bufferin
         Some("payload_too_large")
     );
     assert_eq!(page.items[0].bytes_in, 0);
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_multipart_returns_400_and_large_multipart_offloads_cleanly() {
+    let gw = GatewayHarness::start(4 * 1024 * 1024).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "mp-guard-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Missing boundary -> 400 invalid_multipart.
+    let no_boundary = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/images/edits", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "multipart/form-data")
+                .body(Body::from("--B\r\n--B--\r\n"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_boundary.status(), StatusCode::BAD_REQUEST);
+    let nb_json: Value =
+        serde_json::from_slice(&no_boundary.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(nb_json["error"]["code"], "invalid_multipart");
+
+    // 2. Conflicting "model" fields -> 400 invalid_multipart.
+    let conflict_body = b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nspark/m1\r\n--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nspark/m2\r\n--B--\r\n";
+    // 3. > 64 parts -> 400 invalid_multipart.
+    let mut many_parts = Vec::new();
+    for i in 0..=chaldea_prism::multipart::MAX_MULTIPART_PARTS {
+        many_parts.extend_from_slice(
+            format!("--B\r\nContent-Disposition: form-data; name=\"f{i}\"\r\n\r\nv{i}\r\n")
+                .as_bytes(),
+        );
+    }
+    many_parts.extend_from_slice(b"--B--\r\n");
+    // 4. obs-fold header -> 400 invalid_multipart.
+    let obs_fold =
+        b"--B\r\nContent-Disposition: form-data;\r\n name=\"model\"\r\n\r\nspark/m1\r\n--B--\r\n";
+    // 5. Duplicate Content-Disposition -> 400 invalid_multipart.
+    let dup_cd = b"--B\r\nContent-Disposition: form-data; name=\"other\"\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nspark/m1\r\n--B--\r\n";
+
+    for (label, payload) in [
+        ("conflict", conflict_body.as_slice()),
+        ("many_parts", many_parts.as_slice()),
+        ("obs_fold", obs_fold.as_slice()),
+        ("dup_cd", dup_cd.as_slice()),
+    ] {
+        let resp = gw
+            .h1_client
+            .request(
+                hyper::Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{}/v1/images/edits", gw.proxy_base))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                    .header(header::CONTENT_TYPE, "multipart/form-data; boundary=B")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 invalid_multipart for case '{label}'"
+        );
+        let j: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j["error"]["code"], "invalid_multipart");
+    }
+
+    // 6. Valid >= 64 KiB multipart body takes the spawn_blocking offload path cleanly.
+    let mut big_mp = Vec::new();
+    big_mp.extend_from_slice(
+        b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nspark/flux-large\r\n",
+    );
+    big_mp.extend_from_slice(
+        b"--B\r\nContent-Disposition: form-data; name=\"image\"; filename=\"big.png\"\r\nContent-Type: image/png\r\n\r\n",
+    );
+    big_mp.extend_from_slice(&[0x89, b'P', b'N', b'G']);
+    big_mp.extend(std::iter::repeat_n(0xABu8, 80 * 1024));
+    big_mp.extend_from_slice(b"\r\n--B--\r\n");
+
+    let ok_big = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/images/edits", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=B")
+                .body(Body::from(big_mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_big.status(), StatusCode::OK);
+    let ok_json: Value =
+        serde_json::from_slice(&ok_big.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ok_json["model"], "spark/flux-large");
+    assert_eq!(ok_json["has_binary"], true);
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn grpc_unknown_service_unimplemented_and_http1_grpc_rejected() {
+    let gw = GatewayHarness::start(1024 * 1024).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "grpc-harden-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Unknown gRPC service path returns HTTP 200 with grpc-status: 12 (UNIMPLEMENTED).
+    let unknown_grpc = gw
+        .h2_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .version(Version::HTTP_2)
+                .uri(format!("{}/other.pkg.UnknownService/Ping", gw.proxy_base))
+                .header(header::CONTENT_TYPE, "application/grpc+proto")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_grpc.status(), StatusCode::OK);
+    assert_eq!(
+        unknown_grpc.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/grpc"
+    );
+    assert_eq!(unknown_grpc.headers().get("grpc-status").unwrap(), "12");
+
+    // 2. HTTP/1.1 request to gRPC ContinuationService is cleanly rejected with 505 and logged.
+    let h1_grpc = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "{}/flare.continuations.v1.ContinuationService/GetCapabilities",
+                    gw.proxy_base
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::from(grpc_frame(b"")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h1_grpc.status(), StatusCode::HTTP_VERSION_NOT_SUPPORTED);
+    let h1_json: Value =
+        serde_json::from_slice(&h1_grpc.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(h1_json["error"]["code"], "http2_required");
+
+    gw.store().logs().flush().await.unwrap();
+    let page = gw
+        .store()
+        .read_pool()
+        .query_requests(RequestLogFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].status, 505);
+    assert_eq!(page.items[0].error_code.as_deref(), Some("http2_required"));
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn streaming_4xx_5xx_errors_do_not_record_ttft_and_head_json_skips_parse_fallback() {
+    let gw = GatewayHarness::start(1024 * 1024).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "ttft-err-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. 429 and 503 responses to "stream": true must record ttft_ms == None.
+    for (path, expected_status) in [
+        ("/v1/stream-error-429", StatusCode::TOO_MANY_REQUESTS),
+        ("/v1/stream-error-503", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let resp = gw
+            .h1_client
+            .request(
+                hyper::Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{}{path}", gw.proxy_base))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"model": "qwen3-32b", "stream": true}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected_status);
+        let _ = resp.into_body().collect().await.unwrap();
+    }
+
+    // 2. HEAD /v1/models (empty JSON response body) must not bump parse_fallbacks_total.
+    let head_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::HEAD)
+                .uri(format!("{}/v1/models", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    let _ = head_resp.into_body().collect().await.unwrap();
+
+    gw.store().logs().flush().await.unwrap();
+    let page = gw
+        .store()
+        .read_pool()
+        .query_requests(RequestLogFilter::default())
+        .await
+        .unwrap();
+    let err_429 = page.items.iter().find(|r| r.status == 429).unwrap();
+    assert_eq!(err_429.ttft_ms, None);
+    assert!(err_429.streaming);
+    let err_503 = page.items.iter().find(|r| r.status == 503).unwrap();
+    assert_eq!(err_503.ttft_ms, None);
+    assert!(err_503.streaming);
+
+    let prom = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/metrics", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {METRICS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prom_text = String::from_utf8(
+        prom.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prom_text.contains("chaldea_gateway_parse_fallbacks_total 0"));
 
     gw.shutdown().await;
 }

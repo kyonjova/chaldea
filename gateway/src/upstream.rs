@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use http::Uri;
+use http::{HeaderValue, Uri};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -28,6 +28,7 @@ const UPSTREAM_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 pub enum UpstreamInitError {
     TlsConfig(String),
     CaCert { path: String, message: String },
+    InvalidAuthHeader,
 }
 
 impl fmt::Display for UpstreamInitError {
@@ -39,6 +40,9 @@ impl fmt::Display for UpstreamInitError {
                     f,
                     "failed to load upstream CA certificate '{path}': {message}"
                 )
+            }
+            Self::InvalidAuthHeader => {
+                write!(f, "UPLINK_INFERENCE_KEY contains invalid HTTP header bytes")
             }
         }
     }
@@ -135,7 +139,7 @@ fn build_http_connector() -> HttpConnector {
 /// Dual pooled upstream clients targeting a single Uplink inference listener.
 pub struct UpstreamClients {
     base_url: UpstreamBaseUrl,
-    inference_key: String,
+    auth_header: HeaderValue,
     http1: Client<HttpsConnector<HttpConnector>, Body>,
     http2_grpc: Client<HttpsConnector<HttpConnector>, Body>,
 }
@@ -144,13 +148,15 @@ impl fmt::Debug for UpstreamClients {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UpstreamClients")
             .field("base_url", &self.base_url.normalized)
-            .field("inference_key", &"[REDACTED]")
+            .field("auth_header", &"[REDACTED]")
             .finish()
     }
 }
 
 impl UpstreamClients {
     pub fn new(config: &GatewayConfig) -> Result<Self, UpstreamInitError> {
+        let auth_header = HeaderValue::from_str(&format!("Bearer {}", config.uplink_inference_key))
+            .map_err(|_| UpstreamInitError::InvalidAuthHeader)?;
         let tls_cfg = build_tls_client_config(config.ca_cert.as_ref())?;
 
         let https_h1 = HttpsConnectorBuilder::new()
@@ -183,7 +189,7 @@ impl UpstreamClients {
 
         Ok(Self {
             base_url: config.uplink_inference_url.clone(),
-            inference_key: config.uplink_inference_key.clone(),
+            auth_header,
             http1,
             http2_grpc,
         })
@@ -193,8 +199,8 @@ impl UpstreamClients {
         &self.base_url
     }
 
-    pub fn inference_key(&self) -> &str {
-        &self.inference_key
+    pub fn auth_header(&self) -> HeaderValue {
+        self.auth_header.clone()
     }
 
     pub fn http1(&self) -> &Client<HttpsConnector<HttpConnector>, Body> {

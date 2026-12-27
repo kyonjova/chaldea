@@ -1,7 +1,6 @@
 //! `:3001` dual HTTP/1.1 + HTTP/2 (`h2c`) inference proxy router, request/response
 //! sanitization, model-ID prefixing integration, and graceful connection draining.
 
-use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,16 +12,17 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use chaldea_prism::grpc::{
-    ContinuationRpc, GRPC_CONTINUATIONS_PREFIX, GRPC_STATUS_RESOURCE_EXHAUSTED,
-    GRPC_STATUS_UNAVAILABLE, GRPC_STATUS_UNIMPLEMENTED,
+    ContinuationRpc, GRPC_STATUS_DEADLINE_EXCEEDED, GRPC_STATUS_INVALID_ARGUMENT,
+    GRPC_STATUS_RESOURCE_EXHAUSTED, GRPC_STATUS_UNAVAILABLE, GRPC_STATUS_UNIMPLEMENTED,
+    is_grpc_content_type,
 };
 use chaldea_prism::headers::{
     HEADER_CHALDEA_GROUP, HEADER_CHALDEA_MODEL, HEADER_CHALDEA_REQUEST_ID,
     is_browser_origin_header, is_hop_by_hop_header, is_request_framing_header,
 };
 use chaldea_prism::multipart::{
-    extract_multipart_boundary, is_multipart_form_data, rewrite_multipart_model_prefix,
-    strip_model_prefix,
+    MultipartPrefixRewrite, extract_multipart_boundary, is_multipart_form_data,
+    rewrite_multipart_model_prefix, strip_model_prefix,
 };
 use http_body_util::BodyExt;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -31,7 +31,7 @@ use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
 use crate::auth::{
@@ -41,15 +41,15 @@ use crate::auth::{
 use crate::config::GatewayConfig;
 use crate::metrics::GatewayMetrics;
 use crate::prefix::{
-    CatalogRewriteKind, echo_prefix_in_json_response, percent_decode_utf8, rewrite_catalog_json,
-    rewrite_json_request, rewrite_model_path_id, rewrite_query_model_param,
+    CatalogRewriteKind, JsonRequestRewrite, echo_prefix_in_json_response, percent_decode_utf8,
+    rewrite_catalog_json, rewrite_json_request, rewrite_model_path_id, rewrite_query_model_param,
 };
-use crate::store::{KeyVerifier, LogHandle};
+use crate::store::{KeyVerifier, LogHandle, now_unix_ms};
 use crate::tap::{
-    ActiveStreamGuard, BufferedOrSpilled, ExtractedUsage, GrpcRequestTapBody, GrpcStreamShared,
-    GrpcTapBody, MAX_GRPC_FRAME_BYTES, MAX_JSON_BUFFER_BYTES, PassthroughTapBody,
-    RequestLogFinalizer, SseProtocol, SseTransformBody, extract_grpc_status,
-    extract_json_usage_and_model, now_unix_ms, read_bounded_or_spill,
+    ActiveStreamGuard, BufferedOrSpilled, GrpcRequestTapBody, GrpcStreamShared, GrpcTapBody,
+    MAX_GRPC_FRAME_BYTES, MAX_JSON_BUFFER_BYTES, PassthroughTapBody, RequestLogFinalizer,
+    SseProtocol, SseTransformBody, extract_grpc_status, extract_json_usage_and_model,
+    extract_json_usage_and_model_bytes, read_bounded_or_spill,
 };
 use crate::upstream::{UPSTREAM_HTTP1_HEADER_TIMEOUT, UpstreamClients};
 
@@ -57,6 +57,9 @@ const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 256;
 const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Offload multipart/JSON body scans at or above 64 KiB to Tokio's blocking pool so
+/// multi-megabyte uploads never stall async worker threads.
+const BODY_REWRITE_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 
 /// Shared immutable state for the `:3001` inference proxy router.
 pub struct ProxyState {
@@ -134,6 +137,7 @@ pub fn build_proxy_router(state: Arc<ProxyState>) -> Router {
 async fn handle_health(State(state): State<Arc<ProxyState>>) -> Response {
     let body = json!({
         "status": "ok",
+        "service": "chaldea-gateway",
         "uptime_secs": state.started_at.elapsed().as_secs(),
         "active_streams": state.metrics.active_streams(),
     })
@@ -189,7 +193,13 @@ async fn handle_metrics(State(state): State<Arc<ProxyState>>, headers: HeaderMap
         .into_response()
 }
 
-async fn handle_not_found(State(state): State<Arc<ProxyState>>) -> Response {
+async fn handle_not_found(State(state): State<Arc<ProxyState>>, headers: HeaderMap) -> Response {
+    if is_grpc_content_type(&headers) {
+        state
+            .metrics
+            .record_request("/not_found", "continuations", "grpc_err", "not_found");
+        return grpc_error_response(GRPC_STATUS_UNIMPLEMENTED, "unknown gRPC service", None);
+    }
     state
         .metrics
         .record_request("/not_found", "other", "4xx", "not_found");
@@ -203,7 +213,7 @@ async fn handle_not_found(State(state): State<Arc<ProxyState>>) -> Response {
     )
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct HttpRouteMeta {
     endpoint: &'static str,
     protocol: &'static str,
@@ -213,354 +223,148 @@ struct HttpRouteMeta {
     inject_chat_stream_usage: bool,
     inspect_json_response: bool,
     strip_accept_encoding: bool,
-    /// When `Some`, overrides the upstream path (e.g. `/v1/tokenize` -> `/tokenize`,
-    /// or trailing-slash / model-prefix rewritten path).
-    upstream_path_override: Option<String>,
+    /// When `Some`, overrides the upstream path (e.g. `/v1/tokenize` -> `/tokenize`).
+    upstream_path_override: Option<&'static str>,
     /// Model ID path rewrite metadata when path is `/v1/models/{*id}` or `/models/{*id}`.
     model_path_prefix_base: Option<&'static str>,
 }
 
+impl HttpRouteMeta {
+    const fn json(endpoint: &'static str, protocol: &'static str) -> Self {
+        Self {
+            endpoint,
+            protocol,
+            media_kind: None,
+            catalog_kind: None,
+            sse_protocol: SseProtocol::Generic,
+            inject_chat_stream_usage: false,
+            inspect_json_response: true,
+            strip_accept_encoding: true,
+            upstream_path_override: None,
+            model_path_prefix_base: None,
+        }
+    }
+
+    const fn media(mut self, kind: &'static str) -> Self {
+        self.media_kind = Some(kind);
+        self
+    }
+
+    const fn catalog(mut self, kind: CatalogRewriteKind) -> Self {
+        self.catalog_kind = Some(kind);
+        self
+    }
+
+    const fn sse(mut self, proto: SseProtocol) -> Self {
+        self.sse_protocol = proto;
+        self
+    }
+
+    const fn inject_chat_usage(mut self) -> Self {
+        self.inject_chat_stream_usage = true;
+        self
+    }
+
+    const fn binary_passthrough(mut self) -> Self {
+        self.inspect_json_response = false;
+        self.strip_accept_encoding = false;
+        self
+    }
+
+    const fn upstream_path(mut self, path: &'static str) -> Self {
+        self.upstream_path_override = Some(path);
+        self
+    }
+
+    const fn model_path_base(mut self, base: &'static str) -> Self {
+        self.model_path_prefix_base = Some(base);
+        self
+    }
+}
+
 fn classify_http_route(path: &str) -> HttpRouteMeta {
     match path {
-        "/v1/models" | "/v1/models/" => HttpRouteMeta {
-            endpoint: "/v1/models",
-            protocol: "openai",
-            media_kind: None,
-            catalog_kind: Some(CatalogRewriteKind::ModelsList),
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: Some("/v1/models".to_owned()),
-            model_path_prefix_base: None,
-        },
-        "/models" | "/models/" => HttpRouteMeta {
-            endpoint: "/models",
-            protocol: "openai",
-            media_kind: None,
-            catalog_kind: Some(CatalogRewriteKind::ModelsList),
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: Some("/models".to_owned()),
-            model_path_prefix_base: None,
-        },
-        "/v1/model/info" => HttpRouteMeta {
-            endpoint: "/v1/model/info",
-            protocol: "openai",
-            media_kind: None,
-            catalog_kind: Some(CatalogRewriteKind::ModelInfo),
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/model/info" => HttpRouteMeta {
-            endpoint: "/model/info",
-            protocol: "openai",
-            media_kind: None,
-            catalog_kind: Some(CatalogRewriteKind::ModelInfo),
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/tokenize" | "/v1/tokenize" => HttpRouteMeta {
-            endpoint: "/tokenize",
-            protocol: "tokenize",
-            media_kind: None,
-            catalog_kind: None,
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: Some("/tokenize".to_owned()),
-            model_path_prefix_base: None,
-        },
-        "/v1/chat/completions" => HttpRouteMeta {
-            endpoint: "/v1/chat/completions",
-            protocol: "openai",
-            media_kind: None,
-            catalog_kind: None,
-            sse_protocol: SseProtocol::OpenAiChat,
-            inject_chat_stream_usage: true,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/v1/completions" => HttpRouteMeta {
-            endpoint: "/v1/completions",
-            protocol: "openai",
-            media_kind: None,
-            catalog_kind: None,
-            sse_protocol: SseProtocol::OpenAiCompletions,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/v1/embeddings" => HttpRouteMeta {
-            endpoint: "/v1/embeddings",
-            protocol: "openai",
-            media_kind: None,
-            catalog_kind: None,
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/v1/responses" => HttpRouteMeta {
-            endpoint: "/v1/responses",
-            protocol: "responses",
-            media_kind: None,
-            catalog_kind: None,
-            sse_protocol: SseProtocol::OpenAiResponses,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/v1/messages" => HttpRouteMeta {
-            endpoint: "/v1/messages",
-            protocol: "anthropic",
-            media_kind: None,
-            catalog_kind: None,
-            sse_protocol: SseProtocol::AnthropicMessages,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/v1/messages/count_tokens" => HttpRouteMeta {
-            endpoint: "/v1/messages/count_tokens",
-            protocol: "anthropic",
-            media_kind: None,
-            catalog_kind: None,
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/v1/images/generations" => HttpRouteMeta {
-            endpoint: "/v1/images/generations",
-            protocol: "media",
-            media_kind: Some("image"),
-            catalog_kind: None,
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/v1/images/edits" => HttpRouteMeta {
-            endpoint: "/v1/images/edits",
-            protocol: "media",
-            media_kind: Some("image"),
-            catalog_kind: None,
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/v1/images/variations" => HttpRouteMeta {
-            endpoint: "/v1/images/variations",
-            protocol: "media",
-            media_kind: Some("image"),
-            catalog_kind: None,
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/v1/videos" | "/v1/videos/" => HttpRouteMeta {
-            endpoint: "/v1/videos",
-            protocol: "media",
-            media_kind: Some("video"),
-            catalog_kind: None,
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: Some("/v1/videos".to_owned()),
-            model_path_prefix_base: None,
-        },
-        "/v1/audio/speech" => HttpRouteMeta {
-            endpoint: "/v1/audio/speech",
-            protocol: "media",
-            media_kind: Some("audio_speech"),
-            catalog_kind: None,
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: false,
-            strip_accept_encoding: false,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/v1/audio/transcriptions" => HttpRouteMeta {
-            endpoint: "/v1/audio/transcriptions",
-            protocol: "media",
-            media_kind: Some("audio_speech"),
-            catalog_kind: None,
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/v1/audio/translations" => HttpRouteMeta {
-            endpoint: "/v1/audio/translations",
-            protocol: "media",
-            media_kind: Some("audio_speech"),
-            catalog_kind: None,
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: None,
-            model_path_prefix_base: None,
-        },
-        "/v1/audio/voices" | "/v1/audio/voices/" => HttpRouteMeta {
-            endpoint: "/v1/audio/voices",
-            protocol: "media",
-            media_kind: Some("audio_voice"),
-            catalog_kind: None,
-            sse_protocol: SseProtocol::Generic,
-            inject_chat_stream_usage: false,
-            inspect_json_response: true,
-            strip_accept_encoding: true,
-            upstream_path_override: Some("/v1/audio/voices".to_owned()),
-            model_path_prefix_base: None,
-        },
-        _ => {
-            if path.starts_with("/v1/models/") {
-                HttpRouteMeta {
-                    endpoint: "/v1/models/{id}",
-                    protocol: "openai",
-                    media_kind: None,
-                    catalog_kind: Some(CatalogRewriteKind::ModelRetrieve),
-                    sse_protocol: SseProtocol::Generic,
-                    inject_chat_stream_usage: false,
-                    inspect_json_response: true,
-                    strip_accept_encoding: true,
-                    upstream_path_override: None,
-                    model_path_prefix_base: Some("/v1/models/"),
-                }
-            } else if path.starts_with("/models/") {
-                HttpRouteMeta {
-                    endpoint: "/models/{id}",
-                    protocol: "openai",
-                    media_kind: None,
-                    catalog_kind: Some(CatalogRewriteKind::ModelRetrieve),
-                    sse_protocol: SseProtocol::Generic,
-                    inject_chat_stream_usage: false,
-                    inspect_json_response: true,
-                    strip_accept_encoding: true,
-                    upstream_path_override: None,
-                    model_path_prefix_base: Some("/models/"),
-                }
-            } else if let Some(rest) = path.strip_prefix("/v1/videos/") {
-                if rest.ends_with("/content")
-                    && !rest.strip_suffix("/content").unwrap_or("").is_empty()
-                {
-                    HttpRouteMeta {
-                        endpoint: "/v1/videos/{id}/content",
-                        protocol: "media",
-                        media_kind: Some("video"),
-                        catalog_kind: None,
-                        sse_protocol: SseProtocol::Generic,
-                        inject_chat_stream_usage: false,
-                        inspect_json_response: false,
-                        strip_accept_encoding: false,
-                        upstream_path_override: None,
-                        model_path_prefix_base: None,
-                    }
-                } else {
-                    HttpRouteMeta {
-                        endpoint: "/v1/videos/{id}",
-                        protocol: "media",
-                        media_kind: Some("video"),
-                        catalog_kind: None,
-                        sse_protocol: SseProtocol::Generic,
-                        inject_chat_stream_usage: false,
-                        inspect_json_response: true,
-                        strip_accept_encoding: true,
-                        upstream_path_override: None,
-                        model_path_prefix_base: None,
-                    }
-                }
-            } else if path.starts_with("/v1/responses/") {
-                HttpRouteMeta {
-                    endpoint: "/v1/responses/{id}",
-                    protocol: "responses",
-                    media_kind: None,
-                    catalog_kind: None,
-                    sse_protocol: SseProtocol::OpenAiResponses,
-                    inject_chat_stream_usage: false,
-                    inspect_json_response: true,
-                    strip_accept_encoding: true,
-                    upstream_path_override: None,
-                    model_path_prefix_base: None,
-                }
-            } else if path.starts_with("/v1/audio/voices/") {
-                HttpRouteMeta {
-                    endpoint: "/v1/audio/voices/{id}",
-                    protocol: "media",
-                    media_kind: Some("audio_voice"),
-                    catalog_kind: None,
-                    sse_protocol: SseProtocol::Generic,
-                    inject_chat_stream_usage: false,
-                    inspect_json_response: true,
-                    strip_accept_encoding: true,
-                    upstream_path_override: None,
-                    model_path_prefix_base: None,
-                }
-            } else if path.starts_with("/v1/messages/") {
-                HttpRouteMeta {
-                    endpoint: "/v1/*",
-                    protocol: "anthropic",
-                    media_kind: None,
-                    catalog_kind: None,
-                    sse_protocol: SseProtocol::AnthropicMessages,
-                    inject_chat_stream_usage: false,
-                    inspect_json_response: true,
-                    strip_accept_encoding: true,
-                    upstream_path_override: None,
-                    model_path_prefix_base: None,
-                }
+        "/v1/models" | "/v1/models/" => HttpRouteMeta::json("/v1/models", "openai")
+            .catalog(CatalogRewriteKind::ModelsList)
+            .upstream_path("/v1/models"),
+        "/models" | "/models/" => HttpRouteMeta::json("/models", "openai")
+            .catalog(CatalogRewriteKind::ModelsList)
+            .upstream_path("/models"),
+        "/v1/model/info" => {
+            HttpRouteMeta::json("/v1/model/info", "openai").catalog(CatalogRewriteKind::ModelInfo)
+        }
+        "/model/info" => {
+            HttpRouteMeta::json("/model/info", "openai").catalog(CatalogRewriteKind::ModelInfo)
+        }
+        "/tokenize" | "/v1/tokenize" => {
+            HttpRouteMeta::json("/tokenize", "tokenize").upstream_path("/tokenize")
+        }
+        "/v1/chat/completions" => HttpRouteMeta::json("/v1/chat/completions", "openai")
+            .sse(SseProtocol::OpenAiChat)
+            .inject_chat_usage(),
+        "/v1/completions" => {
+            HttpRouteMeta::json("/v1/completions", "openai").sse(SseProtocol::OpenAiCompletions)
+        }
+        "/v1/embeddings" => HttpRouteMeta::json("/v1/embeddings", "openai"),
+        "/v1/responses" => {
+            HttpRouteMeta::json("/v1/responses", "responses").sse(SseProtocol::OpenAiResponses)
+        }
+        "/v1/messages" => {
+            HttpRouteMeta::json("/v1/messages", "anthropic").sse(SseProtocol::AnthropicMessages)
+        }
+        "/v1/messages/count_tokens" => {
+            HttpRouteMeta::json("/v1/messages/count_tokens", "anthropic")
+        }
+        "/v1/images/generations" => {
+            HttpRouteMeta::json("/v1/images/generations", "media").media("image")
+        }
+        "/v1/images/edits" => HttpRouteMeta::json("/v1/images/edits", "media").media("image"),
+        "/v1/images/variations" => {
+            HttpRouteMeta::json("/v1/images/variations", "media").media("image")
+        }
+        "/v1/videos" | "/v1/videos/" => HttpRouteMeta::json("/v1/videos", "media")
+            .media("video")
+            .upstream_path("/v1/videos"),
+        "/v1/audio/speech" => HttpRouteMeta::json("/v1/audio/speech", "media")
+            .media("audio_speech")
+            .binary_passthrough(),
+        "/v1/audio/transcriptions" => {
+            HttpRouteMeta::json("/v1/audio/transcriptions", "media").media("audio_speech")
+        }
+        "/v1/audio/translations" => {
+            HttpRouteMeta::json("/v1/audio/translations", "media").media("audio_speech")
+        }
+        "/v1/audio/voices" | "/v1/audio/voices/" => {
+            HttpRouteMeta::json("/v1/audio/voices", "media")
+                .media("audio_voice")
+                .upstream_path("/v1/audio/voices")
+        }
+        _ if path.starts_with("/v1/models/") => HttpRouteMeta::json("/v1/models/{id}", "openai")
+            .catalog(CatalogRewriteKind::ModelRetrieve)
+            .model_path_base("/v1/models/"),
+        _ if path.starts_with("/models/") => HttpRouteMeta::json("/models/{id}", "openai")
+            .catalog(CatalogRewriteKind::ModelRetrieve)
+            .model_path_base("/models/"),
+        _ if path.starts_with("/v1/videos/") => {
+            let rest = &path["/v1/videos/".len()..];
+            if rest.ends_with("/content") && rest.len() > "/content".len() {
+                HttpRouteMeta::json("/v1/videos/{id}/content", "media")
+                    .media("video")
+                    .binary_passthrough()
             } else {
-                HttpRouteMeta {
-                    endpoint: "/v1/*",
-                    protocol: "openai",
-                    media_kind: None,
-                    catalog_kind: None,
-                    sse_protocol: SseProtocol::Generic,
-                    inject_chat_stream_usage: false,
-                    inspect_json_response: true,
-                    strip_accept_encoding: true,
-                    upstream_path_override: None,
-                    model_path_prefix_base: None,
-                }
+                HttpRouteMeta::json("/v1/videos/{id}", "media").media("video")
             }
         }
+        _ if path.starts_with("/v1/responses/") => {
+            HttpRouteMeta::json("/v1/responses/{id}", "responses").sse(SseProtocol::OpenAiResponses)
+        }
+        _ if path.starts_with("/v1/audio/voices/") => {
+            HttpRouteMeta::json("/v1/audio/voices/{id}", "media").media("audio_voice")
+        }
+        _ if path.starts_with("/v1/messages/") => {
+            HttpRouteMeta::json("/v1/*", "anthropic").sse(SseProtocol::AnthropicMessages)
+        }
+        _ => HttpRouteMeta::json("/v1/*", "openai"),
     }
 }
 
@@ -668,11 +472,47 @@ fn validate_proxy_request_path(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+async fn rewrite_multipart_offloaded(
+    body: Bytes,
+    boundary: String,
+    prefix: &str,
+) -> Result<Option<MultipartPrefixRewrite>, &'static str> {
+    if body.len() >= BODY_REWRITE_OFFLOAD_THRESHOLD {
+        let prefix_owned = prefix.to_owned();
+        tokio::task::spawn_blocking(move || {
+            rewrite_multipart_model_prefix(&body, &boundary, &prefix_owned)
+        })
+        .await
+        .map_err(|_| "Multipart body scanner failed")?
+    } else {
+        rewrite_multipart_model_prefix(&body, &boundary, prefix)
+    }
+}
+
+async fn rewrite_json_offloaded(
+    body: Bytes,
+    prefix: &str,
+    inject_chat_stream_usage: bool,
+) -> Option<JsonRequestRewrite> {
+    if body.len() >= BODY_REWRITE_OFFLOAD_THRESHOLD {
+        let prefix_owned = prefix.to_owned();
+        tokio::task::spawn_blocking(move || {
+            rewrite_json_request(&body, &prefix_owned, inject_chat_stream_usage)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        rewrite_json_request(&body, prefix, inject_chat_stream_usage)
+    }
+}
+
 async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -> Response {
     let started_at_ms = now_unix_ms();
     let started_instant = Instant::now();
     let (parts, body) = req.into_parts();
     let path = parts.uri.path().to_owned();
+    let is_head = parts.method == Method::HEAD;
     let route = classify_http_route(&path);
     let err_fmt = ErrorFormat::for_path(&path);
     let request_id = state.mint_request_id();
@@ -704,33 +544,23 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         );
     };
 
+    // Instantiate the RAII finalizer once immediately after authentication so every
+    // post-auth rejection, upstream failure, or client disconnect is recorded reliably.
+    let mut finalizer = RequestLogFinalizer::new(
+        request_id.clone(),
+        started_at_ms,
+        started_instant,
+        verified.id,
+        verified.name,
+        route.endpoint,
+        route.protocol,
+        route.media_kind,
+        state.logs.clone(),
+        Arc::clone(&state.metrics),
+    );
+
     if let Err(reason) = validate_proxy_request_path(&path) {
-        let mut fin = RequestLogFinalizer {
-            request_id: request_id.clone(),
-            cluster_id: "default".to_owned(),
-            started_at_ms,
-            started_instant,
-            key_id: verified.id,
-            key_name_snapshot: Some(verified.name),
-            endpoint: route.endpoint.to_owned(),
-            protocol: route.protocol.to_owned(),
-            requested_model: None,
-            served_model: None,
-            chaldea_group: None,
-            streaming: false,
-            status: StatusCode::BAD_REQUEST.as_u16(),
-            error_code: Some("invalid_path".to_owned()),
-            ttft_ms: None,
-            usage: ExtractedUsage::default(),
-            bytes_in: 0,
-            bytes_out: 0,
-            media_kind: route.media_kind.map(str::to_owned),
-            media_meta_json: None,
-            logs: state.logs.clone(),
-            metrics: Arc::clone(&state.metrics),
-            emitted: false,
-        };
-        fin.emit();
+        finalizer.fail(StatusCode::BAD_REQUEST.as_u16(), "invalid_path");
         return error_response(
             err_fmt,
             StatusCode::BAD_REQUEST,
@@ -748,32 +578,7 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         .and_then(|s| s.trim().parse::<u64>().ok())
         && declared_len > state.config.max_body_bytes as u64
     {
-        let mut fin = RequestLogFinalizer {
-            request_id: request_id.clone(),
-            cluster_id: "default".to_owned(),
-            started_at_ms,
-            started_instant,
-            key_id: verified.id,
-            key_name_snapshot: Some(verified.name),
-            endpoint: route.endpoint.to_owned(),
-            protocol: route.protocol.to_owned(),
-            requested_model: None,
-            served_model: None,
-            chaldea_group: None,
-            streaming: false,
-            status: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
-            error_code: Some("payload_too_large".to_owned()),
-            ttft_ms: None,
-            usage: ExtractedUsage::default(),
-            bytes_in: 0,
-            bytes_out: 0,
-            media_kind: route.media_kind.map(str::to_owned),
-            media_meta_json: None,
-            logs: state.logs.clone(),
-            metrics: Arc::clone(&state.metrics),
-            emitted: false,
-        };
-        fin.emit();
+        finalizer.fail(StatusCode::PAYLOAD_TOO_LARGE.as_u16(), "payload_too_large");
         return error_response(
             err_fmt,
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -790,32 +595,8 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
     let raw_body = match read_body_limited(body, state.config.max_body_bytes).await {
         Ok(b) => b,
         Err(ReadBodyError::TooLarge) => {
-            let mut fin = RequestLogFinalizer {
-                request_id: request_id.clone(),
-                cluster_id: "default".to_owned(),
-                started_at_ms,
-                started_instant,
-                key_id: verified.id,
-                key_name_snapshot: Some(verified.name),
-                endpoint: route.endpoint.to_owned(),
-                protocol: route.protocol.to_owned(),
-                requested_model: None,
-                served_model: None,
-                chaldea_group: None,
-                streaming: false,
-                status: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
-                error_code: Some("payload_too_large".to_owned()),
-                ttft_ms: None,
-                usage: ExtractedUsage::default(),
-                bytes_in: state.config.max_body_bytes as u64,
-                bytes_out: 0,
-                media_kind: route.media_kind.map(str::to_owned),
-                media_meta_json: None,
-                logs: state.logs.clone(),
-                metrics: Arc::clone(&state.metrics),
-                emitted: false,
-            };
-            fin.emit();
+            finalizer.bytes_in = state.config.max_body_bytes as u64;
+            finalizer.fail(StatusCode::PAYLOAD_TOO_LARGE.as_u16(), "payload_too_large");
             return error_response(
                 err_fmt,
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -829,32 +610,7 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
             );
         }
         Err(ReadBodyError::ReadFailed(msg)) => {
-            let mut fin = RequestLogFinalizer {
-                request_id: request_id.clone(),
-                cluster_id: "default".to_owned(),
-                started_at_ms,
-                started_instant,
-                key_id: verified.id,
-                key_name_snapshot: Some(verified.name),
-                endpoint: route.endpoint.to_owned(),
-                protocol: route.protocol.to_owned(),
-                requested_model: None,
-                served_model: None,
-                chaldea_group: None,
-                streaming: false,
-                status: StatusCode::BAD_REQUEST.as_u16(),
-                error_code: Some("body_read_error".to_owned()),
-                ttft_ms: None,
-                usage: ExtractedUsage::default(),
-                bytes_in: 0,
-                bytes_out: 0,
-                media_kind: route.media_kind.map(str::to_owned),
-                media_meta_json: None,
-                logs: state.logs.clone(),
-                metrics: Arc::clone(&state.metrics),
-                emitted: false,
-            };
-            fin.emit();
+            finalizer.fail(StatusCode::BAD_REQUEST.as_u16(), "body_read_error");
             return error_response(
                 err_fmt,
                 StatusCode::BAD_REQUEST,
@@ -866,10 +622,9 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         }
     };
 
-    let bytes_in = raw_body.len() as u64;
+    finalizer.bytes_in = raw_body.len() as u64;
     let prefix = &state.config.model_prefix;
 
-    let mut requested_model: Option<String> = None;
     let mut client_sent_prefix = false;
     let mut is_streaming_req = false;
     let mut client_requested_include_usage = false;
@@ -877,44 +632,19 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
     // 1. Model path rewriting on GET /v1/models/{*id} and GET /models/{*id}.
     let mut upstream_path = route
         .upstream_path_override
-        .clone()
+        .map(str::to_owned)
         .unwrap_or_else(|| path.clone());
     if let Some(base) = route.model_path_prefix_base
         && let Some(raw_tail) = path.strip_prefix(base)
     {
         match rewrite_model_path_id(raw_tail, prefix) {
             Ok(rw) => {
-                requested_model = Some(rw.stripped_model);
+                finalizer.requested_model = Some(rw.stripped_model);
                 client_sent_prefix |= rw.client_sent_prefix;
                 upstream_path = format!("{base}{}", rw.encoded_upstream_path_tail);
             }
             Err(reason) => {
-                let mut fin = RequestLogFinalizer {
-                    request_id: request_id.clone(),
-                    cluster_id: "default".to_owned(),
-                    started_at_ms,
-                    started_instant,
-                    key_id: verified.id,
-                    key_name_snapshot: Some(verified.name),
-                    endpoint: route.endpoint.to_owned(),
-                    protocol: route.protocol.to_owned(),
-                    requested_model: None,
-                    served_model: None,
-                    chaldea_group: None,
-                    streaming: false,
-                    status: StatusCode::BAD_REQUEST.as_u16(),
-                    error_code: Some("invalid_model_id".to_owned()),
-                    ttft_ms: None,
-                    usage: ExtractedUsage::default(),
-                    bytes_in,
-                    bytes_out: 0,
-                    media_kind: route.media_kind.map(str::to_owned),
-                    media_meta_json: None,
-                    logs: state.logs.clone(),
-                    metrics: Arc::clone(&state.metrics),
-                    emitted: false,
-                };
-                fin.emit();
+                finalizer.fail(StatusCode::BAD_REQUEST.as_u16(), "invalid_model_id");
                 return error_response(
                     err_fmt,
                     StatusCode::BAD_REQUEST,
@@ -931,7 +661,7 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
     let upstream_query = parts.uri.query().map(|q| {
         let rw = rewrite_query_model_param(q, prefix);
         if let Some(m) = rw.stripped_model {
-            requested_model.get_or_insert(m);
+            finalizer.requested_model.get_or_insert(m);
         }
         client_sent_prefix |= rw.client_sent_prefix;
         rw.rewritten_query
@@ -946,44 +676,70 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         .filter(|s| !s.is_empty())
         .map(|raw| {
             let (stripped, did_strip) = strip_model_prefix(raw, prefix);
-            if requested_model.is_none() {
-                requested_model = Some(stripped.clone());
+            if finalizer.requested_model.is_none() {
+                finalizer.requested_model = Some(stripped.clone());
             }
             client_sent_prefix |= did_strip;
             stripped
         });
 
-    // 4. Request body rewriting (multipart or JSON).
+    // 4. Request body rewriting (multipart or JSON), offloading >= 64 KiB payloads.
     let mut forward_body = raw_body;
-    if !forward_body.is_empty() {
-        if is_multipart_form_data(&parts.headers) {
-            if let Some(boundary) = parts
-                .headers
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(extract_multipart_boundary)
-                && let Ok(Some(rw)) =
-                    rewrite_multipart_model_prefix(&forward_body, &boundary, prefix)
-            {
-                requested_model = Some(rw.rewritten_model);
-                client_sent_prefix |= rw.stripped;
-                if let Some(new_bytes) = rw.rewritten_body {
-                    forward_body = Bytes::from(new_bytes);
+    if is_multipart_form_data(&parts.headers) {
+        let Some(boundary) = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(extract_multipart_boundary)
+        else {
+            finalizer.fail(StatusCode::BAD_REQUEST.as_u16(), "invalid_multipart");
+            return error_response(
+                err_fmt,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_multipart",
+                "Missing or invalid multipart/form-data boundary parameter",
+                Some(&request_id),
+            );
+        };
+        if !forward_body.is_empty() {
+            match rewrite_multipart_offloaded(forward_body.clone(), boundary, prefix).await {
+                Ok(Some(rw)) => {
+                    finalizer.requested_model = Some(rw.rewritten_model);
+                    client_sent_prefix |= rw.stripped;
+                    if let Some(new_bytes) = rw.rewritten_body {
+                        forward_body = Bytes::from(new_bytes);
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    finalizer.fail(StatusCode::BAD_REQUEST.as_u16(), "invalid_multipart");
+                    return error_response(
+                        err_fmt,
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_multipart",
+                        reason,
+                        Some(&request_id),
+                    );
                 }
             }
-        } else if (is_json_content_type(&parts.headers) || forward_body.first() == Some(&b'{'))
-            && let Some(rw) =
-                rewrite_json_request(&forward_body, prefix, route.inject_chat_stream_usage)
-        {
-            if let Some(m) = rw.stripped_model {
-                requested_model = Some(m);
-            }
-            client_sent_prefix |= rw.client_sent_prefix;
-            is_streaming_req = rw.is_streaming;
-            client_requested_include_usage = rw.client_requested_include_usage;
-            if let Some(new_bytes) = rw.rewritten_body {
-                forward_body = Bytes::from(new_bytes);
-            }
+        }
+    } else if !forward_body.is_empty()
+        && (is_json_content_type(&parts.headers) || forward_body.first() == Some(&b'{'))
+        && let Some(rw) =
+            rewrite_json_offloaded(forward_body.clone(), prefix, route.inject_chat_stream_usage)
+                .await
+    {
+        if let Some(m) = rw.stripped_model {
+            finalizer.requested_model = Some(m);
+        }
+        client_sent_prefix |= rw.client_sent_prefix;
+        is_streaming_req = rw.is_streaming;
+        finalizer.streaming = is_streaming_req;
+        client_requested_include_usage = rw.client_requested_include_usage;
+        if let Some(new_bytes) = rw.rewritten_body {
+            forward_body = Bytes::from(new_bytes);
         }
     }
 
@@ -995,32 +751,7 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
     let upstream_uri = match state.upstream.build_uri(&path_and_query) {
         Ok(u) => u,
         Err(err) => {
-            let mut fin = RequestLogFinalizer {
-                request_id: request_id.clone(),
-                cluster_id: "default".to_owned(),
-                started_at_ms,
-                started_instant,
-                key_id: verified.id,
-                key_name_snapshot: Some(verified.name),
-                endpoint: route.endpoint.to_owned(),
-                protocol: route.protocol.to_owned(),
-                requested_model,
-                served_model: None,
-                chaldea_group: None,
-                streaming: is_streaming_req,
-                status: StatusCode::BAD_REQUEST.as_u16(),
-                error_code: Some("invalid_upstream_uri".to_owned()),
-                ttft_ms: None,
-                usage: ExtractedUsage::default(),
-                bytes_in,
-                bytes_out: 0,
-                media_kind: route.media_kind.map(str::to_owned),
-                media_meta_json: None,
-                logs: state.logs.clone(),
-                metrics: Arc::clone(&state.metrics),
-                emitted: false,
-            };
-            fin.emit();
+            finalizer.fail(StatusCode::BAD_REQUEST.as_u16(), "invalid_upstream_uri");
             return error_response(
                 err_fmt,
                 StatusCode::BAD_REQUEST,
@@ -1045,10 +776,7 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
     }
 
     upstream_req_builder = upstream_req_builder
-        .header(
-            header::AUTHORIZATION,
-            format!("Bearer {}", state.upstream.inference_key()),
-        )
+        .header(header::AUTHORIZATION, state.upstream.auth_header())
         .header(HEADER_CHALDEA_REQUEST_ID, &request_id);
 
     if let Some(ref model_hdr) = stripped_header_model
@@ -1060,6 +788,10 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
     let upstream_req = match upstream_req_builder.body(Body::from(forward_body)) {
         Ok(r) => r,
         Err(err) => {
+            finalizer.fail(
+                StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+                "request_build_failed",
+            );
             return error_response(
                 err_fmt,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1071,32 +803,6 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         }
     };
 
-    let mut finalizer = RequestLogFinalizer {
-        request_id: request_id.clone(),
-        cluster_id: "default".to_owned(),
-        started_at_ms,
-        started_instant,
-        key_id: verified.id,
-        key_name_snapshot: Some(verified.name),
-        endpoint: route.endpoint.to_owned(),
-        protocol: route.protocol.to_owned(),
-        requested_model,
-        served_model: None,
-        chaldea_group: None,
-        streaming: is_streaming_req,
-        status: StatusCode::BAD_GATEWAY.as_u16(),
-        error_code: None,
-        ttft_ms: None,
-        usage: ExtractedUsage::default(),
-        bytes_in,
-        bytes_out: 0,
-        media_kind: route.media_kind.map(str::to_owned),
-        media_meta_json: None,
-        logs: state.logs.clone(),
-        metrics: Arc::clone(&state.metrics),
-        emitted: false,
-    };
-
     let upstream_resp = match tokio::time::timeout(
         UPSTREAM_HTTP1_HEADER_TIMEOUT,
         state.upstream.http1().request(upstream_req),
@@ -1105,9 +811,7 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
     {
         Ok(Ok(resp)) => resp,
         Ok(Err(err)) => {
-            finalizer.status = StatusCode::BAD_GATEWAY.as_u16();
-            finalizer.error_code = Some("upstream_error".to_owned());
-            finalizer.emit();
+            finalizer.fail(StatusCode::BAD_GATEWAY.as_u16(), "upstream_error");
             return error_response(
                 err_fmt,
                 StatusCode::BAD_GATEWAY,
@@ -1118,9 +822,7 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
             );
         }
         Err(_) => {
-            finalizer.status = StatusCode::GATEWAY_TIMEOUT.as_u16();
-            finalizer.error_code = Some("upstream_timeout".to_owned());
-            finalizer.emit();
+            finalizer.fail(StatusCode::GATEWAY_TIMEOUT.as_u16(), "upstream_timeout");
             return error_response(
                 err_fmt,
                 StatusCode::GATEWAY_TIMEOUT,
@@ -1174,8 +876,9 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         return build_response(resp_parts.status, out_headers, Body::new(sse_body));
     }
 
-    // Path B: 200 OK JSON (identity encoding) on routes requiring usage/catalog/prefix inspection
-    if resp_parts.status == StatusCode::OK
+    // Path B: 200 OK JSON (identity encoding, non-HEAD) on routes requiring usage/catalog/prefix inspection
+    if !is_head
+        && resp_parts.status == StatusCode::OK
         && route.inspect_json_response
         && is_json_content_type(&resp_parts.headers)
         && identity
@@ -1201,12 +904,25 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         match read_bounded_or_spill(resp_body, MAX_JSON_BUFFER_BYTES).await {
             Ok(BufferedOrSpilled::Buffered(mut bytes)) => {
                 let mut mutated = false;
+                let should_echo_prefix =
+                    client_sent_prefix && !state.config.model_prefix.is_empty();
                 if let Some(catalog_kind) = route.catalog_kind {
                     if let Some(rewritten) =
                         rewrite_catalog_json(&bytes, &state.config.model_prefix, catalog_kind)
                     {
                         bytes = Bytes::from(rewritten);
                         mutated = true;
+                    }
+                } else if !should_echo_prefix {
+                    if let Some((served_model, usage)) =
+                        extract_json_usage_and_model_bytes(&bytes, route.protocol)
+                    {
+                        if served_model.is_some() {
+                            finalizer.served_model = served_model;
+                        }
+                        finalizer.usage = usage;
+                    } else {
+                        state.metrics.inc_parse_fallbacks();
                     }
                 } else if let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) {
                     let (served_model, usage) = extract_json_usage_and_model(&val, route.protocol);
@@ -1248,9 +964,7 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
                 return build_response(resp_parts.status, out_headers, Body::new(tap));
             }
             Err(err) => {
-                finalizer.status = StatusCode::BAD_GATEWAY.as_u16();
-                finalizer.error_code = Some("upstream_read_error".to_owned());
-                finalizer.emit();
+                finalizer.fail(StatusCode::BAD_GATEWAY.as_u16(), "upstream_read_error");
                 return error_response(
                     err_fmt,
                     StatusCode::BAD_GATEWAY,
@@ -1264,10 +978,12 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
     }
 
     // Path C: Zero-copy passthrough (media binary, 206 Range, errors, compressed responses).
+    // Never attribute 4xx/5xx error latency as TTFT.
+    let track_ttft = is_streaming_req && resp_parts.status.is_success();
     let tap = PassthroughTapBody::new(
         resp_body,
         finalizer,
-        is_streaming_req,
+        track_ttft,
         Some(ActiveStreamGuard::new(Arc::clone(&state.metrics))),
     );
     build_response(resp_parts.status, out_headers, Body::new(tap))
@@ -1296,12 +1012,12 @@ async fn handle_grpc_proxy(
             Some(&request_id),
         );
     };
-    let endpoint = format!("{GRPC_CONTINUATIONS_PREFIX}{}", rpc.method_name());
+    let endpoint = rpc.full_path();
 
     let Some(token) = extract_virtual_key_token(&parts.headers) else {
         state
             .metrics
-            .record_request(&endpoint, "continuations", "grpc_err", "auth_rejected");
+            .record_request(endpoint, "continuations", "grpc_err", "auth_rejected");
         return error_response(
             ErrorFormat::Grpc,
             StatusCode::UNAUTHORIZED,
@@ -1314,7 +1030,7 @@ async fn handle_grpc_proxy(
     let Some(verified) = state.verifier.verify(token) else {
         state
             .metrics
-            .record_request(&endpoint, "continuations", "grpc_err", "auth_rejected");
+            .record_request(endpoint, "continuations", "grpc_err", "auth_rejected");
         return error_response(
             ErrorFormat::Grpc,
             StatusCode::UNAUTHORIZED,
@@ -1325,6 +1041,35 @@ async fn handle_grpc_proxy(
         );
     };
 
+    let mut finalizer = RequestLogFinalizer::new(
+        request_id.clone(),
+        started_at_ms,
+        started_instant,
+        verified.id,
+        verified.name,
+        endpoint,
+        "continuations",
+        None,
+        state.logs.clone(),
+        Arc::clone(&state.metrics),
+    );
+    finalizer.streaming = rpc.is_streaming();
+
+    if parts.version != Version::HTTP_2 {
+        finalizer.fail(
+            StatusCode::HTTP_VERSION_NOT_SUPPORTED.as_u16(),
+            "http2_required",
+        );
+        return error_response(
+            ErrorFormat::OpenAi,
+            StatusCode::HTTP_VERSION_NOT_SUPPORTED,
+            "invalid_request_error",
+            "http2_required",
+            "gRPC endpoints require HTTP/2",
+            Some(&request_id),
+        );
+    }
+
     let prefix = &state.config.model_prefix;
     let stripped_header_model = parts
         .headers
@@ -1333,10 +1078,15 @@ async fn handle_grpc_proxy(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|raw| strip_model_prefix(raw, prefix).0);
+    finalizer.requested_model = stripped_header_model.clone();
 
-    let upstream_uri = match state.upstream.build_uri(&endpoint) {
+    let upstream_uri = match state.upstream.build_uri(endpoint) {
         Ok(u) => u,
         Err(err) => {
+            finalizer.fail(
+                StatusCode::OK.as_u16(),
+                format!("grpc_{GRPC_STATUS_UNAVAILABLE}"),
+            );
             return grpc_error_response(
                 GRPC_STATUS_UNAVAILABLE,
                 &format!("invalid upstream gRPC URI: {err}"),
@@ -1366,10 +1116,7 @@ async fn handle_grpc_proxy(
     }
     req_builder = req_builder
         .header(header::TE, "trailers")
-        .header(
-            header::AUTHORIZATION,
-            format!("Bearer {}", state.upstream.inference_key()),
-        )
+        .header(header::AUTHORIZATION, state.upstream.auth_header())
         .header(HEADER_CHALDEA_REQUEST_ID, &request_id);
 
     if let Some(ref model_hdr) = stripped_header_model
@@ -1384,38 +1131,19 @@ async fn handle_grpc_proxy(
     } else {
         match read_body_limited(body, MAX_GRPC_FRAME_BYTES).await {
             Ok(b) => {
+                let len = b.len() as u64;
                 shared
                     .bytes_in
-                    .store(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    .store(len, std::sync::atomic::Ordering::Relaxed);
+                finalizer.bytes_in = len;
                 Body::from(b)
             }
             Err(ReadBodyError::TooLarge) => {
-                let mut fin = RequestLogFinalizer {
-                    request_id: request_id.clone(),
-                    cluster_id: "default".to_owned(),
-                    started_at_ms,
-                    started_instant,
-                    key_id: verified.id,
-                    key_name_snapshot: Some(verified.name),
-                    endpoint: endpoint.clone(),
-                    protocol: "continuations".to_owned(),
-                    requested_model: stripped_header_model,
-                    served_model: None,
-                    chaldea_group: None,
-                    streaming: false,
-                    status: 200,
-                    error_code: Some(format!("grpc_{GRPC_STATUS_RESOURCE_EXHAUSTED}")),
-                    ttft_ms: None,
-                    usage: ExtractedUsage::default(),
-                    bytes_in: MAX_GRPC_FRAME_BYTES as u64,
-                    bytes_out: 0,
-                    media_kind: None,
-                    media_meta_json: None,
-                    logs: state.logs.clone(),
-                    metrics: Arc::clone(&state.metrics),
-                    emitted: false,
-                };
-                fin.emit();
+                finalizer.bytes_in = MAX_GRPC_FRAME_BYTES as u64;
+                finalizer.fail(
+                    StatusCode::OK.as_u16(),
+                    format!("grpc_{GRPC_STATUS_RESOURCE_EXHAUSTED}"),
+                );
                 return grpc_error_response(
                     GRPC_STATUS_RESOURCE_EXHAUSTED,
                     "gRPC request exceeds 64 MiB frame limit",
@@ -1423,8 +1151,12 @@ async fn handle_grpc_proxy(
                 );
             }
             Err(ReadBodyError::ReadFailed(msg)) => {
+                finalizer.fail(
+                    StatusCode::OK.as_u16(),
+                    format!("grpc_{GRPC_STATUS_INVALID_ARGUMENT}"),
+                );
                 return grpc_error_response(
-                    GRPC_STATUS_UNAVAILABLE,
+                    GRPC_STATUS_INVALID_ARGUMENT,
                     &format!("failed reading gRPC request body: {msg}"),
                     Some(&request_id),
                 );
@@ -1435,6 +1167,10 @@ async fn handle_grpc_proxy(
     let upstream_req = match req_builder.body(forward_body) {
         Ok(r) => r,
         Err(err) => {
+            finalizer.fail(
+                StatusCode::OK.as_u16(),
+                format!("grpc_{GRPC_STATUS_UNAVAILABLE}"),
+            );
             return grpc_error_response(
                 GRPC_STATUS_UNAVAILABLE,
                 &format!("failed building upstream gRPC request: {err}"),
@@ -1443,40 +1179,32 @@ async fn handle_grpc_proxy(
         }
     };
 
-    let mut finalizer = RequestLogFinalizer {
-        request_id: request_id.clone(),
-        cluster_id: "default".to_owned(),
-        started_at_ms,
-        started_instant,
-        key_id: verified.id,
-        key_name_snapshot: Some(verified.name),
-        endpoint,
-        protocol: "continuations".to_owned(),
-        requested_model: stripped_header_model,
-        served_model: None,
-        chaldea_group: None,
-        streaming: rpc.is_streaming(),
-        status: 200,
-        error_code: None,
-        ttft_ms: None,
-        usage: ExtractedUsage::default(),
-        bytes_in: shared.bytes_in.load(std::sync::atomic::Ordering::Relaxed),
-        bytes_out: 0,
-        media_kind: None,
-        media_meta_json: None,
-        logs: state.logs.clone(),
-        metrics: Arc::clone(&state.metrics),
-        emitted: false,
-    };
-
-    let upstream_resp = match state.upstream.http2_grpc().request(upstream_req).await {
-        Ok(resp) => resp,
-        Err(err) => {
-            finalizer.error_code = Some(format!("grpc_{GRPC_STATUS_UNAVAILABLE}"));
-            finalizer.emit();
+    let upstream_resp = match tokio::time::timeout(
+        UPSTREAM_HTTP1_HEADER_TIMEOUT,
+        state.upstream.http2_grpc().request(upstream_req),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
+            finalizer.fail(
+                StatusCode::OK.as_u16(),
+                format!("grpc_{GRPC_STATUS_UNAVAILABLE}"),
+            );
             return grpc_error_response(
                 GRPC_STATUS_UNAVAILABLE,
                 &format!("upstream gRPC request failed: {err}"),
+                Some(&request_id),
+            );
+        }
+        Err(_) => {
+            finalizer.fail(
+                StatusCode::OK.as_u16(),
+                format!("grpc_{GRPC_STATUS_DEADLINE_EXCEEDED}"),
+            );
+            return grpc_error_response(
+                GRPC_STATUS_DEADLINE_EXCEEDED,
+                "upstream gRPC request timed out waiting for response headers",
                 Some(&request_id),
             );
         }
@@ -1558,7 +1286,7 @@ where
         while conn_tasks.try_join_next().is_some() {}
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, peer_addr): (TcpStream, SocketAddr) = match accepted {
+                let (stream, _) = match accepted {
                     Ok(pair) => pair,
                     Err(err) => {
                         tracing::warn!(error = %err, "gateway proxy accept failed");
@@ -1567,12 +1295,8 @@ where
                     }
                 };
                 let _ = stream.set_nodelay(true);
-                let io = TokioIo::new(Box::pin(stream));
-                let svc = TowerToHyperService::new(
-                    router
-                        .clone()
-                        .layer(axum::Extension(axum::extract::ConnectInfo(peer_addr))),
-                );
+                let io = TokioIo::new(stream);
+                let svc = TowerToHyperService::new(router.clone());
                 let conn = builder.serve_connection_with_upgrades(io, svc).into_owned();
                 let watched = graceful.watch(conn);
                 conn_tasks.spawn(async move {
@@ -1607,9 +1331,7 @@ mod tests {
         assert_eq!(classify_http_route("/tokenize").endpoint, "/tokenize");
         assert_eq!(classify_http_route("/v1/tokenize").endpoint, "/tokenize");
         assert_eq!(
-            classify_http_route("/v1/tokenize")
-                .upstream_path_override
-                .as_deref(),
+            classify_http_route("/v1/tokenize").upstream_path_override,
             Some("/tokenize")
         );
         assert_eq!(

@@ -2,7 +2,10 @@
 //! percent-decoding/re-encoding, Chat Completions `stream_options.include_usage`
 //! injection, and outgoing catalog/response prefix rewriting.
 
+use std::borrow::Cow;
+
 use chaldea_prism::multipart::strip_model_prefix;
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 /// Prepend `prefix` to `model` unless `prefix` is empty, `model` is empty,
@@ -79,7 +82,6 @@ pub fn percent_encode_path_segments(raw: &str) -> String {
 /// Result of rewriting a model path parameter on `GET /v1/models/{*id}` or `GET /models/{*id}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelPathRewrite {
-    pub requested_model: String,
     pub stripped_model: String,
     pub client_sent_prefix: bool,
     pub encoded_upstream_path_tail: String,
@@ -115,7 +117,6 @@ pub fn rewrite_model_path_id(raw_tail: &str, prefix: &str) -> Result<ModelPathRe
     validate_model_path_segments(&stripped)?;
     let encoded_upstream_path_tail = percent_encode_path_segments(&stripped);
     Ok(ModelPathRewrite {
-        requested_model: decoded,
         stripped_model: stripped,
         client_sent_prefix,
         encoded_upstream_path_tail,
@@ -126,7 +127,6 @@ pub fn rewrite_model_path_id(raw_tail: &str, prefix: &str) -> Result<ModelPathRe
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryModelRewrite {
     pub rewritten_query: String,
-    pub requested_model: Option<String>,
     pub stripped_model: Option<String>,
     pub client_sent_prefix: bool,
 }
@@ -135,7 +135,6 @@ pub struct QueryModelRewrite {
 /// at most one leading `prefix`, and percent-encode the stripped value back into the query.
 pub fn rewrite_query_model_param(query: &str, prefix: &str) -> QueryModelRewrite {
     let mut parts = Vec::new();
-    let mut requested_model = None;
     let mut stripped_model = None;
     let mut client_sent_prefix = false;
 
@@ -147,7 +146,6 @@ pub fn rewrite_query_model_param(query: &str, prefix: &str) -> QueryModelRewrite
             let trimmed = decoded.trim();
             if !trimmed.is_empty() {
                 let (stripped, did_strip) = strip_model_prefix(trimmed, prefix);
-                requested_model = Some(trimmed.to_owned());
                 stripped_model = Some(stripped.clone());
                 if did_strip {
                     client_sent_prefix = true;
@@ -161,7 +159,6 @@ pub fn rewrite_query_model_param(query: &str, prefix: &str) -> QueryModelRewrite
 
     QueryModelRewrite {
         rewritten_query: parts.join("&"),
-        requested_model,
         stripped_model,
         client_sent_prefix,
     }
@@ -170,7 +167,6 @@ pub fn rewrite_query_model_param(query: &str, prefix: &str) -> QueryModelRewrite
 /// Result of inspecting and optionally mutating an incoming JSON inference request body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonRequestRewrite {
-    pub requested_model: Option<String>,
     pub stripped_model: Option<String>,
     pub client_sent_prefix: bool,
     pub is_streaming: bool,
@@ -180,70 +176,123 @@ pub struct JsonRequestRewrite {
     pub rewritten_body: Option<Vec<u8>>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProbeStr<'a> {
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProbeBool {
+    Bool(bool),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProbeStreamOptions {
+    Null(()),
+    Obj {
+        #[serde(default)]
+        include_usage: Option<ProbeBool>,
+    },
+    Other(serde::de::IgnoredAny),
+}
+
+/// Zero-DOM probe for top-level inference request fields; skips large sibling fields
+/// (`messages`, `input`, `tools`, image data) via `IgnoredAny`.
+#[derive(Deserialize)]
+struct JsonRequestProbe<'a> {
+    #[serde(default, borrow)]
+    model: Option<ProbeStr<'a>>,
+    #[serde(default)]
+    stream: Option<ProbeBool>,
+    #[serde(default)]
+    stream_options: Option<ProbeStreamOptions>,
+}
+
 /// Inspect a JSON request body:
 /// 1. Strip at most one leading `prefix` from top-level `"model"` (recording `client_sent_prefix`).
 /// 2. On `POST /v1/chat/completions` with `"stream": true`, ensure
 ///    `"stream_options": { "include_usage": true, ... }` is set (replacing `"stream_options": null`
 ///    or overwriting `"include_usage": false` while preserving sibling keys and recording whether
 ///    the client originally requested `include_usage: true`).
+///
+/// Runs a zero-DOM probe first so `serde_json::Value` is constructed only when mutation is required.
 pub fn rewrite_json_request(
     body: &[u8],
     prefix: &str,
     inject_chat_stream_usage: bool,
 ) -> Option<JsonRequestRewrite> {
-    let mut val: Value = serde_json::from_slice(body).ok()?;
-    let obj = val.as_object_mut()?;
+    let probe: JsonRequestProbe<'_> = serde_json::from_slice(body).ok()?;
 
-    let mut mutated = false;
-    let mut requested_model = None;
     let mut stripped_model = None;
     let mut client_sent_prefix = false;
-
-    if let Some(raw_model) = obj.get("model").and_then(Value::as_str) {
+    if let Some(ProbeStr::Str(raw_model)) = probe.model {
         let trimmed = raw_model.trim();
         if !trimmed.is_empty() {
-            requested_model = Some(trimmed.to_owned());
             let (stripped, did_strip) = strip_model_prefix(trimmed, prefix);
-            stripped_model = Some(stripped.clone());
-            if did_strip {
-                client_sent_prefix = true;
-                obj.insert("model".to_owned(), Value::String(stripped));
-                mutated = true;
-            }
+            stripped_model = Some(stripped);
+            client_sent_prefix = did_strip;
         }
     }
 
-    let is_streaming = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let is_streaming = matches!(probe.stream, Some(ProbeBool::Bool(true)));
     let mut client_requested_include_usage = false;
+    let mut need_stream_options_mutation = false;
 
     if inject_chat_stream_usage && is_streaming {
-        match obj.get_mut("stream_options") {
-            Some(Value::Object(so)) => {
-                if so.get("include_usage").and_then(Value::as_bool) == Some(true) {
+        match probe.stream_options {
+            Some(ProbeStreamOptions::Obj { include_usage }) => {
+                if matches!(include_usage, Some(ProbeBool::Bool(true))) {
                     client_requested_include_usage = true;
                 } else {
-                    so.insert("include_usage".to_owned(), Value::Bool(true));
-                    mutated = true;
+                    need_stream_options_mutation = true;
                 }
+            }
+            Some(ProbeStreamOptions::Null(())) | None => {
+                need_stream_options_mutation = true;
+            }
+            Some(ProbeStreamOptions::Other(_)) => {}
+        }
+    }
+
+    if !client_sent_prefix && !need_stream_options_mutation {
+        return Some(JsonRequestRewrite {
+            stripped_model,
+            client_sent_prefix: false,
+            is_streaming,
+            client_requested_include_usage,
+            rewritten_body: None,
+        });
+    }
+
+    let mut val: Value = serde_json::from_slice(body).ok()?;
+    let obj = val.as_object_mut()?;
+
+    if client_sent_prefix && let Some(ref stripped) = stripped_model {
+        obj.insert("model".to_owned(), Value::String(stripped.clone()));
+    }
+
+    if need_stream_options_mutation {
+        match obj.get_mut("stream_options") {
+            Some(Value::Object(so)) => {
+                so.insert("include_usage".to_owned(), Value::Bool(true));
             }
             Some(Value::Null) | None => {
                 let mut so = Map::new();
                 so.insert("include_usage".to_owned(), Value::Bool(true));
                 obj.insert("stream_options".to_owned(), Value::Object(so));
-                mutated = true;
             }
             _ => {}
         }
     }
 
-    let rewritten_body = if mutated {
-        serde_json::to_vec(&val).ok()
-    } else {
-        None
-    };
+    let rewritten_body = serde_json::to_vec(&val).ok();
 
     Some(JsonRequestRewrite {
-        requested_model,
         stripped_model,
         client_sent_prefix,
         is_streaming,
@@ -360,7 +409,6 @@ mod tests {
     #[test]
     fn percent_decode_encode_and_model_path_rewriting() {
         let rw = rewrite_model_path_id("spark%2FQwen%2FQwen3-32B", "spark/").unwrap();
-        assert_eq!(rw.requested_model, "spark/Qwen/Qwen3-32B");
         assert_eq!(rw.stripped_model, "Qwen/Qwen3-32B");
         assert!(rw.client_sent_prefix);
         assert_eq!(rw.encoded_upstream_path_tail, "Qwen/Qwen3-32B");
@@ -405,7 +453,6 @@ mod tests {
     fn rewrites_percent_encoded_query_model_param() {
         let q = rewrite_query_model_param("foo=1&model=spark%2FQwen3-TTS&bar=2", "spark/");
         assert!(q.client_sent_prefix);
-        assert_eq!(q.requested_model.as_deref(), Some("spark/Qwen3-TTS"));
         assert_eq!(q.stripped_model.as_deref(), Some("Qwen3-TTS"));
         assert_eq!(q.rewritten_query, "foo=1&model=Qwen3-TTS&bar=2");
 
@@ -475,6 +522,16 @@ mod tests {
         let rw_true = rewrite_json_request(&body_true, "spark/", true).unwrap();
         assert!(rw_true.client_requested_include_usage);
         assert!(rw_true.rewritten_body.is_none());
+
+        // Fast-path probe handles escaped model strings, non-object stream_options, and
+        // non-mutating large payloads without mutating bytes.
+        let escaped = br#"{"model":"qwen\/3-32b","stream":true,"stream_options":123,"messages":[{"role":"user","content":"hello"}]}"#;
+        let rw_esc = rewrite_json_request(escaped, "spark/", true).unwrap();
+        assert_eq!(rw_esc.stripped_model.as_deref(), Some("qwen/3-32b"));
+        assert!(!rw_esc.client_sent_prefix);
+        assert!(rw_esc.is_streaming);
+        assert!(!rw_esc.client_requested_include_usage);
+        assert!(rw_esc.rewritten_body.is_none());
     }
 
     #[test]

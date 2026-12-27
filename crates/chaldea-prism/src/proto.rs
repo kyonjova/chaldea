@@ -175,15 +175,6 @@ pub struct TurnCompleted {
     pub elapsed_ms: u64,
 }
 
-/// `flare.continuations.v1.SessionServerEvent` subset for turn-completion inspection.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionServerEvent {
-    /// Field 1 (`uint64 sequence`).
-    pub sequence: u64,
-    /// Field 6 (`TurnCompleted completed` inside `oneof event`).
-    pub completed: Option<TurnCompleted>,
-}
-
 /// Discriminated `oneof event` payload of `flare.continuations.v1.SessionServerEvent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionServerEventKind {
@@ -276,35 +267,6 @@ pub fn parse_append_response(msg: &[u8]) -> Option<AppendResponse> {
         _ => {}
     });
     (ok && valid).then_some(out)
-}
-
-/// Parse `TurnCompleted` with strict truncation rollback across outer and nested messages.
-pub fn parse_turn_completed(msg: &[u8]) -> Option<TurnCompleted> {
-    let mut out = TurnCompleted::default();
-    merge_turn_completed(msg, &mut out).then_some(out)
-}
-
-/// Parse `SessionServerEvent` with strict truncation rollback across all nesting levels.
-pub fn parse_session_server_event(msg: &[u8]) -> Option<SessionServerEvent> {
-    let mut out = SessionServerEvent::default();
-    let mut valid = true;
-    let ok = visit_wire_fields(msg, |field_num, field| match (field_num, field) {
-        (1, WireField::Varint(v)) => out.sequence = v,
-        (6, WireField::Len(sub)) => {
-            let tc = out.completed.get_or_insert_with(TurnCompleted::default);
-            if !merge_turn_completed(sub, tc) {
-                valid = false;
-            }
-        }
-        _ => {}
-    });
-    (ok && valid).then_some(out)
-}
-
-/// Extract `TurnCompleted` from `SessionServerEvent` (field 6), returning `None` if the
-/// event is another `oneof` variant or if any outer/nested frame is truncated or malformed.
-pub fn parse_session_turn_completed(msg: &[u8]) -> Option<TurnCompleted> {
-    parse_session_server_event(msg)?.completed
 }
 
 fn parse_session_error_detail(sub: &[u8]) -> Option<String> {
@@ -469,7 +431,9 @@ pub fn peek_session_start_parent_id(msg: &[u8]) -> Option<String> {
 /// Peek `SessionServerEvent` field `6` (`TurnCompleted`) -> field `1` (`ContinuationInfo`) ->
 /// field `1` (`continuation_id`).
 pub fn peek_session_turn_completed_id(msg: &[u8]) -> Option<String> {
-    let completed = parse_session_turn_completed(msg)?;
+    let SessionServerEventKind::Completed(completed) = parse_session_server_event_kind(msg)? else {
+        return None;
+    };
     let id = completed.continuation?.continuation_id;
     is_valid_continuation_id(&id).then_some(id)
 }
@@ -674,9 +638,10 @@ mod tests {
         encode_varint_field(1, 42, &mut event);
         encode_len_field(6, &tc, &mut event);
 
-        let parsed_event = parse_session_server_event(&event).expect("valid SessionServerEvent");
-        assert_eq!(parsed_event.sequence, 42);
-        let completed = parsed_event.completed.expect("completed event");
+        let completed = match parse_session_server_event_kind(&event) {
+            Some(SessionServerEventKind::Completed(c)) => c,
+            other => panic!("expected Completed event, got {other:?}"),
+        };
         assert_eq!(completed.finish_reason, "stop");
         assert_eq!(completed.prompt_tokens, 2048);
         assert_eq!(completed.reused_tokens, 1800);
@@ -687,24 +652,19 @@ mod tests {
             completed.continuation.as_ref().unwrap().model_id,
             "qwen3-coder-30b"
         );
-        assert_eq!(parse_session_turn_completed(&event), Some(completed));
         assert_eq!(
             peek_session_turn_completed_id(&event).as_deref(),
             Some("cont_child_1")
         );
 
-        // Non-completed SessionServerEvent (e.g. text_delta on field 3) yields completed == None.
+        // Non-completed SessionServerEvent (e.g. text_delta on field 3) yields TextDelta and no completed ID.
         let mut delta_event = Vec::new();
         encode_varint_field(1, 7, &mut delta_event);
         encode_len_field(3, b"hello", &mut delta_event);
         assert_eq!(
-            parse_session_server_event(&delta_event),
-            Some(SessionServerEvent {
-                sequence: 7,
-                completed: None,
-            })
+            parse_session_server_event_kind(&delta_event),
+            Some(SessionServerEventKind::TextDelta)
         );
-        assert_eq!(parse_session_turn_completed(&delta_event), None);
         assert_eq!(peek_session_turn_completed_id(&delta_event), None);
 
         // Truncated nested TurnCompleted inside valid outer SessionServerEvent fails closed.
@@ -713,8 +673,7 @@ mod tests {
         let mut bad_event = Vec::new();
         encode_varint_field(1, 42, &mut bad_event);
         encode_len_field(6, &bad_tc, &mut bad_event);
-        assert_eq!(parse_session_server_event(&bad_event), None);
-        assert_eq!(parse_session_turn_completed(&bad_event), None);
+        assert_eq!(parse_session_server_event_kind(&bad_event), None);
         assert_eq!(peek_session_turn_completed_id(&bad_event), None);
 
         // Truncated deeply nested ContinuationInfo inside TurnCompleted fails closed.
@@ -726,7 +685,7 @@ mod tests {
         let mut deep_bad_event = Vec::new();
         encode_varint_field(1, 42, &mut deep_bad_event);
         encode_len_field(6, &tc_bad_info, &mut deep_bad_event);
-        assert_eq!(parse_session_turn_completed(&deep_bad_event), None);
+        assert_eq!(parse_session_server_event_kind(&deep_bad_event), None);
         assert_eq!(peek_session_turn_completed_id(&deep_bad_event), None);
     }
 
@@ -807,18 +766,25 @@ mod tests {
         encode_len_field(1, &bad_inner, &mut bad_wrapped);
         assert_eq!(peek_create_response_id(&bad_wrapped), None);
 
-        // Standalone TurnCompleted with invalid UTF-8 finish_reason fails closed.
+        // TurnCompleted with invalid UTF-8 finish_reason fails closed.
         let mut bad_utf8_tc = Vec::new();
         encode_len_field(1, &direct, &mut bad_utf8_tc);
         encode_len_field(2, &[0xff, 0xfe], &mut bad_utf8_tc);
-        assert_eq!(parse_turn_completed(&bad_utf8_tc), None);
+        let mut bad_utf8_event = Vec::new();
+        encode_len_field(6, &bad_utf8_tc, &mut bad_utf8_event);
+        assert_eq!(parse_session_server_event_kind(&bad_utf8_event), None);
 
         // Valid TurnCompleted round-trips through serde_json cleanly.
         let mut good_tc = Vec::new();
         encode_len_field(1, &direct, &mut good_tc);
         encode_len_field(2, b"length", &mut good_tc);
         encode_varint_field(3, 500, &mut good_tc);
-        let tc = parse_turn_completed(&good_tc).expect("valid TurnCompleted");
+        let mut good_event = Vec::new();
+        encode_len_field(6, &good_tc, &mut good_event);
+        let tc = match parse_session_server_event_kind(&good_event) {
+            Some(SessionServerEventKind::Completed(tc)) => tc,
+            other => panic!("expected Completed, got {other:?}"),
+        };
         let json = serde_json::to_string(&tc).expect("serialize TurnCompleted");
         let decoded: TurnCompleted =
             serde_json::from_str(&json).expect("deserialize TurnCompleted");

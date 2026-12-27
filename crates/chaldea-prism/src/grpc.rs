@@ -64,6 +64,22 @@ impl ContinuationRpc {
         }
     }
 
+    /// Return the full HTTP/2 request path for this RPC method.
+    pub fn full_path(self) -> &'static str {
+        match self {
+            Self::GetCapabilities => "/flare.continuations.v1.ContinuationService/GetCapabilities",
+            Self::CreateContinuation => {
+                "/flare.continuations.v1.ContinuationService/CreateContinuation"
+            }
+            Self::GetContinuation => "/flare.continuations.v1.ContinuationService/GetContinuation",
+            Self::DeleteContinuation => {
+                "/flare.continuations.v1.ContinuationService/DeleteContinuation"
+            }
+            Self::Append => "/flare.continuations.v1.ContinuationService/Append",
+            Self::Session => "/flare.continuations.v1.ContinuationService/Session",
+        }
+    }
+
     /// Return `true` for client-streaming or bidirectional-streaming RPCs.
     pub fn is_streaming(self) -> bool {
         matches!(self, Self::Append | Self::Session)
@@ -305,6 +321,20 @@ mod tests {
         assert!(ContinuationRpc::Append.is_streaming());
         assert!(ContinuationRpc::Session.is_streaming());
         assert_eq!(ContinuationRpc::Session.method_name(), "Session");
+        for rpc in [
+            ContinuationRpc::GetCapabilities,
+            ContinuationRpc::CreateContinuation,
+            ContinuationRpc::GetContinuation,
+            ContinuationRpc::DeleteContinuation,
+            ContinuationRpc::Append,
+            ContinuationRpc::Session,
+        ] {
+            assert_eq!(
+                rpc.full_path(),
+                format!("{GRPC_CONTINUATIONS_PREFIX}{}", rpc.method_name())
+            );
+            assert_eq!(ContinuationRpc::from_path(rpc.full_path()), Some(rpc));
+        }
     }
 
     #[test]

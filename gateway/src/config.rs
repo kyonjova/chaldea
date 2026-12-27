@@ -251,6 +251,13 @@ impl GatewayConfig {
             .map(|(_, v)| v)
             .ok_or(ConfigError::MissingEnv("UPLINK_INFERENCE_KEY"))?;
 
+        if http::HeaderValue::from_str(&format!("Bearer {uplink_inference_key}")).is_err() {
+            return Err(ConfigError::InvalidEnv {
+                key: "UPLINK_INFERENCE_KEY",
+                message: "must contain only valid HTTP header value bytes".to_owned(),
+            });
+        }
+
         if let Some((_, api_key)) = lookup_trimmed(&get, "UPLINK_API_KEY", None)
             && uplink_inference_key == api_key
         {
@@ -439,6 +446,21 @@ mod tests {
             load(&env3).unwrap_err(),
             ConfigError::MissingEnv("UPLINK_INFERENCE_URL")
         );
+
+        for bad_key in ["sk-bad\r\ninjected", "sk-bad\x00nul", "sk-bad\x7fdel"] {
+            let mut env_bad = base_env();
+            env_bad.insert("UPLINK_INFERENCE_KEY", bad_key);
+            assert!(
+                matches!(
+                    load(&env_bad),
+                    Err(ConfigError::InvalidEnv {
+                        key: "UPLINK_INFERENCE_KEY",
+                        ..
+                    })
+                ),
+                "expected invalid header key to fail closed for {bad_key:?}"
+            );
+        }
     }
 
     #[test]

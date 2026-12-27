@@ -18,7 +18,6 @@ pub struct MultipartScan {
 /// Outcome of prefix-stripping a `"model"` field inside a `multipart/form-data` body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultipartPrefixRewrite {
-    pub original_model: String,
     pub rewritten_model: String,
     pub stripped: bool,
     /// Rewritten body bytes when `stripped == true`; `None` when no bytes changed.
@@ -71,8 +70,21 @@ fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
 }
 
 enum BoundaryKind {
-    Part { headers_start: usize },
+    Part {
+        headers_start: usize,
+        headers_end: usize,
+        body_start: usize,
+    },
     Closing,
+}
+
+enum PartHeaders {
+    Valid {
+        headers_end: usize,
+        body_start: usize,
+    },
+    NotHeaders,
+    ObsFold,
 }
 
 fn is_header_token_byte(b: u8) -> bool {
@@ -96,13 +108,19 @@ fn is_header_token_byte(b: u8) -> bool {
         )
 }
 
-fn locate_part_headers(body: &[u8], pos: usize) -> Option<(usize, usize)> {
+fn locate_part_headers(body: &[u8], pos: usize) -> PartHeaders {
     const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
     if body[pos..].starts_with(b"\r\n") {
-        return Some((pos, pos + 2));
+        return PartHeaders::Valid {
+            headers_end: pos,
+            body_start: pos + 2,
+        };
     }
     if body[pos..].starts_with(b"\n") {
-        return Some((pos, pos + 1));
+        return PartHeaders::Valid {
+            headers_end: pos,
+            body_start: pos + 1,
+        };
     }
     let search_end = (pos + MAX_PART_HEADER_BYTES).min(body.len());
     let slice = &body[..search_end];
@@ -118,36 +136,54 @@ fn locate_part_headers(body: &[u8], pos: usize) -> Option<(usize, usize)> {
         }
         (Some(a), None) => a,
         (None, Some(b)) => b,
-        (None, None) => return None,
+        (None, None) => return PartHeaders::NotHeaders,
     };
     // Validate that every header line inside this candidate block is plausible MIME header syntax,
     // preventing binary image/video bytes following a `--boundary` lookalike from spoofing a part.
+    // RFC 7230/9110 obsolete header folding (`obs-fold`) is rejected so folded `Content-Disposition`
+    // parameters cannot split parser views across proxies.
     let header_block = &body[pos..headers_end];
     let mut saw_header = false;
+    let mut saw_obs_fold = false;
     for raw_line in header_block.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.is_empty() {
-            return None;
+            return PartHeaders::NotHeaders;
         }
         if matches!(line[0], b' ' | b'\t') {
-            if !saw_header {
-                return None;
+            if !saw_header || line.contains(&0) {
+                return PartHeaders::NotHeaders;
             }
+            saw_obs_fold = true;
             continue;
         }
-        let colon = line.iter().position(|&b| b == b':')?;
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return PartHeaders::NotHeaders;
+        };
         if colon == 0 || !line[..colon].iter().all(|&b| is_header_token_byte(b)) {
-            return None;
+            return PartHeaders::NotHeaders;
         }
         if line[colon + 1..].contains(&0) {
-            return None;
+            return PartHeaders::NotHeaders;
         }
         saw_header = true;
     }
-    saw_header.then_some((headers_end, body_start))
+    if !saw_header {
+        return PartHeaders::NotHeaders;
+    }
+    if saw_obs_fold {
+        return PartHeaders::ObsFold;
+    }
+    PartHeaders::Valid {
+        headers_end,
+        body_start,
+    }
 }
 
-fn classify_boundary_after(body: &[u8], after_delim: usize) -> Option<BoundaryKind> {
+fn classify_boundary_after(
+    body: &[u8],
+    after_delim: usize,
+) -> Result<Option<BoundaryKind>, &'static str> {
     let rest = &body[after_delim..];
     if let Some(after_close) = rest.strip_prefix(b"--") {
         let mut i = 0;
@@ -156,9 +192,9 @@ fn classify_boundary_after(body: &[u8], after_delim: usize) -> Option<BoundaryKi
         }
         let tail = &after_close[i..];
         if tail.is_empty() || tail.starts_with(b"\r\n") || tail.starts_with(b"\n") {
-            return Some(BoundaryKind::Closing);
+            return Ok(Some(BoundaryKind::Closing));
         }
-        return None;
+        return Ok(None);
     }
     let mut pos = after_delim;
     while pos < body.len() && matches!(body[pos], b' ' | b'\t') {
@@ -169,10 +205,20 @@ fn classify_boundary_after(body: &[u8], after_delim: usize) -> Option<BoundaryKi
     } else if body[pos..].starts_with(b"\n") {
         pos += 1;
     } else {
-        return None;
+        return Ok(None);
     }
-    locate_part_headers(body, pos)?;
-    Some(BoundaryKind::Part { headers_start: pos })
+    match locate_part_headers(body, pos) {
+        PartHeaders::Valid {
+            headers_end,
+            body_start,
+        } => Ok(Some(BoundaryKind::Part {
+            headers_start: pos,
+            headers_end,
+            body_start,
+        })),
+        PartHeaders::NotHeaders => Ok(None),
+        PartHeaders::ObsFold => Err("Multipart part headers must not use obs-fold continuation"),
+    }
 }
 
 fn is_nonempty_rfc5987_value(raw: &str) -> bool {
@@ -185,8 +231,10 @@ fn is_nonempty_rfc5987_value(raw: &str) -> bool {
     !trimmed.is_empty()
 }
 
-fn parse_disposition_field_name(headers_bytes: &[u8]) -> Option<String> {
+fn parse_disposition_field_name(headers_bytes: &[u8]) -> Result<Option<String>, &'static str> {
     let headers_text = String::from_utf8_lossy(headers_bytes);
+    let mut saw_disposition = false;
+    let mut resolved: Option<String> = None;
     for line in headers_text.lines() {
         let Some((k, v)) = line.split_once(':') else {
             continue;
@@ -194,6 +242,10 @@ fn parse_disposition_field_name(headers_bytes: &[u8]) -> Option<String> {
         if !k.trim().eq_ignore_ascii_case("content-disposition") {
             continue;
         }
+        if saw_disposition {
+            return Err("Multipart part contains duplicate Content-Disposition headers");
+        }
+        saw_disposition = true;
         let mut field_name: Option<String> = None;
         let mut has_nonempty_filename = false;
         for param in v.split(';').skip(1) {
@@ -214,10 +266,10 @@ fn parse_disposition_field_name(headers_bytes: &[u8]) -> Option<String> {
             }
         }
         if !has_nonempty_filename {
-            return field_name;
+            resolved = field_name;
         }
     }
-    None
+    Ok(resolved)
 }
 
 fn scan_multipart_field(
@@ -230,24 +282,29 @@ fn scan_multipart_field(
 
     // Locate the first valid boundary delimiter at start of body or after a line break.
     let first_match = if body.starts_with(delim_bytes) {
-        classify_boundary_after(body, delim_bytes.len()).map(|kind| (0usize, kind))
+        classify_boundary_after(body, delim_bytes.len())?.map(|kind| (0usize, kind))
     } else {
         None
-    }
-    .or_else(|| {
-        let mut scan = 0usize;
-        while let Some(idx) = find_bytes(body, delim_bytes, scan) {
-            let after = idx + delim_bytes.len();
-            if idx > 0
-                && body[idx - 1] == b'\n'
-                && let Some(kind) = classify_boundary_after(body, after)
-            {
-                return Some((idx, kind));
+    };
+    let first_match = match first_match {
+        Some(m) => Some(m),
+        None => {
+            let mut scan = 0usize;
+            let mut found = None;
+            while let Some(idx) = find_bytes(body, delim_bytes, scan) {
+                let after = idx + delim_bytes.len();
+                if idx > 0
+                    && body[idx - 1] == b'\n'
+                    && let Some(kind) = classify_boundary_after(body, after)?
+                {
+                    found = Some((idx, kind));
+                    break;
+                }
+                scan = idx + 1;
             }
-            scan = idx + 1;
+            found
         }
-        None
-    });
+    };
 
     let Some((first_boundary_offset, mut current_kind)) = first_match else {
         return Ok(MultipartScan {
@@ -262,17 +319,18 @@ fn scan_multipart_field(
     let mut parts_seen: usize = 0;
 
     loop {
-        let headers_start = match current_kind {
+        let (headers_start, headers_end, body_start) = match current_kind {
             BoundaryKind::Closing => break,
-            BoundaryKind::Part { headers_start } => headers_start,
+            BoundaryKind::Part {
+                headers_start,
+                headers_end,
+                body_start,
+            } => (headers_start, headers_end, body_start),
         };
         parts_seen += 1;
         if parts_seen > MAX_MULTIPART_PARTS {
             return Err("Multipart body exceeds maximum allowed part count (64)");
         }
-        let Some((headers_end, body_start)) = locate_part_headers(body, headers_start) else {
-            break;
-        };
 
         // Find the next valid boundary delimiter framing the end of this part,
         // skipping any `--<boundary>` lookalikes inside binary media payloads.
@@ -285,7 +343,7 @@ fn scan_multipart_field(
             let preceded_by_crlf = idx >= body_start + 2 && &body[idx - 2..idx] == b"\r\n";
             let preceded_by_lf = idx > body_start && body[idx - 1] == b'\n';
             if (preceded_by_crlf || preceded_by_lf)
-                && let Some(next_kind) = classify_boundary_after(body, after)
+                && let Some(next_kind) = classify_boundary_after(body, after)?
             {
                 let end = if preceded_by_crlf { idx - 2 } else { idx - 1 };
                 break Some((end, next_kind));
@@ -298,7 +356,7 @@ fn scan_multipart_field(
         };
 
         let headers_bytes = &body[headers_start..headers_end];
-        if parse_disposition_field_name(headers_bytes).as_deref() == Some(field_name) {
+        if parse_disposition_field_name(headers_bytes)?.as_deref() == Some(field_name) {
             let raw_val = std::str::from_utf8(&body[body_start..body_end])
                 .map_err(|_| "Multipart 'model' field must be valid UTF-8")?;
             let trimmed = raw_val.trim();
@@ -420,7 +478,6 @@ pub fn rewrite_multipart_model_prefix(
         None
     };
     Ok(Some(MultipartPrefixRewrite {
-        original_model,
         rewritten_model,
         stripped,
         rewritten_body,
@@ -514,7 +571,6 @@ mod tests {
             .expect("valid multipart")
             .expect("model present");
         assert!(rewritten.stripped);
-        assert_eq!(rewritten.original_model, "cluster-a/flux-dev");
         assert_eq!(rewritten.rewritten_model, "flux-dev");
         let new_body = rewritten.rewritten_body.expect("rewritten body");
         assert!(new_body.windows(png_bytes.len()).any(|w| w == png_bytes));
@@ -526,7 +582,6 @@ mod tests {
             .expect("valid multipart")
             .expect("model present");
         assert!(!untouched.stripped);
-        assert_eq!(untouched.original_model, "cluster-a/flux-dev");
         assert_eq!(untouched.rewritten_model, "cluster-a/flux-dev");
         assert!(untouched.rewritten_body.is_none());
 
@@ -611,5 +666,29 @@ mod tests {
         }
         many.extend_from_slice(b"--B--\r\n");
         assert!(scan_multipart_model_fields(&many, "B").is_err());
+    }
+
+    #[test]
+    fn rejects_obs_fold_and_duplicate_content_disposition_headers() {
+        // Space-folded and tab-folded Content-Disposition headers are rejected.
+        let obs_space = b"--B\r\nContent-Disposition: form-data;\r\n name=\"model\"\r\n\r\ncluster-a/flux\r\n--B--\r\n";
+        assert!(scan_multipart_model_fields(obs_space, "B").is_err());
+        assert!(rewrite_multipart_model_prefix(obs_space, "B", "cluster-a/").is_err());
+
+        let obs_tab = b"--B\r\nContent-Disposition: form-data;\r\n\tname=\"model\"\r\n\r\ncluster-a/flux\r\n--B--\r\n";
+        assert!(scan_multipart_model_fields(obs_tab, "B").is_err());
+
+        // Obs-fold on a subsequent part is also rejected.
+        let obs_second = b"--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhi\r\n--B\r\nContent-Disposition: form-data;\r\n name=\"model\"\r\n\r\nflux\r\n--B--\r\n";
+        assert!(scan_multipart_model_fields(obs_second, "B").is_err());
+
+        // Duplicate Content-Disposition headers on a single part are rejected, even when
+        // the first carries a filename or different field name.
+        let dup_names = b"--B\r\nContent-Disposition: form-data; name=\"other\"\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncluster-a/flux\r\n--B--\r\n";
+        assert!(scan_multipart_model_fields(dup_names, "B").is_err());
+        assert!(rewrite_multipart_model_prefix(dup_names, "B", "cluster-a/").is_err());
+
+        let dup_file_and_model = b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncluster-a/flux\r\n--B--\r\n";
+        assert!(scan_multipart_model_fields(dup_file_and_model, "B").is_err());
     }
 }

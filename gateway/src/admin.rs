@@ -21,9 +21,8 @@ use crate::fs_sec::reject_symlink;
 use crate::metrics::GatewayMetrics;
 use crate::store::{
     AdminHandle, CreateKeyInput, LogHandle, LogsReadPool, RequestCursor, RequestLogFilter,
-    StoreError, UpdateKeyInput, UsageBucket, UsageByModel, UsageFilter, UsageTotals,
+    StoreError, UpdateKeyInput, UsageBucket, UsageByModel, UsageFilter, UsageTotals, now_unix_ms,
 };
-use crate::tap::now_unix_ms;
 
 const DEFAULT_USAGE_WINDOW_MS: i64 = 86_400_000;
 
@@ -250,7 +249,11 @@ fn parse_cursor(raw: &str) -> Result<RequestCursor, &'static str> {
     Ok(RequestCursor { started_at_ms, id })
 }
 
-fn parse_opt_i64(params: &HashMap<String, String>, key: &str) -> Result<Option<i64>, String> {
+fn parse_opt_num<T: std::str::FromStr>(
+    params: &HashMap<String, String>,
+    key: &str,
+    label: &str,
+) -> Result<Option<T>, String> {
     let Some(raw) = params.get(key) else {
         return Ok(None);
     };
@@ -259,37 +262,9 @@ fn parse_opt_i64(params: &HashMap<String, String>, key: &str) -> Result<Option<i
         return Ok(None);
     }
     trimmed
-        .parse::<i64>()
+        .parse::<T>()
         .map(Some)
-        .map_err(|_| format!("invalid integer query parameter '{key}'"))
-}
-
-fn parse_opt_u16(params: &HashMap<String, String>, key: &str) -> Result<Option<u16>, String> {
-    let Some(raw) = params.get(key) else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    trimmed
-        .parse::<u16>()
-        .map(Some)
-        .map_err(|_| format!("invalid status query parameter '{key}'"))
-}
-
-fn parse_opt_usize(params: &HashMap<String, String>, key: &str) -> Result<Option<usize>, String> {
-    let Some(raw) = params.get(key) else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    trimmed
-        .parse::<usize>()
-        .map(Some)
-        .map_err(|_| format!("invalid numeric query parameter '{key}'"))
+        .map_err(|_| format!("invalid {label} query parameter '{key}'"))
 }
 
 fn parse_opt_bool(params: &HashMap<String, String>, key: &str) -> Result<bool, String> {
@@ -315,7 +290,7 @@ async fn handle_list_requests(
     State(state): State<Arc<AdminApiState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    let limit = match parse_opt_usize(&params, "limit") {
+    let limit = match parse_opt_num::<usize>(&params, "limit", "numeric") {
         Ok(Some(0)) => return admin_error(StatusCode::BAD_REQUEST, "limit must be >= 1"),
         Ok(Some(n)) => n.min(200),
         Ok(None) => 50,
@@ -328,7 +303,7 @@ async fn handle_list_requests(
         },
         None => None,
     };
-    let status = match parse_opt_u16(&params, "status") {
+    let status = match parse_opt_num::<u16>(&params, "status", "status") {
         Ok(Some(code)) if !(100..=599).contains(&code) => {
             return admin_error(
                 StatusCode::BAD_REQUEST,
@@ -342,11 +317,11 @@ async fn handle_list_requests(
         Ok(v) => v,
         Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
     };
-    let from_ms = match parse_opt_i64(&params, "from_ms") {
+    let from_ms = match parse_opt_num::<i64>(&params, "from_ms", "integer") {
         Ok(v) => v,
         Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
     };
-    let to_ms = match parse_opt_i64(&params, "to_ms") {
+    let to_ms = match parse_opt_num::<i64>(&params, "to_ms", "integer") {
         Ok(v) => v,
         Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
     };
@@ -410,12 +385,12 @@ async fn handle_usage(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let now = now_unix_ms();
-    let to_ms = match parse_opt_i64(&params, "to_ms") {
+    let to_ms = match parse_opt_num::<i64>(&params, "to_ms", "integer") {
         Ok(Some(v)) => v,
         Ok(None) => now,
         Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
     };
-    let from_ms = match parse_opt_i64(&params, "from_ms") {
+    let from_ms = match parse_opt_num::<i64>(&params, "from_ms", "integer") {
         Ok(Some(v)) => v,
         Ok(None) => to_ms.saturating_sub(DEFAULT_USAGE_WINDOW_MS),
         Err(msg) => return admin_error(StatusCode::BAD_REQUEST, msg),
