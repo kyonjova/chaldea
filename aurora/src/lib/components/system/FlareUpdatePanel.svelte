@@ -70,12 +70,12 @@
 	let flareChannelOverride = $state<FlareUpdateChannel | null>(null);
 	let flareTargetVersionOverride = $state('');
 	let flareSelectedNodes = $state<string[]>([]);
-	let flareRepoUrlOverride = $state('');
-	let flareBranchOverride = $state('');
-	let flareRecipesRepoUrlOverride = $state('');
-	let flareRecipesBranchOverride = $state('');
-	let flareDiffusionRepoUrlOverride = $state('');
-	let flareDiffusionBranchOverride = $state('');
+	type OverrideKey = 'core' | 'recipes' | 'diffusion';
+	let repoOverrides = $state<Record<OverrideKey, { repo: string; branch: string }>>({
+		core: { repo: '', branch: '' },
+		recipes: { repo: '', branch: '' },
+		diffusion: { repo: '', branch: '' }
+	});
 	let flareCleanDirty = $state(false);
 	let flareForce = $state(false);
 	let flareActiveNodeTab = $state('');
@@ -118,76 +118,104 @@
 		};
 	}
 
+	let repoOverrideTargets = $derived.by(() => {
+		const s = flareUpdateActiveSettings;
+		const rem = flareParity?.remote;
+		const specs: Array<{
+			key: OverrideKey;
+			label: string;
+			enabled: boolean;
+			repoField: string;
+			branchField: string;
+			defaultRepo: string;
+			defaultBranch: string;
+			remoteChecked: boolean;
+			remoteRepo: string;
+			remoteBranch: string;
+		}> = [
+			{
+				key: 'core',
+				label: 'core',
+				enabled: true,
+				repoField: 'core_repo_url',
+				branchField: 'core_branch',
+				defaultRepo: s.core_repo_url,
+				defaultBranch: s.core_branch,
+				remoteChecked: Boolean(rem),
+				remoteRepo: rem?.core_repo_url ?? '',
+				remoteBranch: rem?.core_branch ?? ''
+			},
+			{
+				key: 'recipes',
+				label: 'recipes',
+				enabled: s.update_recipes,
+				repoField: 'recipes_repo_url',
+				branchField: 'recipes_branch',
+				defaultRepo: s.recipes_repo_url,
+				defaultBranch: s.recipes_branch,
+				remoteChecked: Boolean(rem?.recipes_checked),
+				remoteRepo: rem?.recipes_repo_url ?? '',
+				remoteBranch: rem?.recipes_branch ?? ''
+			},
+			{
+				key: 'diffusion',
+				label: 'diffusion',
+				enabled: s.update_diffusion_recipes,
+				repoField: 'diffusion_recipes_repo_url',
+				branchField: 'diffusion_recipes_branch',
+				defaultRepo: s.diffusion_recipes_repo_url,
+				defaultBranch: s.diffusion_recipes_branch,
+				remoteChecked: Boolean(rem?.diffusion_recipes_checked),
+				remoteRepo: rem?.diffusion_recipes_repo_url ?? '',
+				remoteBranch: rem?.diffusion_recipes_branch ?? ''
+			}
+		];
+		return specs.map((spec) => {
+			const overrideRepo = spec.enabled ? repoOverrides[spec.key].repo.trim() : '';
+			const overrideBranch = spec.enabled ? repoOverrides[spec.key].branch.trim() : '';
+			return {
+				...spec,
+				overrideRepo,
+				overrideBranch,
+				effectiveRepo: overrideRepo || spec.defaultRepo.trim(),
+				effectiveBranch: overrideBranch || spec.defaultBranch.trim()
+			};
+		});
+	});
+
 	let hasFlareOneRunOverride = $derived(
-		flareRepoUrlOverride.trim().length > 0 ||
-			flareBranchOverride.trim().length > 0 ||
-			(flareUpdateActiveSettings.update_recipes &&
-				(flareRecipesRepoUrlOverride.trim().length > 0 ||
-					flareRecipesBranchOverride.trim().length > 0)) ||
-			(flareUpdateActiveSettings.update_diffusion_recipes &&
-				(flareDiffusionRepoUrlOverride.trim().length > 0 ||
-					flareDiffusionBranchOverride.trim().length > 0))
-	);
-	let effectiveFlareCoreRepo = $derived(
-		flareRepoUrlOverride.trim() || flareUpdateActiveSettings.core_repo_url.trim()
-	);
-	let effectiveFlareCoreBranch = $derived(
-		flareBranchOverride.trim() || flareUpdateActiveSettings.core_branch.trim()
-	);
-	let effectiveFlareRecipesRepo = $derived(
-		(flareUpdateActiveSettings.update_recipes ? flareRecipesRepoUrlOverride.trim() : '') ||
-			flareUpdateActiveSettings.recipes_repo_url.trim()
-	);
-	let effectiveFlareRecipesBranch = $derived(
-		(flareUpdateActiveSettings.update_recipes ? flareRecipesBranchOverride.trim() : '') ||
-			flareUpdateActiveSettings.recipes_branch.trim()
-	);
-	let effectiveFlareDiffusionRepo = $derived(
-		(flareUpdateActiveSettings.update_diffusion_recipes
-			? flareDiffusionRepoUrlOverride.trim()
-			: '') || flareUpdateActiveSettings.diffusion_recipes_repo_url.trim()
-	);
-	let effectiveFlareDiffusionBranch = $derived(
-		(flareUpdateActiveSettings.update_diffusion_recipes
-			? flareDiffusionBranchOverride.trim()
-			: '') || flareUpdateActiveSettings.diffusion_recipes_branch.trim()
-	);
-	let flareCoreTargetMatches = $derived(
-		Boolean(
-			flareParity?.remote &&
-			flareParity.remote.core_repo_url === effectiveFlareCoreRepo &&
-			flareParity.remote.core_branch === effectiveFlareCoreBranch
+		repoOverrideTargets.some(
+			(t) => t.enabled && (t.overrideRepo.length > 0 || t.overrideBranch.length > 0)
 		)
 	);
-	let flareRecipesTargetMatches = $derived(
-		Boolean(
-			!flareParity?.remote?.recipes_checked ||
-			!flareUpdateActiveSettings.update_recipes ||
-			((flareParity.remote.recipes_repo_url ?? '') === effectiveFlareRecipesRepo &&
-				(flareParity.remote.recipes_branch ?? '') === effectiveFlareRecipesBranch)
-		)
-	);
-	let flareDiffusionTargetMatches = $derived(
-		Boolean(
-			!flareParity?.remote?.diffusion_recipes_checked ||
-			!flareUpdateActiveSettings.update_diffusion_recipes ||
-			((flareParity.remote.diffusion_recipes_repo_url ?? '') === effectiveFlareDiffusionRepo &&
-				(flareParity.remote.diffusion_recipes_branch ?? '') === effectiveFlareDiffusionBranch)
-		)
+
+	let targetChangedSummary = $derived(
+		flareParity?.channel === 'release'
+			? ''
+			: repoOverrideTargets
+					.filter(
+						(t) =>
+							t.enabled &&
+							t.remoteChecked &&
+							(t.remoteRepo !== t.effectiveRepo || t.remoteBranch !== t.effectiveBranch)
+					)
+					.map(
+						(t) =>
+							`${t.label} ${t.effectiveRepo.replace(/^https:\/\/github\.com\//, '')}@${t.effectiveBranch}`
+					)
+					.join(' · ')
 	);
 
 	function applyUpstreamMainOneRun() {
-		flareRepoUrlOverride = UPSTREAM_FLARE_REPO_URL;
-		flareBranchOverride = 'main';
+		repoOverrides.core.repo = UPSTREAM_FLARE_REPO_URL;
+		repoOverrides.core.branch = 'main';
 	}
 
 	function clearFlareOneRunOverrides() {
-		flareRepoUrlOverride = '';
-		flareBranchOverride = '';
-		flareRecipesRepoUrlOverride = '';
-		flareRecipesBranchOverride = '';
-		flareDiffusionRepoUrlOverride = '';
-		flareDiffusionBranchOverride = '';
+		for (const k of ['core', 'recipes', 'diffusion'] as const) {
+			repoOverrides[k].repo = '';
+			repoOverrides[k].branch = '';
+		}
 	}
 
 	function applyUpstreamMainDefault() {
@@ -222,6 +250,13 @@
 			flareUpdateJob.order.find((n) => flareUpdateJob!.nodes[n]?.role === 'controller') ?? null
 		);
 	});
+	let activeNodeTab = $derived.by(() => {
+		if (!flareUpdateJob) return '';
+		if (flareActiveNodeTab && flareUpdateJob.nodes[flareActiveNodeTab]) {
+			return flareActiveNodeTab;
+		}
+		return flareUpdateJob.order[0] ?? '';
+	});
 
 	async function loadFlareUpdate(syncDraft = true) {
 		const res = await apiGet<FlareUpdateSnapshot>('/api/flare-update', {
@@ -243,9 +278,6 @@
 				flareUpdateDraft = { ...normalized };
 			}
 		}
-		if (flareUpdateJob && !flareActiveNodeTab && flareUpdateJob.order.length > 0) {
-			flareActiveNodeTab = flareUpdateJob.order[0];
-		}
 	}
 
 	function connectFlareUpdateStream() {
@@ -257,9 +289,6 @@
 				flareUpdateJob = next;
 			},
 			(job) => {
-				if (!flareActiveNodeTab && job.order.length > 0) {
-					flareActiveNodeTab = job.order[0];
-				}
 				if (job.state === 'succeeded' || job.state === 'failed') {
 					void loadFlareUpdate(false);
 				}
@@ -312,22 +341,10 @@
 
 	function buildOverridePayload(base: Record<string, unknown>): Record<string, unknown> {
 		const payload: Record<string, unknown> = { ...base };
-		if (flareRepoUrlOverride.trim()) payload.core_repo_url = flareRepoUrlOverride.trim();
-		if (flareBranchOverride.trim()) payload.core_branch = flareBranchOverride.trim();
-		if (flareUpdateActiveSettings.update_recipes && flareRecipesRepoUrlOverride.trim()) {
-			payload.recipes_repo_url = flareRecipesRepoUrlOverride.trim();
-		}
-		if (flareUpdateActiveSettings.update_recipes && flareRecipesBranchOverride.trim()) {
-			payload.recipes_branch = flareRecipesBranchOverride.trim();
-		}
-		if (
-			flareUpdateActiveSettings.update_diffusion_recipes &&
-			flareDiffusionRepoUrlOverride.trim()
-		) {
-			payload.diffusion_recipes_repo_url = flareDiffusionRepoUrlOverride.trim();
-		}
-		if (flareUpdateActiveSettings.update_diffusion_recipes && flareDiffusionBranchOverride.trim()) {
-			payload.diffusion_recipes_branch = flareDiffusionBranchOverride.trim();
+		for (const t of repoOverrideTargets) {
+			if (!t.enabled) continue;
+			if (t.overrideRepo) payload[t.repoField] = t.overrideRepo;
+			if (t.overrideBranch) payload[t.branchField] = t.overrideBranch;
 		}
 		return payload;
 	}
@@ -758,7 +775,7 @@
 					<input
 						type="text"
 						placeholder={flareUpdateActiveSettings.core_repo_url}
-						bind:value={flareRepoUrlOverride}
+						bind:value={repoOverrides.core.repo}
 						class="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-xs sm:w-72 sm:flex-none"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
@@ -768,7 +785,7 @@
 					<input
 						type="text"
 						placeholder={flareUpdateActiveSettings.core_branch}
-						bind:value={flareBranchOverride}
+						bind:value={repoOverrides.core.branch}
 						class="w-28 rounded-md border px-2 py-1 font-mono text-xs"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
@@ -804,7 +821,7 @@
 					<input
 						type="text"
 						placeholder={flareUpdateActiveSettings.recipes_repo_url}
-						bind:value={flareRecipesRepoUrlOverride}
+						bind:value={repoOverrides.recipes.repo}
 						disabled={!flareUpdateActiveSettings.update_recipes}
 						class="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-xs disabled:opacity-45 sm:w-72 sm:flex-none"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
@@ -820,7 +837,7 @@
 					<input
 						type="text"
 						placeholder={flareUpdateActiveSettings.recipes_branch}
-						bind:value={flareRecipesBranchOverride}
+						bind:value={repoOverrides.recipes.branch}
 						disabled={!flareUpdateActiveSettings.update_recipes}
 						class="w-28 rounded-md border px-2 py-1 font-mono text-xs disabled:opacity-45"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
@@ -845,7 +862,7 @@
 						<input
 							type="text"
 							placeholder={flareUpdateActiveSettings.diffusion_recipes_repo_url}
-							bind:value={flareDiffusionRepoUrlOverride}
+							bind:value={repoOverrides.diffusion.repo}
 							class="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-xs sm:w-72 sm:flex-none"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>
@@ -858,7 +875,7 @@
 						<input
 							type="text"
 							placeholder={flareUpdateActiveSettings.diffusion_recipes_branch}
-							bind:value={flareDiffusionBranchOverride}
+							bind:value={repoOverrides.diffusion.branch}
 							class="w-28 rounded-md border px-2 py-1 font-mono text-xs"
 							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 						/>
@@ -1144,23 +1161,11 @@
 		<FlareParityTable
 			parity={flareParity}
 			targetVersion={flareParity.channel === 'release'
-				? flareUpdateActiveSettings.target_version || null
+				? flareUpdateJob?.target.channel === 'release'
+					? flareUpdateJob.target.target_version || flareUpdateActiveSettings.target_version || null
+					: flareUpdateActiveSettings.target_version || null
 				: null}
-			targetChangedSummary={flareParity.channel === 'release'
-				? ''
-				: [
-						!flareCoreTargetMatches
-							? `core ${effectiveFlareCoreRepo.replace(/^https:\/\/github\.com\//, '')}@${effectiveFlareCoreBranch}`
-							: null,
-						!flareRecipesTargetMatches
-							? `recipes ${effectiveFlareRecipesRepo.replace(/^https:\/\/github\.com\//, '')}@${effectiveFlareRecipesBranch}`
-							: null,
-						!flareDiffusionTargetMatches
-							? `diffusion ${effectiveFlareDiffusionRepo.replace(/^https:\/\/github\.com\//, '')}@${effectiveFlareDiffusionBranch}`
-							: null
-					]
-						.filter(Boolean)
-						.join(' · ')}
+			{targetChangedSummary}
 			showDiffusionCol={flareUpdateActiveSettings.update_diffusion_recipes ||
 				Boolean(flareParity.remote?.diffusion_recipes_checked)}
 		/>
@@ -1196,7 +1201,7 @@
 									type="button"
 									class="border-b-2 pb-0.5 font-mono text-[11px] transition"
 									style="
-										border-color: {flareActiveNodeTab === nodeName ? 'var(--c-cyan)' : 'transparent'};
+										border-color: {activeNodeTab === nodeName ? 'var(--c-cyan)' : 'transparent'};
 										color: {statusColor(ns?.status ?? 'pending')};
 									"
 									onclick={() => (flareActiveNodeTab = nodeName)}
@@ -1276,8 +1281,8 @@
 						{/each}
 					</div>
 				{/if}
-				{#if flareActiveNodeTab && flareUpdateJob.nodes[flareActiveNodeTab]}
-					{@const ns = flareUpdateJob.nodes[flareActiveNodeTab]}
+				{#if activeNodeTab && flareUpdateJob.nodes[activeNodeTab]}
+					{@const ns = flareUpdateJob.nodes[activeNodeTab]}
 					<div
 						class="border-t pt-2 lg:hidden"
 						style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"

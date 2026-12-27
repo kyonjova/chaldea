@@ -3,7 +3,7 @@
 	import { page } from '$app/state';
 	import { afterNavigate } from '$app/navigation';
 	import { Flame, RefreshCw, Search } from '@lucide/svelte';
-	import { apiPost, fetchJsonOrNull } from '$lib/api';
+	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
 	import ModalShell from '$lib/components/ModalShell.svelte';
 	import PaginationBar from '$lib/components/PaginationBar.svelte';
 	import CoreInspectorCard, {
@@ -20,6 +20,7 @@
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		CoreCatalogResponse,
+		CoreInspectResponse,
 		DeleteDryRunPreview,
 		DownloadJob,
 		IgnitionJob,
@@ -483,12 +484,39 @@
 		const existing = coresData?.repos.find((r) => r.repository === repoId);
 		const matchedVariant =
 			existing?.variants.find((v) => v.matches_cluster) ?? existing?.variants[0];
-		const revision = matchedVariant?.revision || 'main';
+		if (existing && matchedVariant?.revision) {
+			await startDownload({
+				repository: repoId,
+				revision: matchedVariant.revision,
+				mode: 'flare',
+				target: 'cores'
+			});
+			return;
+		}
+
+		const res = await apiGet<CoreInspectResponse>(
+			`/api/catalog/cores/inspect?url=${encodeURIComponent(repoId)}`,
+			{ fallbackError: 'Inspect failed' }
+		);
+		if (!res.ok) {
+			handleHubInspect(repoId);
+			return;
+		}
+		const report = res.data.report;
+		if (
+			report.fits_disk === false ||
+			Boolean(report.publisher_warning) ||
+			!report.recommended_revision
+		) {
+			handleHubInspect(repoId);
+			return;
+		}
 		await startDownload({
-			repository: repoId,
-			revision,
+			repository: res.data.repo.repository || repoId,
+			revision: report.recommended_revision,
 			mode: 'flare',
-			target: 'cores'
+			target: 'cores',
+			nodes: report.suggested_nodes
 		});
 	}
 

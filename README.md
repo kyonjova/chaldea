@@ -17,18 +17,32 @@ the fleet on UPS battery events; and keep every node updated safely.
   **11.7 MiB VmRSS** with 2 SSE clients and **1.2–1.5 MiB private heap** on
   `x86_64` with the 2-node fixture, estimated ~**20–28 MiB** on a 4-Spark ring
   with 1-hour history — unmeasured on Spark hardware — leaving >99.97% of
-  unified memory free for KV cache) +
+  unified memory free for KV cache; zero SQLite dependencies) +
   **`chaldea top`** Corona-inspired terminal cockpit (4-Spark ultra-compact
   layout, `[v]` multi-node services modal, `[d]` graceful drain, `[VIDEO]` /
   `[DIFFUSION]` / `[OMNI]` telemetry, UPS wall-power header pill, `!RDMA DOWN`,
-  `!RDMA ERR/RETX`, and `OOM (137)` alerts). **397 Rust tests passing.**
+  `!RDMA ERR/RETX`, and `OOM (137)` alerts).
+- **`gateway/` (`chaldea-gateway` binary)** — Standalone Rust inference gateway
+  on `:3001` backed by bundled SQLite (`rusqlite`): per-client virtual API keys
+  (`sk-chaldea-vk_…`) isolated from Uplink's `:7979` key, zero-buffering
+  HTTP/SSE (`/v1/*`, `/tokenize`, `/models*`, `/model/info`) and HTTP/2 (`h2c`)
+  gRPC `ContinuationService` pass-through, live per-turn KV prefix-reuse
+  accounting, `CHALDEA_GATEWAY_MODEL_PREFIX` rewriting, hourly usage rollups,
+  cursor-paginated request logs, optional `:3001/metrics` Prometheus endpoint,
+  and online WAL-safe `chaldea-gateway backup`.
+- **`crates/chaldea-prism/`** — Pure protocol library (`bytes`, `http`, `serde`,
+  `serde_json` only; zero async runtime or database dependencies) shared by
+  `uplink/` and `gateway/` for SSE/JSON usage extraction, gRPC framing, and
+  model-ID prefix rewriting.
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**2.3 MiB**
   production `adapter-node` bundle stripped of source maps / **4.6 MiB** with
   source maps; SvelteKit + Tailwind CSS v4 + uPlot, multi-arch `linux/arm64` +
   `linux/amd64` Docker Compose & GHCR ready) backed by Uplink's HTTP & SSE API
-  with first-run single-admin auth, dry-run confirmation previews, stacked
-  parallel Ignition build cards, Down Fleet bar, and optional server-side NUT
-  UPS power controls. **108 Aurora tests passing.**
+  and supervising `chaldea-gateway` on `:3001` (graceful standby until
+  `UPLINK_INFERENCE_URL` is configured). Includes first-run single-admin auth,
+  `/gateway` virtual-key/usage/request-log management, dry-run confirmation
+  previews, stacked parallel Ignition build cards, Down Fleet bar, and optional
+  server-side NUT UPS power controls. **136 Aurora tests passing.**
 
 ---
 
@@ -151,6 +165,14 @@ the fleet on UPS battery events; and keep every node updated safely.
   entries naming only changed keys, and **Save & Restart Uplink**
   (`POST /api/system/restart` with busy-workload gating and automatic
   `/api/health` `instance_id` reconnect polling).
+- **Standalone Inference Gateway & Virtual Keys (`gateway/`, Aurora `/gateway`):**
+  Optional `chaldea-gateway` listener on `:3001` supervised by Aurora with
+  per-client SQLite-backed virtual API keys (`sk-chaldea-vk_…`), live hourly
+  token and KV prefix-reuse analytics across OpenAI, Anthropic, Responses,
+  media, and gRPC `ContinuationService` traffic, filterable cursor-paginated
+  request logs, optional `CHALDEA_GATEWAY_MODEL_PREFIX` rewriting, internal
+  `:3001/metrics` Prometheus scraping, and WAL-safe online
+  `chaldea-gateway backup` snapshots.
 - **Unified OpenAI Router, On-Demand Hotswap, Video Generation & Gateway Sync (`[openai]`, `[[gateway_hook]]`):**
   Optional dedicated inference listener (`:7979`) serving `GET /v1/models`,
   `GET /v1/model/info`, root-level `POST /tokenize` prompt counting,
@@ -212,7 +234,7 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 | Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 11.7 MiB / 1.5 MiB (5 threads) | Measured single run (`11,936 kB` / `1,540 kB`), 2 SSE subscribers + 2 Hz API polling |
 | Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS | Estimated from 1 h ring capacity + `RssFile` (**unmeasured on Spark hardware**) |
 | Aurora production bundle (`aurora/build`) | 2.3 MiB stripped / 4.6 MiB with `.map` | Measured `pnpm --dir aurora build` (`2,444,957 B` Docker image / `4,872,016 B` total) |
-| Automated tests (`uplink` + `aurora`) | 397 Rust + 108 Aurora tests | Measured via `cargo test` & `pnpm --dir aurora test` |
+| Automated tests (`crates/chaldea-prism` + `gateway` + `uplink` + `aurora`) | 490+ Rust workspace + 136 Aurora tests | Workspace Rust tests via `cargo test --workspace --locked`; Aurora measured via `pnpm --dir aurora test` |
 
 ### Hardware Verification Status
 
@@ -253,7 +275,7 @@ checklist in `TODO.md` tracks live hardware qualification.
 | [uplink/README.md](uplink/README.md) | CLI commands, core `uplink.toml` configuration reference (see [docs/gateways.md](docs/gateways.md) for `[openai]`/`[[gateway_hook]]`), and development without a cluster |
 | [aurora/README.md](aurora/README.md) | Aurora web dashboard local mock demo, Docker Compose deployment, reverse-proxy header configuration, and NUT/webhook power backend |
 | [docs/api.md](docs/api.md) | Complete HTTP & SSE API specification with payload examples (the backend contract for Aurora) |
-| [docs/gateways.md](docs/gateways.md) | Unified OpenAI router (`:7979/v1`), on-demand hotswap, `/v1/images` & `/v1/videos`, Bifrost migration (`:7777` → `:7979`), and DSH syncing |
+| [docs/gateways.md](docs/gateways.md) | Unified OpenAI router (`:7979/v1`), Aurora inference gateway (`:3001` / `/gateway`), reverse-proxy split routing, on-demand hotswap, `/v1/images` & `/v1/videos`, Bifrost migration, and DSH syncing |
 | [docs/operations.md](docs/operations.md) | Day-2 install, upgrade, backup, key/TLS rotation, troubleshooting, and `chaldea uninstall` |
 | [docs/multi-node.md](docs/multi-node.md) | Multi-Spark ring/chain/switched topologies, concurrent TP1/TP2/TP3/TP4 runs, and shared `/mnt/models` |
 | [docs/aux-services.md](docs/aux-services.md) | Auxiliary AI services on DGX Spark GB10 (embeddings, rerankers, STT/TTS, OCR, ComfyUI) and `[[service]]` probes |

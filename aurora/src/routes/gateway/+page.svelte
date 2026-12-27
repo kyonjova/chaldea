@@ -37,6 +37,7 @@
 	let usageWindow = $state<UsageWindowKey>('24h');
 	let usage = $state<GatewayUsageSummary | null>(null);
 	let usageLoading = $state(false);
+	let usageSeq = 0;
 
 	let keys = $state<VirtualKeyRecord[]>([]);
 	let keysLoading = $state(false);
@@ -51,6 +52,7 @@
 	let nextCursor = $state<string | null>(null);
 	let requestsLoading = $state(false);
 	let loadingMoreRequests = $state(false);
+	let requestsSeq = 0;
 
 	let degradedSig = $derived(
 		status?.state === 'degraded'
@@ -106,6 +108,7 @@
 	}
 
 	async function fetchUsage(win: UsageWindowKey = usageWindow, silentOn503 = false) {
+		const seq = ++usageSeq;
 		usageLoading = true;
 		try {
 			const toMs = Date.now();
@@ -117,6 +120,7 @@
 					fallbackError: 'Failed to load usage metrics'
 				}
 			);
+			if (seq !== usageSeq) return;
 			if (!res.ok) {
 				if (!(silentOn503 && res.status === 503)) {
 					cluster.pushToast('err', res.error);
@@ -125,24 +129,30 @@
 			}
 			usage = res.data;
 		} finally {
-			usageLoading = false;
+			if (seq === usageSeq) {
+				usageLoading = false;
+			}
 		}
 	}
 
 	async function fetchRequests(append = false, silentOn503 = false) {
 		if (append) {
-			if (!nextCursor || loadingMoreRequests) return;
+			if (!nextCursor || loadingMoreRequests || requestsLoading) return;
 			loadingMoreRequests = true;
 		} else {
 			requestsLoading = true;
+			loadingMoreRequests = false;
 		}
+		const seq = ++requestsSeq;
+		const cursor = append ? nextCursor : null;
 
 		try {
-			const qs = buildRequestsQuery(append ? nextCursor : null);
+			const qs = buildRequestsQuery(cursor);
 			const res = await apiGet<GatewayRequestsPage>(`/api/inference/requests?${qs}`, {
 				cache: 'no-store',
 				fallbackError: 'Failed to load gateway request logs'
 			});
+			if (seq !== requestsSeq) return;
 			if (!res.ok) {
 				if (!(silentOn503 && res.status === 503)) {
 					cluster.pushToast('err', res.error);
@@ -158,10 +168,12 @@
 			}
 			nextCursor = res.data.next_cursor ?? null;
 		} finally {
-			if (append) {
-				loadingMoreRequests = false;
-			} else {
-				requestsLoading = false;
+			if (seq === requestsSeq) {
+				if (append) {
+					loadingMoreRequests = false;
+				} else {
+					requestsLoading = false;
+				}
 			}
 		}
 	}
@@ -417,7 +429,7 @@
 			{#each [{ id: 'usage', label: 'Overview & Usage' }, { id: 'keys', label: `Virtual Keys (${keys.length})` }, { id: 'requests', label: 'Requests' }] as tab (tab.id)}
 				<button
 					type="button"
-					class="shrink-0 border-b-2 pb-2.5 whitespace-nowrap transition"
+					class="inline-flex min-h-9 shrink-0 items-center border-b-2 pb-2.5 whitespace-nowrap transition"
 					style="
 						border-color: {activeTab === tab.id ? 'var(--c-accent)' : 'transparent'};
 						color: {activeTab === tab.id ? 'var(--c-accent)' : 'var(--c-muted)'};

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { formatAgentTooltip, formatCliVersion } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { FlareParityReport, NodeAgentInfo } from '$lib/types';
 
@@ -32,29 +33,14 @@
 	function formatOrbitMeta(agent: NodeAgentInfo | null): string {
 		if (!agent) return '—';
 		const parts: string[] = [];
-		if (agent.cli_version) {
-			const v = agent.cli_version.trim();
-			parts.push(v.startsWith('v') || v.startsWith('V') ? v : `v${v}`);
-		}
+		const version = formatCliVersion(agent.cli_version);
+		if (version) parts.push(version);
 		if (agent.os || agent.arch) {
 			parts.push([agent.os, agent.arch].filter(Boolean).join('/'));
 		}
 		if (agent.roce_transport) parts.push('RoCE');
 		if (agent.self_update) parts.push('self-update');
 		return parts.length > 0 ? parts.join(' · ') : '—';
-	}
-
-	function orbitTooltip(agent: NodeAgentInfo | null): string {
-		if (!agent) return '';
-		const lines: string[] = [];
-		if (agent.cli_version) lines.push(`Orbit CLI: ${agent.cli_version}`);
-		if (agent.os || agent.arch) {
-			lines.push(`Platform: ${[agent.os, agent.arch].filter(Boolean).join('/')}`);
-		}
-		lines.push(`RoCE transport: ${agent.roce_transport ? 'enabled' : 'disabled'}`);
-		lines.push(`Self-update: ${agent.self_update ? 'supported' : 'unsupported (pre-v0.7.11)'}`);
-		if (agent.instance_id) lines.push(`Instance ID: ${agent.instance_id}`);
-		return lines.join('\n');
 	}
 </script>
 
@@ -213,7 +199,7 @@
 					<td class="py-1.5 pr-3 font-semibold">{nodeName}</td>
 					{#if isRelease}
 						<td class="px-3 py-1.5">{p?.flare_version ?? '—'}</td>
-						<td class="px-3 py-1.5" style="color: var(--c-subtext)" title={orbitTooltip(agent)}>
+						<td class="px-3 py-1.5" style="color: var(--c-subtext)" title={formatAgentTooltip(agent)}>
 							{formatOrbitMeta(agent)}
 						</td>
 						<td
@@ -238,7 +224,7 @@
 						{#if showDiffusionCol}
 							<td class="px-3 py-1.5">{p?.diffusion_recipes_sha ?? '—'}</td>
 						{/if}
-						<td class="px-3 py-1.5" title={orbitTooltip(agent)}>
+						<td class="px-3 py-1.5" title={formatAgentTooltip(agent)}>
 							{p?.flare_version ?? '—'}
 							{#if agent?.roce_transport}
 								<span style="color: var(--c-muted)"> · RoCE</span>

@@ -11,6 +11,7 @@ import type {
 	GatewayUsageTotals,
 	VirtualKeyRecord
 } from '../types.ts';
+import { configuredModelPrefix, configuredRetentionDays } from './gateway.ts';
 import { jsonRes } from './mock-http.ts';
 
 const VIRTUAL_KEY_PREFIX = 'sk-chaldea-vk_';
@@ -25,27 +26,75 @@ interface MockKeyState {
 	record: VirtualKeyRecord;
 }
 
-function lookupEnvTrimmed(primary: string, fallback: string): string {
-	const p = process.env[primary]?.trim();
-	if (p) return p;
-	const f = process.env[fallback]?.trim();
-	return f ?? '';
+interface UsageBreakdownCounters {
+	requests: number;
+	errors: number;
+	total_tokens: number;
+	cached_tokens: number;
+	bytes_out: number;
+	duration_sum_ms: number;
 }
 
-function configuredModelPrefix(): string {
-	return lookupEnvTrimmed('CHALDEA_GATEWAY_MODEL_PREFIX', 'AURORA_GATEWAY_MODEL_PREFIX');
+function emptyUsageTotals(): GatewayUsageTotals {
+	return {
+		requests: 0,
+		errors: 0,
+		prompt_tokens: 0,
+		completion_tokens: 0,
+		cached_tokens: 0,
+		reasoning_tokens: 0,
+		total_tokens: 0,
+		bytes_in: 0,
+		bytes_out: 0,
+		ttft_sum_ms: 0,
+		ttft_count: 0,
+		duration_sum_ms: 0
+	};
 }
 
-function configuredRetentionDays(): number {
-	const raw = lookupEnvTrimmed(
-		'CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS',
-		'AURORA_GATEWAY_REQUEST_RETENTION_DAYS'
-	);
-	if (/^\d+$/.test(raw)) {
-		const parsed = Number.parseInt(raw, 10);
-		if (parsed >= 0 && parsed <= 4_294_967_295) return parsed;
+function accumulateTotals(
+	target: GatewayUsageTotals,
+	row: GatewayRequestLog,
+	isError: number
+): void {
+	target.requests += 1;
+	target.errors += isError;
+	target.prompt_tokens += Math.max(0, row.prompt_tokens ?? 0);
+	target.completion_tokens += Math.max(0, row.completion_tokens ?? 0);
+	target.cached_tokens += Math.max(0, row.cached_tokens ?? 0);
+	target.reasoning_tokens += Math.max(0, row.reasoning_tokens ?? 0);
+	target.total_tokens += Math.max(0, row.total_tokens ?? 0);
+	target.bytes_in += row.bytes_in;
+	target.bytes_out += row.bytes_out;
+	target.duration_sum_ms += Math.max(0, row.duration_ms);
+	if (row.ttft_ms !== null) {
+		target.ttft_sum_ms += Math.max(0, row.ttft_ms);
+		target.ttft_count += 1;
 	}
-	return 30;
+}
+
+function emptyUsageBreakdown(): UsageBreakdownCounters {
+	return {
+		requests: 0,
+		errors: 0,
+		total_tokens: 0,
+		cached_tokens: 0,
+		bytes_out: 0,
+		duration_sum_ms: 0
+	};
+}
+
+function accumulateBreakdown(
+	target: UsageBreakdownCounters,
+	row: GatewayRequestLog,
+	isError: number
+): void {
+	target.requests += 1;
+	target.errors += isError;
+	target.total_tokens += Math.max(0, row.total_tokens ?? 0);
+	target.cached_tokens += Math.max(0, row.cached_tokens ?? 0);
+	target.bytes_out += row.bytes_out;
+	target.duration_sum_ms += Math.max(0, row.duration_ms);
 }
 
 function effectiveModel(row: Pick<GatewayRequestLog, 'served_model' | 'requested_model'>): string {
@@ -643,20 +692,7 @@ class MockGateway {
 		const model = searchParams.get('model')?.trim() || null;
 		const clusterId = searchParams.get('cluster_id')?.trim() || null;
 
-		const totals: GatewayUsageTotals = {
-			requests: 0,
-			errors: 0,
-			prompt_tokens: 0,
-			completion_tokens: 0,
-			cached_tokens: 0,
-			reasoning_tokens: 0,
-			total_tokens: 0,
-			bytes_in: 0,
-			bytes_out: 0,
-			ttft_sum_ms: 0,
-			ttft_count: 0,
-			duration_sum_ms: 0
-		};
+		const totals = emptyUsageTotals();
 
 		const bucketsMap = new Map<number, GatewayUsageBucket>();
 		const modelsMap = new Map<string, GatewayUsageByModel>();
@@ -673,81 +709,22 @@ class MockGateway {
 			if (clusterId && row.cluster_id !== clusterId) continue;
 
 			const isError = row.status >= 400 || row.error_code !== null ? 1 : 0;
-			const prompt = Math.max(0, row.prompt_tokens ?? 0);
-			const completion = Math.max(0, row.completion_tokens ?? 0);
-			const cached = Math.max(0, row.cached_tokens ?? 0);
-			const reasoning = Math.max(0, row.reasoning_tokens ?? 0);
-			const total = Math.max(0, row.total_tokens ?? 0);
-			const duration = Math.max(0, row.duration_ms);
 
-			totals.requests += 1;
-			totals.errors += isError;
-			totals.prompt_tokens += prompt;
-			totals.completion_tokens += completion;
-			totals.cached_tokens += cached;
-			totals.reasoning_tokens += reasoning;
-			totals.total_tokens += total;
-			totals.bytes_in += row.bytes_in;
-			totals.bytes_out += row.bytes_out;
-			totals.duration_sum_ms += duration;
-			if (row.ttft_ms !== null) {
-				totals.ttft_sum_ms += Math.max(0, row.ttft_ms);
-				totals.ttft_count += 1;
-			}
+			accumulateTotals(totals, row, isError);
 
 			let bucket = bucketsMap.get(hourBucketMs);
 			if (!bucket) {
-				bucket = {
-					hour_bucket_ms: hourBucketMs,
-					requests: 0,
-					errors: 0,
-					prompt_tokens: 0,
-					completion_tokens: 0,
-					cached_tokens: 0,
-					reasoning_tokens: 0,
-					total_tokens: 0,
-					bytes_in: 0,
-					bytes_out: 0,
-					ttft_sum_ms: 0,
-					ttft_count: 0,
-					duration_sum_ms: 0
-				};
+				bucket = { hour_bucket_ms: hourBucketMs, ...emptyUsageTotals() };
 				bucketsMap.set(hourBucketMs, bucket);
 			}
-			bucket.requests += 1;
-			bucket.errors += isError;
-			bucket.prompt_tokens += prompt;
-			bucket.completion_tokens += completion;
-			bucket.cached_tokens += cached;
-			bucket.reasoning_tokens += reasoning;
-			bucket.total_tokens += total;
-			bucket.bytes_in += row.bytes_in;
-			bucket.bytes_out += row.bytes_out;
-			bucket.duration_sum_ms += duration;
-			if (row.ttft_ms !== null) {
-				bucket.ttft_sum_ms += Math.max(0, row.ttft_ms);
-				bucket.ttft_count += 1;
-			}
+			accumulateTotals(bucket, row, isError);
 
 			let byModel = modelsMap.get(rowModel);
 			if (!byModel) {
-				byModel = {
-					model: rowModel,
-					requests: 0,
-					errors: 0,
-					total_tokens: 0,
-					cached_tokens: 0,
-					bytes_out: 0,
-					duration_sum_ms: 0
-				};
+				byModel = { model: rowModel, ...emptyUsageBreakdown() };
 				modelsMap.set(rowModel, byModel);
 			}
-			byModel.requests += 1;
-			byModel.errors += isError;
-			byModel.total_tokens += total;
-			byModel.cached_tokens += cached;
-			byModel.bytes_out += row.bytes_out;
-			byModel.duration_sum_ms += duration;
+			accumulateBreakdown(byModel, row, isError);
 
 			let byKey = keysMap.get(row.key_id);
 			if (!byKey) {
@@ -756,21 +733,11 @@ class MockGateway {
 					key_id: row.key_id,
 					key_name: keyRec?.name ?? row.key_name_snapshot ?? null,
 					key_prefix: keyRec?.key_prefix ?? null,
-					requests: 0,
-					errors: 0,
-					total_tokens: 0,
-					cached_tokens: 0,
-					bytes_out: 0,
-					duration_sum_ms: 0
+					...emptyUsageBreakdown()
 				};
 				keysMap.set(row.key_id, byKey);
 			}
-			byKey.requests += 1;
-			byKey.errors += isError;
-			byKey.total_tokens += total;
-			byKey.cached_tokens += cached;
-			byKey.bytes_out += row.bytes_out;
-			byKey.duration_sum_ms += duration;
+			accumulateBreakdown(byKey, row, isError);
 		}
 
 		const summary: GatewayUsageSummary = {

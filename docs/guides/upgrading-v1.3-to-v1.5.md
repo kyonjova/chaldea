@@ -23,7 +23,7 @@ environment variables, the new `:3001` inference gateway cutover, HyperFlare
     `/v1/videos` generation.
   - Browser `Origin` / `Sec-Fetch-*` header stripping on `:7979` and validated
     `--allow-origin` support in Command Builder.
-  - Ephemeral mode-`0600` checkpoint rendezvous tokens (`PROTOCOL 7`) for
+  - Ephemeral mode-`0600` checkpoint rendezvous tokens (Orbit wire protocol v7) for
     multi-host Ignition builds.
 - **Aurora cockpit overhaul:** Left-side Settings TOC with collapsed-by-default
   drawers, de-boxed single-border UI across all views, global keyboard focus

@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
 	GATEWAY_BRIDGE_SYMBOL,
+	isLoopbackAdminUrl,
 	startAuroraServer,
 	type GatewayBridge,
 	type HttpRequestHandler
@@ -736,4 +737,85 @@ test('missing gateway binary (ENOENT) fails fast without waiting for terminateCh
 	);
 	const elapsedMs = Date.now() - startedAt;
 	assert.ok(elapsedMs < 800, `ENOENT spawn failure must reject fast, took ${elapsedMs}ms`);
+});
+
+test('isLoopbackAdminUrl rejects credentials, query, hash, and non-root paths', async () => {
+	assert.equal(isLoopbackAdminUrl('http://127.0.0.1:41000'), true);
+	assert.equal(isLoopbackAdminUrl('http://127.0.0.1:41000/'), true);
+	assert.equal(isLoopbackAdminUrl('http://[::1]:41000'), true);
+	assert.equal(isLoopbackAdminUrl('http://localhost:41000'), true);
+
+	for (const bad of [
+		'https://127.0.0.1:41000',
+		'http://user:pass@127.0.0.1:41000',
+		'http://user@127.0.0.1:41000',
+		'http://127.0.0.1:41000/admin',
+		'http://127.0.0.1:41000?x=1',
+		'http://127.0.0.1:41000#frag',
+		'http://127.0.0.1:41000?',
+		'http://192.0.2.10:41000'
+	]) {
+		assert.equal(isLoopbackAdminUrl(bad), false, `expected rejection for '${bad}'`);
+	}
+
+	await assert.rejects(
+		() =>
+			startAuroraServer({
+				env: {
+					HOST: '127.0.0.1',
+					PORT: '0',
+					CHALDEA_GATEWAY_ADMIN_URL: 'http://user:pass@127.0.0.1:41234'
+				},
+				handler: makeTestHandler(),
+				registerSignalHandlers: false
+			}),
+		/loopback http:\/\/ URL/i
+	);
+});
+
+test('KEEP_ALIVE_TIMEOUT clamps headersTimeout when HEADERS_TIMEOUT is unset', async () => {
+	const instance = await startAuroraServer({
+		env: {
+			HOST: '127.0.0.1',
+			PORT: '0',
+			KEEP_ALIVE_TIMEOUT: '90'
+		},
+		handler: makeTestHandler(),
+		registerSignalHandlers: false
+	});
+	try {
+		assert.equal(instance.server.keepAliveTimeout, 90_000);
+		assert.ok(
+			instance.server.headersTimeout >= 91_000,
+			`expected headersTimeout >= 91000, got ${instance.server.headersTimeout}`
+		);
+	} finally {
+		await instance.shutdown('SIGTERM');
+	}
+});
+
+test('SOCKET_PATH does not unlink symlinks or zero-byte regular files', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-sock-'));
+	const regularFile = path.join(tmpDir, 'keep-me');
+	const symlinkPath = path.join(tmpDir, 'sock-link');
+	fs.writeFileSync(regularFile, '');
+	fs.symlinkSync(regularFile, symlinkPath);
+
+	try {
+		await assert.rejects(
+			() =>
+				startAuroraServer({
+					env: {
+						SOCKET_PATH: symlinkPath
+					},
+					handler: makeTestHandler(),
+					registerSignalHandlers: false
+				}),
+			/EADDRINUSE/
+		);
+		assert.equal(fs.lstatSync(symlinkPath).isSymbolicLink(), true, 'symlink must not be unlinked');
+		assert.equal(fs.existsSync(regularFile), true, 'target regular file must remain intact');
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
 });

@@ -1,3 +1,5 @@
+import type { NodeAgentInfo } from './types.ts';
+
 const KIB = 1024;
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
@@ -67,6 +69,25 @@ export function fmtDateTime(ms?: number | null): string {
 		hour: '2-digit',
 		minute: '2-digit'
 	});
+}
+
+export function formatCliVersion(version?: string | null): string | null {
+	const raw = version?.trim();
+	if (!raw) return null;
+	return raw.startsWith('v') || raw.startsWith('V') ? raw : `v${raw}`;
+}
+
+export function formatAgentTooltip(agent?: NodeAgentInfo | null): string {
+	if (!agent) return '';
+	const lines: string[] = [];
+	if (agent.cli_version) lines.push(`Orbit CLI: ${agent.cli_version}`);
+	if (agent.os || agent.arch) {
+		lines.push(`Platform: ${[agent.os, agent.arch].filter(Boolean).join('/')}`);
+	}
+	lines.push(`RoCE transport: ${agent.roce_transport ? 'enabled' : 'disabled'}`);
+	lines.push(`Self-update: ${agent.self_update ? 'supported' : 'unsupported (pre-v0.7.11)'}`);
+	if (agent.instance_id) lines.push(`Instance ID: ${agent.instance_id}`);
+	return lines.join('\n');
 }
 
 /** Deterministic JSON serialization sorting object keys recursively for dirty-check comparisons. */

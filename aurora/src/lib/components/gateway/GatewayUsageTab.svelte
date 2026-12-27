@@ -73,7 +73,7 @@
 				{#each USAGE_WINDOW_OPTIONS as opt (opt.key)}
 					<button
 						type="button"
-						class="border-b-2 pb-1 font-mono transition"
+						class="inline-flex min-h-9 items-center border-b-2 pb-1 font-mono transition"
 						style="
 							border-color: {windowKey === opt.key ? 'var(--c-accent)' : 'transparent'};
 							color: {windowKey === opt.key ? 'var(--c-accent)' : 'var(--c-muted)'};

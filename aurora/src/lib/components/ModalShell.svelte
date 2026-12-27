@@ -68,7 +68,7 @@
 			const idx = openStack.lastIndexOf(modalId);
 			if (idx !== -1) openStack.splice(idx, 1);
 			releaseScrollLock();
-			opener?.focus?.();
+			if (opener?.isConnected) opener.focus();
 		};
 	});
 

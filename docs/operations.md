@@ -180,17 +180,23 @@ chmod 600 ~/.config/chaldea/keys.toml ~/.config/chaldea/tls/key.pem ~/.config/ch
 
 - **Aurora-host inference gateway backup & restore (`chaldea-gateway backup`):**
   Backs up virtual keys (`gateway.db`), request logs & hourly usage rollups (`gateway-logs.db`), and gateway admin audit logs (`gateway-audit.jsonl`) on the Aurora host (`AURORA_DATA_DIR`, `/data` inside the Aurora container). Uses SQLite's online backup API (`rusqlite::backup::Backup`), runs `PRAGMA integrity_check` on every snapshot, enforces mode `0700`/`0600`, and writes a SHA-256 `manifest.json`.
+  The Aurora container runs as unprivileged `USER node` and does not mount a `/backups` directory by default, so write snapshots to `/tmp` inside the container, copy them to the host, and remove the temporary directory (or add an explicit `- ./backups:/backups` bind mount writable by `node` / UID `1000` in `aurora/docker-compose.yml`):
   ```sh
   # Online backup while Aurora & chaldea-gateway continue serving (Docker Compose example):
+  STAMP=$(date +%Y%m%d-%H%M%S)
   docker compose exec aurora chaldea-gateway backup \
     --data-dir /data \
-    --out /backups/gateway-$(date +%Y%m%d-%H%M%S)
+    --out "/tmp/gateway-backup-${STAMP}"
+  docker compose cp "aurora:/tmp/gateway-backup-${STAMP}" ./
+  docker compose exec aurora rm -rf "/tmp/gateway-backup-${STAMP}"
 
   # Virtual keys and audit log only (omit gateway-logs.db for compact backups):
   docker compose exec aurora chaldea-gateway backup \
     --data-dir /data \
-    --out /backups/gateway-keys-only \
+    --out "/tmp/gateway-backup-keys-${STAMP}" \
     --no-logs
+  docker compose cp "aurora:/tmp/gateway-backup-keys-${STAMP}" ./
+  docker compose exec aurora rm -rf "/tmp/gateway-backup-keys-${STAMP}"
   ```
   `--out` must not reside inside `--data-dir`. To restore a gateway snapshot onto an Aurora host:
   1. Stop Aurora (`docker compose down`) so `chaldea-gateway` closes its SQLite handles cleanly.

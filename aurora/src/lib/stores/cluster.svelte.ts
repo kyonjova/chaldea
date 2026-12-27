@@ -1003,23 +1003,28 @@ class ClusterStore {
 			}
 		}
 		if (typeof document !== 'undefined') {
+			const prevFocus =
+				document.activeElement instanceof HTMLElement ? document.activeElement : null;
+			const textarea = document.createElement('textarea');
+			textarea.value = text;
+			textarea.setAttribute('readonly', '');
+			textarea.style.position = 'fixed';
+			textarea.style.opacity = '0';
+			document.body.appendChild(textarea);
 			try {
-				const textarea = document.createElement('textarea');
-				textarea.value = text;
-				textarea.setAttribute('readonly', '');
-				textarea.style.position = 'fixed';
-				textarea.style.opacity = '0';
-				document.body.appendChild(textarea);
 				textarea.focus();
 				textarea.select();
 				const ok = document.execCommand('copy');
-				document.body.removeChild(textarea);
 				if (ok) {
 					this.pushToast('ok', label);
 					return true;
 				}
 			} catch {
 				// Fall through to failure toast below.
+			} finally {
+				textarea.value = '';
+				textarea.remove();
+				if (prevFocus?.isConnected) prevFocus.focus();
 			}
 		}
 		this.pushToast('err', 'Clipboard copy failed — select and copy manually');

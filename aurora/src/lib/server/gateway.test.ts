@@ -12,7 +12,9 @@ import type {
 	VirtualKeySecretResponse
 } from '../types.ts';
 import {
+	dispatchInferenceRoute,
 	GATEWAY_BRIDGE_SYMBOL,
+	isLoopbackAdminUrl,
 	proxyGatewayAdmin,
 	validateGatewayKeyId,
 	type GatewayBridgeState
@@ -439,4 +441,221 @@ test('hooks.server.ts protects all /api/inference/* routes behind session authen
 		'/api/inference/* must never be allowlisted as a public API route'
 	);
 	assert.match(hooksSrc, /if \(pathname\.startsWith\('\/api\/'\)\)/);
+});
+
+test('proxyGatewayAdmin handles mid-body socket reset and timeout cleanly as degraded/503', async () => {
+	const origFetch = globalThis.fetch;
+	const origMock = process.env.AURORA_MOCK;
+	try {
+		delete process.env.AURORA_MOCK;
+		setBridge({
+			mode: 'running',
+			adminUrl: 'http://127.0.0.1:41999',
+			adminToken: 'tok-reset-secret',
+			listenAddr: '0.0.0.0:3001',
+			lastError: null,
+			restartCount: 3
+		});
+
+		const makeMidBodyResetResponse = () =>
+			new Response(
+				new ReadableStream({
+					start(controller) {
+						controller.enqueue(new TextEncoder().encode('{"partial":'));
+						controller.error(new Error('ECONNRESET mid-body'));
+					}
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			);
+
+		globalThis.fetch = (async () => makeMidBodyResetResponse()) as unknown as typeof fetch;
+
+		const statusRes = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/status'), 'status', {
+			isStatus: true
+		});
+		assert.equal(statusRes.status, 200);
+		const statusBody = (await statusRes.json()) as GatewayStatus;
+		assert.equal(statusBody.state, 'degraded');
+		assert.equal(statusBody.restart_count, 3);
+		assert.match(statusBody.last_error ?? '', /unreachable/i);
+
+		const keysRes = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/keys'), 'keys');
+		assert.equal(keysRes.status, 503);
+		const keysText = await keysRes.text();
+		assert.ok(!keysText.includes('tok-reset-secret'));
+
+		// Stalled body honors timeoutMs inside try/catch before finally clears timer.
+		globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) =>
+			new Response(
+				new ReadableStream({
+					start(controller) {
+						init?.signal?.addEventListener('abort', () => controller.error(new Error('aborted')), {
+							once: true
+						});
+					}
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			)) as unknown as typeof fetch;
+
+		const timedOutRes = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/keys'), 'keys', {
+			timeoutMs: 25
+		});
+		assert.equal(timedOutRes.status, 503);
+	} finally {
+		setBridge(undefined);
+		globalThis.fetch = origFetch;
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+	}
+});
+
+test('isLoopbackAdminUrl rejects credentials, search, hash, and non-root paths; missing external token sets explicit last_error', async () => {
+	assert.equal(isLoopbackAdminUrl('http://127.0.0.1:41000'), true);
+	assert.equal(isLoopbackAdminUrl('http://127.0.0.1:41000/'), true);
+	assert.equal(isLoopbackAdminUrl('http://[::1]:41000'), true);
+	assert.equal(isLoopbackAdminUrl('http://localhost:41000'), true);
+
+	for (const bad of [
+		'https://127.0.0.1:41000',
+		'http://user:pass@127.0.0.1:41000',
+		'http://user@127.0.0.1:41000',
+		'http://127.0.0.1:41000/admin',
+		'http://127.0.0.1:41000?a=1',
+		'http://127.0.0.1:41000/?a=1',
+		'http://127.0.0.1:41000#frag',
+		'http://127.0.0.1:41000?',
+		'http://192.0.2.10:41000'
+	]) {
+		assert.equal(isLoopbackAdminUrl(bad), false, `expected rejection for '${bad}'`);
+	}
+
+	const origMock = process.env.AURORA_MOCK;
+	const origUrl = process.env.CHALDEA_GATEWAY_ADMIN_URL;
+	const origToken = process.env.CHALDEA_GATEWAY_ADMIN_TOKEN;
+	try {
+		delete process.env.AURORA_MOCK;
+		setBridge(undefined);
+		process.env.CHALDEA_GATEWAY_ADMIN_URL = 'http://127.0.0.1:42000';
+		delete process.env.CHALDEA_GATEWAY_ADMIN_TOKEN;
+
+		const res = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/status'), 'status', {
+			isStatus: true
+		});
+		assert.equal(res.status, 200);
+		const body = (await res.json()) as GatewayStatus;
+		assert.equal(body.state, 'degraded');
+		assert.match(body.last_error ?? '', /CHALDEA_GATEWAY_ADMIN_TOKEN/);
+	} finally {
+		setBridge(undefined);
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+		if (origUrl === undefined) delete process.env.CHALDEA_GATEWAY_ADMIN_URL;
+		else process.env.CHALDEA_GATEWAY_ADMIN_URL = origUrl;
+		if (origToken === undefined) delete process.env.CHALDEA_GATEWAY_ADMIN_TOKEN;
+		else process.env.CHALDEA_GATEWAY_ADMIN_TOKEN = origToken;
+	}
+});
+
+test('dispatchInferenceRoute enforces exact (method, segments) allowlist, key ID validation, and 404 fallback', async () => {
+	const origMock = process.env.AURORA_MOCK;
+	try {
+		process.env.AURORA_MOCK = '1';
+		resetMockForTests();
+
+		assert.equal(
+			(await dispatchInferenceRoute(fakeEvent('GET', '/api/inference/status'), 'status')).status,
+			200
+		);
+		assert.equal(
+			(await dispatchInferenceRoute(fakeEvent('GET', '/api/inference/keys'), 'keys')).status,
+			200
+		);
+		assert.equal(
+			(await dispatchInferenceRoute(fakeEvent('GET', '/api/inference/usage'), 'usage')).status,
+			200
+		);
+		assert.equal(
+			(await dispatchInferenceRoute(fakeEvent('GET', '/api/inference/requests'), 'requests'))
+				.status,
+			200
+		);
+
+		const createdRes = await dispatchInferenceRoute(
+			fakeEvent('POST', '/api/inference/keys', { name: 'route-test' }),
+			'keys'
+		);
+		assert.equal(createdRes.status, 201);
+		const created = (await createdRes.json()) as VirtualKeySecretResponse;
+
+		assert.equal(
+			(
+				await dispatchInferenceRoute(
+					fakeEvent('PATCH', `/api/inference/keys/${created.key.id}`, { enabled: false }),
+					`keys/${created.key.id}`
+				)
+			).status,
+			200
+		);
+		assert.equal(
+			(
+				await dispatchInferenceRoute(
+					fakeEvent('POST', `/api/inference/keys/${created.key.id}/rotate`),
+					`keys/${created.key.id}/rotate`
+				)
+			).status,
+			200
+		);
+		assert.equal(
+			(
+				await dispatchInferenceRoute(
+					fakeEvent('DELETE', `/api/inference/keys/${created.key.id}`),
+					`keys/${created.key.id}`
+				)
+			).status,
+			200
+		);
+
+		// Invalid key IDs return 400
+		assert.equal(
+			(
+				await dispatchInferenceRoute(
+					fakeEvent('PATCH', '/api/inference/keys/bad.id', { enabled: true }),
+					'keys/bad.id'
+				)
+			).status,
+			400
+		);
+		assert.equal(
+			(
+				await dispatchInferenceRoute(
+					fakeEvent('POST', '/api/inference/keys/bad.id/rotate'),
+					'keys/bad.id/rotate'
+				)
+			).status,
+			400
+		);
+
+		// Unmatched paths and disallowed methods return 404
+		for (const [method, subpath] of [
+			['GET', ''],
+			['POST', 'status'],
+			['DELETE', 'keys'],
+			['GET', 'keys/opencode01AB'],
+			['GET', 'keys/opencode01AB/rotate'],
+			['POST', 'usage'],
+			['POST', 'requests'],
+			['GET', 'unknown'],
+			['GET', 'keys/opencode01AB/extra']
+		] as const) {
+			const res = await dispatchInferenceRoute(
+				fakeEvent(method, `/api/inference/${subpath}`),
+				subpath
+			);
+			assert.equal(res.status, 404, `expected 404 for ${method} /api/inference/${subpath}`);
+		}
+	} finally {
+		resetMockForTests();
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+	}
 });

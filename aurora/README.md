@@ -54,8 +54,9 @@ Flare-update log auto-hide using the mock server.
 2. Copy Uplink's CA certificate (`~/.config/chaldea/tls/ca.pem`) from the controller host to
    `aurora/certs/ca.pem` on your Docker host (`aurora/certs/*.pem` is gitignored and mounted
    read-only into `/certs` at runtime).
-3. Copy `.env.example` to `aurora/.env` and fill in your values:
+3. Change into `aurora/`, copy `.env.example` to `.env`, and fill in your values:
    ```bash
+   cd aurora
    cp .env.example .env
    ```
    At minimum, set `UPLINK_URL`, `UPLINK_API_KEY`, and `ORIGIN`.

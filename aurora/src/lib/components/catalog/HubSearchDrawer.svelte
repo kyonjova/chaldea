@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Download, Search, X } from '@lucide/svelte';
 	import { apiGet } from '$lib/api';
 	import AlertBanner from '$lib/components/AlertBanner.svelte';
@@ -28,12 +29,9 @@
 	let result = $state<CatalogModelSearchResponse | null>(null);
 	let searchSeq = 0;
 
-	let hasOpenedOnce = false;
-
 	$effect(() => {
 		if (!open) return;
-		if (!hasOpenedOnce) {
-			hasOpenedOnce = true;
+		if (!untrack(() => result) && !untrack(() => loading)) {
 			void runSearch();
 		}
 	});

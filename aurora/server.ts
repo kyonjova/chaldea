@@ -110,10 +110,13 @@ export function resolveGatewayBin(env: NodeJS.ProcessEnv, explicitBin?: string):
 	return 'chaldea-gateway';
 }
 
-function isLoopbackAdminUrl(raw: string): boolean {
+export function isLoopbackAdminUrl(raw: string): boolean {
+	if (raw.includes('?') || raw.includes('#')) return false;
 	try {
 		const url = new URL(raw);
 		if (url.protocol !== 'http:') return false;
+		if (url.username || url.password) return false;
+		if (url.pathname !== '/' || url.search || url.hash) return false;
 		const host = url.hostname.toLowerCase();
 		return host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === 'localhost';
 	} catch {
@@ -508,9 +511,13 @@ export async function startAuroraServer(
 		if (!isLoopbackAdminUrl(externalAdminUrl)) {
 			throw new Error('CHALDEA_GATEWAY_ADMIN_URL must be a loopback http:// URL');
 		}
+		const externalAdminToken = env.CHALDEA_GATEWAY_ADMIN_TOKEN?.trim() || null;
 		bridgeState.mode = 'external';
 		bridgeState.adminUrl = externalAdminUrl.replace(/\/+$/, '');
-		bridgeState.adminToken = env.CHALDEA_GATEWAY_ADMIN_TOKEN?.trim() || null;
+		bridgeState.adminToken = externalAdminToken;
+		bridgeState.lastError = externalAdminToken
+			? null
+			: 'CHALDEA_GATEWAY_ADMIN_TOKEN is not configured for CHALDEA_GATEWAY_ADMIN_URL';
 	} else if (!inferenceUrl) {
 		bridgeState.mode = 'standby';
 	} else {
@@ -546,6 +553,11 @@ export async function startAuroraServer(
 	const headersSeconds = parsePositiveSeconds(env.HEADERS_TIMEOUT);
 	if (headersSeconds !== undefined) {
 		httpServer.headersTimeout = headersSeconds * 1000;
+	} else {
+		httpServer.headersTimeout = Math.max(
+			httpServer.headersTimeout,
+			httpServer.keepAliveTimeout + 1000
+		);
 	}
 
 	let httpDraining = false;
@@ -563,7 +575,7 @@ export async function startAuroraServer(
 
 	if (socketPath) {
 		try {
-			if (fs.statSync(socketPath).size === 0) {
+			if (fs.lstatSync(socketPath).isSocket()) {
 				await rm(socketPath);
 			}
 		} catch {

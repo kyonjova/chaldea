@@ -1,7 +1,6 @@
 import type { RequestEvent } from '@sveltejs/kit';
 import type { GatewayStatus } from '../types.ts';
 import { isMockMode } from './auth.ts';
-import { handleMockGatewayApi } from './mock-gateway.ts';
 
 export const GATEWAY_BRIDGE_SYMBOL = Symbol.for('chaldea.aurora.gatewayBridge');
 
@@ -27,10 +26,13 @@ export function validateGatewayKeyId(id: string): boolean {
 	return KEY_ID_PATTERN.test(id);
 }
 
-function isLoopbackAdminUrl(raw: string): boolean {
+export function isLoopbackAdminUrl(raw: string): boolean {
+	if (raw.includes('?') || raw.includes('#')) return false;
 	try {
 		const url = new URL(raw);
 		if (url.protocol !== 'http:') return false;
+		if (url.username || url.password) return false;
+		if (url.pathname !== '/' || url.search || url.hash) return false;
 		const host = url.hostname.toLowerCase();
 		return host === '127.0.0.1' || host === '::1' || host === '[::1]' || host === 'localhost';
 	} catch {
@@ -47,12 +49,15 @@ function readBridgeStatePerRequest(): GatewayBridgeState {
 
 	const envAdminUrl = process.env.CHALDEA_GATEWAY_ADMIN_URL?.trim() || '';
 	if (envAdminUrl) {
+		const envAdminToken = process.env.CHALDEA_GATEWAY_ADMIN_TOKEN?.trim() || null;
 		return {
 			mode: 'external',
 			adminUrl: envAdminUrl.replace(/\/+$/, ''),
-			adminToken: process.env.CHALDEA_GATEWAY_ADMIN_TOKEN?.trim() || null,
+			adminToken: envAdminToken,
 			listenAddr: null,
-			lastError: null,
+			lastError: envAdminToken
+				? null
+				: 'CHALDEA_GATEWAY_ADMIN_TOKEN is not configured for CHALDEA_GATEWAY_ADMIN_URL',
 			restartCount: 0
 		};
 	}
@@ -74,11 +79,11 @@ function lookupEnvTrimmed(primary: string, fallback: string): string {
 	return f ?? '';
 }
 
-function configuredModelPrefix(): string {
+export function configuredModelPrefix(): string {
 	return lookupEnvTrimmed('CHALDEA_GATEWAY_MODEL_PREFIX', 'AURORA_GATEWAY_MODEL_PREFIX');
 }
 
-function configuredRetentionDays(): number {
+export function configuredRetentionDays(): number {
 	const raw = lookupEnvTrimmed(
 		'CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS',
 		'AURORA_GATEWAY_REQUEST_RETENTION_DAYS'
@@ -128,6 +133,57 @@ export interface ProxyGatewayAdminOptions {
 }
 
 /**
+ * Dispatch an allowlisted `/api/inference/*` route by exact `(method, segments)` pair,
+ * rejecting malformed key IDs with `400` and unmatched routes with `404`.
+ */
+export async function dispatchInferenceRoute(
+	event: RequestEvent,
+	rawPath: string
+): Promise<Response> {
+	const method = event.request.method;
+	const segments = rawPath ? rawPath.split('/') : [];
+
+	if (segments.length === 1) {
+		const [head] = segments;
+		if (head === 'status' && method === 'GET') {
+			return proxyGatewayAdmin(event, 'status', { isStatus: true });
+		}
+		if (head === 'keys' && (method === 'GET' || method === 'POST')) {
+			return proxyGatewayAdmin(event, 'keys');
+		}
+		if (head === 'usage' && method === 'GET') {
+			return proxyGatewayAdmin(event, 'usage');
+		}
+		if (head === 'requests' && method === 'GET') {
+			return proxyGatewayAdmin(event, 'requests');
+		}
+	} else if (
+		segments.length === 2 &&
+		segments[0] === 'keys' &&
+		(method === 'PATCH' || method === 'DELETE')
+	) {
+		const id = segments[1];
+		if (!validateGatewayKeyId(id)) {
+			return jsonResponse({ error: 'Invalid virtual key ID' }, 400);
+		}
+		return proxyGatewayAdmin(event, `keys/${encodeURIComponent(id)}`);
+	} else if (
+		segments.length === 3 &&
+		segments[0] === 'keys' &&
+		segments[2] === 'rotate' &&
+		method === 'POST'
+	) {
+		const id = segments[1];
+		if (!validateGatewayKeyId(id)) {
+			return jsonResponse({ error: 'Invalid virtual key ID' }, 400);
+		}
+		return proxyGatewayAdmin(event, `keys/${encodeURIComponent(id)}/rotate`);
+	}
+
+	return jsonResponse({ error: 'Unknown inference API route' }, 404);
+}
+
+/**
  * Forward a session-authenticated `/api/inference/*` request to `chaldea-gateway`'s
  * loopback admin API (or `AURORA_MOCK=1` simulator). Reads `globalThis` bridge state
  * on every request so post-boot gateway respawns with new ephemeral ports work seamlessly.
@@ -139,6 +195,7 @@ export async function proxyGatewayAdmin(
 ): Promise<Response> {
 	const cleanPath = adminPath.replace(/^\/+/, '');
 	if (isMockMode()) {
+		const { handleMockGatewayApi } = await import('./mock-gateway.ts');
 		return handleMockGatewayApi(event, cleanPath);
 	}
 
@@ -159,7 +216,11 @@ export async function proxyGatewayAdmin(
 		!bridge.adminToken ||
 		!isLoopbackAdminUrl(bridge.adminUrl)
 	) {
-		const reason = bridge.lastError ?? 'Inference gateway admin endpoint is unavailable';
+		const reason =
+			bridge.lastError ??
+			(bridge.adminUrl && !bridge.adminToken
+				? 'CHALDEA_GATEWAY_ADMIN_TOKEN is not configured for CHALDEA_GATEWAY_ADMIN_URL'
+				: 'Inference gateway admin endpoint is unavailable');
 		if (options.isStatus) {
 			return jsonResponse(buildOfflineStatus('degraded', reason, bridge.restartCount), 200);
 		}
@@ -192,6 +253,7 @@ export async function proxyGatewayAdmin(
 	event.request.signal.addEventListener('abort', onRequestAbort, { once: true });
 
 	let upstream: Response;
+	let responseText: string;
 	try {
 		upstream = await fetch(target.toString(), {
 			method,
@@ -199,6 +261,7 @@ export async function proxyGatewayAdmin(
 			body,
 			signal: controller.signal
 		});
+		responseText = await upstream.text();
 	} catch {
 		console.warn(`[aurora] Gateway admin request failed (${method} /admin/${cleanPath})`);
 		if (options.isStatus) {
@@ -213,7 +276,6 @@ export async function proxyGatewayAdmin(
 		event.request.signal.removeEventListener('abort', onRequestAbort);
 	}
 
-	const responseText = await upstream.text();
 	const upstreamCt = upstream.headers.get('content-type') || 'application/json';
 	return new Response(responseText, {
 		status: upstream.status,

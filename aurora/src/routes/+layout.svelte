@@ -25,7 +25,7 @@
 	import { fmtRateBps, fmtTps } from '$lib/format';
 	import { parseDownloadProgress } from '$lib/downloadProgress';
 	import { formatVersion, versionMismatch, versionTooltip } from '$lib/version';
-	import { lockBodyScroll } from '$lib/components/ModalShell.svelte';
+	import ModalShell from '$lib/components/ModalShell.svelte';
 	import ThemePickerModal from '$lib/components/ThemePickerModal.svelte';
 	import LogsDrawer from '$lib/components/LogsDrawer.svelte';
 	import ConfirmActionModal from '$lib/components/ConfirmActionModal.svelte';
@@ -71,11 +71,6 @@
 	});
 
 	$effect(() => {
-		if (!mobileMoreOpen) return;
-		return lockBodyScroll();
-	});
-
-	$effect(() => {
 		if (!isStandalonePage) {
 			untrack(() => cluster.start());
 			return () => untrack(() => cluster.stop());
@@ -87,21 +82,7 @@
 		await apiPost('/api/auth/logout');
 		await goto('/login', { invalidateAll: true });
 	}
-
-	function handleLayoutKeydown(e: KeyboardEvent) {
-		if (
-			e.key === 'Escape' &&
-			mobileMoreOpen &&
-			!cluster.themeModalOpen &&
-			!cluster.confirmModal
-		) {
-			e.preventDefault();
-			mobileMoreOpen = false;
-		}
-	}
 </script>
-
-<svelte:window onkeydown={handleLayoutKeydown} />
 
 {#if isStandalonePage}
 	{@render children()}
@@ -368,157 +349,148 @@
 		</nav>
 
 		<!-- Mobile "More" Drawer (Gateway, Benchmarks, System, Themes, Logout) -->
-		{#if mobileMoreOpen}
+		<ModalShell
+			open={mobileMoreOpen}
+			onclose={() => (mobileMoreOpen = false)}
+			ariaLabel="More Tools"
+			backdropClass="bg-black/65 md:hidden"
+			panelClass="pb-safe max-h-[88dvh] overflow-y-auto p-0"
+		>
 			<div
-				class="fixed inset-0 z-40 flex items-end bg-black/65 md:hidden"
-				role="dialog"
-				aria-modal="true"
-				aria-label="More Tools"
+				class="flex items-center justify-between border-b px-4 py-3"
+				style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
 			>
+				<span class="text-xs font-bold tracking-wider uppercase" style="color: var(--c-accent)">
+					More Tools
+				</span>
 				<button
 					type="button"
-					class="fixed inset-0 cursor-default"
-					aria-label="Close menu"
+					class="rounded-lg p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 					onclick={() => (mobileMoreOpen = false)}
-				></button>
-				<div class="cockpit-card pb-safe relative z-10 max-h-[88dvh] w-full overflow-y-auto rounded-t-2xl">
-					<div
-						class="flex items-center justify-between border-b px-4 py-3"
-						style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
-					>
-						<span class="text-xs font-bold tracking-wider uppercase" style="color: var(--c-accent)">
-							More Tools
-						</span>
-						<button
-							type="button"
-							class="rounded-lg p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
-							onclick={() => (mobileMoreOpen = false)}
-							aria-label="Close"
-						>
-							<X class="h-4 w-4" />
-						</button>
-					</div>
-
-					<div
-						class="divide-y"
-						style="--tw-divide-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
-					>
-						<a
-							href="/gateway"
-							aria-current={page.url.pathname.startsWith('/gateway') ? 'page' : undefined}
-							class="flex min-h-12 items-center gap-3 px-4 py-2.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_5%,transparent)]"
-							style="color: {page.url.pathname.startsWith('/gateway') ? 'var(--c-accent)' : 'var(--c-text)'}"
-							onclick={() => (mobileMoreOpen = false)}
-						>
-							<KeyRound class="h-4 w-4 shrink-0" style="color: var(--c-accent)" />
-							<div class="min-w-0 flex-1">
-								<div class="text-sm font-medium">Gateway</div>
-								<div class="truncate text-[11px]" style="color: var(--c-muted)">
-									Virtual Keys, Usage &amp; Requests
-								</div>
-							</div>
-						</a>
-						<a
-							href="/benchmarks"
-							aria-current={page.url.pathname.startsWith('/benchmarks') ? 'page' : undefined}
-							class="flex min-h-12 items-center gap-3 px-4 py-2.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_5%,transparent)]"
-							style="color: {page.url.pathname.startsWith('/benchmarks') ? 'var(--c-accent)' : 'var(--c-text)'}"
-							onclick={() => (mobileMoreOpen = false)}
-						>
-							<Gauge class="h-4 w-4 shrink-0" style="color: var(--c-amber)" />
-							<div class="min-w-0 flex-1">
-								<div class="text-sm font-medium">Benchmarks</div>
-								<div class="truncate text-[11px]" style="color: var(--c-muted)">
-									Astrolabe Benchmarks &amp; SPEED-Bench
-								</div>
-							</div>
-						</a>
-						<a
-							href="/system"
-							aria-current={page.url.pathname.startsWith('/system') ? 'page' : undefined}
-							class="flex min-h-12 items-center gap-3 px-4 py-2.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_5%,transparent)]"
-							style="color: {page.url.pathname.startsWith('/system') ? 'var(--c-accent)' : 'var(--c-text)'}"
-							onclick={() => (mobileMoreOpen = false)}
-						>
-							<Wrench class="h-4 w-4 shrink-0" style="color: var(--c-cyan)" />
-							<div class="min-w-0 flex-1">
-								<div class="text-sm font-medium">System</div>
-								<div class="truncate text-[11px]" style="color: var(--c-muted)">
-									Settings, Maintenance, Quiet Hours &amp; UPS
-								</div>
-							</div>
-						</a>
-						<button
-							type="button"
-							class="flex min-h-12 w-full items-center gap-3 px-4 py-2.5 text-left transition hover:bg-[color-mix(in_srgb,var(--c-text)_5%,transparent)]"
-							style="color: var(--c-text)"
-							onclick={() => {
-								mobileMoreOpen = false;
-								cluster.openThemePicker();
-							}}
-						>
-							<Palette class="h-4 w-4 shrink-0" style="color: var(--c-violet)" />
-							<div class="min-w-0 flex-1">
-								<div class="text-sm font-medium">Color Themes</div>
-								<div class="truncate text-[11px] capitalize" style="color: var(--c-muted)">
-									{cluster.themeName}
-								</div>
-							</div>
-						</button>
-						{#if data.authMode === 'authenticated'}
-							<button
-								type="button"
-								class="flex min-h-12 w-full items-center gap-3 px-4 py-2.5 text-left transition hover:bg-[color-mix(in_srgb,var(--c-crimson)_8%,transparent)]"
-								style="color: var(--c-crimson)"
-								onclick={() => {
-									mobileMoreOpen = false;
-									void logout();
-								}}
-							>
-								<LogOut class="h-4 w-4 shrink-0" />
-								<div class="min-w-0 flex-1">
-									<div class="text-sm font-medium">Sign Out</div>
-									{#if data.user?.email}
-										<div class="truncate text-[11px]" style="color: var(--c-muted)">
-											{data.user.email}
-										</div>
-									{/if}
-								</div>
-							</button>
-						{/if}
-					</div>
-
-					{#if formatVersion(data.version)}
-						<div
-							class="flex items-center justify-between gap-2 border-t px-4 py-2.5 text-[11px]"
-							style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
-						>
-							<span
-								class="tabular truncate font-mono"
-								style="color: {auroraVersionMismatch ? 'var(--c-crimson)' : 'var(--c-muted)'}"
-								title={versionTooltip(data.version, cluster.health?.version)}
-							>
-								Aurora {formatVersion(data.version)}
-								{#if auroraVersionMismatch && formatVersion(cluster.health?.version)}
-									· Uplink {formatVersion(cluster.health?.version)} (mismatch)
-								{/if}
-							</span>
-							<a
-								href="https://github.com/kyonjova/chaldea/blob/main/CHANGELOG.md"
-								target="_blank"
-								rel="noopener noreferrer"
-								class="inline-flex shrink-0 items-center gap-1 font-medium transition hover:underline"
-								style="color: {auroraVersionMismatch ? 'var(--c-crimson)' : 'var(--c-subtext)'}"
-								title={`${versionTooltip(data.version, cluster.health?.version)} · Open changelog`}
-							>
-								<span>CHANGELOG</span>
-								<ExternalLink class="h-3 w-3" />
-							</a>
-						</div>
-					{/if}
-				</div>
+					aria-label="Close"
+				>
+					<X class="h-4 w-4" />
+				</button>
 			</div>
-		{/if}
+
+			<div
+				class="divide-y"
+				style="--tw-divide-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
+			>
+				<a
+					href="/gateway"
+					aria-current={page.url.pathname.startsWith('/gateway') ? 'page' : undefined}
+					class="flex min-h-12 items-center gap-3 px-4 py-2.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_5%,transparent)]"
+					style="color: {page.url.pathname.startsWith('/gateway') ? 'var(--c-accent)' : 'var(--c-text)'}"
+					onclick={() => (mobileMoreOpen = false)}
+				>
+					<KeyRound class="h-4 w-4 shrink-0" style="color: var(--c-accent)" />
+					<div class="min-w-0 flex-1">
+						<div class="text-sm font-medium">Gateway</div>
+						<div class="truncate text-[11px]" style="color: var(--c-muted)">
+							Virtual Keys, Usage &amp; Requests
+						</div>
+					</div>
+				</a>
+				<a
+					href="/benchmarks"
+					aria-current={page.url.pathname.startsWith('/benchmarks') ? 'page' : undefined}
+					class="flex min-h-12 items-center gap-3 px-4 py-2.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_5%,transparent)]"
+					style="color: {page.url.pathname.startsWith('/benchmarks') ? 'var(--c-accent)' : 'var(--c-text)'}"
+					onclick={() => (mobileMoreOpen = false)}
+				>
+					<Gauge class="h-4 w-4 shrink-0" style="color: var(--c-amber)" />
+					<div class="min-w-0 flex-1">
+						<div class="text-sm font-medium">Benchmarks</div>
+						<div class="truncate text-[11px]" style="color: var(--c-muted)">
+							Astrolabe Benchmarks &amp; SPEED-Bench
+						</div>
+					</div>
+				</a>
+				<a
+					href="/system"
+					aria-current={page.url.pathname.startsWith('/system') ? 'page' : undefined}
+					class="flex min-h-12 items-center gap-3 px-4 py-2.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_5%,transparent)]"
+					style="color: {page.url.pathname.startsWith('/system') ? 'var(--c-accent)' : 'var(--c-text)'}"
+					onclick={() => (mobileMoreOpen = false)}
+				>
+					<Wrench class="h-4 w-4 shrink-0" style="color: var(--c-cyan)" />
+					<div class="min-w-0 flex-1">
+						<div class="text-sm font-medium">System</div>
+						<div class="truncate text-[11px]" style="color: var(--c-muted)">
+							Settings, Maintenance, Quiet Hours &amp; UPS
+						</div>
+					</div>
+				</a>
+				<button
+					type="button"
+					class="flex min-h-12 w-full items-center gap-3 px-4 py-2.5 text-left transition hover:bg-[color-mix(in_srgb,var(--c-text)_5%,transparent)]"
+					style="color: var(--c-text)"
+					onclick={() => {
+						mobileMoreOpen = false;
+						cluster.openThemePicker();
+					}}
+				>
+					<Palette class="h-4 w-4 shrink-0" style="color: var(--c-violet)" />
+					<div class="min-w-0 flex-1">
+						<div class="text-sm font-medium">Color Themes</div>
+						<div class="truncate text-[11px] capitalize" style="color: var(--c-muted)">
+							{cluster.themeName}
+						</div>
+					</div>
+				</button>
+				{#if data.authMode === 'authenticated'}
+					<button
+						type="button"
+						class="flex min-h-12 w-full items-center gap-3 px-4 py-2.5 text-left transition hover:bg-[color-mix(in_srgb,var(--c-crimson)_8%,transparent)]"
+						style="color: var(--c-crimson)"
+						onclick={() => {
+							mobileMoreOpen = false;
+							void logout();
+						}}
+					>
+						<LogOut class="h-4 w-4 shrink-0" />
+						<div class="min-w-0 flex-1">
+							<div class="text-sm font-medium">Sign Out</div>
+							{#if data.user?.email}
+								<div class="truncate text-[11px]" style="color: var(--c-muted)">
+									{data.user.email}
+								</div>
+							{/if}
+						</div>
+					</button>
+				{/if}
+			</div>
+
+			{#if formatVersion(data.version)}
+				<div
+					class="flex items-center justify-between gap-2 border-t px-4 py-2.5 text-[11px]"
+					style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+				>
+					<span
+						class="tabular truncate font-mono"
+						style="color: {auroraVersionMismatch ? 'var(--c-crimson)' : 'var(--c-muted)'}"
+						title={versionTooltip(data.version, cluster.health?.version)}
+					>
+						Aurora {formatVersion(data.version)}
+						{#if auroraVersionMismatch && formatVersion(cluster.health?.version)}
+							· Uplink {formatVersion(cluster.health?.version)} (mismatch)
+						{/if}
+					</span>
+					<a
+						href="https://github.com/kyonjova/chaldea/blob/main/CHANGELOG.md"
+						target="_blank"
+						rel="noopener noreferrer"
+						class="inline-flex shrink-0 items-center gap-1 font-medium transition hover:underline"
+						style="color: {auroraVersionMismatch ? 'var(--c-crimson)' : 'var(--c-subtext)'}"
+						title={`${versionTooltip(data.version, cluster.health?.version)} · Open changelog`}
+					>
+						<span>CHANGELOG</span>
+						<ExternalLink class="h-3 w-3" />
+					</a>
+				</div>
+			{/if}
+		</ModalShell>
 	</div>
 
 	<!-- Toasts -->
