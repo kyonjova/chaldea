@@ -1418,6 +1418,7 @@ async fn flare_update_release_channel_guards_orbit_update_and_invalidates_versio
             environment: vec![
                 ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
                 ("FAKE_FLARE_NODES".into(), local.clone()),
+                ("HOME".into(), dir.join("fake-home").display().to_string()),
             ],
             backend: crate::config::OrbitBackend::Cli,
             wire: None,
@@ -1544,6 +1545,7 @@ async fn flare_update_release_channel_guards_orbit_update_and_invalidates_versio
             environment: vec![
                 ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
                 ("FAKE_FLARE_NODES".into(), local.clone()),
+                ("HOME".into(), dir.join("fake-home").display().to_string()),
             ],
             backend: crate::config::OrbitBackend::Cli,
             wire: None,
@@ -1953,6 +1955,390 @@ async fn flare_update_release_channel_cold_store_probes_orbit_wire_hello_for_pre
         .expect("post-verify Orbit HELLO must sync into Store");
     assert_eq!(synced.cli_version.as_deref(), Some("0.7.11"));
     assert_eq!(synced.instance_id.as_deref(), Some("post-inst"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flare_update_release_probe_error_preserves_cached_agents_and_surfaces_probe_failure() {
+    let dir = temp_test_dir("flare-release-probe-err");
+    let local = crate::sys::hostname_short();
+    let store = Arc::new(crate::metrics::Store::new());
+    let cached_agent = crate::flare::NodeAgentInfo {
+        cli_version: Some("0.7.11".into()),
+        os: Some("linux".into()),
+        arch: Some("aarch64".into()),
+        instance_id: Some("cached-inst".into()),
+        self_update: true,
+        roce_transport: true,
+    };
+    store.sync_node_agents(&[(local.clone(), Some(cached_agent.clone()))]);
+
+    // Valid `orbit.toml` + corrupt controller key -> `resolve_release_target_nodes` succeeds and
+    // `OrbitWire::is_available()` is true, while `wire.probe_all_hellos()` returns `Err(...)`.
+    let orbit_cfg = dir.join("orbit.toml");
+    std::fs::write(
+        &orbit_cfg,
+        format!(
+            "[[node]]\nname = \"{local}\"\npublic_key = \"{}\"\naddress = \"127.0.0.1:1\"\n\
+             [cluster.sparks]\nnodes = [\"{local}\"]\n",
+            "11".repeat(32)
+        ),
+    )
+    .unwrap();
+    let bad_key_path = dir.join("controller.key");
+    std::fs::write(&bad_key_path, "not-a-valid-ed25519-key").unwrap();
+
+    let ta = TestApp::builder("flare-release-probe-err")
+        .dir(dir.clone())
+        .store(store.clone())
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![("HOME".into(), dir.join("fake-home").display().to_string())],
+            backend: crate::config::OrbitBackend::Wire,
+            wire: Some(crate::orbit::OrbitWire {
+                orbit_config: Some(orbit_cfg),
+                controller_key: Some(bad_key_path),
+                cluster: Some("sparks".into()),
+                protocol_version: Some(7),
+            }),
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+        })
+        .build();
+
+    let (st, body) = post_json(
+        &ta.router,
+        "/api/flare-update/verify",
+        &ta.key,
+        r#"{"channel":"release"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["parity"]["parity_ok"], false, "{body}");
+    assert_eq!(
+        body["parity"]["nodes"][&local]["agent_state"], "probe_error",
+        "probe-level failure must not falsely mark peer unreachable: {body}"
+    );
+    let mismatches = body["parity"]["mismatches"].as_array().unwrap();
+    assert!(
+        mismatches.iter().any(|m| m
+            .as_str()
+            .unwrap_or("")
+            .contains("Orbit HELLO probe failed")),
+        "expected explicit probe failure mismatch: {mismatches:?}"
+    );
+
+    // Cached agent metadata MUST remain intact (never wiped on probe-level Err).
+    assert_eq!(
+        store.node_agents().get(&local),
+        Some(&Some(cached_agent)),
+        "probe-level error must preserve cached NodeAgentInfo"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flare_update_release_writes_markers_on_controller_and_handles_failure_and_cancellation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("flare-release-lifecycle");
+    let local = crate::sys::hostname_short();
+    let cluster_dir = dir.join("cluster");
+    std::fs::create_dir_all(&cluster_dir).unwrap();
+    std::fs::write(cluster_dir.join("version.txt"), "flare 0.7.10\n").unwrap();
+
+    // Prepare isolated fake HOME with `~/.local/bin/flare` and a stale source-build marker.
+    let fake_home = dir.join("home");
+    let fake_bin_dir = fake_home.join(".local/bin");
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+    let fake_flare_bin = fake_bin_dir.join("flare");
+    std::fs::write(&fake_flare_bin, "#!/bin/sh\necho 'flare 0.7.11'\n").unwrap();
+    std::fs::set_permissions(&fake_flare_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let marker_path = fake_bin_dir.join(".chaldea-flare-built-sha");
+    std::fs::write(
+        &marker_path,
+        "deadbee 0000000000000000000000000000000000000000000000000000000000000000\n",
+    )
+    .unwrap();
+
+    let ready_agent = crate::flare::NodeAgentInfo {
+        cli_version: Some("0.7.10".into()),
+        os: Some("linux".into()),
+        arch: Some("aarch64".into()),
+        instance_id: Some("inst-1".into()),
+        self_update: true,
+        roce_transport: true,
+    };
+
+    // 1. Successful release update writes `release:0.7.11 <sha256>` on controller even when
+    //    `app.flare.program` basename is `fake-flare` (not literally `flare`).
+    let store_ok = Arc::new(crate::metrics::Store::new());
+    store_ok.sync_node_agents(&[(local.clone(), Some(ready_agent.clone()))]);
+    let ta_ok = TestApp::builder("flare-release-marker-ok")
+        .dir(dir.join("ok"))
+        .store(store_ok)
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![
+                ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
+                ("FAKE_FLARE_NODES".into(), local.clone()),
+                ("HOME".into(), fake_home.display().to_string()),
+            ],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.skip_ls_remote = true;
+        })
+        .build();
+    let (st, _) = post_json(
+        &ta_ok.router,
+        "/api/flare-update/start",
+        &ta_ok.key,
+        r#"{"channel":"release","target_version":"v0.7.11"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let done = wait_for_json(
+        &ta_ok.router,
+        "/api/flare-update",
+        Some(&ta_ok.key),
+        |cur| cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed",
+    )
+    .await["job"]
+        .clone();
+    assert_eq!(done["state"], "succeeded", "{done}");
+    let written = std::fs::read_to_string(&marker_path).expect("release marker written");
+    assert!(
+        written.starts_with("release:0.7.11 "),
+        "expected release:0.7.11 <sha256> marker, got: {written:?}"
+    );
+
+    // 2. `FAKE_FLARE_UPDATE_FAIL=1` transitions the release job cleanly to `failed`.
+    let store_fail = Arc::new(crate::metrics::Store::new());
+    store_fail.sync_node_agents(&[(local.clone(), Some(ready_agent.clone()))]);
+    let ta_fail = TestApp::builder("flare-release-fail")
+        .dir(dir.join("fail"))
+        .store(store_fail)
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![
+                ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
+                ("FAKE_FLARE_NODES".into(), local.clone()),
+                ("FAKE_FLARE_UPDATE_FAIL".into(), "1".into()),
+                ("HOME".into(), fake_home.display().to_string()),
+            ],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.skip_ls_remote = true;
+        })
+        .build();
+    let (st_f, _) = post_json(
+        &ta_fail.router,
+        "/api/flare-update/start",
+        &ta_fail.key,
+        r#"{"channel":"release","target_version":"v0.7.11"}"#,
+    )
+    .await;
+    assert_eq!(st_f, StatusCode::ACCEPTED);
+    let failed_job = wait_for_json(
+        &ta_fail.router,
+        "/api/flare-update",
+        Some(&ta_fail.key),
+        |cur| cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed",
+    )
+    .await["job"]
+        .clone();
+    assert_eq!(failed_job["state"], "failed", "{failed_job}");
+    assert_eq!(failed_job["any_failed"], true, "{failed_job}");
+    assert!(
+        failed_job["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{failed_job}"
+    );
+
+    // 3. Cancellation while `flare orbit update` is running terminates the subprocess cleanly
+    //    and transitions the job to `cancelled`.
+    let slow_flare = dir.join("slow-flare");
+    std::fs::write(
+        &slow_flare,
+        "#!/bin/sh\necho 'starting orbit update'\nsleep 30\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let store_cancel = Arc::new(crate::metrics::Store::new());
+    store_cancel.sync_node_agents(&[(local.clone(), Some(ready_agent))]);
+    let ta_cancel = TestApp::builder("flare-release-cancel")
+        .dir(dir.join("cancel"))
+        .store(store_cancel)
+        .flare(Flare {
+            program: slow_flare,
+            cluster: Some("sparks".into()),
+            environment: vec![("HOME".into(), fake_home.display().to_string())],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.skip_ls_remote = true;
+        })
+        .build();
+    let (st_c, _) = post_json(
+        &ta_cancel.router,
+        "/api/flare-update/start",
+        &ta_cancel.key,
+        r#"{"channel":"release","target_version":"v0.7.11"}"#,
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::ACCEPTED);
+    // Wait until the release job enters `installing`, then cancel it.
+    let _ = wait_for_json(
+        &ta_cancel.router,
+        "/api/flare-update",
+        Some(&ta_cancel.key),
+        |cur| cur["job"]["state"] == "installing",
+    )
+    .await;
+    let (cancel_st, cancel_body) = post_json(
+        &ta_cancel.router,
+        "/api/flare-update/cancel",
+        &ta_cancel.key,
+        "{}",
+    )
+    .await;
+    assert_eq!(cancel_st, StatusCode::ACCEPTED, "{cancel_body}");
+    let cancelled_job = wait_for_json(
+        &ta_cancel.router,
+        "/api/flare-update",
+        Some(&ta_cancel.key),
+        |cur| cur["job"]["state"] == "cancelled" || cur["job"]["state"] == "failed",
+    )
+    .await["job"]
+        .clone();
+    assert_eq!(cancelled_job["state"], "cancelled", "{cancelled_job}");
+    assert!(
+        ta_cancel.app.fleet_lease.current().is_none(),
+        "cancelled release update must release FleetLease"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flare_update_release_records_markers_on_both_controller_and_peer_via_helper() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("flare-release-peer-markers");
+    let local = crate::sys::hostname_short();
+    let cluster_dir = dir.join("cluster");
+    std::fs::create_dir_all(&cluster_dir).unwrap();
+    std::fs::write(cluster_dir.join("version.txt"), "flare 0.7.10\n").unwrap();
+
+    // Create a mock helper that logs every invocation (used via `helper_cmd` on controller;
+    // peer SSH command shape is also verified directly via `build_remote_mark_release_cmdline`).
+    let log_file = dir.join("helper-invocations.log");
+    let mock_helper = dir.join("mock-helper.sh");
+    std::fs::write(
+        &mock_helper,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\nif [ \"$1\" = \"verify\" ]; then\n  echo 'CHALDEA_VERIFY_CORE_SHA=a1b2c3d'\n  echo 'CHALDEA_VERIFY_BUILT_CORE_SHA=release:0.7.11'\n  echo 'CHALDEA_VERIFY_FLARE_VERSION=flare 0.7.11'\n  echo 'CHALDEA_VERIFY_AGENT_STATE=active'\nfi\nexit 0\n",
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let store = Arc::new(crate::metrics::Store::new());
+    let ready_agent = crate::flare::NodeAgentInfo {
+        cli_version: Some("0.7.10".into()),
+        os: Some("linux".into()),
+        arch: Some("aarch64".into()),
+        instance_id: Some("inst-ctrl".into()),
+        self_update: true,
+        roce_transport: true,
+    };
+    store.sync_node_agents(&[(local.clone(), Some(ready_agent))]);
+
+    let ta = TestApp::builder("flare-release-helper-mark")
+        .dir(dir.clone())
+        .store(store)
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![
+                ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
+                ("FAKE_FLARE_NODES".into(), local.clone()),
+                ("HOME".into(), dir.join("fake-home").display().to_string()),
+            ],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.build_selene = false;
+            cfg.flare_update.update_recipes = false;
+            cfg.flare_update.update_diffusion_recipes = false;
+            cfg.flare_update.helper_cmd = vec![mock_helper.display().to_string()];
+            cfg.flare_update.skip_ls_remote = true;
+        })
+        .build();
+
+    let (st, _) = post_json(
+        &ta.router,
+        "/api/flare-update/start",
+        &ta.key,
+        r#"{"channel":"release","target_version":"v0.7.11"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let done = wait_for_json(&ta.router, "/api/flare-update", Some(&ta.key), |cur| {
+        cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed"
+    })
+    .await["job"]
+        .clone();
+    assert_eq!(done["state"], "succeeded", "{done}");
+
+    let invocations = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        invocations.contains("mark-release --version 0.7.11"),
+        "expected mark-release --version 0.7.11 invocation, got:\n{invocations}"
+    );
+
+    // Subsequent source-mode verify sees `built_core_sha = release:0.7.11` and passes with zero
+    // false `binary-modified` mismatches.
+    let (vst, vbody) = post_json(
+        &ta.router,
+        "/api/flare-update/verify",
+        &ta.key,
+        r#"{"channel":"source","check_remote":false}"#,
+    )
+    .await;
+    assert_eq!(vst, StatusCode::OK, "{vbody}");
+    assert_eq!(vbody["parity"]["parity_ok"], true, "{vbody}");
+    assert_eq!(
+        vbody["parity"]["nodes"][&local]["built_core_sha"],
+        "release:0.7.11"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

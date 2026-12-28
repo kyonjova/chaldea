@@ -8,7 +8,7 @@
 
 use axum::extract::rejection::BytesRejection;
 
-use super::multipart::extract_multipart_field;
+use super::multipart::try_extract_multipart_field;
 use super::proxy::{send_upstream_http, stream_upstream_response};
 use super::*;
 
@@ -321,14 +321,45 @@ pub(super) async fn create_audio_voice(
     let (query_sel, stripped_query) = extract_and_strip_model_query(&uri);
     let mut selector = query_sel.or_else(|| extract_header_model_selector(&headers));
     if selector.is_none() && is_multipart_form_data(&headers) {
-        let headers_for_scan = headers.clone();
+        let Some(content_type) = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+        else {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_multipart",
+                "multipart/form-data Content-Type header must be valid UTF-8",
+            );
+        };
         let body_for_scan = body.clone();
-        selector = tokio::task::spawn_blocking(move || {
-            extract_multipart_field(&headers_for_scan, &body_for_scan, "model")
+        match tokio::task::spawn_blocking(move || {
+            try_extract_multipart_field(&body_for_scan, &content_type, "model")
         })
         .await
-        .ok()
-        .flatten();
+        {
+            Ok(Ok(found)) => selector = found,
+            Ok(Err(msg)) => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_multipart",
+                    msg,
+                );
+            }
+            Err(err) => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                return openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "multipart_scan_failed",
+                    format!("Failed to inspect multipart request body: {err}"),
+                );
+            }
+        }
     }
     let target = match select_audio_voice_target(&app, selector.as_deref()).await {
         Ok(target) => target,

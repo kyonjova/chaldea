@@ -66,17 +66,18 @@ pub(super) enum RouteKind {
 
 impl RouteKind {
     fn from_path(path: &str) -> Self {
-        if path.starts_with("/v1/images/") {
+        let clean = path.trim_end_matches('/');
+        if clean.starts_with("/v1/images/") {
             Self::Image
-        } else if matches!(path, "/v1/videos" | "/v1/videos/") {
+        } else if clean == "/v1/videos" {
             Self::VideoCreate
-        } else if path == "/v1/audio/speech" {
+        } else if clean == "/v1/audio/speech" {
             Self::AudioSpeech
-        } else if path == "/v1/embeddings" {
+        } else if clean == "/v1/embeddings" {
             Self::Embeddings
-        } else if matches!(path, "/v1/rerank" | "/rerank") {
+        } else if matches!(clean, "/v1/rerank" | "/rerank") {
             Self::Rerank
-        } else if path == "/tokenize" {
+        } else if clean == "/tokenize" {
             Self::Tokenize
         } else {
             Self::Chat
@@ -878,8 +879,10 @@ pub(super) async fn write_and_read_upstream_head(
         path_and_query,
         host_hdr
     );
+    let mut req_headers = headers.clone();
+    chaldea_prism::headers::strip_hop_by_hop_headers(&mut req_headers);
     let mut has_ct = false;
-    for (k, v) in headers {
+    for (k, v) in &req_headers {
         let name = k.as_str();
         if is_hop_by_hop_or_stripped(name) {
             continue;
@@ -972,7 +975,7 @@ pub(super) async fn write_and_read_upstream_head(
 
         let mut is_chunked = false;
         let mut content_length: Option<u64> = None;
-        let mut resp_headers = Vec::new();
+        let mut resp_header_map = HeaderMap::new();
         for line in lines {
             let Some((k, v)) = line.split_once(':') else {
                 continue;
@@ -991,16 +994,18 @@ pub(super) async fn write_and_read_upstream_head(
                 }
                 continue;
             }
-            if chaldea_prism::headers::is_hop_by_hop_header(k_trim) {
-                continue;
-            }
             if let (Ok(hn), Ok(hv)) = (
                 HeaderName::from_bytes(k_trim.as_bytes()),
                 HeaderValue::from_str(v_trim),
             ) {
-                resp_headers.push((hn, hv));
+                resp_header_map.append(hn, hv);
             }
         }
+        chaldea_prism::headers::strip_hop_by_hop_headers(&mut resp_header_map);
+        let resp_headers: Vec<(HeaderName, HeaderValue)> = resp_header_map
+            .iter()
+            .map(|(hn, hv)| (hn.clone(), hv.clone()))
+            .collect();
         header_buf.drain(..header_end + 4);
         break (status, is_chunked, content_length, resp_headers);
     };
@@ -1017,18 +1022,26 @@ pub(super) async fn write_and_read_upstream_head(
 
 /// Build the upstream request target for an incoming path. Root-level `/tokenize` and `/rerank`
 /// keep any reverse-proxy prefix but drop a trailing `/v1` from the base path, because
-/// vLLM/Helios serve them beside `/v1`, not under it.
+/// vLLM/Helios serve them beside `/v1`, not under it. Likewise, when `base_path` ends with `/v1`
+/// and `incoming_pq` already starts with `/v1`, strip the shared `/v1` once so `/proxy/v1` +
+/// `/v1/rerank` maps to `/proxy/v1/rerank` instead of `/proxy/v1/v1/rerank`.
 pub(super) fn upstream_request_target(base_path: &str, incoming_pq: &str) -> String {
-    let root_path = incoming_pq == "/tokenize"
-        || incoming_pq.starts_with("/tokenize?")
-        || incoming_pq == "/rerank"
-        || incoming_pq.starts_with("/rerank?");
+    let base_norm = base_path.trim_end_matches('/');
+    let incoming_path = incoming_pq
+        .split_once('?')
+        .map_or(incoming_pq, |(path, _)| path);
+    let clean_path = incoming_path.trim_end_matches('/');
+    let root_path = matches!(clean_path, "/tokenize" | "/rerank");
     if root_path {
-        let root = base_path.strip_suffix("/v1").unwrap_or(base_path);
+        let root = base_norm.strip_suffix("/v1").unwrap_or(base_norm);
         return format!("{root}{incoming_pq}");
     }
-    if !base_path.is_empty() && !incoming_pq.starts_with(base_path) {
-        format!("{base_path}{incoming_pq}")
+    let is_v1_prefixed = incoming_path == "/v1" || incoming_path.starts_with("/v1/");
+    if is_v1_prefixed && let Some(root) = base_norm.strip_suffix("/v1") {
+        return format!("{root}{incoming_pq}");
+    }
+    if !base_norm.is_empty() && !incoming_pq.starts_with(base_norm) {
+        format!("{base_norm}{incoming_pq}")
     } else {
         incoming_pq.to_owned()
     }

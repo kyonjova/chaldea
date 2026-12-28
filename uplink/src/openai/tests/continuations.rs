@@ -770,6 +770,11 @@ async fn h2c_grpc_coexists_with_http1_enforces_grpc_auth_and_routes_get_capabili
             last.headers.get("grpc-timeout").map(String::as_str),
             Some("15S")
         );
+        assert_eq!(
+            last.headers.get("te").map(String::as_str),
+            Some("trailers"),
+            "outgoing upstream gRPC requests must carry te: trailers"
+        );
     }
 
     // 5. Omitted x-chaldea-model falls back to active_model_alias (lowest-load grp-a).

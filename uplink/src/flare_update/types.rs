@@ -380,11 +380,12 @@ fn validate_repo_checkout(
     Ok((dir, url, branch))
 }
 
-/// Validate a pinned HyperFlare release tag/version (`^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$`).
-pub fn validate_target_version(raw: &str) -> Result<String, String> {
+/// Parse a strict HyperFlare semver tag (`^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$`,
+/// `1..=64` chars, optional lowercase `v` prefix) and return the bare semver body without `v`.
+pub(super) fn parse_semver_tag(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
-        return Err("target_version must be 1..=64 characters".into());
+        return None;
     }
     let body = trimmed.strip_prefix('v').unwrap_or(trimmed);
     let bytes = body.as_bytes();
@@ -395,24 +396,18 @@ pub fn validate_target_version(raw: &str) -> Result<String, String> {
             i += 1;
         }
         if i == start {
-            return Err(format!(
-                "invalid target_version '{trimmed}' (expected semver tag like v0.8.0)"
-            ));
+            return None;
         }
         if part < 2 {
             if bytes.get(i) != Some(&b'.') {
-                return Err(format!(
-                    "invalid target_version '{trimmed}' (expected semver tag like v0.8.0)"
-                ));
+                return None;
             }
             i += 1;
         }
     }
     if i < bytes.len() {
         if !matches!(bytes[i], b'.' | b'-') {
-            return Err(format!(
-                "invalid target_version '{trimmed}' (expected semver tag like v0.8.0)"
-            ));
+            return None;
         }
         let suffix = &body[i + 1..];
         if suffix.is_empty()
@@ -425,10 +420,22 @@ pub fn validate_target_version(raw: &str) -> Result<String, String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
         {
-            return Err(format!(
-                "invalid target_version '{trimmed}' (expected semver tag like v0.8.0)"
-            ));
+            return None;
         }
+    }
+    Some(body)
+}
+
+/// Validate a pinned HyperFlare release tag/version (`^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$`).
+pub fn validate_target_version(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("target_version must be 1..=64 characters".into());
+    }
+    if parse_semver_tag(trimmed).is_none() {
+        return Err(format!(
+            "invalid target_version '{trimmed}' (expected semver tag like v0.8.0)"
+        ));
     }
     Ok(trimmed.to_owned())
 }

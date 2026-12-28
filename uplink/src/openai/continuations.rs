@@ -29,7 +29,9 @@ pub(super) use chaldea_prism::grpc::{
     GRPC_STATUS_RESOURCE_EXHAUSTED, GRPC_STATUS_UNAUTHENTICATED, GRPC_STATUS_UNAVAILABLE,
     GRPC_STATUS_UNIMPLEMENTED, GrpcFramePeek, is_grpc_content_type, peek_grpc_frame,
 };
-use chaldea_prism::headers::{HEADER_CHALDEA_GROUP, HEADER_CHALDEA_MODEL, is_hop_by_hop_header};
+use chaldea_prism::headers::{
+    HEADER_CHALDEA_GROUP, HEADER_CHALDEA_MODEL, strip_hop_by_hop_headers,
+};
 use chaldea_prism::proto::{
     is_valid_continuation_id, peek_create_response_id, peek_request_continuation_id,
 };
@@ -42,8 +44,8 @@ pub(super) use chaldea_prism::proto::{peek_append_response_id, peek_session_turn
 pub(super) const MAX_CONTINUATION_ENTRIES: usize = 2048;
 pub(super) const CONTINUATION_IDLE_TTL: Duration = Duration::from_secs(3600);
 
-/// Bounded buffer limit for unary requests and frame 1 peeking on streaming RPCs (64 MiB).
-const MAX_GRPC_FIRST_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Bounded per-frame and unary body limit for gRPC `ContinuationService` requests and response taps (64 MiB).
+const MAX_GRPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Bounded timeout for reading a unary gRPC body or frame 1 of a streaming RPC.
 const GRPC_INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// HTTP/2 server limits on `:7979` to bound per-connection memory and stream fan-out.
@@ -188,10 +190,6 @@ async fn http_error_response_to_grpc(resp: Response) -> Response {
 }
 
 // ---- RPC header filtering & routing ----
-
-fn is_stripped_grpc_response_header(name: &str) -> bool {
-    is_hop_by_hop_header(name) || name.eq_ignore_ascii_case(HEADER_CHALDEA_GROUP)
-}
 
 fn active_text_targets(targets: &[RouteTarget]) -> Vec<RouteTarget> {
     targets
@@ -824,8 +822,10 @@ fn build_upstream_grpc_request<B>(
         .uri(&uri)
         .version(Version::HTTP_2);
 
+    let mut cleaned = incoming_headers.clone();
+    strip_hop_by_hop_headers(&mut cleaned);
     let mut has_content_type = false;
-    for (k, v) in incoming_headers {
+    for (k, v) in &cleaned {
         let name = k.as_str();
         if is_hop_by_hop_or_stripped(name) {
             continue;
@@ -875,11 +875,12 @@ fn build_downstream_grpc_response<S: Unpin + Send + 'static>(
         app.openai.continuations.remove(del_id);
     }
 
+    let mut resp_headers = upstream_resp.headers().clone();
+    strip_hop_by_hop_headers(&mut resp_headers);
+    resp_headers.remove(HEADER_CHALDEA_GROUP);
+
     let mut resp_builder = Response::builder().status(status);
-    for (k, v) in upstream_resp.headers() {
-        if is_stripped_grpc_response_header(k.as_str()) {
-            continue;
-        }
+    for (k, v) in &resp_headers {
         resp_builder = resp_builder.header(k.clone(), v.clone());
     }
 
@@ -890,7 +891,7 @@ fn build_downstream_grpc_response<S: Unpin + Send + 'static>(
         group: target.group.clone(),
         rank0_url: target.url.clone(),
         instance_epoch: target.launch.clone(),
-        tap: GrpcFrameTap::default(),
+        tap: GrpcFrameTap::with_max_frame_bytes(MAX_GRPC_FRAME_BYTES),
         pending_register_id: None,
         pending_delete_id: if initial_grpc_status.is_some() {
             None
@@ -979,7 +980,7 @@ pub(super) async fn proxy_continuations_grpc(
     let uri = parts.uri;
 
     let payload = if rpc.is_streaming() {
-        match read_first_grpc_frame(body, MAX_GRPC_FIRST_FRAME_BYTES).await {
+        match read_first_grpc_frame(body, MAX_GRPC_FRAME_BYTES).await {
             Ok(first) => InitialGrpcPayload::Streaming(first),
             Err(err_resp) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -987,7 +988,7 @@ pub(super) async fn proxy_continuations_grpc(
             }
         }
     } else {
-        match read_body_bounded(body, MAX_GRPC_FIRST_FRAME_BYTES).await {
+        match read_body_bounded(body, MAX_GRPC_FRAME_BYTES).await {
             Ok(bytes) => InitialGrpcPayload::Unary(bytes),
             Err(err_resp) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);

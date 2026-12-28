@@ -640,7 +640,8 @@ pub fn format_host_header(host: &str, port: u16) -> String {
 
 const MAX_PROM_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-async fn http_get(
+async fn http_get_with_client(
+    client: &reqwest::Client,
     scheme: &str,
     host: &str,
     port: u16,
@@ -650,7 +651,7 @@ async fn http_get(
     let host_hdr = format_host_header(host, port);
     let url = format!("{scheme}://{host_hdr}{path}");
     tokio::time::timeout(timeout, async {
-        let resp = crate::http::no_redirect_client()
+        let resp = client
             .get(&url)
             .timeout(timeout)
             .header(reqwest::header::ACCEPT, "*/*")
@@ -1166,6 +1167,12 @@ pub struct Scraper {
     prev_at: Option<Instant>,
     prev_scalars: HashMap<String, f64>,
     prev_labeled: LabeledSeries,
+    /// Cached TLS-verifying client with `.resolve(raw_host, mapped_addr)` so HTTPS scrapes through
+    /// `orbit_addrs` preserve the original hostname for SNI and X.509 verification without
+    /// rebuilding a client on every 1 Hz poll.
+    resolved_https_client: Option<(String, std::net::SocketAddr, reqwest::Client)>,
+    #[cfg(test)]
+    test_ca_der: Option<Vec<u8>>,
 }
 
 fn extract_engram(
@@ -1465,6 +1472,7 @@ impl Scraper {
         self.prev_at = None;
         self.prev_scalars.clear();
         self.prev_labeled.clear();
+        self.resolved_https_client = None;
     }
 
     pub fn compute_detail(
@@ -1513,10 +1521,29 @@ impl Scraper {
             (tot_ex > 0.0).then_some((tot_ns / tot_ex) / 1e6)
         });
 
+        let is_mtp_series =
+            |lbls: &HashMap<String, String>| lbls.get("source").is_none_or(|src| src == "mtp");
+        let sum_mtp_drafts = |map: &LabeledSeries, depth: &str, outcome: &str| -> f64 {
+            map.get("flare_speculative_drafts_total")
+                .map(|series| {
+                    series
+                        .iter()
+                        .filter(|(lbls, _)| {
+                            is_mtp_series(lbls)
+                                && lbls.get("depth").is_some_and(|v| v == depth)
+                                && lbls.get("outcome").is_some_and(|v| v == outcome)
+                        })
+                        .map(|(_, v)| *v)
+                        .sum()
+                })
+                .unwrap_or(0.0)
+        };
         let mut depth_nums = BTreeSet::new();
         if let Some(series) = lb.get("flare_speculative_drafts_total") {
             for (lbls, _) in series {
-                if let Some(d) = lbls.get("depth").and_then(|s| s.parse::<u32>().ok()) {
+                if is_mtp_series(lbls)
+                    && let Some(d) = lbls.get("depth").and_then(|s| s.parse::<u32>().ok())
+                {
                     depth_nums.insert(d);
                 }
             }
@@ -1524,26 +1551,10 @@ impl Scraper {
         let mut mtp_depths = Vec::new();
         for d in depth_nums {
             let ds = d.to_string();
-            let off_cur = sum_labeled(
-                &lb,
-                "flare_speculative_drafts_total",
-                &[("depth", &ds), ("outcome", "offered")],
-            );
-            let acc_cur = sum_labeled(
-                &lb,
-                "flare_speculative_drafts_total",
-                &[("depth", &ds), ("outcome", "accepted")],
-            );
-            let off_prev = sum_labeled(
-                &self.prev_labeled,
-                "flare_speculative_drafts_total",
-                &[("depth", &ds), ("outcome", "offered")],
-            );
-            let acc_prev = sum_labeled(
-                &self.prev_labeled,
-                "flare_speculative_drafts_total",
-                &[("depth", &ds), ("outcome", "accepted")],
-            );
+            let off_cur = sum_mtp_drafts(&lb, &ds, "offered");
+            let acc_cur = sum_mtp_drafts(&lb, &ds, "accepted");
+            let off_prev = sum_mtp_drafts(&self.prev_labeled, &ds, "offered");
+            let acc_prev = sum_mtp_drafts(&self.prev_labeled, &ds, "accepted");
             let d_off = off_cur - off_prev;
             let d_acc = acc_cur - acc_prev;
             if off_cur <= 0.0 {
@@ -1764,7 +1775,43 @@ impl Scraper {
         Some(detail)
     }
 
+    async fn resolve_https_target(
+        &mut self,
+        raw_host: &str,
+        port: u16,
+        mapped: &str,
+    ) -> Option<reqwest::Client> {
+        let sock_addr = if let Ok(ip) = mapped.parse::<std::net::IpAddr>() {
+            std::net::SocketAddr::new(ip, port)
+        } else {
+            tokio::net::lookup_host((mapped, port)).await.ok()?.next()?
+        };
+        if let Some((ref cached_host, cached_addr, ref client)) = self.resolved_https_client
+            && cached_host == raw_host
+            && cached_addr == sock_addr
+        {
+            return Some(client.clone());
+        }
+        #[cfg(test)]
+        let built = if let Some(ref ca_der) = self.test_ca_der {
+            crate::http::build_no_redirect_client_with_resolve_and_ca(raw_host, sock_addr, ca_der)
+        } else {
+            crate::http::build_no_redirect_client_with_resolve(raw_host, sock_addr)
+        };
+        #[cfg(not(test))]
+        let built = crate::http::build_no_redirect_client_with_resolve(raw_host, sock_addr);
+
+        let client = built.ok()?;
+        self.resolved_https_client = Some((raw_host.to_owned(), sock_addr, client.clone()));
+        Some(client)
+    }
+
     /// Poll `url` (optionally mapping cluster node hostnames via `orbit.toml` addresses).
+    ///
+    /// For `https://` endpoints whose host maps through `orbit_addrs`, preserves `raw_host` in
+    /// the request URL and binds DNS resolution via `reqwest::ClientBuilder::resolve` so TLS SNI
+    /// and X.509 certificate hostname verification validate the configured node hostname rather
+    /// than the internal IP address.
     pub async fn poll_url_with_addrs(
         &mut self,
         url: &str,
@@ -1776,17 +1823,44 @@ impl Scraper {
             "http"
         };
         let (raw_host, port) = parse_http_url(url)?;
-        let host = if raw_host != "127.0.0.1" && raw_host != "localhost" {
-            orbit_addrs.get(&raw_host).cloned().unwrap_or(raw_host)
+        let mapped = if raw_host != "127.0.0.1" && raw_host != "localhost" {
+            orbit_addrs.get(&raw_host).filter(|m| *m != &raw_host)
         } else {
-            raw_host
+            None
         };
+
+        let (request_host, custom_client) = if scheme == "https" {
+            if let Some(mapped_addr) = mapped {
+                let client = self
+                    .resolve_https_target(&raw_host, port, mapped_addr)
+                    .await?;
+                (raw_host, Some(client))
+            } else {
+                (raw_host, None)
+            }
+        } else {
+            let host = mapped.cloned().unwrap_or(raw_host);
+            (host, None)
+        };
+        let client = custom_client
+            .as_ref()
+            .unwrap_or_else(|| crate::http::no_redirect_client());
+
         let now = Instant::now();
         if self
             .last_models
             .is_none_or(|t| now.duration_since(t) >= MODELS_TTL)
         {
-            if let Some(body) = http_get(scheme, &host, port, "/v1/models", HTTP_TIMEOUT).await {
+            if let Some(body) = http_get_with_client(
+                client,
+                scheme,
+                &request_host,
+                port,
+                "/v1/models",
+                HTTP_TIMEOUT,
+            )
+            .await
+            {
                 let parsed = parse_models_json(&body);
                 if !parsed.id.is_empty() || self.model.id.is_empty() {
                     self.model = parsed;
@@ -1794,7 +1868,15 @@ impl Scraper {
             }
             self.last_models = Some(now);
         }
-        let prom_text = http_get(scheme, &host, port, "/metrics", HTTP_TIMEOUT).await?;
+        let prom_text = http_get_with_client(
+            client,
+            scheme,
+            &request_host,
+            port,
+            "/metrics",
+            HTTP_TIMEOUT,
+        )
+        .await?;
         self.compute_detail(url, self.model.clone(), &prom_text)
     }
 
@@ -2708,7 +2790,7 @@ flare_time_to_first_token_seconds_bucket{le=\"+Inf\"} 10
     }
 
     #[test]
-    fn mtp_depths_skip_zero_offered_rows_and_parse_source_mtp_labels() {
+    fn mtp_depths_skip_zero_offered_rows_and_filter_source_mtp_only() {
         let mut scraper = Scraper::default();
         let prom = "\
 flare_accepted_draft_tokens_total 117
@@ -2717,10 +2799,14 @@ flare_draft_request_rounds_total 100
 flare_speculative_draft_tokens 3
 flare_speculative_drafts_total{depth=\"1\",source=\"mtp\",outcome=\"offered\"} 100
 flare_speculative_drafts_total{depth=\"1\",source=\"mtp\",outcome=\"accepted\"} 78
+flare_speculative_drafts_total{depth=\"1\",source=\"ngram\",outcome=\"offered\"} 100
+flare_speculative_drafts_total{depth=\"1\",source=\"ngram\",outcome=\"accepted\"} 10
 flare_speculative_drafts_total{depth=\"2\",source=\"mtp\",outcome=\"offered\"} 100
 flare_speculative_drafts_total{depth=\"2\",source=\"mtp\",outcome=\"accepted\"} 39
 flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"offered\"} 0
 flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"accepted\"} 0
+flare_speculative_drafts_total{depth=\"4\",source=\"ngram\",outcome=\"offered\"} 50
+flare_speculative_drafts_total{depth=\"4\",source=\"ngram\",outcome=\"accepted\"} 25
 flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"offered\"} 0
 flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"accepted\"} 0
 ";
@@ -2734,6 +2820,22 @@ flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"accepted\"}
         assert!((detail.mtp_depths[1].rate - 0.39).abs() < 1e-6);
         assert!((detail.mtp_accept_rate.unwrap() - 0.585).abs() < 1e-6);
         assert!((detail.mean_toks_per_step.unwrap() - 2.17).abs() < 1e-6);
+
+        // Legacy series without a `source` label remain supported.
+        let mut legacy_scraper = Scraper::default();
+        let legacy_prom = "\
+flare_speculative_drafts_total{depth=\"1\",outcome=\"offered\"} 50
+flare_speculative_drafts_total{depth=\"1\",outcome=\"accepted\"} 40
+";
+        let legacy = legacy_scraper
+            .compute_detail(
+                "http://192.0.2.10:8000",
+                ModelMetadata::default(),
+                legacy_prom,
+            )
+            .expect("legacy detail");
+        assert_eq!(legacy.mtp_depths.len(), 1);
+        assert!((legacy.mtp_depths[0].rate - 0.80).abs() < 1e-6);
     }
 
     #[test]
@@ -2790,27 +2892,35 @@ flare_graph_launches_total{kind=\"encode\"} 49
 
     #[tokio::test]
     async fn poll_serving_groups_runs_concurrently_and_resets_last_warn_on_launch_change() {
+        use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Barrier;
 
         async fn spawn_mock_prom(
-            delay: Duration,
+            barrier: Arc<Barrier>,
             model_id: &'static str,
         ) -> (String, tokio::task::JoinHandle<()>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let first_models = Arc::new(AtomicBool::new(true));
             let handle = tokio::spawn(async move {
                 loop {
                     let Ok((mut sock, _)) = listener.accept().await else {
                         break;
                     };
+                    let barrier = barrier.clone();
+                    let first_models = first_models.clone();
                     tokio::spawn(async move {
                         let mut buf = [0u8; 1024];
                         let n = sock.read(&mut buf).await.unwrap_or(0);
                         let req = String::from_utf8_lossy(&buf[..n]);
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
                         let body = if req.starts_with("GET /v1/models ") {
+                            if first_models.swap(false, Ordering::SeqCst) {
+                                // Both sibling scrapers must arrive concurrently to pass the barrier.
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(5), barrier.wait())
+                                        .await;
+                            }
                             format!(r#"{{"object":"list","data":[{{"id":"{model_id}"}}]}}"#)
                         } else {
                             "flare_active_requests 1\n".to_owned()
@@ -2827,8 +2937,9 @@ flare_graph_launches_total{kind=\"encode\"} 49
             (format!("http://{addr}"), handle)
         }
 
-        let (url_a, srv_a) = spawn_mock_prom(Duration::from_millis(120), "model-a").await;
-        let (url_b, srv_b) = spawn_mock_prom(Duration::from_millis(120), "model-b").await;
+        let barrier = Arc::new(Barrier::new(2));
+        let (url_a, srv_a) = spawn_mock_prom(barrier.clone(), "model-a").await;
+        let (url_b, srv_b) = spawn_mock_prom(barrier, "model-b").await;
         // Closed port for a failing group to verify last_warn tracking and launch-change reset.
         let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
@@ -2874,9 +2985,8 @@ flare_graph_launches_total{kind=\"encode\"} 49
         let mut scrapers = HashMap::new();
         let mut last_warn = HashMap::new();
 
-        // Warm up /v1/models + /metrics concurrently (each hits 2 requests x 120ms = ~240ms if
-        // concurrent, vs ~480ms if sequential).
-        let started = Instant::now();
+        // Both grp-a and grp-b must reach the Barrier(2) concurrently; sequential execution would
+        // time out at the barrier and fail the models fetch.
         poll_serving_groups(
             vec![
                 ("grp-a".into(), "a-1".into()),
@@ -2891,11 +3001,6 @@ flare_graph_launches_total{kind=\"encode\"} 49
             &store,
         )
         .await;
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(420),
-            "expected concurrent scrape of sibling groups (<420ms), took {elapsed:?}"
-        );
 
         let live = store.live();
         assert_eq!(live["groups"]["grp-a"]["detail"]["model"]["id"], "model-a");
@@ -2906,8 +3011,28 @@ flare_graph_launches_total{kind=\"encode\"} 49
             .get("grp-dead")
             .expect("dead group should record last_warn");
 
-        // Launch ID change clears prior last_warn before polling so a fresh failure warns immediately.
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Backdate `last_warn` within the 60 s throttle window: polling the SAME launch must NOT
+        // replace it, while a launch change resets `last_warn` immediately.
+        let throttled_warn = first_warn
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or(first_warn);
+        last_warn.insert("grp-dead".into(), throttled_warn);
+        poll_serving_groups(
+            vec![("grp-dead".into(), "d-1".into())],
+            None,
+            &urls,
+            &orbit_addrs,
+            &mut scrapers,
+            &mut last_warn,
+            &store,
+        )
+        .await;
+        assert_eq!(
+            last_warn.get("grp-dead"),
+            Some(&throttled_warn),
+            "same launch within throttle window must retain existing last_warn"
+        );
+
         poll_serving_groups(
             vec![("grp-dead".into(), "d-2".into())],
             None,
@@ -2922,11 +3047,126 @@ flare_graph_launches_total{kind=\"encode\"} 49
             .get("grp-dead")
             .expect("new launch failure should re-insert fresh last_warn");
         assert!(
-            second_warn > first_warn,
+            second_warn > throttled_warn,
             "expected last_warn to reset on launch change"
         );
 
         srv_a.abort();
         srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn https_poll_with_orbit_addrs_preserves_hostname_for_tls_sni_and_cert_verification() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsAcceptor;
+
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        async fn spawn_tls_prom(
+            cert_dns_name: &str,
+        ) -> (
+            u16,
+            Vec<u8>,
+            Arc<std::sync::Mutex<Vec<String>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let ck = rcgen::generate_simple_self_signed(vec![cert_dns_name.to_owned()])
+                .expect("generate self-signed cert");
+            let cert_der = ck.cert.der().to_vec();
+            let key_der = ck.signing_key.serialize_der();
+            #[allow(deprecated)]
+            let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("tls protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+            )
+            .expect("tls server config");
+            let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen_sni = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen_bg = seen_sni.clone();
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let acceptor = acceptor.clone();
+                    let seen_bg = seen_bg.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(sock).await else {
+                            return;
+                        };
+                        if let Some(sni) = tls.get_ref().1.server_name() {
+                            seen_bg.lock().unwrap().push(sni.to_owned());
+                        }
+                        let mut buf = [0u8; 2048];
+                        let n = tls.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.starts_with("GET /v1/models ") {
+                            r#"{"object":"list","data":[{"id":"tls-model"}]}"#
+                        } else {
+                            "flare_active_requests 2\n"
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                        let _ = tls.shutdown().await;
+                    });
+                }
+            });
+            (port, cert_der, seen_sni, handle)
+        }
+
+        // 1. Certificate issued strictly for `spark-0.example.test` (not `127.0.0.1`).
+        //    `orbit_addrs` maps `spark-0.example.test` -> `127.0.0.1`.
+        //    Scrape must send SNI `spark-0.example.test`, pass X.509 verification, and succeed.
+        let (port, cert_der, seen_sni, srv) = spawn_tls_prom("spark-0.example.test").await;
+        let orbit_addrs = HashMap::from([("spark-0.example.test".into(), "127.0.0.1".into())]);
+        let mut scraper = Scraper {
+            test_ca_der: Some(cert_der),
+            ..Scraper::default()
+        };
+        let url = format!("https://spark-0.example.test:{port}");
+        let detail = scraper
+            .poll_url_with_addrs(&url, &orbit_addrs)
+            .await
+            .expect("HTTPS scrape with matching hostname cert must succeed via orbit_addrs");
+        assert_eq!(detail.model.id, "tls-model");
+        assert_eq!(detail.url, url);
+        let snis = seen_sni.lock().unwrap().clone();
+        assert!(
+            !snis.is_empty() && snis.iter().all(|s| s == "spark-0.example.test"),
+            "expected TLS SNI to preserve spark-0.example.test, got {snis:?}"
+        );
+        srv.abort();
+
+        // 2. Mismatched certificate hostname (`other-node.example.test`) must fail verification.
+        let (bad_port, bad_cert_der, _bad_sni, bad_srv) =
+            spawn_tls_prom("other-node.example.test").await;
+        let mut bad_scraper = Scraper {
+            test_ca_der: Some(bad_cert_der),
+            ..Scraper::default()
+        };
+        let bad_url = format!("https://spark-0.example.test:{bad_port}");
+        assert!(
+            bad_scraper
+                .poll_url_with_addrs(&bad_url, &orbit_addrs)
+                .await
+                .is_none(),
+            "HTTPS scrape must reject a certificate issued for a different hostname"
+        );
+        bad_srv.abort();
     }
 }

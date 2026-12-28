@@ -238,7 +238,6 @@ struct NodeHistory {
     memory_kind: MemoryKind,
     gpus: Vec<GpuReading>,
     points: VecDeque<NodePoint>,
-    agent: Option<NodeAgentInfo>,
 }
 
 /// Classify a process exit code into `(likely_oom, human_reason)`.
@@ -351,6 +350,9 @@ struct Inner {
     launches: BTreeMap<String, Launch>,
     /// Per-node extra telemetry (local host/NVML on controller, optional SSH on peer nodes).
     node_extras: BTreeMap<String, (HostSample, Vec<NvmlGpuExtra>)>,
+    /// Per-node Orbit `HELLO` agent telemetry (kept separate from `nodes` so agent-only probes
+    /// never fabricate placeholder `reachable: true` empty-GPU `NodeHistory` entries).
+    node_agents: BTreeMap<String, Option<NodeAgentInfo>>,
     /// Most recent unexpected exit of a serving group.
     last_crash: Option<GroupExit>,
     /// Latest ComfyUI state when `[comfy]` is configured.
@@ -531,7 +533,12 @@ fn matches_local_host(node_name: &str, local_name: &str) -> bool {
 }
 
 impl NodeHistory {
-    fn live(&self, host: Option<&HostSample>, nvml: &[NvmlGpuExtra]) -> Value {
+    fn live(
+        &self,
+        host: Option<&HostSample>,
+        nvml: &[NvmlGpuExtra],
+        agent: Option<&NodeAgentInfo>,
+    ) -> Value {
         let latest = self.points.back();
         let gpus: Vec<GpuReading> = self
             .gpus
@@ -565,7 +572,7 @@ impl NodeHistory {
             "host": host,
             "gpus": gpus,
         });
-        if let Some(ref agent) = self.agent {
+        if let Some(agent) = agent {
             obj["agent"] = json!(agent);
         }
         obj
@@ -888,15 +895,15 @@ impl Inner {
                 memory_kind: MemoryKind::Unknown,
                 gpus: Vec::new(),
                 points: VecDeque::new(),
-                agent: None,
             });
             history.reachable = node.reachable;
             history.error.clone_from(&node.error);
             if !node.reachable {
-                history.agent = None;
+                self.node_agents.insert(node.name.clone(), None);
                 continue;
             }
-            history.agent.clone_from(&node.agent);
+            self.node_agents
+                .insert(node.name.clone(), node.agent.clone());
             history.gpus = node
                 .gpus
                 .iter()
@@ -1004,6 +1011,19 @@ impl Inner {
         })
     }
 
+    fn upsert_node_agent(&mut self, name: &str, agent: Option<NodeAgentInfo>) {
+        match agent {
+            Some(info) => {
+                self.node_agents.insert(name.to_owned(), Some(info));
+            }
+            None => {
+                if let Some(slot) = self.node_agents.get_mut(name) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
     fn node_live(&self, name: &str, node: &NodeHistory) -> Value {
         let extra = self.node_extras.get(name).or_else(|| {
             self.node_extras
@@ -1011,9 +1031,10 @@ impl Inner {
                 .find(|(k, _)| matches_local_host(name, k))
                 .map(|(_, v)| v)
         });
+        let agent = self.node_agents.get(name).and_then(|a| a.as_ref());
         match extra {
-            Some((host, nvml)) => node.live(Some(host), nvml),
-            None => node.live(None, &[]),
+            Some((host, nvml)) => node.live(Some(host), nvml, agent),
+            None => node.live(None, &[], agent),
         }
     }
 
@@ -1828,7 +1849,9 @@ impl Store {
         }
     }
 
-    /// Names of reachable cluster nodes whose GPUs are not currently held by any running group.
+    /// Names of reachable cluster nodes with observed GPU samples whose GPUs are not currently
+    /// held by any running group. Nodes without GPU telemetry (including agent-only probes) are
+    /// never advertised as free.
     pub fn free_node_names(&self) -> Vec<String> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
@@ -1836,6 +1859,7 @@ impl Store {
             .iter()
             .filter(|(_, node)| {
                 node.reachable
+                    && !node.gpus.is_empty()
                     && !node
                         .gpus
                         .iter()
@@ -1850,61 +1874,33 @@ impl Store {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .nodes
-            .iter()
-            .map(|(name, h)| (name.clone(), h.agent.clone()))
-            .collect()
+            .node_agents
+            .clone()
     }
 
     /// Update cached Orbit `HELLO` agent metadata from a direct peer probe.
-    /// Clears stale cached agent info when a peer is unreachable or omits v0.7.11+ telemetry.
+    /// Clears stale cached agent info when a peer is unreachable or omits v0.7.11+ telemetry,
+    /// without creating placeholder `NodeHistory` entries for unsampled nodes.
     pub fn sync_node_agents(&self, agents: &[(String, Option<NodeAgentInfo>)]) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for (name, agent) in agents {
-            match agent {
-                Some(info) => {
-                    let history = inner.nodes.entry(name.clone()).or_insert(NodeHistory {
-                        reachable: true,
-                        error: None,
-                        memory_kind: MemoryKind::Unknown,
-                        gpus: Vec::new(),
-                        points: VecDeque::new(),
-                        agent: None,
-                    });
-                    history.agent = Some(info.clone());
-                }
-                None => {
-                    if let Some(history) = inner.nodes.get_mut(name) {
-                        history.agent = None;
-                    }
-                }
-            }
+            inner.upsert_node_agent(name, agent.clone());
         }
     }
 
     /// Merge Orbit `HELLO` agent metadata observed on `flare orbit ls` (`LsNode.agent`) into the
-    /// node table so `/api/cluster` and `/api/metrics` reflect fresh peer identity even before the
-    /// next 1 Hz metrics sample, and clear stale agent info when a node is reported unreachable.
+    /// agent side map so `/api/cluster` and `/api/metrics` reflect fresh peer identity even before
+    /// the next 1 Hz metrics sample, and clear stale agent info whenever a node is unreachable or
+    /// stops advertising agent telemetry.
     pub fn sync_node_agents_from_ls(&self, nodes: &[crate::flare::LsNode]) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for node in nodes {
-            if !node.reachable {
-                if let Some(history) = inner.nodes.get_mut(&node.name) {
-                    history.agent = None;
-                }
-                continue;
-            }
-            if let Some(ref agent) = node.agent {
-                let history = inner.nodes.entry(node.name.clone()).or_insert(NodeHistory {
-                    reachable: true,
-                    error: None,
-                    memory_kind: MemoryKind::Unknown,
-                    gpus: Vec::new(),
-                    points: VecDeque::new(),
-                    agent: None,
-                });
-                history.agent = Some(agent.clone());
-            }
+            let agent = if node.reachable {
+                node.agent.clone()
+            } else {
+                None
+            };
+            inner.upsert_node_agent(&node.name, agent);
         }
     }
 
@@ -3095,5 +3091,91 @@ pub(crate) mod tests {
                 .is_none()
         );
         assert_eq!(store.node_agents().get("spark-0"), Some(&None));
+    }
+
+    #[test]
+    fn agent_only_sync_does_not_create_free_node_and_ls_sync_clears_stale_agent() {
+        let store = Store::new();
+        let agent = crate::flare::NodeAgentInfo {
+            cli_version: Some("0.7.11".into()),
+            os: Some("linux".into()),
+            arch: Some("aarch64".into()),
+            instance_id: Some("inst-1".into()),
+            self_update: true,
+            roce_transport: false,
+        };
+
+        // Agent-only sync on a cold store must populate node_agents without fabricating a
+        // placeholder reachable node or advertising an unsampled node as free.
+        store.sync_node_agents(&[("spark-0".into(), Some(agent.clone()))]);
+        assert_eq!(
+            store.node_agents().get("spark-0"),
+            Some(&Some(agent.clone()))
+        );
+        assert!(
+            store.free_node_names().is_empty(),
+            "unsampled agent-only node must never appear in free_node_names()"
+        );
+        assert!(
+            store.node_names().is_empty(),
+            "agent-only sync must not fabricate placeholder NodeHistory entries"
+        );
+
+        // `sync_node_agents_from_ls` likewise avoids fabricating free nodes and updates metadata.
+        store.sync_node_agents_from_ls(&[crate::flare::LsNode {
+            name: "spark-1".into(),
+            reachable: true,
+            error: None,
+            groups: vec![],
+            agent: Some(agent.clone()),
+        }]);
+        assert_eq!(
+            store.node_agents().get("spark-1"),
+            Some(&Some(agent.clone()))
+        );
+        assert!(store.free_node_names().is_empty());
+
+        // When a reachable node stops reporting agent metadata (e.g. downgraded agent),
+        // `sync_node_agents_from_ls` must clear the stale cached agent.
+        store.sync_node_agents_from_ls(&[crate::flare::LsNode {
+            name: "spark-1".into(),
+            reachable: true,
+            error: None,
+            groups: vec![],
+            agent: None,
+        }]);
+        assert_eq!(store.node_agents().get("spark-1"), Some(&None));
+
+        // Once a real metrics sample with an idle GPU arrives, the node appears in free_node_names
+        // and merges its cached agent telemetry onto the live snapshot.
+        store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 5_000,
+            nodes: vec![crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![crate::flare::Gpu {
+                    index: 0,
+                    name: "NVIDIA GB10".into(),
+                    revision: "gb10".into(),
+                    integrated: Some(true),
+                    memory_total: 128 * 1024 * 1024 * 1024,
+                    memory_free: 120 * 1024 * 1024 * 1024,
+                    utilization: Some(0),
+                    memory_utilization: Some(0),
+                    temperature: Some(40),
+                    clock_mhz: Some(2000),
+                    group: None,
+                }],
+                groups: vec![],
+                agent: Some(agent.clone()),
+            }],
+        });
+        assert_eq!(store.free_node_names(), vec!["spark-0".to_owned()]);
+        assert_eq!(
+            store.live()["nodes"]["spark-0"]["agent"]["cli_version"],
+            "0.7.11"
+        );
     }
 }

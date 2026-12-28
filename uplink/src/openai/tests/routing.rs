@@ -2121,6 +2121,30 @@ async fn encode_models_advertise_capabilities_and_route_rerank_endpoints() {
         upstream_request_target("/proxy/v1", "/rerank?top_n=3"),
         "/proxy/rerank?top_n=3"
     );
+    assert_eq!(
+        upstream_request_target("/proxy/v1", "/rerank"),
+        "/proxy/rerank"
+    );
+    assert_eq!(
+        upstream_request_target("/proxy/v1", "/rerank/"),
+        "/proxy/rerank/"
+    );
+    assert_eq!(
+        upstream_request_target("/proxy/v1", "/v1/rerank"),
+        "/proxy/v1/rerank"
+    );
+    assert_eq!(
+        upstream_request_target("/proxy/v1", "/v1/chat/completions"),
+        "/proxy/v1/chat/completions"
+    );
+    assert_eq!(
+        upstream_request_target("/proxy/v1", "/v1/chat/completions?stream=true"),
+        "/proxy/v1/chat/completions?stream=true"
+    );
+    assert_eq!(
+        upstream_request_target("/proxy/v1", "/v10/other"),
+        "/proxy/v1/v10/other"
+    );
 
     // 1. /v1/models emits flare.embedding_dim and flare.score_dim.
     let models_resp = router(app.clone())
@@ -2267,7 +2291,7 @@ async fn openai_router_dual_and_duplicate_credential_headers_fail_closed() {
     assert_eq!(bad_auth.status(), StatusCode::UNAUTHORIZED);
 
     // Duplicate conflicting x-api-key headers fail closed with 401.
-    let dup_xkey = router(app)
+    let dup_xkey = router(app.clone())
         .oneshot(
             axum::http::Request::builder()
                 .uri("/v1/models")
@@ -2279,6 +2303,20 @@ async fn openai_router_dual_and_duplicate_credential_headers_fail_closed() {
         .await
         .unwrap();
     assert_eq!(dup_xkey.status(), StatusCode::UNAUTHORIZED);
+
+    // Duplicate conflicting Authorization headers fail closed with 401.
+    let dup_auth = router(app)
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .header("authorization", "Bearer sk-secret-key")
+                .header("authorization", "Bearer sk-other")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_auth.status(), StatusCode::UNAUTHORIZED);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2310,8 +2348,11 @@ async fn encode_and_rerank_route_active_alias_and_omitted_model_alongside_chat_l
             Router::new()
                 .route("/v1/chat/completions", post(handler.clone()))
                 .route("/v1/embeddings", post(handler.clone()))
+                .route("/v1/embeddings/", post(handler.clone()))
                 .route("/v1/rerank", post(handler.clone()))
-                .route("/rerank", post(handler))
+                .route("/v1/rerank/", post(handler.clone()))
+                .route("/rerank", post(handler.clone()))
+                .route("/rerank/", post(handler))
         };
 
     let mut urls = Vec::new();
@@ -2440,6 +2481,31 @@ async fn encode_and_rerank_route_active_alias_and_omitted_model_alongside_chat_l
             "rerank",
             "BAAI/bge-reranker-v2-m3",
         ),
+        // Trailing-slash encode/rerank paths classify identically instead of falling through to Chat.
+        (
+            "/v1/rerank/",
+            r#"{"query":"q","documents":["a","b"]}"#,
+            "rerank",
+            "BAAI/bge-reranker-v2-m3",
+        ),
+        (
+            "/v1/rerank/",
+            r#"{"model":"active","query":"q","documents":["a"]}"#,
+            "rerank",
+            "BAAI/bge-reranker-v2-m3",
+        ),
+        (
+            "/rerank/",
+            r#"{"query":"q","documents":["a","b"]}"#,
+            "rerank",
+            "BAAI/bge-reranker-v2-m3",
+        ),
+        (
+            "/v1/embeddings/",
+            r#"{"input":"hello trailing slash"}"#,
+            "embed",
+            "BAAI/bge-m3",
+        ),
     ];
 
     for (path, payload, expected_backend, expected_model) in cases {
@@ -2492,5 +2558,104 @@ async fn encode_and_rerank_route_active_alias_and_omitted_model_alongside_chat_l
     for s in servers {
         s.abort();
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn proxy_strips_connection_nominated_hop_by_hop_headers_on_request_and_response() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let seen_req_headers = Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_bg = seen_req_headers.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = vec![0u8; 4096];
+        let n = sock.read(&mut buf).await.unwrap_or(0);
+        *seen_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let body = r#"{"id":"ok"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: x-upstream-hop, keep-alive\r\nX-Upstream-Hop: secret-hop\r\nX-Keep-Me: preserved\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let (app, dir) = make_test_app(
+        "hop-by-hop",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_004_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group("chat-grp", "chat-1", "Qwen3-32B", 0, 0)],
+            agent: None,
+        }],
+    });
+    app.store.set_group_detail(
+        "chat-grp",
+        "chat-1",
+        FlareDetail {
+            url: format!("http://{addr}"),
+            model: ModelMetadata {
+                id: "Qwen3-32B".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let resp = router(app)
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONNECTION, "x-client-hop")
+                .header("x-client-hop", "should-not-forward")
+                .header("x-client-end-to-end", "keep-me")
+                .body(Body::from(
+                    r#"{"model":"Qwen3-32B","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers().get("x-upstream-hop").is_none(),
+        "Connection-nominated response header must be stripped"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-keep-me")
+            .and_then(|v| v.to_str().ok()),
+        Some("preserved")
+    );
+
+    let raw_req = seen_req_headers.lock().unwrap().to_ascii_lowercase();
+    assert!(
+        !raw_req.contains("x-client-hop"),
+        "Connection-nominated request header must be stripped: {raw_req}"
+    );
+    assert!(
+        raw_req.contains("x-client-end-to-end: keep-me"),
+        "End-to-end request header must be preserved: {raw_req}"
+    );
+
+    srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

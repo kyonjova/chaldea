@@ -42,10 +42,6 @@ mod tests;
 mod trust;
 mod types;
 
-#[allow(unused_imports)]
-pub(crate) use self::cores::{
-    ClusterHardware, detect_cluster_hardware, detect_cluster_hardware_detail,
-};
 pub use self::cores::{get_core_catalog, inspect_hf_core_repo, search_flare_models};
 pub use self::downloads::{
     delete_local_model, download_event_to_json, start_core_push, start_download,
@@ -91,9 +87,9 @@ use self::types::{
 #[cfg(test)]
 use self::cores::{
     apply_recipe_modality, classify_core_local_status, core_variant_local_status,
-    evaluate_branch_compat, extract_per_node_mem_bytes, extract_readme_run_recommendations,
-    infer_core_repo_modality, infer_recommended_tp, parse_hf_link,
-    search_flare_models_with_timeout,
+    detect_cluster_hardware, detect_cluster_hardware_detail, evaluate_branch_compat,
+    extract_per_node_mem_bytes, extract_readme_run_recommendations, infer_core_repo_modality,
+    infer_recommended_tp, parse_hf_link, search_flare_models_with_timeout,
 };
 #[cfg(test)]
 use self::inventory::{OrbitMatrixRow, analyze_orbit_consistency, compute_orbit_shard_fingerprint};

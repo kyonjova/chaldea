@@ -1052,3 +1052,83 @@ async fn audio_voices_multi_model_routing_selectors_stripping_and_disambiguation
     srv_b.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn audio_voices_multipart_rejects_malformed_and_oversized_model_field_with_400() {
+    let (r, _app, dir, srv, _speech_hits, voice_hits) = audio_fixture().await;
+    let auth = "Bearer sk-audio";
+
+    // 1. Oversized multipart `model` field (> 1024 bytes) must return 400 invalid_multipart.
+    let huge_model = "m".repeat(1200);
+    let oversized_body = format!(
+        "--b1\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{huge_model}\r\n--b1--\r\n"
+    );
+    let resp_over = call(
+        &r,
+        Method::POST,
+        "/v1/audio/voices",
+        Some(auth),
+        Some("multipart/form-data; boundary=b1"),
+        Body::from(oversized_body),
+    )
+    .await;
+    assert_eq!(resp_over.status(), StatusCode::BAD_REQUEST);
+    let over_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_over.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(over_json["error"]["code"], "invalid_multipart");
+
+    // 2. Conflicting duplicate `model` fields must return 400 invalid_multipart.
+    let conflict_body = concat!(
+        "--b2\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nQwen3-TTS\r\n",
+        "--b2\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nOther-TTS\r\n",
+        "--b2--\r\n"
+    );
+    let resp_conflict = call(
+        &r,
+        Method::POST,
+        "/v1/audio/voices",
+        Some(auth),
+        Some("multipart/form-data; boundary=b2"),
+        Body::from(conflict_body),
+    )
+    .await;
+    assert_eq!(resp_conflict.status(), StatusCode::BAD_REQUEST);
+    let conflict_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_conflict.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(conflict_json["error"]["code"], "invalid_multipart");
+
+    // 3. Missing boundary in multipart/form-data Content-Type must return 400 invalid_multipart.
+    let resp_no_boundary = call(
+        &r,
+        Method::POST,
+        "/v1/audio/voices",
+        Some(auth),
+        Some("multipart/form-data"),
+        Body::from("not a multipart payload"),
+    )
+    .await;
+    assert_eq!(resp_no_boundary.status(), StatusCode::BAD_REQUEST);
+    let nb_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_no_boundary.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(nb_json["error"]["code"], "invalid_multipart");
+
+    assert!(
+        voice_hits.lock().unwrap().is_empty(),
+        "malformed multipart audio voice requests must never reach upstream"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

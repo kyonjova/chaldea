@@ -94,7 +94,7 @@ pub fn classify_core_branch(branch: &str) -> Option<CoreBranchClass> {
     })
 }
 
-pub(crate) use crate::metrics::ClusterHardware;
+use crate::metrics::ClusterHardware;
 
 /// Read the cluster's GPU hardware revision (e.g. `"gb10"`), total GPU count, and reachable GPU
 /// node count directly from `Store`.

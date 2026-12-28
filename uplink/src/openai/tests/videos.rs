@@ -538,6 +538,11 @@ async fn videos_sticky_routing_range_streaming_multipart_and_idle_guard() {
         partial.headers().get(header::CONTENT_RANGE).unwrap(),
         &format!("bytes 0-9/{}", expected_mp4.len())
     );
+    assert_eq!(
+        partial.headers().get(header::CONTENT_LENGTH).unwrap(),
+        "10",
+        "206 Partial Content Range passthrough must preserve Content-Length"
+    );
     let partial_bytes = axum::body::to_bytes(partial.into_body(), 1024 * 1024)
         .await
         .unwrap();

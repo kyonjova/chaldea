@@ -27,20 +27,16 @@ pub fn configured_key_count(cfg: &OpenAiRouterConfig) -> usize {
     configured_keys(cfg).len()
 }
 
-fn constant_time_str_eq(a: &str, b: &str) -> bool {
-    let da = Sha256::digest(a.as_bytes());
-    let db = Sha256::digest(b.as_bytes());
-    let mut diff = 0u8;
-    for (x, y) in da.iter().zip(db.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 fn constant_time_key_matches(presented: &str, valid_keys: &[String]) -> bool {
+    let presented_digest = Sha256::digest(presented.as_bytes());
     let mut matched = false;
     for candidate in valid_keys {
-        if constant_time_str_eq(presented, candidate) {
+        let candidate_digest = Sha256::digest(candidate.as_bytes());
+        let mut diff = 0u8;
+        for (x, y) in presented_digest.iter().zip(candidate_digest.iter()) {
+            diff |= x ^ y;
+        }
+        if diff == 0 {
             matched = true;
         }
     }

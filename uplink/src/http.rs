@@ -52,6 +52,42 @@ pub fn no_redirect_client() -> &'static Client {
     CLIENT.get_or_init(|| build_client(Policy::none(), Duration::from_secs(10), false))
 }
 
+/// Build a TLS-verifying non-redirecting client that resolves `host` to `addr` directly while
+/// preserving `host` for HTTP `Host`, TLS SNI, and X.509 certificate hostname verification.
+pub fn build_no_redirect_client_with_resolve(
+    host: &str,
+    addr: std::net::SocketAddr,
+) -> Result<Client, reqwest::Error> {
+    install_crypto_provider();
+    Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .resolve(host, addr)
+        .build()
+}
+
+/// Test-only variant of [`build_no_redirect_client_with_resolve`] trusting an additional DER root
+/// certificate so unit tests can verify TLS SNI and hostname certificate validation end-to-end.
+#[cfg(test)]
+pub fn build_no_redirect_client_with_resolve_and_ca(
+    host: &str,
+    addr: std::net::SocketAddr,
+    ca_der: &[u8],
+) -> Result<Client, reqwest::Error> {
+    install_crypto_provider();
+    let cert = reqwest::Certificate::from_der(ca_der)?;
+    Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .add_root_certificate(cert)
+        .resolve(host, addr)
+        .build()
+}
+
 /// Shared TLS-verifying client with bounded redirects (`<= 5` hops).
 ///
 /// Used for read-only public upstream fetches (`catalog.rs`, `tools.rs`). `reqwest`

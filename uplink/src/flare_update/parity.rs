@@ -51,6 +51,7 @@ pub(super) fn compute_fleet_parity(
                     .push(name.clone());
                 if let Some(built) = p.built_core_sha.as_deref()
                     && !built.is_empty()
+                    && !built.starts_with("release:")
                     && !shas_match(built, sha)
                 {
                     if built == "binary-modified" {
@@ -170,8 +171,9 @@ pub(super) fn compute_fleet_parity(
 }
 
 /// Normalize a reported `flare --version` / Orbit `cli_version` / release tag into its
-/// bare semver token (stripping optional leading `"flare "` prefix, trailing commit parenthetical,
-/// and optional leading `'v'`/`'V'`).
+/// bare semver token using the same strict grammar as [`validate_target_version`] (stripping
+/// an optional leading `"flare "` prefix, trailing commit parenthetical, and optional leading
+/// lowercase `'v'`).
 pub(super) fn normalize_release_version(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     if s.is_empty() || s == "-" {
@@ -184,11 +186,7 @@ pub(super) fn normalize_release_version(raw: &str) -> Option<String> {
         s = rest.trim();
     }
     let tok = s.split_whitespace().next().unwrap_or("").trim();
-    let clean = tok
-        .strip_prefix('v')
-        .or_else(|| tok.strip_prefix('V'))
-        .unwrap_or(tok);
-    (!clean.is_empty()).then(|| clean.to_owned())
+    types::parse_semver_tag(tok).map(str::to_owned)
 }
 
 /// Validate a single node's release parity (`agent_state == "active"`, non-empty normalized

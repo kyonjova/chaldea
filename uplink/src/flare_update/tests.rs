@@ -891,12 +891,12 @@ fn release_channel_parity_passes_on_binary_only_nodes_and_checks_target_version(
 }
 
 #[test]
-fn unlink_stale_built_sha_marker_prevents_false_binary_modified_in_verify() {
+fn release_built_sha_marker_lifecycle_avoids_false_binary_modified_and_detects_real_tampering() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     let root = std::env::temp_dir().join(format!(
-        "chaldea-helper-unlink-marker-{}-{}",
+        "chaldea-helper-release-marker-{}-{}",
         std::process::id(),
         crate::util::now_millis()
     ));
@@ -921,15 +921,301 @@ fn unlink_stale_built_sha_marker_prevents_false_binary_modified_in_verify() {
     .unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Unlink stale marker as release upgrade does on controller.
-    runner::unlink_stale_built_sha_marker(&root);
+    // 1. Writing the release marker records `release:0.7.11 <bin_sha256>`.
+    runner::write_release_built_sha_marker(&root, Some("v0.7.11"));
+    let marker_text = std::fs::read_to_string(bin_dir.join(".chaldea-flare-built-sha")).unwrap();
+    let mut parts = marker_text.split_whitespace();
+    assert_eq!(parts.next(), Some("release:0.7.11"));
+    let hash_hex = parts.next().expect("recorded binary sha256");
+    assert_eq!(hash_hex.len(), 64);
+
+    let run_verify = || {
+        let out = Command::new(&helper)
+            .args([
+                "verify",
+                "--core-dir",
+                &root.join("no-repo").display().to_string(),
+                "--update-recipes",
+                "0",
+                "--update-diffusion-recipes",
+                "0",
+                "--build-selene",
+                "0",
+            ])
+            .env("HOME", &root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "verify failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<String> = stdout.lines().map(str::to_owned).collect();
+        parse_verify_output(&lines)
+    };
+
+    // 2. `chaldea-flare-update verify` recognizes `release:0.7.11` and does NOT emit `binary-modified`.
+    let parsed = run_verify();
+    assert_eq!(parsed.built_core_sha.as_deref(), Some("release:0.7.11"));
+
+    // 3. Subsequent source-mode `compute_fleet_parity` treats `release:*` as a non-source install
+    //    and does NOT report false `binary-modified` or "differs from checked-out repo" errors.
+    let source_nodes = vec![
+        (
+            "spark-0".into(),
+            MaintRole::Controller,
+            FlareNodeParity {
+                core_sha: Some("a1b2c3d".into()),
+                built_core_sha: parsed.built_core_sha.clone(),
+                flare_version: Some("flare 0.7.11".into()),
+                agent_state: Some("active".into()),
+                ..FlareNodeParity::default()
+            },
+        ),
+        (
+            "spark-1".into(),
+            MaintRole::Peer,
+            FlareNodeParity {
+                core_sha: Some("a1b2c3d".into()),
+                built_core_sha: Some("release:0.7.11".into()),
+                flare_version: Some("flare 0.7.11".into()),
+                agent_state: Some("active".into()),
+                ..FlareNodeParity::default()
+            },
+        ),
+    ];
+    let (parity_ok, mismatches) = compute_fleet_parity(
+        &source_nodes,
+        false,
+        false,
+        RecipesNodeScope::Controller,
+        false,
+        true,
+    );
+    assert!(
+        parity_ok,
+        "release:* marker must not cause false binary-modified in source parity: {mismatches:?}"
+    );
+
+    // 4. `chaldea-flare-update mark-release --version v0.7.12` updates the marker cleanly.
+    let mark_out = Command::new(&helper)
+        .args(["mark-release", "--version", "v0.7.12"])
+        .env("HOME", &root)
+        .output()
+        .unwrap();
+    assert!(
+        mark_out.status.success(),
+        "mark-release failed: {}",
+        String::from_utf8_lossy(&mark_out.stderr)
+    );
+    assert_eq!(
+        run_verify().built_core_sha.as_deref(),
+        Some("release:0.7.12")
+    );
+
+    // 5. Modifying the installed flare binary AFTER recording the release marker IS caught.
+    std::fs::write(&fake_flare, "#!/bin/sh\necho 'tampered'\n").unwrap();
+    let tampered = run_verify();
+    assert_eq!(tampered.built_core_sha.as_deref(), Some("binary-modified"));
+    let tampered_nodes = vec![(
+        "spark-0".into(),
+        MaintRole::Controller,
+        FlareNodeParity {
+            core_sha: Some("a1b2c3d".into()),
+            built_core_sha: tampered.built_core_sha,
+            flare_version: Some("tampered".into()),
+            agent_state: Some("active".into()),
+            ..FlareNodeParity::default()
+        },
+    )];
+    let (tampered_ok, tampered_mm) = compute_fleet_parity(
+        &tampered_nodes,
+        false,
+        false,
+        RecipesNodeScope::Controller,
+        false,
+        true,
+    );
+    assert!(!tampered_ok);
+    assert!(
+        tampered_mm.iter().any(|m| m.contains("binary-modified")),
+        "{tampered_mm:?}"
+    );
+
+    // 6. Passing `None` unlinks any stale marker cleanly.
+    runner::write_release_built_sha_marker(&root, None);
     assert!(!bin_dir.join(".chaldea-flare-built-sha").exists());
 
-    let out = Command::new(&helper)
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn verify_fanout_synthesizes_error_entry_on_task_panic_preventing_false_parity_ok() {
+    let nodes = vec![
+        ("spark-0".to_owned(), MaintRole::Controller),
+        ("spark-1".to_owned(), MaintRole::Peer),
+    ];
+    let outcomes = runner::verify_fanout(&nodes, |node, _role| async move {
+        if node == "spark-1" {
+            panic!("simulated probe panic");
+        }
+        (
+            FlareNodeParity {
+                core_sha: Some("abcdef1".into()),
+                flare_version: Some("0.7.11".into()),
+                agent_state: Some("active".into()),
+                ..FlareNodeParity::default()
+            },
+            None,
+        )
+    })
+    .await;
+
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes[0].node, "spark-0");
+    assert!(outcomes[0].error.is_none());
+    assert_eq!(outcomes[1].node, "spark-1");
+    assert_eq!(outcomes[1].parity.agent_state.as_deref(), Some("error"));
+    assert!(outcomes[1].error.is_some());
+
+    let inputs: Vec<(String, MaintRole, FlareNodeParity)> = outcomes
+        .into_iter()
+        .map(|o| (o.node, o.role, o.parity))
+        .collect();
+    let (rel_ok, rel_mm) = compute_release_fleet_parity(&inputs, Some("v0.7.11"));
+    assert!(
+        !rel_ok,
+        "panicked peer task must never yield release parity_ok=true"
+    );
+    assert!(rel_mm.iter().any(|m| m.contains("spark-1")), "{rel_mm:?}");
+    let (src_ok, src_mm) = compute_fleet_parity(
+        &inputs,
+        false,
+        false,
+        RecipesNodeScope::Controller,
+        false,
+        true,
+    );
+    assert!(
+        !src_ok,
+        "panicked peer task must never yield source parity_ok=true"
+    );
+    assert!(src_mm.iter().any(|m| m.contains("spark-1")), "{src_mm:?}");
+}
+
+#[test]
+fn validate_target_version_and_normalize_release_version_agree_on_grammar() {
+    for valid in ["0.7.11", "v0.7.11", "v0.8.0-rc.1", "0.8.0.1"] {
+        assert!(validate_target_version(valid).is_ok(), "{valid}");
+        let expected = valid.strip_prefix('v').unwrap_or(valid);
+        assert_eq!(
+            parity::normalize_release_version(valid).as_deref(),
+            Some(expected),
+            "{valid}"
+        );
+    }
+    assert_eq!(
+        parity::normalize_release_version("flare 0.7.11 (abc1234)").as_deref(),
+        Some("0.7.11")
+    );
+    for invalid in ["V0.7.11", "v0.7", "latest", "-", "", "v0.7.11;id"] {
+        assert!(validate_target_version(invalid).is_err(), "{invalid}");
+        assert_eq!(
+            parity::normalize_release_version(invalid),
+            None,
+            "normalize_release_version must reject '{invalid}' consistently with validate_target_version"
+        );
+    }
+}
+
+#[test]
+fn peer_remote_mark_release_cmdline_updates_marker_with_and_without_helper() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let root = std::env::temp_dir().join(format!(
+        "chaldea-peer-mark-release-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Case 1: Binary-only peer (no `chaldea-flare-update` installed) with stale source marker.
+    let peer_a = root.join("peer-a");
+    let peer_a_bin = peer_a.join(".local/bin");
+    std::fs::create_dir_all(&peer_a_bin).unwrap();
+    std::fs::write(peer_a_bin.join("flare"), "#!/bin/sh\necho 'flare 0.7.11'\n").unwrap();
+    std::fs::set_permissions(
+        peer_a_bin.join("flare"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        peer_a_bin.join(".chaldea-flare-built-sha"),
+        "a1b2c3d 0000000000000000000000000000000000000000000000000000000000000000\n",
+    )
+    .unwrap();
+
+    let cmdline = runner::build_remote_mark_release_cmdline(Some("v0.7.11"));
+    let out_a = Command::new("sh")
+        .args(["-c", &cmdline])
+        .env("HOME", &peer_a)
+        .output()
+        .unwrap();
+    assert!(
+        out_a.status.success(),
+        "peer-a mark-release failed: {}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    let marker_a = std::fs::read_to_string(peer_a_bin.join(".chaldea-flare-built-sha")).unwrap();
+    assert!(
+        marker_a.starts_with("release:0.7.11 "),
+        "peer-a marker should be release:0.7.11 <sha256>, got: {marker_a:?}"
+    );
+
+    // Case 2: Peer WITH `chaldea-flare-update` installed; subsequent `verify` reports `release:0.7.11`
+    // (NOT `binary-modified`).
+    let peer_b = root.join("peer-b");
+    let peer_b_bin = peer_b.join(".local/bin");
+    std::fs::create_dir_all(&peer_b_bin).unwrap();
+    std::fs::write(peer_b_bin.join("flare"), "#!/bin/sh\necho 'flare 0.7.11'\n").unwrap();
+    std::fs::set_permissions(
+        peer_b_bin.join("flare"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        peer_b_bin.join("chaldea-flare-update"),
+        include_str!("../../examples/flare-update/chaldea-flare-update"),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        peer_b_bin.join("chaldea-flare-update"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        peer_b_bin.join(".chaldea-flare-built-sha"),
+        "a1b2c3d 1111111111111111111111111111111111111111111111111111111111111111\n",
+    )
+    .unwrap();
+
+    let out_b = Command::new("sh")
+        .args(["-c", &cmdline])
+        .env("HOME", &peer_b)
+        .output()
+        .unwrap();
+    assert!(
+        out_b.status.success(),
+        "peer-b mark-release failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    let verify_b = Command::new(peer_b_bin.join("chaldea-flare-update"))
         .args([
             "verify",
             "--core-dir",
-            &root.join("no-repo").display().to_string(),
+            &peer_b.join("no-repo").display().to_string(),
             "--update-recipes",
             "0",
             "--update-diffusion-recipes",
@@ -937,18 +1223,23 @@ fn unlink_stale_built_sha_marker_prevents_false_binary_modified_in_verify() {
             "--build-selene",
             "0",
         ])
-        .env("HOME", &root)
+        .env("HOME", &peer_b)
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "verify failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+    assert!(verify_b.status.success());
+    let parsed_b = parse_verify_output(
+        &String::from_utf8_lossy(&verify_b.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let lines: Vec<String> = stdout.lines().map(str::to_owned).collect();
-    let parsed = parse_verify_output(&lines);
-    assert_eq!(parsed.built_core_sha, None);
+    assert_eq!(parsed_b.built_core_sha.as_deref(), Some("release:0.7.11"));
+
+    // Case 3: Shell-injection attempt in version is rejected by normalize_release_version and
+    // safely falls back to clearing stale marker (never interpolated).
+    let bad_cmdline = runner::build_remote_mark_release_cmdline(Some("v0.7.11;touch pwned"));
+    assert!(!bad_cmdline.contains("pwned"));
+
     let _ = std::fs::remove_dir_all(&root);
 }
 
