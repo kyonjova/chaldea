@@ -29,8 +29,20 @@ const STARTUP_PRUNE_DELAY: Duration = Duration::from_secs(5);
 const MIN_VACUUM_PAGES: u32 = 200;
 const MAX_VACUUM_PAGES: u32 = 16_384;
 pub const HOUR_MS: i64 = 3_600_000;
+/// Maximum UTF-8 characters stored for `requested_model` / `served_model` in SQLite
+/// (`request_logs` and `usage_hourly` PRIMARY KEY), matching `MAX_CONTINUATION_ID_LEN`.
+pub const MAX_LOGGED_MODEL_CHARS: usize = 256;
 const MAX_REQUEST_LIMIT: usize = 200;
 const TOP_BREAKDOWN_LIMIT: usize = 20;
+
+/// Truncate `raw` to at most `MAX_LOGGED_MODEL_CHARS` UTF-8 scalar values on a valid
+/// UTF-8 character boundary without heap allocation.
+pub fn clamp_model_chars(raw: &str) -> &str {
+    match raw.char_indices().nth(MAX_LOGGED_MODEL_CHARS) {
+        Some((idx, _)) => &raw[..idx],
+        None => raw,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestLogEvent {
@@ -383,6 +395,8 @@ fn commit_event_batch(
             let cluster_id = canonical_cluster_id(&ev.cluster_id);
             let bytes_in = clamp_u64_to_i64(ev.bytes_in);
             let bytes_out = clamp_u64_to_i64(ev.bytes_out);
+            let requested_model = ev.requested_model.as_deref().map(clamp_model_chars);
+            let served_model = ev.served_model.as_deref().map(clamp_model_chars);
 
             let inserted = insert_log.execute(params![
                 ev.request_id,
@@ -395,8 +409,8 @@ fn commit_event_batch(
                 ev.key_name_snapshot,
                 ev.endpoint,
                 ev.protocol,
-                ev.requested_model,
-                ev.served_model,
+                requested_model,
+                served_model,
                 ev.chaldea_group,
                 i64::from(ev.streaming),
                 i64::from(ev.status),
@@ -414,8 +428,7 @@ fn commit_event_batch(
 
             if inserted > 0 {
                 let bucket = hour_bucket_ms(ev.started_at_ms);
-                let model =
-                    canonical_model(ev.served_model.as_deref(), ev.requested_model.as_deref());
+                let model = canonical_model(served_model, requested_model);
                 let is_error: i64 = if ev.status >= 400 || ev.error_code.is_some() {
                     1
                 } else {
@@ -1564,6 +1577,112 @@ mod tests {
         logs2.request_shutdown().await;
         drop(logs2);
         log_thread2.join().unwrap().unwrap();
+        admin.request_shutdown().await;
+        drop(admin);
+        admin_thread.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_requested_and_served_models_are_clamped_before_db_insertion() {
+        let dir = TempDir::new("clamp-model");
+        let (admin, admin_thread) = spawn_admin_writer(dir.path()).unwrap();
+        let created = admin
+            .create_key(CreateKeyInput {
+                name: "clamp-key".to_string(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let key_id = created.key.id.clone();
+
+        let (logs, log_thread) = spawn_log_writer(
+            dir.path(),
+            admin.sender(),
+            LogWriterConfig {
+                retention_days: 30,
+                last_used_flush_interval: Duration::from_secs(60),
+                prune_interval: Duration::from_secs(3600),
+            },
+        )
+        .unwrap();
+        let pool = LogsReadPool::open(&dir.path().join(GATEWAY_LOGS_DB_FILENAME)).unwrap();
+
+        let ts = 1_700_000_000_000i64;
+        // Multi-byte UTF-8 and oversized ASCII model names (> MAX_LOGGED_MODEL_CHARS).
+        let huge_req_model = "🚀".repeat(500);
+        let huge_served_model = "é".repeat(400);
+        let mut ev1 = sample_event("req_clamp_utf8", &key_id, ts + 10, 200, None);
+        ev1.requested_model = Some(huge_req_model);
+        ev1.served_model = Some(huge_served_model);
+        assert!(logs.record(ev1));
+
+        let mut ev2 = sample_event(
+            "req_clamp_req_only",
+            &key_id,
+            ts + 20,
+            400,
+            Some("http_400"),
+        );
+        ev2.requested_model = Some("a".repeat(8192));
+        ev2.served_model = None;
+        assert!(logs.record(ev2));
+
+        logs.flush().await.unwrap();
+
+        let page = pool
+            .query_requests(RequestLogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+
+        let r1 = page
+            .items
+            .iter()
+            .find(|r| r.request_id == "req_clamp_utf8")
+            .unwrap();
+        assert_eq!(
+            r1.requested_model.as_deref().map(|s| s.chars().count()),
+            Some(MAX_LOGGED_MODEL_CHARS)
+        );
+        assert_eq!(
+            r1.served_model.as_deref().map(|s| s.chars().count()),
+            Some(MAX_LOGGED_MODEL_CHARS)
+        );
+        assert_eq!(
+            r1.served_model.as_deref(),
+            Some("é".repeat(MAX_LOGGED_MODEL_CHARS).as_str())
+        );
+
+        let r2 = page
+            .items
+            .iter()
+            .find(|r| r.request_id == "req_clamp_req_only")
+            .unwrap();
+        assert_eq!(
+            r2.requested_model.as_deref().map(|s| s.chars().count()),
+            Some(MAX_LOGGED_MODEL_CHARS)
+        );
+        assert_eq!(r2.served_model, None);
+
+        let usage = pool
+            .query_usage(UsageFilter {
+                from_ms: ts - HOUR_MS,
+                to_ms: ts + HOUR_MS,
+                key_id: Some(key_id),
+                model: None,
+                cluster_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(usage.top_models.len(), 2);
+        for m in &usage.top_models {
+            assert_eq!(m.model.chars().count(), MAX_LOGGED_MODEL_CHARS);
+        }
+
+        pool.close_all().await;
+        logs.request_shutdown().await;
+        drop(logs);
+        log_thread.join().unwrap().unwrap();
         admin.request_shutdown().await;
         drop(admin);
         admin_thread.join().unwrap().unwrap();

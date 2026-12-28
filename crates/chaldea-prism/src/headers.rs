@@ -1,4 +1,7 @@
-//! Zero-allocation HTTP header name classifiers and Chaldea wire header constants.
+//! Zero-allocation HTTP header name classifiers, Chaldea wire header constants,
+//! and fail-closed multi-header credential extraction helpers.
+
+use http::{HeaderMap, header};
 
 /// Response header reporting the Uplink group that served a request.
 pub const HEADER_CHALDEA_GROUP: &str = "x-chaldea-group";
@@ -46,6 +49,92 @@ pub fn is_browser_origin_header(name: &str) -> bool {
             .as_bytes()
             .get(..10)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sec-fetch-"))
+}
+
+/// Extract a single consistent `Authorization: Bearer <token>` value from `headers`.
+///
+/// Fails closed (`None`) if any `Authorization` header is non-UTF-8, non-`Bearer`,
+/// has an empty token, or disagrees with another `Authorization` header in the same request.
+pub fn extract_consistent_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let mut token: Option<&str> = None;
+    for auth_val in headers.get_all(header::AUTHORIZATION) {
+        let raw = auth_val.to_str().ok()?.trim();
+        let (scheme, tok) = raw.split_once(|c: char| c.is_ascii_whitespace())?;
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return None;
+        }
+        let tok = tok.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        if let Some(prev) = token {
+            if prev != tok {
+                return None;
+            }
+        } else {
+            token = Some(tok);
+        }
+    }
+    token
+}
+
+/// Extract a single consistent non-empty trimmed UTF-8 value from all occurrences of
+/// `header_name`.
+///
+/// Fails closed (`None`) if any occurrence is non-UTF-8, empty/whitespace-only, or
+/// disagrees with another occurrence in the same request.
+pub fn extract_consistent_header_value<'a>(
+    headers: &'a HeaderMap,
+    header_name: &str,
+) -> Option<&'a str> {
+    let mut value: Option<&'a str> = None;
+    for raw_val in headers.get_all(header_name) {
+        let trimmed = raw_val.to_str().ok()?.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(prev) = value {
+            if prev != trimmed {
+                return None;
+            }
+        } else {
+            value = Some(trimmed);
+        }
+    }
+    value
+}
+
+/// Extract a single consistent API key credential from `Authorization: Bearer <token>`
+/// and/or `x-api-key: <token>` headers (matching HyperFlare v0.8.0 `#1384`).
+///
+/// Fails closed (`None`) if any presented `Authorization` or `x-api-key` header is
+/// malformed/empty, if duplicate headers conflict, or if both headers are present with
+/// different values. Callers MUST still compare the returned token against server
+/// secrets in constant time.
+pub fn extract_consistent_api_key(headers: &HeaderMap) -> Option<&str> {
+    let has_auth = headers.contains_key(header::AUTHORIZATION);
+    let has_xkey = headers.contains_key("x-api-key");
+    if !has_auth && !has_xkey {
+        return None;
+    }
+
+    let auth_tok = if has_auth {
+        Some(extract_consistent_bearer_token(headers)?)
+    } else {
+        None
+    };
+    let xkey_tok = if has_xkey {
+        Some(extract_consistent_header_value(headers, "x-api-key")?)
+    } else {
+        None
+    };
+
+    match (auth_tok, xkey_tok) {
+        (Some(a), Some(x)) => (a == x).then_some(a),
+        (Some(a), None) => Some(a),
+        (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
 }
 
 #[cfg(test)]
@@ -174,5 +263,217 @@ mod tests {
         assert_eq!(HEADER_CHALDEA_GROUP, "x-chaldea-group");
         assert_eq!(HEADER_CHALDEA_REQUEST_ID, "x-chaldea-request-id");
         assert_eq!(HEADER_CHALDEA_MODEL, "x-chaldea-model");
+    }
+
+    #[test]
+    fn extract_consistent_bearer_token_handles_valid_duplicate_and_malformed_headers() {
+        use http::HeaderValue;
+
+        // Absent -> None.
+        let empty = HeaderMap::new();
+        assert_eq!(extract_consistent_bearer_token(&empty), None);
+
+        // Single valid Bearer token (case-insensitive scheme, extra whitespace).
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("  bEaReR\t  secret-123  "),
+        );
+        assert_eq!(extract_consistent_bearer_token(&h), Some("secret-123"));
+
+        // Duplicate identical Authorization headers succeed.
+        let mut dup_ok = HeaderMap::new();
+        dup_ok.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer same-tok"),
+        );
+        dup_ok.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("bearer   same-tok "),
+        );
+        assert_eq!(extract_consistent_bearer_token(&dup_ok), Some("same-tok"));
+
+        // Duplicate conflicting Authorization headers fail closed.
+        let mut dup_conflict = HeaderMap::new();
+        dup_conflict.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-1"),
+        );
+        dup_conflict.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-2"),
+        );
+        assert_eq!(extract_consistent_bearer_token(&dup_conflict), None);
+
+        // Valid + malformed duplicate fails closed.
+        let mut dup_bad = HeaderMap::new();
+        dup_bad.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-1"),
+        );
+        dup_bad.append(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        assert_eq!(extract_consistent_bearer_token(&dup_bad), None);
+
+        // Non-Bearer or empty tokens fail closed.
+        for bad in ["", "   ", "Basic abc", "Bearer", "Bearer   ", "Token xyz"] {
+            let mut m = HeaderMap::new();
+            m.insert(header::AUTHORIZATION, HeaderValue::from_static(bad));
+            assert_eq!(
+                extract_consistent_bearer_token(&m),
+                None,
+                "expected None for Authorization={bad:?}"
+            );
+        }
+
+        // Non-UTF-8 header value fails closed.
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_bytes(b"Bearer \xff\xfe").unwrap(),
+        );
+        assert_eq!(extract_consistent_bearer_token(&non_utf8), None);
+    }
+
+    #[test]
+    fn extract_consistent_header_value_handles_valid_duplicate_and_malformed_headers() {
+        use http::HeaderValue;
+
+        let empty = HeaderMap::new();
+        assert_eq!(extract_consistent_header_value(&empty, "x-api-key"), None);
+
+        let mut single = HeaderMap::new();
+        single.insert("x-api-key", HeaderValue::from_static("  key-val  "));
+        assert_eq!(
+            extract_consistent_header_value(&single, "x-api-key"),
+            Some("key-val")
+        );
+
+        // Duplicate identical values succeed.
+        let mut dup_ok = HeaderMap::new();
+        dup_ok.append("x-custom-token", HeaderValue::from_static("tok-a"));
+        dup_ok.append("x-custom-token", HeaderValue::from_static("  tok-a "));
+        assert_eq!(
+            extract_consistent_header_value(&dup_ok, "x-custom-token"),
+            Some("tok-a")
+        );
+
+        // Duplicate conflicting values fail closed.
+        let mut dup_conflict = HeaderMap::new();
+        dup_conflict.append("x-custom-token", HeaderValue::from_static("tok-a"));
+        dup_conflict.append("x-custom-token", HeaderValue::from_static("tok-b"));
+        assert_eq!(
+            extract_consistent_header_value(&dup_conflict, "x-custom-token"),
+            None
+        );
+
+        // Valid + empty duplicate fails closed.
+        let mut dup_empty = HeaderMap::new();
+        dup_empty.append("x-custom-token", HeaderValue::from_static("tok-a"));
+        dup_empty.append("x-custom-token", HeaderValue::from_static("   "));
+        assert_eq!(
+            extract_consistent_header_value(&dup_empty, "x-custom-token"),
+            None
+        );
+
+        // Whitespace-only or non-UTF-8 fails closed.
+        let mut ws = HeaderMap::new();
+        ws.insert("x-custom-token", HeaderValue::from_static(" \t "));
+        assert_eq!(extract_consistent_header_value(&ws, "x-custom-token"), None);
+
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(
+            "x-custom-token",
+            HeaderValue::from_bytes(b"tok-\xff").unwrap(),
+        );
+        assert_eq!(
+            extract_consistent_header_value(&non_utf8, "x-custom-token"),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_consistent_api_key_enforces_cross_header_and_duplicate_agreement() {
+        use http::HeaderValue;
+
+        // Neither header -> None.
+        assert_eq!(extract_consistent_api_key(&HeaderMap::new()), None);
+
+        // Bearer alone succeeds.
+        let mut auth_only = HeaderMap::new();
+        auth_only.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-1"),
+        );
+        assert_eq!(extract_consistent_api_key(&auth_only), Some("tok-1"));
+
+        // x-api-key alone succeeds.
+        let mut xkey_only = HeaderMap::new();
+        xkey_only.insert("x-api-key", HeaderValue::from_static("tok-2"));
+        assert_eq!(extract_consistent_api_key(&xkey_only), Some("tok-2"));
+
+        // Matching Authorization + x-api-key succeeds.
+        let mut both_match = HeaderMap::new();
+        both_match.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer shared"),
+        );
+        both_match.insert("x-api-key", HeaderValue::from_static(" shared "));
+        assert_eq!(extract_consistent_api_key(&both_match), Some("shared"));
+
+        // Mismatched Authorization + x-api-key fails closed.
+        let mut both_mismatch = HeaderMap::new();
+        both_mismatch.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-a"),
+        );
+        both_mismatch.insert("x-api-key", HeaderValue::from_static("tok-b"));
+        assert_eq!(extract_consistent_api_key(&both_mismatch), None);
+
+        // Malformed Authorization with valid x-api-key fails closed (no fallback).
+        let mut bad_auth_good_xkey = HeaderMap::new();
+        bad_auth_good_xkey.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        bad_auth_good_xkey.insert("x-api-key", HeaderValue::from_static("tok-good"));
+        assert_eq!(extract_consistent_api_key(&bad_auth_good_xkey), None);
+
+        // Valid Authorization with empty x-api-key fails closed.
+        let mut good_auth_empty_xkey = HeaderMap::new();
+        good_auth_empty_xkey.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-good"),
+        );
+        good_auth_empty_xkey.insert("x-api-key", HeaderValue::from_static(""));
+        assert_eq!(extract_consistent_api_key(&good_auth_empty_xkey), None);
+
+        // Duplicate conflicting Authorization fails closed even with matching x-api-key.
+        let mut dup_auth = HeaderMap::new();
+        dup_auth.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-a"),
+        );
+        dup_auth.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-b"),
+        );
+        dup_auth.insert("x-api-key", HeaderValue::from_static("tok-a"));
+        assert_eq!(extract_consistent_api_key(&dup_auth), None);
+
+        // Duplicate conflicting x-api-key fails closed even with matching Authorization.
+        let mut dup_xkey = HeaderMap::new();
+        dup_xkey.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-a"),
+        );
+        dup_xkey.append("x-api-key", HeaderValue::from_static("tok-a"));
+        dup_xkey.append("x-api-key", HeaderValue::from_static("tok-b"));
+        assert_eq!(extract_consistent_api_key(&dup_xkey), None);
+
+        // Non-UTF-8 in either header fails closed.
+        let mut bad_utf8 = HeaderMap::new();
+        bad_utf8.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-a"),
+        );
+        bad_utf8.insert("x-api-key", HeaderValue::from_bytes(b"\xff").unwrap());
+        assert_eq!(extract_consistent_api_key(&bad_utf8), None);
     }
 }

@@ -11,6 +11,7 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
+use bytes::BytesMut;
 use chaldea_prism::grpc::{
     ContinuationRpc, GRPC_STATUS_DEADLINE_EXCEEDED, GRPC_STATUS_INVALID_ARGUMENT,
     GRPC_STATUS_RESOURCE_EXHAUSTED, GRPC_STATUS_UNAVAILABLE, GRPC_STATUS_UNIMPLEMENTED,
@@ -54,6 +55,8 @@ use crate::tap::{
 use crate::upstream::{UPSTREAM_HTTP1_HEADER_TIMEOUT, UpstreamClients};
 
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_BODY_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+const REQUEST_BODY_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 256;
 const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -108,7 +111,8 @@ impl ProxyState {
 /// Build the strict `:3001` inference listener Axum router.
 ///
 /// Serves ONLY `/health`, `/metrics` (when configured), `/v1/*`, `/models*`,
-/// `/model/info`, `/tokenize`, `/v1/tokenize`, and `/flare.continuations.v1.ContinuationService/*`.
+/// `/model/info`, `/tokenize`, `/v1/tokenize`, `/rerank`, and
+/// `/flare.continuations.v1.ContinuationService/*`.
 /// Every `/api/*` or unknown path returns `404` and is never written to SQLite.
 pub fn build_proxy_router(state: Arc<ProxyState>) -> Router {
     Router::new()
@@ -371,23 +375,79 @@ fn classify_http_route(path: &str) -> HttpRouteMeta {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum ReadBodyError {
     TooLarge,
+    Timeout,
     ReadFailed(String),
 }
 
-async fn read_body_limited(mut body: Body, max_bytes: usize) -> Result<Bytes, ReadBodyError> {
-    let mut buf = Vec::new();
-    while let Some(frame_res) = body.frame().await {
+async fn read_body_limited(body: Body, max_bytes: usize) -> Result<Bytes, ReadBodyError> {
+    read_body_limited_with_timeouts(
+        body,
+        max_bytes,
+        REQUEST_BODY_FRAME_TIMEOUT,
+        REQUEST_BODY_TOTAL_TIMEOUT,
+    )
+    .await
+}
+
+async fn read_body_limited_with_timeouts(
+    mut body: Body,
+    max_bytes: usize,
+    frame_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<Bytes, ReadBodyError> {
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let mut first: Option<Bytes> = None;
+    let mut merged: Option<BytesMut> = None;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(ReadBodyError::Timeout);
+        }
+        let step_timeout = frame_timeout.min(remaining);
+        let frame_opt = tokio::time::timeout(step_timeout, body.frame())
+            .await
+            .map_err(|_| ReadBodyError::Timeout)?;
+
+        let Some(frame_res) = frame_opt else {
+            break;
+        };
         let frame = frame_res.map_err(|e| ReadBodyError::ReadFailed(e.to_string()))?;
         if let Ok(data) = frame.into_data() {
-            if buf.len().saturating_add(data.len()) > max_bytes {
-                return Err(ReadBodyError::TooLarge);
+            if data.is_empty() {
+                continue;
             }
-            buf.extend_from_slice(&data);
+            if let Some(buf) = merged.as_mut() {
+                if buf.len().saturating_add(data.len()) > max_bytes {
+                    return Err(ReadBodyError::TooLarge);
+                }
+                buf.extend_from_slice(&data);
+            } else if let Some(prev) = first.take() {
+                let total = prev.len().saturating_add(data.len());
+                if total > max_bytes {
+                    return Err(ReadBodyError::TooLarge);
+                }
+                let mut buf = BytesMut::with_capacity(total);
+                buf.extend_from_slice(&prev);
+                buf.extend_from_slice(&data);
+                merged = Some(buf);
+            } else {
+                if data.len() > max_bytes {
+                    return Err(ReadBodyError::TooLarge);
+                }
+                first = Some(data);
+            }
         }
     }
-    Ok(Bytes::from(buf))
+
+    if let Some(buf) = merged {
+        Ok(buf.freeze())
+    } else {
+        Ok(first.unwrap_or_default())
+    }
 }
 
 fn is_identity_content_encoding(headers: &HeaderMap) -> bool {
@@ -612,6 +672,17 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
                 Some(&request_id),
             );
         }
+        Err(ReadBodyError::Timeout) => {
+            finalizer.fail(StatusCode::REQUEST_TIMEOUT.as_u16(), "request_timeout");
+            return error_response(
+                err_fmt,
+                StatusCode::REQUEST_TIMEOUT,
+                "invalid_request_error",
+                "request_timeout",
+                "Timed out reading request body",
+                Some(&request_id),
+            );
+        }
         Err(ReadBodyError::ReadFailed(msg)) => {
             finalizer.fail(StatusCode::BAD_REQUEST.as_u16(), "body_read_error");
             return error_response(
@@ -729,7 +800,8 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
             }
         }
     } else if !forward_body.is_empty()
-        && (is_json_content_type(&parts.headers) || forward_body.first() == Some(&b'{'))
+        && (is_json_content_type(&parts.headers)
+            || forward_body.trim_ascii_start().starts_with(b"{"))
         && let Some(rw) =
             rewrite_json_offloaded(forward_body.clone(), prefix, route.inject_chat_stream_usage)
                 .await
@@ -1153,6 +1225,17 @@ async fn handle_grpc_proxy(
                     Some(&request_id),
                 );
             }
+            Err(ReadBodyError::Timeout) => {
+                finalizer.fail(
+                    StatusCode::OK.as_u16(),
+                    format!("grpc_{GRPC_STATUS_DEADLINE_EXCEEDED}"),
+                );
+                return grpc_error_response(
+                    GRPC_STATUS_DEADLINE_EXCEEDED,
+                    "timed out reading gRPC request body",
+                    Some(&request_id),
+                );
+            }
             Err(ReadBodyError::ReadFailed(msg)) => {
                 finalizer.fail(
                     StatusCode::OK.as_u16(),
@@ -1286,8 +1369,8 @@ where
     let mut shutdown = pin!(shutdown);
 
     loop {
-        while conn_tasks.try_join_next().is_some() {}
         tokio::select! {
+            _ = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
             accepted = listener.accept() => {
                 let (stream, _) = match accepted {
                     Ok(pair) => pair,
@@ -1356,5 +1439,121 @@ mod tests {
             "/v1/audio/voices/{id}"
         );
         assert_eq!(classify_http_route("/v1/custom/foo").endpoint, "/v1/*");
+    }
+
+    struct ChannelTestBody {
+        rx: tokio::sync::mpsc::Receiver<Result<http_body::Frame<Bytes>, std::io::Error>>,
+    }
+
+    impl http_body::Body for ChannelTestBody {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            std::pin::Pin::new(&mut self.rx).poll_recv(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_preserves_single_frame_zero_copy_and_enforces_timeouts() {
+        // 1. Single-frame body returns the exact backing buffer without copying.
+        let payload = Bytes::from(vec![b'x'; 256]);
+        let ptr = payload.as_ptr();
+        let out = read_body_limited_with_timeouts(
+            Body::from(payload),
+            1024,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("single-frame body");
+        assert_eq!(out.len(), 256);
+        assert_eq!(out.as_ptr(), ptr);
+
+        // 2. Multi-frame body concatenates cleanly and enforces max_bytes.
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Ok(http_body::Frame::data(Bytes::new())))
+            .await
+            .unwrap();
+        tx.send(Ok(http_body::Frame::data(Bytes::from_static(b"hello "))))
+            .await
+            .unwrap();
+        tx.send(Ok(http_body::Frame::data(Bytes::from_static(b"world"))))
+            .await
+            .unwrap();
+        drop(tx);
+        let joined = read_body_limited_with_timeouts(
+            Body::new(ChannelTestBody { rx }),
+            11,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("multi-frame body");
+        assert_eq!(&joined[..], b"hello world");
+
+        let (tx_big, rx_big) = tokio::sync::mpsc::channel(4);
+        tx_big
+            .send(Ok(http_body::Frame::data(Bytes::from_static(b"12345"))))
+            .await
+            .unwrap();
+        tx_big
+            .send(Ok(http_body::Frame::data(Bytes::from_static(b"67890"))))
+            .await
+            .unwrap();
+        drop(tx_big);
+        assert_eq!(
+            read_body_limited_with_timeouts(
+                Body::new(ChannelTestBody { rx: rx_big }),
+                9,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await,
+            Err(ReadBodyError::TooLarge)
+        );
+
+        // 3. Per-frame idle timeout triggers ReadBodyError::Timeout.
+        let (tx_idle, rx_idle) = tokio::sync::mpsc::channel(4);
+        tx_idle
+            .send(Ok(http_body::Frame::data(Bytes::from_static(b"part1"))))
+            .await
+            .unwrap();
+        let idle_err = read_body_limited_with_timeouts(
+            Body::new(ChannelTestBody { rx: rx_idle }),
+            1024,
+            Duration::from_millis(30),
+            Duration::from_secs(5),
+        )
+        .await;
+        drop(tx_idle);
+        assert_eq!(idle_err, Err(ReadBodyError::Timeout));
+
+        // 4. Overall total timeout triggers even when frames keep arriving faster than frame_timeout.
+        let (tx_trickle, rx_trickle) = tokio::sync::mpsc::channel(4);
+        let trickle_task = tokio::spawn(async move {
+            loop {
+                if tx_trickle
+                    .send(Ok(http_body::Frame::data(Bytes::from_static(b"a"))))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+        let total_err = read_body_limited_with_timeouts(
+            Body::new(ChannelTestBody { rx: rx_trickle }),
+            1024,
+            Duration::from_millis(200),
+            Duration::from_millis(60),
+        )
+        .await;
+        trickle_task.abort();
+        assert_eq!(total_err, Err(ReadBodyError::Timeout));
     }
 }

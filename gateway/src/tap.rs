@@ -24,6 +24,7 @@ use serde_json::{Map, Value};
 
 use crate::metrics::GatewayMetrics;
 use crate::prefix::apply_model_prefix;
+use crate::store::logs::clamp_model_chars;
 use crate::store::{LogHandle, RequestLogEvent, now_unix_ms};
 
 /// Maximum buffered size for non-streaming JSON responses before spilling zero-copy (2 MiB).
@@ -170,8 +171,14 @@ impl RequestLogFinalizer {
                 key_name_snapshot: self.key_name_snapshot.clone(),
                 endpoint: self.endpoint.to_owned(),
                 protocol: self.protocol.to_owned(),
-                requested_model: self.requested_model.clone(),
-                served_model: self.served_model.clone(),
+                requested_model: self
+                    .requested_model
+                    .as_deref()
+                    .map(|s| clamp_model_chars(s).to_owned()),
+                served_model: self
+                    .served_model
+                    .as_deref()
+                    .map(|s| clamp_model_chars(s).to_owned()),
                 chaldea_group: self.chaldea_group.clone(),
                 streaming: self.streaming,
                 status: self.status,
@@ -1454,8 +1461,15 @@ impl<B> GrpcTapBody<B> {
             key_name_snapshot: self.finalizer.key_name_snapshot.clone(),
             endpoint: self.finalizer.endpoint.to_owned(),
             protocol: self.finalizer.protocol.to_owned(),
-            requested_model: self.finalizer.requested_model.clone(),
-            served_model: served_model.or_else(|| self.finalizer.served_model.clone()),
+            requested_model: self
+                .finalizer
+                .requested_model
+                .as_deref()
+                .map(|s| clamp_model_chars(s).to_owned()),
+            served_model: served_model
+                .as_deref()
+                .or(self.finalizer.served_model.as_deref())
+                .map(|s| clamp_model_chars(s).to_owned()),
             chaldea_group: self.finalizer.chaldea_group.clone(),
             streaming: true,
             status,

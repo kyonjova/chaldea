@@ -6,6 +6,8 @@ use http::{HeaderMap, header};
 
 /// Maximum number of multipart parts scanned to bound per-request CPU work.
 pub const MAX_MULTIPART_PARTS: usize = 64;
+/// Maximum byte length of a scanned multipart text form field (e.g. `"model"`).
+pub const MAX_MULTIPART_TEXT_FIELD_BYTES: usize = 1024;
 
 /// Result of scanning a `multipart/form-data` body for a text form field.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,29 +36,57 @@ pub fn is_multipart_form_data(headers: &HeaderMap) -> bool {
 }
 
 /// Extract the `boundary` parameter from a `multipart/form-data` `Content-Type` value.
+///
+/// Fails closed (`None`) if `boundary` appears more than once, if any parameter has
+/// unbalanced quotes, or if the boundary violates RFC 2046 printable ASCII rules
+/// (rejecting `"`, `\`, `;`, control/non-ASCII bytes, and trailing spaces).
 pub fn extract_multipart_boundary(content_type: &str) -> Option<String> {
     let mut parts = content_type.split(';');
     let mime = parts.next()?.trim();
     if !mime.eq_ignore_ascii_case("multipart/form-data") {
         return None;
     }
+    let mut boundary: Option<String> = None;
     for param in parts {
         let Some((k, v)) = param.split_once('=') else {
             continue;
         };
+        let raw = v.trim();
+        let is_quoted = if raw.starts_with('"') || raw.ends_with('"') {
+            if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
+                return None;
+            }
+            true
+        } else {
+            false
+        };
         if !k.trim().eq_ignore_ascii_case("boundary") {
             continue;
         }
-        let mut val = v.trim();
-        if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
-            val = &val[1..val.len() - 1];
-        }
-        if val.is_empty() || val.len() > 256 || val.contains('\r') || val.contains('\n') {
+        if boundary.is_some() {
             return None;
         }
-        return Some(val.to_owned());
+        let val = if is_quoted {
+            &raw[1..raw.len() - 1]
+        } else {
+            raw
+        };
+        if val.is_empty() || val.len() > 256 || val.ends_with(' ') {
+            return None;
+        }
+        let valid_bytes = if is_quoted {
+            val.bytes()
+                .all(|b| (0x20..=0x7E).contains(&b) && !matches!(b, b'"' | b'\\' | b';'))
+        } else {
+            val.bytes()
+                .all(|b| (0x21..=0x7E).contains(&b) && !matches!(b, b'"' | b'\\' | b';'))
+        };
+        if !valid_bytes {
+            return None;
+        }
+        boundary = Some(val.to_owned());
     }
-    None
+    boundary
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
@@ -253,11 +283,21 @@ fn parse_disposition_field_name(headers_bytes: &[u8]) -> Result<Option<String>, 
                 continue;
             };
             let pk = pk.trim();
-            let mut pv = pv.trim();
-            if pv.len() >= 2 && pv.starts_with('"') && pv.ends_with('"') {
-                pv = &pv[1..pv.len() - 1];
-            }
+            let raw_pv = pv.trim();
+            let pv = if raw_pv.starts_with('"') || raw_pv.ends_with('"') {
+                if raw_pv.len() < 2 || !raw_pv.starts_with('"') || !raw_pv.ends_with('"') {
+                    return Err("Multipart part Content-Disposition contains unbalanced quotes");
+                }
+                &raw_pv[1..raw_pv.len() - 1]
+            } else {
+                raw_pv
+            };
             if pk.eq_ignore_ascii_case("name") {
+                if field_name.is_some() {
+                    return Err(
+                        "Multipart part Content-Disposition contains duplicate 'name' parameter",
+                    );
+                }
                 field_name = Some(pv.to_owned());
             } else if (pk.eq_ignore_ascii_case("filename") && !pv.trim().is_empty())
                 || (pk.eq_ignore_ascii_case("filename*") && is_nonempty_rfc5987_value(pv))
@@ -357,7 +397,11 @@ fn scan_multipart_field(
 
         let headers_bytes = &body[headers_start..headers_end];
         if parse_disposition_field_name(headers_bytes)?.as_deref() == Some(field_name) {
-            let raw_val = std::str::from_utf8(&body[body_start..body_end])
+            let raw_slice = &body[body_start..body_end];
+            if raw_slice.len() > MAX_MULTIPART_TEXT_FIELD_BYTES {
+                return Err("Multipart text field exceeds maximum allowed length (1024 bytes)");
+            }
+            let raw_val = std::str::from_utf8(raw_slice)
                 .map_err(|_| "Multipart 'model' field must be valid UTF-8")?;
             let trimmed = raw_val.trim();
             if !trimmed.is_empty() {
@@ -690,5 +734,78 @@ mod tests {
 
         let dup_file_and_model = b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ncluster-a/flux\r\n--B--\r\n";
         assert!(scan_multipart_model_fields(dup_file_and_model, "B").is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_boundary_unbalanced_quotes_invalid_bytes_and_oversized_fields() {
+        // Duplicate boundary parameters fail closed (both distinct and identical).
+        assert_eq!(
+            extract_multipart_boundary("multipart/form-data; boundary=a; boundary=b"),
+            None
+        );
+        assert_eq!(
+            extract_multipart_boundary("multipart/form-data; boundary=a; BOUNDARY=a"),
+            None
+        );
+
+        // Unbalanced quotes on boundary or sibling parameters fail closed.
+        for bad in [
+            "multipart/form-data; boundary=\"unclosed",
+            "multipart/form-data; boundary=unopened\"",
+            "multipart/form-data; boundary=\"",
+            "multipart/form-data; boundary=\"a\"b\"",
+            "multipart/form-data; foo=\"bar; boundary=evil\"",
+            "multipart/form-data; boundary=has\\slash",
+            "multipart/form-data; boundary=\"has\\slash\"",
+            "multipart/form-data; boundary=has\"quote",
+            "multipart/form-data; boundary=\"trailing-space \"",
+            "multipart/form-data; boundary=space inside",
+            "multipart/form-data; boundary=non-ascii-\u{00e9}",
+            "multipart/form-data; boundary=ctrl\x07bell",
+        ] {
+            assert_eq!(
+                extract_multipart_boundary(bad),
+                None,
+                "expected None for Content-Type={bad:?}"
+            );
+        }
+
+        // Quoted boundary with internal space (no trailing space) is valid per RFC 2046.
+        assert_eq!(
+            extract_multipart_boundary("multipart/form-data; boundary=\"part 1\"").as_deref(),
+            Some("part 1")
+        );
+
+        // Duplicate `name=` parameters in Content-Disposition are rejected.
+        let dup_name_param = b"--B\r\nContent-Disposition: form-data; name=\"other\"; name=\"model\"\r\n\r\nflux\r\n--B--\r\n";
+        assert!(scan_multipart_model_fields(dup_name_param, "B").is_err());
+        let dup_same_name = b"--B\r\nContent-Disposition: form-data; name=\"model\"; NAME=\"model\"\r\n\r\nflux\r\n--B--\r\n";
+        assert!(scan_multipart_model_fields(dup_same_name, "B").is_err());
+
+        // Unbalanced quotes in Content-Disposition parameters are rejected.
+        let unclosed_name =
+            b"--B\r\nContent-Disposition: form-data; name=\"model\r\n\r\nflux\r\n--B--\r\n";
+        assert!(scan_multipart_model_fields(unclosed_name, "B").is_err());
+        let smuggled_filename = b"--B\r\nContent-Disposition: form-data; filename=\"a; name=\"model\"\r\n\r\nflux\r\n--B--\r\n";
+        assert!(scan_multipart_model_fields(smuggled_filename, "B").is_err());
+
+        // Oversized text field (> MAX_MULTIPART_TEXT_FIELD_BYTES) is rejected cleanly.
+        let exact = "m".repeat(MAX_MULTIPART_TEXT_FIELD_BYTES);
+        let exact_body = format!(
+            "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{exact}\r\n--B--\r\n"
+        );
+        assert_eq!(
+            scan_multipart_model_fields(exact_body.as_bytes(), "B")
+                .unwrap()
+                .model
+                .as_deref(),
+            Some(exact.as_str())
+        );
+
+        let oversized = "m".repeat(MAX_MULTIPART_TEXT_FIELD_BYTES + 1);
+        let oversized_body = format!(
+            "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{oversized}\r\n--B--\r\n"
+        );
+        assert!(scan_multipart_model_fields(oversized_body.as_bytes(), "B").is_err());
     }
 }

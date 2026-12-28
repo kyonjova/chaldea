@@ -181,6 +181,8 @@ async fn start_mock_uplink() -> (String, tokio::task::JoinHandle<()>) {
         .route("/v1/models/{*id}", get(mock_retrieve_model))
         .route("/model/info", get(mock_model_info))
         .route("/tokenize", post(mock_tokenize))
+        .route("/rerank", post(mock_rerank))
+        .route("/v1/rerank", post(mock_rerank))
         .route("/v1/chat/completions", post(mock_chat_completions))
         .route("/v1/messages", post(mock_anthropic_messages))
         .route("/v1/responses", post(mock_responses))
@@ -314,6 +316,40 @@ async fn mock_tokenize(headers: HeaderMap, body: Bytes) -> Response {
         "model": val["model"],
         "count": 4,
         "tokens": [1, 2, 3, 4]
+    })
+    .to_string();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        resp,
+    )
+        .into_response()
+}
+
+async fn mock_rerank(req: Request) -> Response {
+    let path = req.uri().path().to_owned();
+    let (parts, body) = req.into_parts();
+    if let Err(r) = assert_uplink_auth(&parts.headers) {
+        return *r;
+    }
+    let raw = body.collect().await.unwrap().to_bytes();
+    let val: Value = serde_json::from_slice(&raw).unwrap();
+    let model = val["model"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        !model.starts_with("spark/"),
+        "gateway must strip model prefix before forwarding to uplink {path}, got '{model}'"
+    );
+    let resp = json!({
+        "id": "rerank_1",
+        "model": model,
+        "upstream_path": path,
+        "results": [
+            { "index": 0, "relevance_score": 0.98 }
+        ],
+        "usage": {
+            "prompt_tokens": 42,
+            "total_tokens": 42
+        }
     })
     .to_string();
     (
@@ -2398,6 +2434,254 @@ async fn streaming_4xx_5xx_errors_do_not_record_ttft_and_head_json_skips_parse_f
     )
     .unwrap();
     assert!(prom_text.contains("chaldea_gateway_parse_fallbacks_total 0"));
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn rerank_endpoints_strip_echo_prefix_and_log_exact_endpoints() {
+    let gw = GatewayHarness::start(1024 * 1024).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "rerank-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    // Verify both `/rerank` and `/v1/rerank` work against a `/v1`-suffixed UPLINK_INFERENCE_URL,
+    // strip & echo the `spark/` model prefix (including leading-whitespace JSON without a
+    // Content-Type header), and record exact `request_logs.endpoint` values.
+    for (idx, path) in ["/rerank", "/v1/rerank"].into_iter().enumerate() {
+        let mut req_builder = hyper::Request::builder()
+            .method(Method::POST)
+            .uri(format!("{}{path}", gw.proxy_base))
+            .header(header::AUTHORIZATION, format!("Bearer {}", key.secret));
+        let payload = if idx == 0 {
+            // Exercise leading-whitespace JSON detection without explicit Content-Type.
+            format!(
+                "  \n\t{}",
+                json!({
+                    "model": "spark/BAAI/bge-reranker-v2-m3",
+                    "query": "rust gateway",
+                    "documents": ["a", "b"]
+                })
+            )
+        } else {
+            req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
+            json!({
+                "model": "spark/BAAI/bge-reranker-v2-m3",
+                "query": "rust gateway",
+                "documents": ["a", "b"]
+            })
+            .to_string()
+        };
+
+        let resp = gw
+            .h1_client
+            .request(req_builder.body(Body::from(payload)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {path}");
+        let j: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j["upstream_path"], path);
+        assert_eq!(j["model"], "spark/BAAI/bge-reranker-v2-m3");
+    }
+
+    gw.store().logs().flush().await.unwrap();
+    let page = gw
+        .store()
+        .read_pool()
+        .query_requests(RequestLogFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+
+    for expected_ep in ["/rerank", "/v1/rerank"] {
+        let row = page
+            .items
+            .iter()
+            .find(|r| r.endpoint == expected_ep)
+            .unwrap_or_else(|| panic!("expected request_logs row for endpoint {expected_ep}"));
+        assert_eq!(row.status, 200);
+        assert_eq!(row.protocol, "openai");
+        assert_eq!(
+            row.requested_model.as_deref(),
+            Some("BAAI/bge-reranker-v2-m3")
+        );
+        assert_eq!(row.served_model.as_deref(), Some("BAAI/bge-reranker-v2-m3"));
+        assert_eq!(row.prompt_tokens, Some(42));
+        assert_eq!(row.total_tokens, Some(42));
+    }
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn dual_and_duplicate_credential_headers_fail_closed_on_http_and_grpc() {
+    let gw = GatewayHarness::start(1024 * 1024).await;
+    let key1 = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "cred-key-1".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+    let key2 = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "cred-key-2".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    // --- HTTP rejection cases (401) ---
+    let http_reject_cases = [
+        (
+            "mismatched auth + x-api-key",
+            vec![
+                (
+                    header::AUTHORIZATION.as_str(),
+                    format!("Bearer {}", key1.secret),
+                ),
+                ("x-api-key", key2.secret.clone()),
+            ],
+        ),
+        (
+            "duplicate conflicting Authorization",
+            vec![
+                (
+                    header::AUTHORIZATION.as_str(),
+                    format!("Bearer {}", key1.secret),
+                ),
+                (
+                    header::AUTHORIZATION.as_str(),
+                    format!("Bearer {}", key2.secret),
+                ),
+            ],
+        ),
+        (
+            "duplicate conflicting x-api-key",
+            vec![
+                ("x-api-key", key1.secret.clone()),
+                ("x-api-key", key2.secret.clone()),
+            ],
+        ),
+    ];
+
+    for (label, hdrs) in &http_reject_cases {
+        let mut req = hyper::Request::builder()
+            .method(Method::GET)
+            .uri(format!("{}/v1/models", gw.proxy_base));
+        for (k, v) in hdrs {
+            req = req.header(*k, v.as_str());
+        }
+        let resp = gw
+            .h1_client
+            .request(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "HTTP must reject '{label}' with 401"
+        );
+        let j: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j["error"]["code"], "missing_api_key");
+    }
+
+    // Matching Authorization + x-api-key succeeds on HTTP.
+    let http_match = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::GET)
+                .uri(format!("{}/v1/models", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key1.secret))
+                .header("x-api-key", key1.secret.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(http_match.status(), StatusCode::OK);
+    let _ = http_match.into_body().collect().await.unwrap();
+
+    // --- h2c gRPC rejection cases (grpc-status: 16 UNAUTHENTICATED) ---
+    let grpc_uri = format!(
+        "{}/flare.continuations.v1.ContinuationService/GetCapabilities",
+        gw.proxy_base
+    );
+    for (label, hdrs) in &http_reject_cases {
+        let mut req = hyper::Request::builder()
+            .method(Method::POST)
+            .version(Version::HTTP_2)
+            .uri(&grpc_uri)
+            .header(header::CONTENT_TYPE, "application/grpc");
+        for (k, v) in hdrs {
+            req = req.header(*k, v.as_str());
+        }
+        let resp = gw
+            .h2_client
+            .request(req.body(Body::from(grpc_frame(b""))).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "gRPC rejection '{label}' must use HTTP 200 Trailers-Only"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("16"),
+            "gRPC must reject '{label}' with grpc-status: 16"
+        );
+        let _ = resp.into_body().collect().await.unwrap();
+    }
+
+    // Matching Authorization + x-api-key succeeds on h2c gRPC.
+    let grpc_match = gw
+        .h2_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .version(Version::HTTP_2)
+                .uri(&grpc_uri)
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .header(header::AUTHORIZATION, format!("Bearer {}", key1.secret))
+                .header("x-api-key", key1.secret.as_str())
+                .body(Body::from(grpc_frame(b"")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grpc_match.status(), StatusCode::OK);
+    let collected = grpc_match.into_body().collect().await.unwrap();
+    let trailers = collected.trailers().expect("gRPC trailers");
+    assert_eq!(
+        trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+
+    // Only the 2 authenticated requests (1 HTTP + 1 gRPC) are written to SQLite.
+    gw.store().logs().flush().await.unwrap();
+    let page = gw
+        .store()
+        .read_pool()
+        .query_requests(RequestLogFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
 
     gw.shutdown().await;
 }

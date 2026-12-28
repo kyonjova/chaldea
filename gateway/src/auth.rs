@@ -9,7 +9,10 @@ use chaldea_prism::grpc::{
     GRPC_STATUS_INVALID_ARGUMENT, GRPC_STATUS_RESOURCE_EXHAUSTED, GRPC_STATUS_UNAUTHENTICATED,
     GRPC_STATUS_UNAVAILABLE, percent_encode_grpc_message,
 };
-use chaldea_prism::headers::HEADER_CHALDEA_REQUEST_ID;
+use chaldea_prism::headers::{
+    HEADER_CHALDEA_REQUEST_ID, extract_consistent_api_key, extract_consistent_bearer_token,
+    extract_consistent_header_value,
+};
 use ring::digest::{SHA256, digest};
 use serde_json::json;
 
@@ -39,45 +42,10 @@ impl ErrorFormat {
 /// - Every presented `Authorization` header must be a valid `Bearer <non-empty token>`.
 /// - Every presented `x-api-key` header must be non-empty UTF-8.
 /// - Duplicate `Authorization` headers, duplicate `x-api-key` headers, or a combined
-///   `Authorization` + `x-api-key` pair must agree in constant time; any mismatch or
-///   malformed header fails closed (`None`).
+///   `Authorization` + `x-api-key` pair must agree; any mismatch or malformed header
+///   fails closed (`None`).
 pub fn extract_virtual_key_token(headers: &HeaderMap) -> Option<&str> {
-    let mut token: Option<&str> = None;
-
-    for auth_val in headers.get_all(header::AUTHORIZATION) {
-        let raw = auth_val.to_str().ok()?.trim();
-        let (scheme, tok) = raw.split_once(|c: char| c.is_ascii_whitespace())?;
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return None;
-        }
-        let tok = tok.trim();
-        if tok.is_empty() {
-            return None;
-        }
-        if let Some(prev) = token {
-            if !constant_time_eq(prev, tok) {
-                return None;
-            }
-        } else {
-            token = Some(tok);
-        }
-    }
-
-    for key_val in headers.get_all("x-api-key") {
-        let tok = key_val.to_str().ok()?.trim();
-        if tok.is_empty() {
-            return None;
-        }
-        if let Some(prev) = token {
-            if !constant_time_eq(prev, tok) {
-                return None;
-            }
-        } else {
-            token = Some(tok);
-        }
-    }
-
-    token
+    extract_consistent_api_key(headers)
 }
 
 /// Constant-time equality over fixed 32-byte SHA-256 digests so comparison timing
@@ -89,41 +57,23 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     ring::constant_time::verify_slices_are_equal(da.as_ref(), db.as_ref()).is_ok()
 }
 
-/// Verify an `Authorization: Bearer <token>` header against `expected` in constant time.
+/// Verify an `Authorization: Bearer <token>` header against `expected` in constant time,
+/// failing closed if duplicate `Authorization` headers disagree or are malformed.
 pub fn verify_bearer_token(headers: &HeaderMap, expected: &str) -> bool {
     if expected.is_empty() {
         return false;
     }
-    let Some(raw) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    let Some((scheme, token)) = raw.trim().split_once(|c: char| c.is_ascii_whitespace()) else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
-    }
-    let token = token.trim();
-    !token.is_empty() && constant_time_eq(token, expected)
+    extract_consistent_bearer_token(headers).is_some_and(|token| constant_time_eq(token, expected))
 }
 
-/// Verify an `X-Chaldea-Admin-Token` header against `expected` in constant time.
+/// Verify an `X-Chaldea-Admin-Token` header against `expected` in constant time,
+/// failing closed if duplicate `X-Chaldea-Admin-Token` headers disagree or are malformed.
 pub fn verify_admin_token(headers: &HeaderMap, expected: &str) -> bool {
     if expected.is_empty() {
         return false;
     }
-    let Some(token) = headers
-        .get("x-chaldea-admin-token")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    constant_time_eq(token, expected)
+    extract_consistent_header_value(headers, "x-chaldea-admin-token")
+        .is_some_and(|token| constant_time_eq(token, expected))
 }
 
 /// Build a gRPC Trailers-Only error response (`200 OK`, `content-type: application/grpc`,
@@ -226,7 +176,7 @@ mod tests {
     use http_body_util::BodyExt;
 
     #[test]
-    fn enforces_strict_authorization_precedence_over_x_api_key() {
+    fn enforces_fail_closed_multi_header_virtual_key_extraction() {
         // Bearer alone works.
         let mut h = HeaderMap::new();
         h.insert(
@@ -243,7 +193,7 @@ mod tests {
         );
         assert_eq!(extract_virtual_key_token(&h2), Some("tok2"));
 
-        // x-api-key works ONLY when Authorization is absent.
+        // x-api-key works alone when Authorization is absent.
         let mut h3 = HeaderMap::new();
         h3.insert("x-api-key", HeaderValue::from_static("tok3"));
         assert_eq!(extract_virtual_key_token(&h3), Some("tok3"));
@@ -325,6 +275,63 @@ mod tests {
         assert!(verify_admin_token(&h, "admin-secret"));
         assert!(!verify_admin_token(&h, "wrong"));
         assert!(!verify_admin_token(&h, ""));
+
+        // Duplicate identical headers succeed.
+        let mut dup_ok = HeaderMap::new();
+        dup_ok.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer metrics-secret"),
+        );
+        dup_ok.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("bearer metrics-secret"),
+        );
+        dup_ok.append(
+            "x-chaldea-admin-token",
+            HeaderValue::from_static("admin-secret"),
+        );
+        dup_ok.append(
+            "x-chaldea-admin-token",
+            HeaderValue::from_static(" admin-secret "),
+        );
+        assert!(verify_bearer_token(&dup_ok, "metrics-secret"));
+        assert!(verify_admin_token(&dup_ok, "admin-secret"));
+
+        // Duplicate conflicting headers fail closed even when the first matches.
+        let mut dup_conflict = HeaderMap::new();
+        dup_conflict.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer metrics-secret"),
+        );
+        dup_conflict.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer other-secret"),
+        );
+        dup_conflict.append(
+            "x-chaldea-admin-token",
+            HeaderValue::from_static("admin-secret"),
+        );
+        dup_conflict.append(
+            "x-chaldea-admin-token",
+            HeaderValue::from_static("other-admin"),
+        );
+        assert!(!verify_bearer_token(&dup_conflict, "metrics-secret"));
+        assert!(!verify_admin_token(&dup_conflict, "admin-secret"));
+
+        // Duplicate valid + malformed/empty headers fail closed.
+        let mut dup_malformed = HeaderMap::new();
+        dup_malformed.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer metrics-secret"),
+        );
+        dup_malformed.append(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        dup_malformed.append(
+            "x-chaldea-admin-token",
+            HeaderValue::from_static("admin-secret"),
+        );
+        dup_malformed.append("x-chaldea-admin-token", HeaderValue::from_static("   "));
+        assert!(!verify_bearer_token(&dup_malformed, "metrics-secret"));
+        assert!(!verify_admin_token(&dup_malformed, "admin-secret"));
     }
 
     #[tokio::test]
