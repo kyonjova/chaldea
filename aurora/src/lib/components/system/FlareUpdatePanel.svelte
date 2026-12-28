@@ -770,7 +770,7 @@
 			</div>
 		{:else}
 			<div class="flex flex-wrap items-center gap-2.5">
-				<label class="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none">
+				<label class="flex w-full min-w-0 items-center gap-1.5 sm:w-auto sm:flex-none">
 					<span class="shrink-0">One-run core:</span>
 					<input
 						type="text"
@@ -812,7 +812,7 @@
 			</div>
 			<div class="flex flex-wrap items-center gap-2.5">
 				<label
-					class="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none"
+					class="flex w-full min-w-0 items-center gap-1.5 sm:w-auto sm:flex-none"
 					title={flareUpdateActiveSettings.update_recipes
 						? 'Override hyperflare-recipes repository for this run only'
 						: 'Enable "Update hyperflare-recipes" in Fork & Branch Settings to override recipes'}
@@ -855,7 +855,7 @@
 			{#if flareUpdateActiveSettings.update_diffusion_recipes}
 				<div class="flex flex-wrap items-center gap-2.5">
 					<label
-						class="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none"
+						class="flex w-full min-w-0 items-center gap-1.5 sm:w-auto sm:flex-none"
 						title="Override hyperflare-diffusion-recipes repository for this run only"
 					>
 						<span class="shrink-0">One-run diffusion:</span>

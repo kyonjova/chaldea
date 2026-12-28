@@ -1022,55 +1022,57 @@
 						<div class="flex min-w-0 flex-col justify-between gap-3 sm:flex-row sm:items-start">
 							<!-- Group Identity & Metadata -->
 							<div class="min-w-0 flex-1 space-y-1">
-								<div class="flex flex-wrap items-center gap-2">
-									{@render pinButton(g.name)}
-									<h2 class="text-base font-bold" style="color: var(--c-text)">{g.name}</h2>
+								<div class="flex items-start justify-between gap-2">
+									<div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+										{@render pinButton(g.name)}
+										<h2 class="text-base font-bold" style="color: var(--c-text)">{g.name}</h2>
 
-									<StatusBadge
-										tone={isSleeping ? 'cyan' : isServing ? 'ok' : isRunning ? 'amber' : 'muted'}
-									>
-										{isSleeping
-											? `Sleeping${sleepLevelLabel != null ? ` L${sleepLevelLabel}` : ''}`
-											: isServing
-												? 'Serving'
-												: isRunning
-													? 'Loading'
-													: 'Stopped'}
-									</StatusBadge>
-
-									{#if isHotswapEligible}
-										<span
-											class="font-mono text-[11px]"
-											style="color: var(--c-violet)"
-											title="Listed as dormant on /v1/models and auto-loaded on demand"
+										<StatusBadge
+											tone={isSleeping ? 'cyan' : isServing ? 'ok' : isRunning ? 'amber' : 'muted'}
 										>
-											· Hotswap
-										</span>
-									{/if}
+											{isSleeping
+												? `Sleeping${sleepLevelLabel != null ? ` L${sleepLevelLabel}` : ''}`
+												: isServing
+													? 'Serving'
+													: isRunning
+														? 'Loading'
+														: 'Stopped'}
+										</StatusBadge>
 
-									{#if isRunning && !isSleeping}
-										<span
-											class="tabular font-mono text-[11px] {isBusy ? 'font-semibold' : ''}"
-											style="color: {isBusy ? 'var(--c-amber)' : 'var(--c-muted)'}"
-										>
-											· {isBusy
-												? `ACTIVE ${activeReq} req${pendingReq > 0 ? ` + ${pendingReq} q` : ''}`
-												: 'idle'}
-										</span>
-									{/if}
+										{#if isHotswapEligible}
+											<span
+												class="font-mono text-[11px]"
+												style="color: var(--c-violet)"
+												title="Listed as dormant on /v1/models and auto-loaded on demand"
+											>
+												· Hotswap
+											</span>
+										{/if}
 
-									{#if isServing && !isSleeping && live?.latest}
-										<span
-											class="tabular font-mono text-xs font-semibold"
-											style="color: var(--c-accent)"
-										>
-											· {fmtTps(live.latest.generation_tps)} tok/s
-										</span>
-									{/if}
+										{#if isRunning && !isSleeping}
+											<span
+												class="tabular font-mono text-[11px] {isBusy ? 'font-semibold' : ''}"
+												style="color: {isBusy ? 'var(--c-amber)' : 'var(--c-muted)'}"
+											>
+												· {isBusy
+													? `ACTIVE ${activeReq} req${pendingReq > 0 ? ` + ${pendingReq} q` : ''}`
+													: 'idle'}
+											</span>
+										{/if}
+
+										{#if isServing && !isSleeping && live?.latest}
+											<span
+												class="tabular font-mono text-xs font-semibold"
+												style="color: var(--c-accent)"
+											>
+												· {fmtTps(live.latest.generation_tps)} tok/s
+											</span>
+										{/if}
+									</div>
 
 									<button
 										type="button"
-										class="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] sm:min-h-7 sm:min-w-7"
+										class="inline-flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded-md transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] sm:min-h-7 sm:min-w-7"
 										style="color: {isHidden(g.name)
 											? 'var(--c-accent)'
 											: 'var(--c-muted)'}; opacity: {isHidden(g.name) ? 1 : 0.55}"

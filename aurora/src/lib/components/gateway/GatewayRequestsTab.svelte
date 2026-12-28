@@ -128,16 +128,19 @@
 			{/each}
 		</select>
 
-		<form class="relative flex items-center" onsubmit={applyModelFilter}>
+		<form
+			class="relative flex min-w-[160px] flex-1 items-center sm:min-w-0 sm:flex-none"
+			onsubmit={applyModelFilter}
+		>
 			<Search
 				class="pointer-events-none absolute left-2.5 h-3.5 w-3.5"
 				style="color: var(--c-muted)"
 			/>
 			<input
 				type="text"
-				placeholder="Model (e.g. _unknown)"
+				placeholder="Filter model…"
 				aria-label="Filter by model"
-				class="min-h-9 w-48 rounded-md border py-1 pr-2.5 pl-8 font-mono text-xs sm:w-56"
+				class="min-h-9 w-full rounded-md border py-1 pr-2.5 pl-8 font-mono text-xs sm:w-56"
 				style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 				bind:value={modelDraft}
 				onchange={commitModelFilter}

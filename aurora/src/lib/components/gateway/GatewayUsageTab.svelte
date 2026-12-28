@@ -233,11 +233,17 @@
 								class="border-b text-[11px] font-medium"
 								style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent); color: var(--c-muted)"
 							>
-								<th class="px-4 py-2 font-medium">Model</th>
-								<th class="px-3 py-2 text-right font-medium">Reqs</th>
-								<th class="px-3 py-2 text-right font-medium">Tokens</th>
-								<th class="px-3 py-2 text-right font-medium">KV Cached</th>
-								<th class="px-4 py-2 text-right font-medium">Errors</th>
+								<th class="px-2.5 py-2 font-medium sm:px-4">Model</th>
+								<th class="px-2 py-2 text-right font-medium sm:px-3">Reqs</th>
+								<th class="px-2 py-2 text-right font-medium sm:px-3">Tokens</th>
+								<th class="px-2 py-2 text-right font-medium sm:px-3">
+									<span class="sm:hidden">KV</span>
+									<span class="hidden sm:inline">KV Cached</span>
+								</th>
+								<th class="px-2.5 py-2 text-right font-medium sm:px-4">
+									<span class="sm:hidden">Err</span>
+									<span class="hidden sm:inline">Errors</span>
+								</th>
 							</tr>
 						</thead>
 						<tbody
@@ -247,23 +253,29 @@
 							{#each topModels as item (item.model)}
 								<tr>
 									<td
-										class="max-w-[200px] truncate px-4 py-2.5 font-mono font-medium"
+										class="max-w-[135px] truncate px-2.5 py-2.5 font-mono font-medium sm:max-w-[200px] sm:px-4"
 										style="color: var(--c-text)"
 										title={item.model}
 									>
 										{item.model}
 									</td>
-									<td class="tabular px-3 py-2.5 text-right" style="color: var(--c-subtext)">
+									<td
+										class="tabular px-2 py-2.5 text-right sm:px-3"
+										style="color: var(--c-subtext)"
+									>
 										{formatCount(item.requests)}
 									</td>
-									<td class="tabular px-3 py-2.5 text-right" style="color: var(--c-subtext)">
+									<td
+										class="tabular px-2 py-2.5 text-right sm:px-3"
+										style="color: var(--c-subtext)"
+									>
 										{fmtTokens(item.total_tokens)}
 									</td>
-									<td class="tabular px-3 py-2.5 text-right" style="color: var(--c-ok)">
+									<td class="tabular px-2 py-2.5 text-right sm:px-3" style="color: var(--c-ok)">
 										{fmtTokens(item.cached_tokens)}
 									</td>
 									<td
-										class="tabular px-4 py-2.5 text-right"
+										class="tabular px-2.5 py-2.5 text-right sm:px-4"
 										style="color: {item.errors > 0 ? 'var(--c-crimson)' : 'var(--c-muted)'}"
 									>
 										{formatCount(item.errors)}
@@ -301,11 +313,17 @@
 								class="border-b text-[11px] font-medium"
 								style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent); color: var(--c-muted)"
 							>
-								<th class="px-4 py-2 font-medium">Key</th>
-								<th class="px-3 py-2 text-right font-medium">Reqs</th>
-								<th class="px-3 py-2 text-right font-medium">Tokens</th>
-								<th class="px-3 py-2 text-right font-medium">KV Cached</th>
-								<th class="px-4 py-2 text-right font-medium">Errors</th>
+								<th class="px-2.5 py-2 font-medium sm:px-4">Key</th>
+								<th class="px-2 py-2 text-right font-medium sm:px-3">Reqs</th>
+								<th class="px-2 py-2 text-right font-medium sm:px-3">Tokens</th>
+								<th class="px-2 py-2 text-right font-medium sm:px-3">
+									<span class="sm:hidden">KV</span>
+									<span class="hidden sm:inline">KV Cached</span>
+								</th>
+								<th class="px-2.5 py-2 text-right font-medium sm:px-4">
+									<span class="sm:hidden">Err</span>
+									<span class="hidden sm:inline">Errors</span>
+								</th>
 							</tr>
 						</thead>
 						<tbody
@@ -314,7 +332,7 @@
 						>
 							{#each topKeys as item (item.key_id)}
 								<tr>
-									<td class="max-w-[220px] px-4 py-2.5">
+									<td class="max-w-[140px] px-2.5 py-2.5 sm:max-w-[220px] sm:px-4">
 										<div class="truncate font-medium" style="color: var(--c-text)">
 											{item.key_name ?? item.key_id}
 										</div>
@@ -324,17 +342,23 @@
 											</div>
 										{/if}
 									</td>
-									<td class="tabular px-3 py-2.5 text-right" style="color: var(--c-subtext)">
+									<td
+										class="tabular px-2 py-2.5 text-right sm:px-3"
+										style="color: var(--c-subtext)"
+									>
 										{formatCount(item.requests)}
 									</td>
-									<td class="tabular px-3 py-2.5 text-right" style="color: var(--c-subtext)">
+									<td
+										class="tabular px-2 py-2.5 text-right sm:px-3"
+										style="color: var(--c-subtext)"
+									>
 										{fmtTokens(item.total_tokens)}
 									</td>
-									<td class="tabular px-3 py-2.5 text-right" style="color: var(--c-ok)">
+									<td class="tabular px-2 py-2.5 text-right sm:px-3" style="color: var(--c-ok)">
 										{fmtTokens(item.cached_tokens)}
 									</td>
 									<td
-										class="tabular px-4 py-2.5 text-right"
+										class="tabular px-2.5 py-2.5 text-right sm:px-4"
 										style="color: {item.errors > 0 ? 'var(--c-crimson)' : 'var(--c-muted)'}"
 									>
 										{formatCount(item.errors)}

@@ -60,6 +60,12 @@
 
 	let allClusterNodes = $derived(cluster.sortedNodes.map(([n]) => n));
 
+	$effect(() => {
+		if (!relocateNode && allClusterNodes.length > 0) {
+			relocateNode = allClusterNodes[1] ?? allClusterNodes[0];
+		}
+	});
+
 	// Confirm delete modal (with live dry-run preview)
 	let deleteTarget = $state<{ dir_name: string; target: 'models' | 'cores'; label: string } | null>(null);
 	let deletePreview = $state<DeleteDryRunPreview | null>(null);
@@ -702,7 +708,7 @@
 				] as chip (chip.id)}
 					<button
 						type="button"
-						class="border-b pb-0.5 transition"
+						class="inline-flex min-h-8 items-center border-b pb-0.5 transition"
 						style="
 							border-color: {coreFilter === chip.id ? 'var(--c-accent)' : 'transparent'};
 							color: {coreFilter === chip.id ? 'var(--c-accent)' : 'var(--c-muted)'};

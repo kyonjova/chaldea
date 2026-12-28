@@ -383,32 +383,32 @@
 		class="flex flex-wrap items-center justify-between gap-3 border-b pb-2.5 text-xs"
 		style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
 	>
-		<div class="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+		<div class="flex flex-wrap items-center gap-x-4 gap-y-2">
 			{#if nodeNames.length > 1}
-				<div class="flex flex-wrap items-center gap-2.5">
+				<div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
 					<button
 						type="button"
-						class="border-b-2 pb-1 font-medium transition"
+						class="inline-flex min-h-8 items-center border-b-2 pb-1 font-medium transition"
 						style="
 							border-color: {nodeFilter === 'all' ? 'var(--c-accent)' : 'transparent'};
 							color: {nodeFilter === 'all' ? 'var(--c-accent)' : 'var(--c-muted)'};
 						"
 						onclick={() => (nodeFilter = 'all')}
 					>
-						All Nodes <span class="tabular">({liveServices.length})</span>
+						All Nodes&nbsp;<span class="tabular">({liveServices.length})</span>
 					</button>
 					{#each nodeNames as n (n)}
 						{@const count = liveServices.filter((s) => (s.node || 'controller') === n).length}
 						<button
 							type="button"
-							class="border-b-2 pb-1 font-mono font-medium transition"
+							class="inline-flex min-h-8 items-center border-b-2 pb-1 font-mono font-medium transition"
 							style="
 								border-color: {nodeFilter === n ? 'var(--c-accent)' : 'transparent'};
 								color: {nodeFilter === n ? 'var(--c-accent)' : 'var(--c-muted)'};
 							"
 							onclick={() => (nodeFilter = n)}
 						>
-							{n} <span class="tabular">({count})</span>
+							{n}&nbsp;<span class="tabular">({count})</span>
 						</button>
 					{/each}
 				</div>
@@ -419,51 +419,53 @@
 				></span>
 			{/if}
 
-			<div class="flex flex-wrap items-center gap-2.5">
-				{#each [
-					{ id: 'all', label: 'All States' },
-					{ id: 'ready', label: 'Ready' },
-					{ id: 'stopped', label: 'Stopped' }
-				] as st (st.id)}
-					<button
-						type="button"
-						class="pb-1 transition"
-						style="
-							color: {stateFilter === st.id ? 'var(--c-text)' : 'var(--c-muted)'};
-							font-weight: {stateFilter === st.id ? 600 : 400};
-						"
-						onclick={() => (stateFilter = st.id as typeof stateFilter)}
-					>
-						{st.label}
-					</button>
-				{/each}
-			</div>
+			<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+				<div class="flex flex-wrap items-center gap-2.5">
+					{#each [
+						{ id: 'all', label: 'All States' },
+						{ id: 'ready', label: 'Ready' },
+						{ id: 'stopped', label: 'Stopped' }
+					] as st (st.id)}
+						<button
+							type="button"
+							class="inline-flex min-h-8 items-center pb-1 transition"
+							style="
+								color: {stateFilter === st.id ? 'var(--c-text)' : 'var(--c-muted)'};
+								font-weight: {stateFilter === st.id ? 600 : 400};
+							"
+							onclick={() => (stateFilter = st.id as typeof stateFilter)}
+						>
+							{st.label}
+						</button>
+					{/each}
+				</div>
 
-			<span
-				class="hidden h-3.5 w-px sm:inline-block"
-				style="background: color-mix(in srgb, var(--c-border) 50%, transparent)"
-				aria-hidden="true"
-			></span>
+				<span
+					class="inline-block h-3.5 w-px"
+					style="background: color-mix(in srgb, var(--c-border) 50%, transparent)"
+					aria-hidden="true"
+				></span>
 
-			<div class="flex flex-wrap items-center gap-2.5 font-mono">
-				{#each [
-					{ id: 'all', label: 'All Kinds' },
-					{ id: 'comfy', label: 'Comfy' },
-					{ id: 'http', label: 'HTTP' },
-					{ id: 'tcp', label: 'TCP' }
-				] as kd (kd.id)}
-					<button
-						type="button"
-						class="pb-1 transition"
-						style="
-							color: {kindFilter === kd.id ? 'var(--c-text)' : 'var(--c-muted)'};
-							font-weight: {kindFilter === kd.id ? 600 : 400};
-						"
-						onclick={() => (kindFilter = kd.id as typeof kindFilter)}
-					>
-						{kd.label}
-					</button>
-				{/each}
+				<div class="flex flex-wrap items-center gap-2.5 font-mono">
+					{#each [
+						{ id: 'all', label: 'All Kinds' },
+						{ id: 'comfy', label: 'Comfy' },
+						{ id: 'http', label: 'HTTP' },
+						{ id: 'tcp', label: 'TCP' }
+					] as kd (kd.id)}
+						<button
+							type="button"
+							class="inline-flex min-h-8 items-center pb-1 transition"
+							style="
+								color: {kindFilter === kd.id ? 'var(--c-text)' : 'var(--c-muted)'};
+								font-weight: {kindFilter === kd.id ? 600 : 400};
+							"
+							onclick={() => (kindFilter = kd.id as typeof kindFilter)}
+						>
+							{kd.label}
+						</button>
+					{/each}
+				</div>
 			</div>
 		</div>
 

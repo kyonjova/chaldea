@@ -123,7 +123,7 @@
 					{#if ups.connection_state === 'ok' && (ups.estimated_load_w != null || ups.load_pct != null)}
 						<span>
 							{#if ups.estimated_load_w != null}
-								{Math.round(ups.estimated_load_w)} W{#if ups.load_pct != null} ({ups.load_pct}%){/if}
+								{Math.round(ups.estimated_load_w)} W{#if ups.load_pct != null}<span class="hidden sm:inline"> ({ups.load_pct}%)</span>{/if}
 							{:else}
 								{ups.load_pct}% UPS
 							{/if}
@@ -206,7 +206,7 @@
 				<div class="flex items-center gap-1 rounded-xl p-1 text-xs" style="background: var(--c-surface)">
 					<button
 						type="button"
-						class="rounded-lg px-2.5 py-1 font-medium transition"
+						class="min-h-8 rounded-lg px-2.5 py-1 font-medium transition"
 						style="
 							background: {nodeChartMetric === 'utilization' ? 'var(--c-surface-alt)' : 'transparent'};
 							color: {nodeChartMetric === 'utilization' ? 'var(--c-accent)' : 'var(--c-muted)'};
@@ -217,7 +217,7 @@
 					</button>
 					<button
 						type="button"
-						class="rounded-lg px-2.5 py-1 font-medium transition"
+						class="min-h-8 rounded-lg px-2.5 py-1 font-medium transition"
 						style="
 							background: {nodeChartMetric === 'temperature' ? 'var(--c-surface-alt)' : 'transparent'};
 							color: {nodeChartMetric === 'temperature' ? 'var(--c-accent)' : 'var(--c-muted)'};
@@ -232,7 +232,7 @@
 					{#each windows as w (w.sec)}
 						<button
 							type="button"
-							class="rounded-lg px-2.5 py-1 font-mono font-medium transition"
+							class="min-h-8 rounded-lg px-2.5 py-1 font-mono font-medium transition"
 							style="
 								background: {cluster.historyWindow === w.sec ? 'var(--c-surface-alt)' : 'transparent'};
 								color: {cluster.historyWindow === w.sec ? 'var(--c-accent)' : 'var(--c-muted)'};

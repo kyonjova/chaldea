@@ -66,7 +66,7 @@
 
 	<!-- Canvas-first Underline Tab Bar -->
 	<nav
-		class="flex items-center gap-5 overflow-x-auto border-b text-xs"
+		class="flex flex-wrap items-center gap-x-4 gap-y-1 border-b text-xs sm:flex-nowrap sm:gap-5 sm:overflow-x-auto"
 		style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
 		aria-label="System sections"
 	>
@@ -142,7 +142,7 @@
 	<!-- Live Fleet Node Liveness Strip (Flat Canvas Bar, operational tabs only) -->
 	{#if fleetStripNodes.length > 0 && (tab === 'maintenance' || tab === 'quiet-hours' || tab === 'doctor')}
 		<div
-			class="grid grid-cols-2 gap-x-4 gap-y-2 border-b pb-3 sm:grid-cols-4"
+			class="grid grid-cols-1 gap-x-4 gap-y-2 border-b pb-3 sm:grid-cols-2 lg:grid-cols-4"
 			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 		>
 			{#each fleetStripNodes as node (node.name)}
@@ -175,14 +175,20 @@
 						</div>
 					</div>
 					{#if node.reachable}
-						<div class="tabular shrink-0 text-right font-mono text-[10px]" style="color: var(--c-muted)">
+						<div class="tabular shrink-0 text-right font-mono text-[10px] sm:text-right" style="color: var(--c-muted)">
 							{#if node.memUsedPct != null}
-								<div>{node.memUsedPct}% RAM{#if node.util != null} · {Math.round(node.util)}% GPU{/if}</div>
+								<div>
+									{node.memUsedPct}% RAM{#if node.util != null} · {Math.round(node.util)}% GPU{/if}{#if node.temp != null}<span class="sm:hidden"> · {Math.round(node.temp)}°C</span>{/if}
+								</div>
 							{:else if node.util != null}
-								<div>{Math.round(node.util)}% GPU</div>
+								<div>
+									{Math.round(node.util)}% GPU{#if node.temp != null}<span class="sm:hidden"> · {Math.round(node.temp)}°C</span>{/if}
+								</div>
+							{:else if node.temp != null}
+								<div class="sm:hidden">{Math.round(node.temp)}°C</div>
 							{/if}
 							{#if node.temp != null}
-								<div>{Math.round(node.temp)}°C</div>
+								<div class="hidden sm:block">{Math.round(node.temp)}°C</div>
 							{/if}
 						</div>
 					{/if}

@@ -378,10 +378,35 @@ async function main() {
 		await drawerGatewayLink.click();
 		await mobilePage.getByRole('heading', { name: 'Inference Gateway', exact: true }).waitFor();
 		await assertNoHorizontalOverflow(mobilePage, 'mobile 390x844 /gateway via More drawer');
+		const gatewayTableFits = await mobilePage
+			.locator('table')
+			.first()
+			.evaluate((table) => {
+				const wrapper = table.parentElement;
+				return wrapper ? table.scrollWidth <= wrapper.clientWidth + 1 : true;
+			});
+		assert.equal(
+			gatewayTableFits,
+			true,
+			'mobile Gateway Top Models table must fit 390px without clipping Errors column'
+		);
 
 		// Navigate to /system Settings and verify the mobile jump-bar expands sections without overflow.
 		await mobilePage.goto(`${baseUrl}/system`, { waitUntil: 'networkidle' });
-		await mobilePage.getByRole('button', { name: 'Settings', exact: true }).click();
+		const recipesInput = mobilePage.getByLabel('One-run recipes:');
+		await recipesInput.waitFor({ state: 'visible' });
+		const recipesBox = await recipesInput.boundingBox();
+		assert.ok(
+			recipesBox && recipesBox.width >= 150,
+			`mobile One-run recipes input must stay usable and non-overlapping (got ${recipesBox?.width ?? 0}px)`
+		);
+		const settingsTab = mobilePage.getByRole('button', { name: 'Settings', exact: true });
+		const settingsTabBox = await settingsTab.boundingBox();
+		assert.ok(
+			settingsTabBox && settingsTabBox.x + settingsTabBox.width <= 390,
+			'mobile System Settings tab must be visible in-viewport without hidden horizontal scroll'
+		);
+		await settingsTab.click();
 		await mobilePage.getByText('Validated Uplink Settings').waitFor();
 		const jumpSelect = mobilePage.getByLabel('Jump to settings section');
 		await jumpSelect.waitFor({ state: 'visible' });

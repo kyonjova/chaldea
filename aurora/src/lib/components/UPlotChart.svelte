@@ -239,7 +239,7 @@
 			{title}
 		</h3>
 		{#if subtitle}
-			<span class="min-w-0 truncate font-mono text-[11px]" style="color: var(--c-muted)" title={subtitle}>
+			<span class="min-w-0 break-words font-mono text-[11px] sm:truncate" style="color: var(--c-muted)" title={subtitle}>
 				{subtitle}
 			</span>
 		{/if}
