@@ -384,14 +384,22 @@ class MockCluster {
 				launch.completed += 1;
 			}
 
+			const acceptedPerRound = active > 0 ? Number((1.48 + wave * 0.24).toFixed(3)) : null;
+			const plannedDepth = active > 0 ? Number((2.48 + wave * 0.34).toFixed(2)) : null;
 			const pt: GroupPoint = {
 				at,
 				prefill_tps: Number(prefillTps.toFixed(1)),
 				generation_tps: Number(genTps.toFixed(1)),
 				verify_per_second: Number(verifyPerSec.toFixed(1)),
 				reused_tps: Number(reusedTps.toFixed(1)),
-				acceptance: active > 0 ? Number((0.46 + wave * 0.08).toFixed(3)) : null,
-				depth: active > 0 ? Number((2.48 + wave * 0.34).toFixed(2)) : null,
+				acceptance: acceptedPerRound,
+				mean_toks_per_step:
+					acceptedPerRound != null ? Number((1 + acceptedPerRound).toFixed(3)) : null,
+				accept_rate:
+					acceptedPerRound != null && plannedDepth != null && plannedDepth > 0
+						? Number(Math.min(1, acceptedPerRound / plannedDepth).toFixed(3))
+						: null,
+				depth: plannedDepth,
 				active,
 				pending,
 				completed: launch.completed,
@@ -711,6 +719,8 @@ class MockCluster {
 					verify_per_second: pts.map((p) => p.verify_per_second),
 					reused_tps: pts.map((p) => p.reused_tps),
 					acceptance: pts.map((p) => p.acceptance ?? null),
+					mean_toks_per_step: pts.map((p) => p.mean_toks_per_step ?? null),
+					accept_rate: pts.map((p) => p.accept_rate ?? null),
 					depth: pts.map((p) => p.depth ?? null),
 					active: pts.map((p) => p.active),
 					pending: pts.map((p) => p.pending),

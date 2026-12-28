@@ -474,6 +474,8 @@ class ClusterStore {
 					verify_per_second: [],
 					reused_tps: [],
 					acceptance: [],
+					mean_toks_per_step: [],
+					accept_rate: [],
 					depth: [],
 					active: [],
 					pending: [],
@@ -490,6 +492,8 @@ class ClusterStore {
 			ser.verify_per_second.push(pt.verify_per_second);
 			ser.reused_tps.push(pt.reused_tps);
 			ser.acceptance.push(pt.acceptance ?? null);
+			ser.mean_toks_per_step?.push(pt.mean_toks_per_step ?? null);
+			ser.accept_rate?.push(pt.accept_rate ?? null);
 			ser.depth.push(pt.depth ?? null);
 			ser.active.push(pt.active);
 			ser.pending.push(pt.pending);
@@ -503,6 +507,8 @@ class ClusterStore {
 				ser.verify_per_second.shift();
 				ser.reused_tps.shift();
 				ser.acceptance.shift();
+				ser.mean_toks_per_step?.shift();
+				ser.accept_rate?.shift();
 				ser.depth.shift();
 				ser.active.shift();
 				ser.pending.shift();

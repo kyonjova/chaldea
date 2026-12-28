@@ -48,9 +48,17 @@ pub struct GroupPoint {
     pub verify_per_second: f64,
     /// Tokens served from the GPU prefix cache per second.
     pub reused_tps: f64,
-    /// Accepted draft tokens per draft-offering request round; null without such rounds.
+    /// Accepted draft tokens per draft-offering request round (`τ - 1`); null without such rounds.
     pub acceptance: Option<f64>,
-    /// Draft positions per progressing request round; null without such rounds.
+    /// Mean accepted tokens per draft-offering step (`τ = 1 + accepted_drafts / draft_rounds`);
+    /// null without draft-offering rounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_toks_per_step: Option<f64>,
+    /// Fraction of offered draft tokens accepted (`accepted_drafts / verification_drafts`, clamped
+    /// to `0.0..=1.0`); null without offered draft tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_rate: Option<f64>,
+    /// Planned draft positions per progressing verification round; null without such rounds.
     pub depth: Option<f64>,
     pub active: u64,
     pub pending: u64,
@@ -457,27 +465,27 @@ impl GroupHistory {
             }
         };
         let draft_rounds = counters.draft_rounds.saturating_sub(before.draft_rounds);
+        let accepted_drafts = counters
+            .accepted_drafts
+            .saturating_sub(before.accepted_drafts);
+        let verification_drafts = counters
+            .verification_drafts
+            .saturating_sub(before.verification_drafts);
         let rounds = counters
             .verification_rounds
             .saturating_sub(before.verification_rounds);
+        let acceptance = (draft_rounds > 0).then_some(accepted_drafts as f64 / draft_rounds as f64);
         let point = GroupPoint {
             at,
             prefill_tps: per_second(counters.prefill_tokens, before.prefill_tokens),
             generation_tps: per_second(counters.generated_tokens, before.generated_tokens),
             verify_per_second: per_second(counters.verify_steps, before.verify_steps),
             reused_tps: per_second(counters.reused_tokens, before.reused_tokens),
-            acceptance: (draft_rounds > 0).then(|| {
-                counters
-                    .accepted_drafts
-                    .saturating_sub(before.accepted_drafts) as f64
-                    / draft_rounds as f64
-            }),
-            depth: (rounds > 0).then(|| {
-                counters
-                    .verification_drafts
-                    .saturating_sub(before.verification_drafts) as f64
-                    / rounds as f64
-            }),
+            acceptance,
+            mean_toks_per_step: acceptance.map(|acc| 1.0 + acc),
+            accept_rate: (verification_drafts > 0)
+                .then_some((accepted_drafts as f64 / verification_drafts as f64).clamp(0.0, 1.0)),
+            depth: (rounds > 0).then_some(verification_drafts as f64 / rounds as f64),
             active: counters.active,
             pending: counters.pending,
             completed: counters.completed,
@@ -581,6 +589,8 @@ fn group_series(points: &[GroupPoint]) -> Value {
         "verify_per_second": column!(verify_per_second),
         "reused_tps": column!(reused_tps),
         "acceptance": column!(acceptance),
+        "mean_toks_per_step": column!(mean_toks_per_step),
+        "accept_rate": column!(accept_rate),
         "depth": column!(depth),
         "active": column!(active),
         "pending": column!(pending),
@@ -2149,6 +2159,11 @@ pub(crate) mod tests {
         );
         let acceptance = latest["acceptance"].as_f64().unwrap();
         assert!((acceptance - (72_371.0 - 72_313.0) / (49_315.0 - 49_281.0)).abs() < 1e-9);
+        let mean_toks_per_step = latest["mean_toks_per_step"].as_f64().unwrap();
+        assert!((mean_toks_per_step - (1.0 + acceptance)).abs() < 1e-9);
+        let accept_rate = latest["accept_rate"].as_f64().unwrap();
+        assert!((accept_rate - (72_371.0 - 72_313.0) / (100_465.0 - 100_395.0)).abs() < 1e-9);
+        assert!((0.0..=1.0).contains(&accept_rate));
         let depth = latest["depth"].as_f64().unwrap();
         assert!((depth - (100_465.0 - 100_395.0) / (61_447.0 - 61_413.0)).abs() < 1e-9);
         assert_eq!(latest["active"], 1);

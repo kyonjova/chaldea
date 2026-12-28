@@ -110,6 +110,18 @@
 		kvTotal > 0 ? Math.min(100 - kvActivePct, (kvCached / kvTotal) * 100) : 0
 	);
 	let kvUsedPct = $derived(kvTotal > 0 ? Math.round(((kvActive + kvCached) / kvTotal) * 100) : 0);
+	let mtpTau = $derived(
+		latest?.mean_toks_per_step ??
+			detail?.mean_toks_per_step ??
+			(latest?.acceptance != null ? 1 + latest.acceptance : null)
+	);
+	let mtpAcceptRate = $derived(latest?.accept_rate ?? detail?.mtp_accept_rate ?? null);
+	let mtpActive = $derived(
+		(latest?.verify_per_second ?? 0) > 0 ||
+			mtpTau != null ||
+			mtpAcceptRate != null ||
+			(detail?.draft_rounds ?? 0) > 0
+	);
 
 	function fmtLatencySec(sec?: number | null): string {
 		if (sec == null || !Number.isFinite(sec) || sec < 0) return '—';
@@ -530,8 +542,14 @@
 				<dd class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
 					{#if isPureDiffusion && detail?.model?.steps}
 						{detail.model.steps.default} steps ({detail.model.steps.min}–{detail.model.steps.max})
+					{:else if mtpTau != null}
+						τ={mtpTau.toFixed(2)}{#if mtpAcceptRate != null}
+							· acc {(Math.min(1, Math.max(0, mtpAcceptRate)) * 100).toFixed(
+								0
+							)}%{:else if latest?.depth != null}
+							· d={latest.depth.toFixed(2)}{/if}
 					{:else if latest?.depth != null}
-						τ={latest.depth.toFixed(2)} · acc {((latest.acceptance ?? 0) * 100).toFixed(0)}%
+						depth {latest.depth.toFixed(2)}
 					{:else if latest?.first_response_median_seconds != null}
 						TTFT {(latest.first_response_median_seconds * 1000).toFixed(0)}ms
 					{:else}
@@ -733,6 +751,39 @@
 									</div>
 								</div>
 							{/each}
+						</div>
+					{:else if mtpActive}
+						<div class="mt-2 space-y-1">
+							<div
+								class="tabular flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs"
+								style="color: var(--c-subtext)"
+							>
+								{#if mtpTau != null}
+									<span>
+										τ=<strong style="color: var(--c-text)">{mtpTau.toFixed(2)}</strong> tok/step
+									</span>
+								{/if}
+								{#if mtpAcceptRate != null}
+									<span style="color: var(--c-muted)">·</span>
+									<span>
+										accept
+										<strong style="color: var(--c-ok)">
+											{(Math.min(1, Math.max(0, mtpAcceptRate)) * 100).toFixed(1)}%
+										</strong>
+									</span>
+								{/if}
+								{#if latest?.depth != null}
+									<span style="color: var(--c-muted)">·</span>
+									<span>planned depth {latest.depth.toFixed(2)}</span>
+								{/if}
+							</div>
+							<p class="text-[11px]" style="color: var(--c-muted)">
+								{#if detail == null}
+									Per-depth breakdown (d1–dN) and ms/step require rank-0 Prometheus /metrics.
+								{:else}
+									Per-depth breakdown appears once depth-labeled draft counters advance.
+								{/if}
+							</p>
 						</div>
 					{:else}
 						<p class="mt-2 text-xs" style="color: var(--c-muted)">

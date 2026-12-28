@@ -227,6 +227,9 @@ export interface FlareDetail {
 	process_open_fds?: number | null;
 	process_max_fds?: number | null;
 	mtp_depths?: MtpDepthStat[];
+	mtp_accept_rate?: number | null;
+	mean_toks_per_step?: number | null;
+	draft_rounds?: number;
 	speculative_draft_tokens?: number | null;
 	swapped_requests?: number;
 	finish_reasons?: Record<string, number>;
@@ -244,6 +247,8 @@ export interface GroupPoint {
 	verify_per_second: number;
 	reused_tps: number;
 	acceptance?: number | null;
+	mean_toks_per_step?: number | null;
+	accept_rate?: number | null;
 	depth?: number | null;
 	active: number;
 	pending: number;
@@ -267,6 +272,8 @@ export interface GroupSeries {
 	verify_per_second: number[];
 	reused_tps: number[];
 	acceptance: (number | null)[];
+	mean_toks_per_step?: (number | null)[];
+	accept_rate?: (number | null)[];
 	depth: (number | null)[];
 	active: number[];
 	pending: number[];

@@ -458,7 +458,9 @@ impl OrbitWire {
                 let rank0_name = running_rank0
                     .or_else(|| spec.nodes.first().map(String::as_str))
                     .or_else(|| loaded.nodes.first().map(|n| n.name.as_str()));
-                let port = extract_port(&spec.rank_zero).unwrap_or(8000);
+                let port = extract_port(&spec.rank_zero)
+                    .or_else(|| extract_port(&spec.serving))
+                    .unwrap_or(8000);
                 let url = rank0_name.map(|h| format!("http://{h}:{port}"));
                 Saved {
                     name: spec.name.clone(),
@@ -721,7 +723,7 @@ fn extract_served_model_name(args: &[String]) -> Option<String> {
 fn extract_port(args: &[String]) -> Option<u16> {
     let mut found = None;
     for (i, arg) in args.iter().enumerate() {
-        if arg == "--port"
+        if (arg == "--port" || arg == "-p")
             && let Some(p) = args.get(i + 1).and_then(|v| v.parse::<u16>().ok())
         {
             found = Some(p);

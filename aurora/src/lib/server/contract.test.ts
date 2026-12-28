@@ -201,6 +201,8 @@ test('contract: GET /api/metrics matches Uplink history, request_metrics, series
 		'verify_per_second',
 		'reused_tps',
 		'acceptance',
+		'mean_toks_per_step',
+		'accept_rate',
 		'depth',
 		'active',
 		'pending',
@@ -208,7 +210,19 @@ test('contract: GET /api/metrics matches Uplink history, request_metrics, series
 		'kv_cached_tokens',
 		'first_response_median_seconds'
 	] as const) {
-		assert.equal(ds41f.series[col].length, gLen, `group series.${col} length mismatch`);
+		assert.equal(ds41f.series[col]?.length, gLen, `group series.${col} length mismatch`);
+	}
+	if (ds41f.latest?.accept_rate != null) {
+		assert.ok(
+			ds41f.latest.accept_rate >= 0 && ds41f.latest.accept_rate <= 1,
+			`accept_rate must be in [0, 1], got ${ds41f.latest.accept_rate}`
+		);
+	}
+	if (ds41f.latest?.mean_toks_per_step != null) {
+		assert.ok(
+			ds41f.latest.mean_toks_per_step >= 1,
+			`mean_toks_per_step must be >= 1, got ${ds41f.latest.mean_toks_per_step}`
+		);
 	}
 
 	// UPS live + series

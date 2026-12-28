@@ -1224,27 +1224,44 @@ fn push_flare_mtp_rows(t: &Theme, grp: &LiveGroupView, body: &mut Vec<String>) {
             ));
         }
     } else if let Some(p) = latest
-        && (p.acceptance.is_some() || p.depth.is_some())
+        && (p.mean_toks_per_step.is_some()
+            || p.accept_rate.is_some()
+            || p.acceptance.is_some()
+            || p.depth.is_some())
     {
+        let tau = p
+            .mean_toks_per_step
+            .or_else(|| p.acceptance.map(|v| 1.0 + v))
+            .map(|v| format!("{v:.2} tok/step"))
+            .unwrap_or_else(|| "--".to_owned());
         let acc = p
-            .acceptance
-            .map(|v| format!("{v:.2} acc/rnd"))
+            .accept_rate
+            .map(|v| format!("{:.1}% accept", v * 100.0))
+            .or_else(|| p.acceptance.map(|v| format!("{v:.2} acc/rnd")))
             .unwrap_or_else(|| "--".to_owned());
         let depth = p
             .depth
-            .map(|v| format!("{v:.2} depth"))
-            .unwrap_or_else(|| "--".to_owned());
+            .map(|v| {
+                format!(
+                    " {}·{} {}{v:.2} depth{}",
+                    fg(t.sep),
+                    RESET,
+                    fg(t.muted),
+                    RESET
+                )
+            })
+            .unwrap_or_default();
         body.push(format!(
-            "{}{}MTP  {} {}{}{acc}{} {}·{} {}{}{depth}{}",
+            "{}{}MTP  {} {}{}{tau}{} {}·{} {}{}{acc}{}{depth}",
             fg(t.subtext),
             BOLD,
             RESET,
-            fg(t.ok),
+            fg(t.violet),
             BOLD,
             RESET,
             fg(t.sep),
             RESET,
-            fg(t.violet),
+            fg(t.ok),
             BOLD,
             RESET
         ));

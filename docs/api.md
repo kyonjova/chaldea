@@ -486,7 +486,7 @@ Response (`201 Created`):
 
 ### Server-Sent Events (SSE) Formats
 
-- **`GET /api/metrics/stream`**: `event: sample` — JSON live snapshot (`cluster`, `at`, `groups`, `nodes`, optional `comfy`, `services`, and `ups: { live }`, matching `GET /api/metrics` without `series`; `ups.live` is sent on the initial frame and refreshed on each 1 Hz Flare metrics tick).
+- **`GET /api/metrics/stream`**: `event: sample` — JSON live snapshot (`cluster`, `at`, `groups`, `nodes`, optional `comfy`, `services`, and `ups: { live }`, matching `GET /api/metrics` without `series`; `ups.live` is sent on the initial frame and refreshed on each 1 Hz Flare metrics tick). Each group `latest` point (and `series` column set) reports `acceptance` (`accepted_drafts / draft_rounds`), `mean_toks_per_step` (`τ = 1 + acceptance`), `accept_rate` (`accepted_drafts / verification_drafts`, clamped to `[0, 1]`), and `depth` (`verification_drafts / verification_rounds`).
 - **`GET /api/operation/stream`** & **`GET /api/benchmark/stream`**:
   ```text
   event: state

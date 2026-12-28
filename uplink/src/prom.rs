@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::flare::Flare;
 use crate::metrics::Store;
 
-const HTTP_TIMEOUT: Duration = Duration::from_millis(800);
+const HTTP_TIMEOUT: Duration = Duration::from_millis(2500);
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MODELS_TTL: Duration = Duration::from_secs(15);
 
@@ -582,9 +582,15 @@ pub fn format_host_header(host: &str, port: u16) -> String {
 
 const MAX_PROM_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-async fn http_get(host: &str, port: u16, path: &str, timeout: Duration) -> Option<String> {
+async fn http_get(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    timeout: Duration,
+) -> Option<String> {
     let host_hdr = format_host_header(host, port);
-    let url = format!("http://{host_hdr}{path}");
+    let url = format!("{scheme}://{host_hdr}{path}");
     tokio::time::timeout(timeout, async {
         let resp = crate::http::no_redirect_client()
             .get(&url)
@@ -1470,12 +1476,13 @@ impl Scraper {
             );
             let d_off = off_cur - off_prev;
             let d_acc = acc_cur - acc_prev;
+            if off_cur <= 0.0 {
+                continue;
+            }
             let (rate, live) = if !self.prev_labeled.is_empty() && d_off >= 3.0 && d_acc >= 0.0 {
                 ((d_acc / d_off).clamp(0.0, 1.0) as f32, true)
-            } else if off_cur > 0.0 {
-                ((acc_cur / off_cur).clamp(0.0, 1.0) as f32, false)
             } else {
-                (0.0, false)
+                ((acc_cur / off_cur).clamp(0.0, 1.0) as f32, false)
             };
             mtp_depths.push(MtpDepthStat {
                 depth: d,
@@ -1652,7 +1659,8 @@ impl Scraper {
             process_open_fds: gauge_u64("process_open_fds"),
             process_max_fds: gauge_u64("process_max_fds"),
             mtp_depths,
-            mtp_accept_rate: (ver_drafts > 0.0).then_some(acc_drafts / ver_drafts),
+            mtp_accept_rate: (ver_drafts > 0.0)
+                .then_some((acc_drafts / ver_drafts).clamp(0.0, 1.0)),
             mean_toks_per_step: (draft_rounds > 0.0).then_some(1.0 + acc_drafts / draft_rounds),
             draft_rounds: draft_rounds as u64,
             speculative_draft_tokens,
@@ -1677,6 +1685,11 @@ impl Scraper {
         url: &str,
         orbit_addrs: &HashMap<String, String>,
     ) -> Option<FlareDetail> {
+        let scheme = if url.trim_start().starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
         let (raw_host, port) = parse_http_url(url)?;
         let host = if raw_host != "127.0.0.1" && raw_host != "localhost" {
             orbit_addrs.get(&raw_host).cloned().unwrap_or(raw_host)
@@ -1688,7 +1701,7 @@ impl Scraper {
             .last_models
             .is_none_or(|t| now.duration_since(t) >= MODELS_TTL)
         {
-            if let Some(body) = http_get(&host, port, "/v1/models", HTTP_TIMEOUT).await {
+            if let Some(body) = http_get(scheme, &host, port, "/v1/models", HTTP_TIMEOUT).await {
                 let parsed = parse_models_json(&body);
                 if !parsed.id.is_empty() || self.model.id.is_empty() {
                     self.model = parsed;
@@ -1696,7 +1709,7 @@ impl Scraper {
             }
             self.last_models = Some(now);
         }
-        let prom_text = http_get(&host, port, "/metrics", HTTP_TIMEOUT).await?;
+        let prom_text = http_get(scheme, &host, port, "/metrics", HTTP_TIMEOUT).await?;
         self.compute_detail(url, self.model.clone(), &prom_text)
     }
 
@@ -1721,6 +1734,7 @@ pub async fn supervise(
     let mut last_ls: Option<Instant> = None;
     let mut orbit_addrs: HashMap<String, String> = HashMap::new();
     let mut last_orbit_reload: Option<Instant> = None;
+    let mut last_warn: HashMap<String, Instant> = HashMap::new();
 
     loop {
         let serving = store.serving_launches();
@@ -1797,7 +1811,19 @@ pub async fn supervise(
                 scraper.reset(&launch, url);
             }
             if let Some(detail) = scraper.poll_url_with_addrs(url, &orbit_addrs).await {
+                last_warn.remove(&name);
                 store.set_group_detail(&name, &launch, detail);
+            } else if last_warn
+                .get(&name)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+            {
+                last_warn.insert(name.clone(), Instant::now());
+                tracing::warn!(
+                    group = %name,
+                    url = %url,
+                    timeout_ms = HTTP_TIMEOUT.as_millis() as u64,
+                    "rank-0 Prometheus /metrics scrape returned no detail"
+                );
             }
         }
 
@@ -2554,5 +2580,34 @@ flare_time_to_first_token_seconds_bucket{le=\"+Inf\"} 10
         assert!(!t2v.accepts_video());
         assert!(t2v.produces_video());
         assert_eq!(t2v.litellm_mode(), "video_generation");
+    }
+
+    #[test]
+    fn mtp_depths_skip_zero_offered_rows_and_parse_source_mtp_labels() {
+        let mut scraper = Scraper::default();
+        let prom = "\
+flare_accepted_draft_tokens_total 117
+flare_verification_draft_tokens_total 200
+flare_draft_request_rounds_total 100
+flare_speculative_draft_tokens 3
+flare_speculative_drafts_total{depth=\"1\",source=\"mtp\",outcome=\"offered\"} 100
+flare_speculative_drafts_total{depth=\"1\",source=\"mtp\",outcome=\"accepted\"} 78
+flare_speculative_drafts_total{depth=\"2\",source=\"mtp\",outcome=\"offered\"} 100
+flare_speculative_drafts_total{depth=\"2\",source=\"mtp\",outcome=\"accepted\"} 39
+flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"offered\"} 0
+flare_speculative_drafts_total{depth=\"3\",source=\"mtp\",outcome=\"accepted\"} 0
+flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"offered\"} 0
+flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"accepted\"} 0
+";
+        let detail = scraper
+            .compute_detail("http://192.0.2.10:8000", ModelMetadata::default(), prom)
+            .expect("detail");
+        assert_eq!(detail.mtp_depths.len(), 2);
+        assert_eq!(detail.mtp_depths[0].depth, 1);
+        assert!((detail.mtp_depths[0].rate - 0.78).abs() < 1e-6);
+        assert_eq!(detail.mtp_depths[1].depth, 2);
+        assert!((detail.mtp_depths[1].rate - 0.39).abs() < 1e-6);
+        assert!((detail.mtp_accept_rate.unwrap() - 0.585).abs() < 1e-6);
+        assert!((detail.mean_toks_per_step.unwrap() - 2.17).abs() < 1e-6);
     }
 }
