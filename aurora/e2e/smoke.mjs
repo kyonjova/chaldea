@@ -357,6 +357,14 @@ async function main() {
 					box && box.width >= 250,
 					`mobile FlareHeroCard title should stack full-width instead of squeezing beside action buttons (got ${box?.width ?? 0}px)`
 				);
+				const nodeName = mobilePage.locator('section.cockpit-card h3').first();
+				await nodeName.waitFor({ state: 'visible' });
+				const nodeClipped = await nodeName.evaluate((el) => el.scrollWidth > el.clientWidth);
+				assert.equal(
+					nodeClipped,
+					false,
+					'mobile NodeCard hostname must not truncate on 390px viewport'
+				);
 			}
 		}
 
