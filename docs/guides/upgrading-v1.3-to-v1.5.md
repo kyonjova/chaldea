@@ -92,10 +92,10 @@ Review these four changes before upgrading:
 
 ## 3. Step 1 — Back Up Existing State
 
-Take a validated snapshot on `spark-0` before touching binaries or containers:
+Take a validated `.tar.gz` backup archive on `spark-0` before touching binaries or containers:
 
 ```sh
-chaldea backup --out ~/chaldea-backup-v1.3
+chaldea backup -o ~/chaldea-backup-v1.3.tar.gz
 ```
 
 If you run Aurora via Docker Compose, also back up your Aurora volume or
@@ -216,10 +216,15 @@ AURORA_INFERENCE_PORT=3001
 | `CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS` | `30` | Days to retain detailed `request_logs` rows (`0` disables pruning; `usage_hourly` is retained) |
 | `CHALDEA_GATEWAY_MAX_BODY_BYTES` | `33554432` (32 MiB) | Maximum buffered HTTP request body size on `:3001` |
 | `CHALDEA_GATEWAY_CA_CERT` | `NODE_EXTRA_CA_CERTS` | Custom PEM CA bundle for HTTPS `UPLINK_INFERENCE_URL` |
-| `CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS` | `25` | Graceful drain window for in-flight HTTP/gRPC streams on `SIGTERM` |
+| `CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS` | `25` | Graceful drain window for in-flight HTTP/gRPC streams on `SIGTERM` (also controls Aurora's parent shutdown wait for the child process) |
+| `SHUTDOWN_TIMEOUT` | `30` | Aurora `:3000` HTTP/SSE graceful drain timeout in seconds on `SIGTERM` |
 
 *(Legacy `AURORA_GATEWAY_*` and `AURORA_METRICS_TOKEN` names are accepted as
-fallbacks when the `CHALDEA_GATEWAY_*` equivalents are unset.)*
+fallbacks when the `CHALDEA_GATEWAY_*` equivalents are unset. In Docker Compose,
+keep `stop_grace_period` higher than both `SHUTDOWN_TIMEOUT` and
+`CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS` — the shipped `aurora/docker-compose.yml`
+sets `stop_grace_period: 40s` — so Docker does not `SIGKILL` Aurora before
+in-flight streams and SQLite WAL checkpoints complete.)*
 
 Restart Aurora (`docker compose up -d`), then confirm `:3001` is healthy:
 
@@ -284,8 +289,9 @@ all `v0.8.0` features degrade gracefully. Once your Sparks run HyperFlare
 ## 8. Step 6 — Backups & Post-Upgrade Verification
 
 With `v1.5.0`, back up both sides independently:
-- **Controller (`spark-0`):** `chaldea backup --out <dir>` (Uplink config,
-  saved groups, services, credentials).
+- **Controller (`spark-0`):** `chaldea backup -o <archive.tar.gz>` (`.tar.gz`
+  archive of Uplink config, saved groups, services, and credentials; `--output`
+  is accepted as the long form).
 - **Aurora host:** `chaldea-gateway backup --data-dir <data-dir> --out <dir>`
   (online WAL-safe snapshot of `gateway.db`, `gateway-logs.db`,
   `gateway-audit.jsonl`, `PRAGMA integrity_check`, and SHA-256 `manifest.json`;

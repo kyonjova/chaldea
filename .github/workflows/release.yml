@@ -137,7 +137,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: uplink-${{ matrix.arch }}
+          name: rust-binaries-${{ matrix.arch }}
           path: dist/out/*
           if-no-files-found: error
 
@@ -160,7 +160,7 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: uplink-*
+          pattern: rust-binaries-*
           path: release-assets
           merge-multiple: true
 

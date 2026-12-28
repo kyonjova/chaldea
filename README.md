@@ -30,10 +30,10 @@ the fleet on UPS battery events; and keep every node updated safely.
   accounting, `CHALDEA_GATEWAY_MODEL_PREFIX` rewriting, hourly usage rollups,
   cursor-paginated request logs, optional `:3001/metrics` Prometheus endpoint,
   and online WAL-safe `chaldea-gateway backup`.
-- **`crates/chaldea-prism/`** — Pure protocol library (`bytes`, `http`, `serde`,
-  `serde_json` only; zero async runtime or database dependencies) shared by
-  `uplink/` and `gateway/` for SSE/JSON usage extraction, gRPC framing, and
-  model-ID prefix rewriting.
+- **`crates/chaldea-prism/`** — Pure protocol library (`http` and `serde` only,
+  with `serde_json` as a dev-dependency; zero async runtime or database
+  dependencies) shared by `uplink/` and `gateway/` for header classification,
+  proto3 wire inspection, gRPC framing, and multipart model rewriting.
 - **`aurora/`** — Responsive desktop & mobile web dashboard (**2.3 MiB**
   production `adapter-node` bundle stripped of source maps / **4.6 MiB** with
   source maps; SvelteKit + Tailwind CSS v4 + uPlot, multi-arch `linux/arm64` +
@@ -42,7 +42,8 @@ the fleet on UPS battery events; and keep every node updated safely.
   `UPLINK_INFERENCE_URL` is configured). Includes first-run single-admin auth,
   `/gateway` virtual-key/usage/request-log management, dry-run confirmation
   previews, stacked parallel Ignition build cards, Down Fleet bar, and optional
-  server-side NUT UPS power controls. **136 Aurora tests passing.**
+  server-side NUT UPS power controls. Covered by unit, mock-contract,
+  supervision, and Playwright browser smoke suites (`pnpm --dir aurora test`).
 
 ---
 
@@ -234,7 +235,7 @@ To try `chaldea top` without a cluster, run `chaldea top --demo`.
 | Uplink daemon RSS — active (`VmRSS` / `RssAnon`) | 11.7 MiB / 1.5 MiB (5 threads) | Measured single run (`11,936 kB` / `1,540 kB`), 2 SSE subscribers + 2 Hz API polling |
 | Uplink daemon RSS — 4-Spark GB10 ring, 1 h history | ~20–28 MiB steady-state RSS | Estimated from 1 h ring capacity + `RssFile` (**unmeasured on Spark hardware**) |
 | Aurora production bundle (`aurora/build`) | 2.3 MiB stripped / 4.6 MiB with `.map` | Measured `pnpm --dir aurora build` (`2,444,957 B` Docker image / `4,872,016 B` total) |
-| Automated tests (`crates/chaldea-prism` + `gateway` + `uplink` + `aurora`) | 490+ Rust workspace + 136 Aurora tests | Workspace Rust tests via `cargo test --workspace --locked`; Aurora measured via `pnpm --dir aurora test` |
+| Automated test suites (`crates/chaldea-prism`, `gateway`, `uplink`, `aurora`) | Rust workspace + Aurora Node & Playwright suites | Verify with `cargo test --workspace --locked`, `pnpm --dir aurora test`, and `pnpm --dir aurora test:e2e` |
 
 ### Hardware Verification Status
 

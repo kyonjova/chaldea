@@ -107,6 +107,9 @@ See [`.env.example`](.env.example) for a complete, ready-to-copy template.
 | `CHALDEA_GATEWAY_METRICS_TOKEN` | *(empty — disabled)* | Optional Bearer token enabling Prometheus scraping at internal `GET :3001/metrics` |
 | `CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS` | `30` | Request log retention window in days (`0` disables pruning); also accepts legacy `AURORA_GATEWAY_REQUEST_RETENTION_DAYS` |
 | `CHALDEA_GATEWAY_MAX_BODY_BYTES` | `33554432` | Max buffered HTTP request body size in bytes (`32 MiB`) on `:3001` |
+| `CHALDEA_GATEWAY_CA_CERT` | `NODE_EXTRA_CA_CERTS` | Custom PEM CA bundle path for HTTPS `UPLINK_INFERENCE_URL` |
+| `CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS` | `25` | Graceful drain window in seconds for in-flight gateway HTTP/gRPC streams on `SIGTERM` |
+| `SHUTDOWN_TIMEOUT` | `30` | Graceful drain timeout in seconds for Aurora `:3000` HTTP/SSE connections on `SIGTERM` (keep Docker `stop_grace_period` higher than both drain windows) |
 | `AURORA_NUT_HOST` | *(empty — disabled)* | Optional NUT `upsd` host IP (e.g. Raspberry Pi) for offline UPS status, **Wake Fleet**, and **Graceful Power-Cycle** |
 | `AURORA_NUT_PORT` | `3493` | NUT `upsd` TCP port |
 | `AURORA_NUT_UPS` | `cyberpower` | NUT UPS identifier (from `ups.conf`) |

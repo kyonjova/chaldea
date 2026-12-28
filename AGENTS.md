@@ -6,7 +6,7 @@ agents working in this repository.
 ## Repository Layout
 
 - **`Cargo.toml` / `Cargo.lock`** — Root virtual Rust 2024 workspace (`resolver = "3"`) managing `crates/chaldea-prism`, `uplink`, and `gateway`, plus shared workspace dependencies and `[profile.release]`.
-- **`crates/chaldea-prism/`** — Pure protocol library (`chaldea-prism`) shared by Uplink and Gateway (`bytes`, `http`, `serde`, `serde_json` only; zero async runtime or database dependencies).
+- **`crates/chaldea-prism/`** — Pure protocol library (`chaldea-prism`) shared by Uplink and Gateway (`http` and `serde` only, plus `serde_json` dev-dependency; zero async runtime or database dependencies) for header classification, proto3 wire inspection, gRPC framing, and multipart model rewriting.
 - **`gateway/`** — Standalone Rust inference gateway crate (`chaldea-gateway` binary and `chaldea_gateway` library) backed by bundled `rusqlite`.
 - **`uplink/`** — Rust 2024 crate (`chaldea-uplink` package, `chaldea` binary; never depends on `rusqlite` or `libsqlite3-sys`):
   - `src/api/` — Axum HTTP/SSE control & telemetry server (`:7575`, explicit route scope table via `define_protected_routes!`).
