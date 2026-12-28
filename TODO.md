@@ -388,6 +388,23 @@ multi-model Spark coexistence and prepared core rebuilds.
       admin-authorized Chaldea operations MCP server, to measure protocol,
       session, and SSRF scope before committing MCP to a release.
 - [ ] **Prepared core rebuild (`ignition rebuild`, Flare `v0.7.10` / `#1278`)**
+- [ ] **HyperFlare `v0.8.0` follow-ons** (`uplink/src/openai/responses.rs`,
+      `uplink/src/services.rs`, `uplink/src/prom.rs`, `uplink/src/catalog/`):
+      - **Multi-replica Codex Remote Compaction V2 affinity (`#1518`):** pin
+        `cmp_<hex>` compaction item IDs alongside `resp_*` IDs in Uplink's
+        `/v1/responses` affinity map so stateless turns replaying
+        `flare-compaction-v1:` envelopes land on the replica holding the
+        matching process-local HMAC key.
+      - **Managed `flare selene` service auth (`#1422`, `#1515`):** add
+        first-class `flare selene` (`flare cache-server`) service template
+        support with `0600`-staged `--auth-token-file` and mTLS
+        (`--tls-client-ca` / `--tls-cert` / `--tls-key`) flags.
+      - **Same-host disaggregated prefill/decode (`#1513`):** add optional
+        multi-GPU P/D launch templates and scrape `selene_handoff_*` /
+        `selene_ephemeral_*` Prometheus metrics.
+      - **Ignition `--compile-gpus` (`#1390`):** expose optional local
+        multi-GPU compile shard list in the Ignition advanced options panel
+        (single-host multi-GPU only).
       (`uplink/src/catalog/`, `aurora/src/lib/components/catalog/CoresTab.svelte`):
       expose a single-host **Rebuild Core** action for signed payload cores
       carrying `PreparedWeightCatalog` so operators can re-target serving-profile

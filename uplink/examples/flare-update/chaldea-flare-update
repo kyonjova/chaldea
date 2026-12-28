@@ -280,12 +280,12 @@ case "$phase" in
     cargo build --locked --release --manifest-path "$CORE_ABS/flare-cli/Cargo.toml"
 
     if [ "$BUILD_SELENE" = "1" ]; then
-      if [ -f "$CORE_ABS/selene-manager/Cargo.toml" ]; then
-        echo "[flare-update] === Building selene-manager (shared target dir) ==="
+      if [ -f "$CORE_ABS/selene-manager/src/main.rs" ]; then
+        echo "[flare-update] === Building legacy standalone selene-manager (shared target dir) ==="
         cargo build --locked --release --manifest-path "$CORE_ABS/selene-manager/Cargo.toml" \
           --target-dir "$CORE_ABS/flare-cli/target"
       else
-        echo "[flare-update] selene-manager/Cargo.toml not found; skipping selene build"
+        echo "[flare-update] selene CLI is built into flare (\`flare selene\`); skipping standalone selene-manager build"
       fi
     fi
 
@@ -337,9 +337,15 @@ case "$phase" in
     fi
 
     if [ "$BUILD_SELENE" = "1" ]; then
-      if [ -x "$SELENE_BIN" ]; then
+      if [ -f "$CORE_ABS/selene-manager/src/main.rs" ] && [ -x "$SELENE_BIN" ]; then
         echo "[flare-update] === Installing ~/.local/bin/selene ==="
         ln -sfn "$SELENE_BIN" "$HOME/.local/bin/selene"
+      elif [ ! -f "$CORE_ABS/selene-manager/src/main.rs" ]; then
+        # HyperFlare v0.8.0+ folds selene into `flare selene`; remove any stale symlink into this checkout.
+        if [ -L "$HOME/.local/bin/selene" ] && [ "$(readlink "$HOME/.local/bin/selene" 2>/dev/null || true)" = "$SELENE_BIN" ]; then
+          rm -f "$HOME/.local/bin/selene"
+        fi
+        echo "[flare-update] selene CLI is built into ~/.local/bin/flare (\`flare selene\`)"
       else
         echo "[flare-update] warning: selene binary not found at $SELENE_BIN; skipping symlink"
       fi
@@ -444,8 +450,12 @@ EOF
 
     selene_state="skipped"
     if [ "$BUILD_SELENE" = "1" ]; then
-      if [ -x "$HOME/.local/bin/selene" ]; then
+      if [ ! -f "$CORE_ABS/selene-manager/src/main.rs" ] && [ -x "$HOME/.local/bin/flare" ] && "$HOME/.local/bin/flare" selene --help >/dev/null 2>&1; then
+        selene_state="builtin"
+      elif [ -x "$HOME/.local/bin/selene" ]; then
         selene_state="installed"
+      elif [ -x "$HOME/.local/bin/flare" ] && "$HOME/.local/bin/flare" selene --help >/dev/null 2>&1; then
+        selene_state="builtin"
       else
         selene_state="missing"
       fi

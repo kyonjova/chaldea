@@ -79,6 +79,12 @@ pub struct ModelMetadata {
     pub video_i2v: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steps: Option<DiffusionSteps>,
+    /// Output vector dimension for stateless `GraphOperation::ENCODE` embedding cores (v0.8.0+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_dim: Option<u64>,
+    /// Output score dimension for stateless `GraphOperation::ENCODE` rerank cores (v0.8.0+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_dim: Option<u64>,
 }
 
 fn split_modality_arrow(arrow: &str) -> Option<(Vec<String>, Vec<String>)> {
@@ -136,12 +142,34 @@ impl ModelMetadata {
     }
 
     /// True when the core serves text generation. Legacy LLM cores predating HyperFlare `#952`
-    /// omit `output_modalities`, `architecture.modality`, and `video_variants`, so genuinely
-    /// empty defaults to text-producing without misclassifying diffusion or video cores.
+    /// omit `output_modalities`, `architecture.modality`, `video_variants`, and encode dimensions,
+    /// so genuinely empty defaults to text-producing without misclassifying diffusion, video, or
+    /// stateless encoder cores.
     pub fn produces_text(&self) -> bool {
         let outputs = self.effective_outputs();
-        (outputs.is_empty() && self.video_variants.is_empty())
+        (outputs.is_empty()
+            && self.video_variants.is_empty()
+            && self.embedding_dim.is_none()
+            && self.score_dim.is_none())
             || outputs.iter().any(|m| m == "text")
+    }
+
+    /// True when the core serves dense embeddings via `/v1/embeddings` (HyperFlare v0.8.0+ `#1525`).
+    pub fn serves_embeddings(&self) -> bool {
+        self.embedding_dim.is_some()
+            || self
+                .effective_outputs()
+                .iter()
+                .any(|m| m == "embedding" || m == "embeddings")
+    }
+
+    /// True when the core serves cross-encoder reranking via `/v1/rerank` and `/rerank` (HyperFlare v0.8.0+ `#1525`).
+    pub fn serves_rerank(&self) -> bool {
+        self.score_dim.is_some()
+            || self
+                .effective_outputs()
+                .iter()
+                .any(|m| m == "rerank" || m == "score")
     }
 
     /// True when the core produces images (`DiffusionRuntime` or `OmniDiffusion`).
@@ -231,6 +259,10 @@ impl ModelMetadata {
             "video_generation"
         } else if self.produces_audio_speech() {
             "audio_speech"
+        } else if self.serves_embeddings() {
+            "embedding"
+        } else if self.serves_rerank() {
+            "rerank"
         } else {
             "chat"
         }
@@ -258,8 +290,23 @@ impl ModelMetadata {
             out.push("/v1/audio/speech");
             out.push("/v1/audio/voices");
         }
+        if self.serves_embeddings() {
+            out.push("/v1/embeddings");
+        }
+        if self.serves_rerank() {
+            out.push("/v1/rerank");
+            out.push("/rerank");
+        }
         out
     }
+}
+
+/// Stateless ENCODE (embeddings / rerank) telemetry scraped from Helios `/metrics` (v0.8.0+ `#1525`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EncodeDetail {
+    pub embeddings_total: u64,
+    pub rerank_total: u64,
+    pub encode_launches: u64,
 }
 
 /// Diffusion request & graph launch telemetry scraped from Helios `/metrics`.
@@ -457,6 +504,9 @@ pub struct FlareDetail {
     /// Populated automatically for pure-diffusion and multimodal omni cores (`#952`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diffusion: Option<DiffusionDetail>,
+    /// Populated automatically for stateless ENCODE cores (`/v1/embeddings`, `/v1/rerank`; v0.8.0+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode: Option<EncodeDetail>,
     /// Populated automatically when HyperFlare v0.7.7+ exposes vLLM-parity request histograms
     /// and pressure counters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -723,6 +773,16 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
             max: u32::try_from(s.get("max")?.as_u64()?).ok()?,
         })
     });
+    let embedding_dim = flare
+        .and_then(|f| f.get("embedding_dim"))
+        .or_else(|| item.get("embedding_dim"))
+        .and_then(Value::as_u64)
+        .filter(|&d| d > 0);
+    let score_dim = flare
+        .and_then(|f| f.get("score_dim"))
+        .or_else(|| item.get("score_dim"))
+        .and_then(Value::as_u64)
+        .filter(|&d| d > 0);
     ModelMetadata {
         id: item
             .get("id")
@@ -749,6 +809,8 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
         default_video_seconds,
         video_i2v,
         steps,
+        embedding_dim,
+        score_dim,
     }
 }
 
@@ -1573,6 +1635,20 @@ impl Scraper {
                 denoise_launches,
                 decode_launches,
             });
+        let embeddings_total =
+            sum_labeled(&lb, "flare_http_requests_total", &[("api", "embeddings")]) as u64;
+        let rerank_total =
+            sum_labeled(&lb, "flare_http_requests_total", &[("api", "rerank")]) as u64;
+        let encode_graph_launches =
+            sum_labeled(&lb, "flare_graph_launches_total", &[("kind", "encode")]) as u64;
+        let has_encode_activity =
+            embeddings_total > 0 || rerank_total > 0 || encode_graph_launches > 0;
+        let encode = (model.serves_embeddings() || model.serves_rerank() || has_encode_activity)
+            .then_some(EncodeDetail {
+                embeddings_total,
+                rerank_total,
+                encode_launches: encode_graph_launches,
+            });
 
         let swapped_requests = sc
             .get("flare_swapped_requests")
@@ -1671,6 +1747,7 @@ impl Scraper {
             engram,
             kv_codec,
             diffusion,
+            encode,
             request_metrics,
         };
 
@@ -2609,5 +2686,57 @@ flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"accepted\"}
         assert!((detail.mtp_depths[1].rate - 0.39).abs() < 1e-6);
         assert!((detail.mtp_accept_rate.unwrap() - 0.585).abs() < 1e-6);
         assert!((detail.mean_toks_per_step.unwrap() - 2.17).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_v080_encode_embeddings_and_rerank_capabilities_and_metrics() {
+        let embed_json = r#"{
+            "data": [{
+                "id": "BAAI/bge-m3",
+                "max_model_len": 8192,
+                "flare": {
+                    "embedding_dim": 1024
+                }
+            }]
+        }"#;
+        let embed = parse_models_json(embed_json);
+        assert_eq!(embed.embedding_dim, Some(1024));
+        assert_eq!(embed.score_dim, None);
+        assert!(embed.serves_embeddings());
+        assert!(!embed.serves_rerank());
+        assert!(!embed.produces_text());
+        assert_eq!(embed.litellm_mode(), "embedding");
+        assert_eq!(embed.supported_endpoints(), vec!["/v1/embeddings"]);
+
+        let rerank_json = r#"{
+            "data": [{
+                "id": "BAAI/bge-reranker-v2-m3",
+                "max_model_len": 8192,
+                "flare": {
+                    "score_dim": 1
+                }
+            }]
+        }"#;
+        let rerank = parse_models_json(rerank_json);
+        assert_eq!(rerank.score_dim, Some(1));
+        assert!(rerank.serves_rerank());
+        assert!(!rerank.serves_embeddings());
+        assert!(!rerank.produces_text());
+        assert_eq!(rerank.litellm_mode(), "rerank");
+        assert_eq!(rerank.supported_endpoints(), vec!["/v1/rerank", "/rerank"]);
+
+        let mut scraper = Scraper::default();
+        let prom = "\
+flare_http_requests_total{api=\"embeddings\"} 42
+flare_http_requests_total{api=\"rerank\"} 7
+flare_graph_launches_total{kind=\"encode\"} 49
+";
+        let detail = scraper
+            .compute_detail("http://192.0.2.10:8000", embed, prom)
+            .expect("detail");
+        let enc = detail.encode.expect("encode detail");
+        assert_eq!(enc.embeddings_total, 42);
+        assert_eq!(enc.rerank_total, 7);
+        assert_eq!(enc.encode_launches, 49);
     }
 }

@@ -124,6 +124,7 @@ pub fn build_proxy_router(state: Arc<ProxyState>) -> Router {
         .route("/model/info", get(handle_http_proxy))
         .route("/tokenize", post(handle_http_proxy))
         .route("/v1/tokenize", post(handle_http_proxy))
+        .route("/rerank", post(handle_http_proxy))
         .route("/v1/{*path}", any(handle_http_proxy))
         .route(
             "/flare.continuations.v1.ContinuationService/{method}",
@@ -306,6 +307,8 @@ fn classify_http_route(path: &str) -> HttpRouteMeta {
             HttpRouteMeta::json("/v1/completions", "openai").sse(SseProtocol::OpenAiCompletions)
         }
         "/v1/embeddings" => HttpRouteMeta::json("/v1/embeddings", "openai"),
+        "/v1/rerank" => HttpRouteMeta::json("/v1/rerank", "openai"),
+        "/rerank" => HttpRouteMeta::json("/rerank", "openai"),
         "/v1/responses" => {
             HttpRouteMeta::json("/v1/responses", "responses").sse(SseProtocol::OpenAiResponses)
         }
@@ -1330,6 +1333,8 @@ mod tests {
         assert_eq!(classify_http_route("/models/foo").endpoint, "/models/{id}");
         assert_eq!(classify_http_route("/tokenize").endpoint, "/tokenize");
         assert_eq!(classify_http_route("/v1/tokenize").endpoint, "/tokenize");
+        assert_eq!(classify_http_route("/v1/rerank").endpoint, "/v1/rerank");
+        assert_eq!(classify_http_route("/rerank").endpoint, "/rerank");
         assert_eq!(
             classify_http_route("/v1/tokenize").upstream_path_override,
             Some("/tokenize")

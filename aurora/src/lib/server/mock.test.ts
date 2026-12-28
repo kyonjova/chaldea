@@ -1540,7 +1540,7 @@ test('mock /api/cluster and /api/metrics include Orbit NodeAgentInfo on reachabl
 	assert.ok(clusterBody.nodes.length >= 4);
 	for (const node of clusterBody.nodes) {
 		assert.ok(node.agent, `${node.name} must expose Orbit agent telemetry`);
-		assert.equal(node.agent.cli_version, '0.7.11');
+		assert.equal(node.agent.cli_version, '0.8.0');
 		assert.equal(node.agent.os, 'linux');
 		assert.equal(node.agent.arch, 'aarch64');
 		assert.equal(node.agent.instance_id, `inst-${node.name}`);
@@ -1553,7 +1553,7 @@ test('mock /api/cluster and /api/metrics include Orbit NodeAgentInfo on reachabl
 	const metricsBody = (await metricsRes.json()) as {
 		nodes: Record<string, { agent?: { cli_version?: string; roce_transport: boolean } }>;
 	};
-	assert.equal(metricsBody.nodes['spark-0']?.agent?.cli_version, '0.7.11');
+	assert.equal(metricsBody.nodes['spark-0']?.agent?.cli_version, '0.8.0');
 	assert.equal(metricsBody.nodes['spark-0']?.agent?.roce_transport, true);
 });
 

@@ -558,7 +558,7 @@ async fn precheck_release_self_update(
 
     if !unsupported.is_empty() {
         return Err(MaintError::Conflict(format!(
-            "cannot run release-channel update: node(s) {} report self_update=false (pre-v0.7.11 flare-agent) — run a one-time `flare agent install` on those nodes or switch the update channel to `source`",
+            "cannot run release-channel update: node(s) {} report self_update=false (pre-v0.8.0 flare-agent) — run a one-time `flare agent install` on those nodes or switch the update channel to `source`",
             unsupported.join(", ")
         )));
     }

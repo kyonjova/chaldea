@@ -85,7 +85,7 @@ export function formatAgentTooltip(agent?: NodeAgentInfo | null): string {
 		lines.push(`Platform: ${[agent.os, agent.arch].filter(Boolean).join('/')}`);
 	}
 	lines.push(`RoCE transport: ${agent.roce_transport ? 'enabled' : 'disabled'}`);
-	lines.push(`Self-update: ${agent.self_update ? 'supported' : 'unsupported (pre-v0.7.11)'}`);
+	lines.push(`Self-update: ${agent.self_update ? 'supported' : 'unsupported (pre-v0.8.0)'}`);
 	if (agent.instance_id) lines.push(`Instance ID: ${agent.instance_id}`);
 	return lines.join('\n');
 }

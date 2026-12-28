@@ -554,11 +554,13 @@
 					Upgrades <code class="font-mono">flare</code> and
 					<code class="font-mono">flare-agent</code>
 					across the cluster atomically via <code class="font-mono">flare orbit update</code> over
-					Orbit wire (requires HyperFlare v0.7.11+ agents with
+					Orbit wire (requires HyperFlare v0.8.0+ agents with
 					<code class="font-mono">self_update</code>).
 				{:else}
 					Pins one commit SHA across all Sparks, compiles <code class="font-mono">flare</code>
-					{#if flareUpdateActiveSettings.build_selene}+ <code class="font-mono">selene</code>{/if}
+					{#if flareUpdateActiveSettings.build_selene}(includes <code class="font-mono">
+							flare selene
+						</code> on v0.8.0+){/if}
 					{#if flareUpdateActiveSettings.update_recipes}+ <code class="font-mono">
 							hyperflare-recipes
 						</code>
@@ -747,7 +749,7 @@
 					<span class="shrink-0">Target version:</span>
 					<input
 						type="text"
-						placeholder={flareUpdateActiveSettings.target_version || 'e.g. v0.7.11 (optional)'}
+						placeholder={flareUpdateActiveSettings.target_version || 'e.g. v0.8.0 (optional)'}
 						bind:value={flareTargetVersionOverride}
 						class="w-44 rounded-md border px-2 py-1 font-mono text-xs"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
@@ -958,7 +960,7 @@
 					<span style="color: var(--c-muted)">Default Target Version (Release)</span>
 					<input
 						type="text"
-						placeholder="latest (e.g. v0.7.11)"
+						placeholder="latest (e.g. v0.8.0)"
 						value={flareUpdateDraft.target_version ?? ''}
 						oninput={(e) => {
 							const v = (e.currentTarget as HTMLInputElement).value;
@@ -1072,13 +1074,16 @@
 						/>
 						<span>Enabled</span>
 					</label>
-					<label class="flex cursor-pointer items-center gap-1.5 select-none">
+					<label
+						class="flex cursor-pointer items-center gap-1.5 select-none"
+						title="Built into `flare selene` on HyperFlare v0.8.0+; compiles standalone selene-manager on older checkouts"
+					>
 						<input
 							type="checkbox"
 							bind:checked={flareUpdateDraft.build_selene}
 							class="accent-[var(--c-cyan)]"
 						/>
-						<span>Build selene-manager</span>
+						<span>Verify / build Selene</span>
 					</label>
 					<label class="flex cursor-pointer items-center gap-1.5 select-none">
 						<input

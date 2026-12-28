@@ -223,7 +223,7 @@
 			<AlertBanner
 				tone="warn"
 				title="Hub search unavailable on installed HyperFlare"
-				message={result.reason ?? 'Requires HyperFlare v0.7.11+'}
+				message={result.reason ?? 'Requires HyperFlare v0.8.0+'}
 				autoHideMs={0}
 			/>
 		{:else if loading && !result}

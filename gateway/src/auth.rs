@@ -33,27 +33,51 @@ impl ErrorFormat {
     }
 }
 
-/// Extract a virtual-key token from incoming request headers with strict `Authorization`
-/// precedence:
-/// - If an `Authorization` header is present at all (even malformed or empty), authenticate
-///   strictly against `Bearer <non-empty token>` and NEVER fall back to `x-api-key`.
-/// - Only inspect `x-api-key` when the `Authorization` header is completely absent.
+/// Extract a virtual-key token from incoming request headers with fail-closed
+/// multi-header consistency (matching HyperFlare v0.8.0 `#1384`):
+/// - Accepts `Authorization: Bearer <token>` and/or `x-api-key: <token>` across all routes.
+/// - Every presented `Authorization` header must be a valid `Bearer <non-empty token>`.
+/// - Every presented `x-api-key` header must be non-empty UTF-8.
+/// - Duplicate `Authorization` headers, duplicate `x-api-key` headers, or a combined
+///   `Authorization` + `x-api-key` pair must agree in constant time; any mismatch or
+///   malformed header fails closed (`None`).
 pub fn extract_virtual_key_token(headers: &HeaderMap) -> Option<&str> {
-    if let Some(auth_val) = headers.get(header::AUTHORIZATION) {
+    let mut token: Option<&str> = None;
+
+    for auth_val in headers.get_all(header::AUTHORIZATION) {
         let raw = auth_val.to_str().ok()?.trim();
-        let (scheme, token) = raw.split_once(|c: char| c.is_ascii_whitespace())?;
+        let (scheme, tok) = raw.split_once(|c: char| c.is_ascii_whitespace())?;
         if !scheme.eq_ignore_ascii_case("bearer") {
             return None;
         }
-        let token = token.trim();
-        return (!token.is_empty()).then_some(token);
+        let tok = tok.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        if let Some(prev) = token {
+            if !constant_time_eq(prev, tok) {
+                return None;
+            }
+        } else {
+            token = Some(tok);
+        }
     }
 
-    headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    for key_val in headers.get_all("x-api-key") {
+        let tok = key_val.to_str().ok()?.trim();
+        if tok.is_empty() {
+            return None;
+        }
+        if let Some(prev) = token {
+            if !constant_time_eq(prev, tok) {
+                return None;
+            }
+        } else {
+            token = Some(tok);
+        }
+    }
+
+    token
 }
 
 /// Constant-time equality over fixed 32-byte SHA-256 digests so comparison timing
@@ -239,14 +263,49 @@ mod tests {
             );
         }
 
-        // Valid Authorization beats x-api-key even if x-api-key is also present.
-        let mut h_both = HeaderMap::new();
-        h_both.insert(
+        // Matching Authorization + x-api-key pair succeeds.
+        let mut h_match = HeaderMap::new();
+        h_match.insert(
             header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer bad-bearer"),
+            HeaderValue::from_static("Bearer shared-tok"),
         );
-        h_both.insert("x-api-key", HeaderValue::from_static("good-x-api-key"));
-        assert_eq!(extract_virtual_key_token(&h_both), Some("bad-bearer"));
+        h_match.insert("x-api-key", HeaderValue::from_static("shared-tok"));
+        assert_eq!(extract_virtual_key_token(&h_match), Some("shared-tok"));
+
+        // Mismatched Authorization + x-api-key pair fails closed (#1384).
+        let mut h_mismatch = HeaderMap::new();
+        h_mismatch.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-a"),
+        );
+        h_mismatch.insert("x-api-key", HeaderValue::from_static("tok-b"));
+        assert_eq!(extract_virtual_key_token(&h_mismatch), None);
+
+        // Duplicate conflicting Authorization or x-api-key headers fail closed (#1384).
+        let mut h_dup_auth = HeaderMap::new();
+        h_dup_auth.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-a"),
+        );
+        h_dup_auth.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-b"),
+        );
+        assert_eq!(extract_virtual_key_token(&h_dup_auth), None);
+
+        let mut h_dup_xkey = HeaderMap::new();
+        h_dup_xkey.append("x-api-key", HeaderValue::from_static("tok-a"));
+        h_dup_xkey.append("x-api-key", HeaderValue::from_static("tok-b"));
+        assert_eq!(extract_virtual_key_token(&h_dup_xkey), None);
+
+        // Valid Authorization with empty x-api-key fails closed (#1384).
+        let mut h_empty_xkey = HeaderMap::new();
+        h_empty_xkey.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-a"),
+        );
+        h_empty_xkey.insert("x-api-key", HeaderValue::from_static("   "));
+        assert_eq!(extract_virtual_key_token(&h_empty_xkey), None);
     }
 
     #[test]

@@ -276,7 +276,7 @@ impl CatalogModelsSearchResponse {
     pub fn unsupported() -> Self {
         Self {
             supported: false,
-            reason: Some("requires HyperFlare v0.7.11+".to_owned()),
+            reason: Some("requires HyperFlare v0.8.0+".to_owned()),
             query: None,
             platform: None,
             single_gpu_only: None,

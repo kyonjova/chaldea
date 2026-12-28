@@ -931,7 +931,10 @@ fn configure_flare_update(
             "  Core checkout directory on Sparks",
             crate::flare_update::DEFAULT_CORE_DIR,
         )?;
-        let build_selene = prompt_yes_no("  Also build & install selene-manager?", true)?;
+        let build_selene = prompt_yes_no(
+            "  Verify/build Selene (built into `flare selene` on v0.8.0+; standalone on older checkouts)?",
+            true,
+        )?;
         let install_agent = prompt_yes_no(
             "  Run `flare agent install` after all builds succeed?",
             true,

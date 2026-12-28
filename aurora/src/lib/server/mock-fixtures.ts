@@ -754,7 +754,7 @@ export function createInitialMockQuietHours(): QuietHoursConfig {
 	};
 }
 
-export function createMockNodeAgent(nodeName: string, cliVersion = '0.7.11'): NodeAgentInfo {
+export function createMockNodeAgent(nodeName: string, cliVersion = '0.8.0'): NodeAgentInfo {
 	return {
 		cli_version: cliVersion,
 		os: 'linux',

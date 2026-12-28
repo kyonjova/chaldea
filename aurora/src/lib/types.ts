@@ -152,6 +152,12 @@ export interface DiffusionDetail {
 	decode_launches: number;
 }
 
+export interface EncodeDetail {
+	embeddings_total: number;
+	rerank_total: number;
+	encode_launches: number;
+}
+
 export interface HistogramSummary {
 	count: number;
 	sum: number;
@@ -205,6 +211,8 @@ export interface FlareDetail {
 		default_video_seconds?: string | null;
 		video_i2v?: boolean;
 		steps?: DiffusionSteps | null;
+		embedding_dim?: number | null;
+		score_dim?: number | null;
 	};
 	max_concurrency?: number | null;
 	cancelled: number;
@@ -237,6 +245,7 @@ export interface FlareDetail {
 	engram?: EngramDetail | null;
 	kv_codec?: KvCodecDetail | null;
 	diffusion?: DiffusionDetail | null;
+	encode?: EncodeDetail | null;
 	request_metrics?: RequestMetricsDetail | null;
 }
 

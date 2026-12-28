@@ -3436,7 +3436,7 @@ async fn catalog_models_search_enforces_hardware_defaults_guards_flag_injection_
     .await;
     assert_eq!(st, StatusCode::OK, "{old_resp}");
     assert_eq!(old_resp["supported"], false);
-    assert_eq!(old_resp["reason"], "requires HyperFlare v0.7.11+");
+    assert_eq!(old_resp["reason"], "requires HyperFlare v0.8.0+");
     assert_eq!(old_resp["models"], json!([]));
 
     // 5. Real subprocess failure (network/hub error) returns 502 Bad Gateway (NEVER masked as supported: false).

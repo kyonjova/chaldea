@@ -208,7 +208,7 @@ class MockCluster {
 	private quietHoursLastEvent: string | null = null;
 	private quietHoursLastError: string | null = null;
 	private flareUpdateSeq = 1;
-	private flareReleaseVersion = '0.7.11';
+	private flareReleaseVersion = '0.8.0';
 	private flareUpdateConfig: FlareUpdateSettings = createInitialMockFlareUpdateConfig();
 	private currentFlareUpdate: FlareUpdateJob | null = null;
 	private lastFlareParity: FlareParityReport | null = null;
@@ -4342,8 +4342,8 @@ class MockCluster {
 					recipes_sha: this.flareUpdateConfig.update_recipes && inScope ? '4b2e91d' : 'skipped',
 					diffusion_recipes_sha:
 						this.flareUpdateConfig.update_diffusion_recipes && inScope ? '84dc2b0' : 'skipped',
-					flare_version: 'flare 0.4.0 (a8f4c21)',
-					selene_status: this.flareUpdateConfig.build_selene ? 'installed' : 'skipped',
+					flare_version: 'flare 0.8.0 (a8f4c21)',
+					selene_status: this.flareUpdateConfig.build_selene ? 'builtin' : 'skipped',
 					agent_state: 'active'
 				};
 			}
@@ -5196,7 +5196,7 @@ class MockCluster {
 		if (!match) {
 			return {
 				ok: false,
-				error: `invalid target_version '${trimmed}' (expected semver tag like v0.7.11)`
+				error: `invalid target_version '${trimmed}' (expected semver tag like v0.8.0)`
 			};
 		}
 		const suffix = match[3];
@@ -5210,7 +5210,7 @@ class MockCluster {
 		) {
 			return {
 				ok: false,
-				error: `invalid target_version '${trimmed}' (expected semver tag like v0.7.11)`
+				error: `invalid target_version '${trimmed}' (expected semver tag like v0.8.0)`
 			};
 		}
 		return { ok: true, value: trimmed };
@@ -5219,7 +5219,7 @@ class MockCluster {
 	private async runMockFlareUpdate(job: FlareUpdateJob) {
 		if (job.target.channel === 'release') {
 			const tag = job.target.target_version;
-			const nextVer = (tag ?? '0.7.11').replace(/^v/i, '');
+			const nextVer = (tag ?? '0.8.0').replace(/^v/i, '');
 			await new Promise((r) => setTimeout(r, 150));
 			if (this.flareUpdateCancelRequested) {
 				job.state = 'cancelled';
@@ -5373,8 +5373,8 @@ class MockCluster {
 				core_branch: job.target.core_branch,
 				recipes_sha: job.target.update_recipes && inScope ? recSha : 'skipped',
 				diffusion_recipes_sha: job.target.update_diffusion_recipes && inScope ? diffSha : 'skipped',
-				flare_version: `flare 0.4.0 (${coreSha})`,
-				selene_status: job.target.build_selene ? 'installed' : 'skipped',
+				flare_version: `flare 0.8.0 (${coreSha})`,
+				selene_status: job.target.build_selene ? 'builtin' : 'skipped',
 				agent_state: 'active'
 			};
 			job.nodes[n].parity = p;

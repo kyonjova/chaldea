@@ -232,7 +232,7 @@
 						</td>
 						<td
 							class="px-3 py-1.5"
-							style="color: {p?.selene_status === 'installed'
+							style="color: {p?.selene_status === 'installed' || p?.selene_status === 'builtin'
 								? 'var(--c-ok)'
 								: p?.selene_status === 'skipped'
 									? 'var(--c-muted)'

@@ -1000,8 +1000,11 @@ pub(super) async fn write_and_read_upstream_head(
 /// reverse-proxy prefix but drops a trailing `/v1` from the base path, because vLLM/Helios serve
 /// it beside `/v1`, not under it.
 pub(super) fn upstream_request_target(base_path: &str, incoming_pq: &str) -> String {
-    let root_tokenize = incoming_pq == "/tokenize" || incoming_pq.starts_with("/tokenize?");
-    if root_tokenize {
+    let root_path = incoming_pq == "/tokenize"
+        || incoming_pq.starts_with("/tokenize?")
+        || incoming_pq == "/rerank"
+        || incoming_pq.starts_with("/rerank?");
+    if root_path {
         let root = base_path.strip_suffix("/v1").unwrap_or(base_path);
         return format!("{root}{incoming_pq}");
     }

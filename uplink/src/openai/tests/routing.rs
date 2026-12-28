@@ -2017,3 +2017,268 @@ async fn model_info_exposes_supports_video_input_without_video_generation_confus
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn encode_models_advertise_capabilities_and_route_rerank_endpoints() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_a = seen.clone();
+    let seen_b = seen.clone();
+    let upstream = Router::new()
+        .route(
+            "/v1/rerank",
+            post(move || {
+                let seen_a = seen_a.clone();
+                async move {
+                    seen_a.lock().unwrap().push("/v1/rerank".into());
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"results":[{"index":0,"relevance_score":0.97}]}"#,
+                        ))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/rerank",
+            post(move || {
+                let seen_b = seen_b.clone();
+                async move {
+                    seen_b.lock().unwrap().push("/rerank".into());
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"results":[{"index":0,"relevance_score":0.97}]}"#,
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+    let mock_url = format!("http://{addr}");
+
+    let (app, dir) = make_test_app(
+        "encode-rt",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_002_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![
+                make_sample_group("embed-grp", "embed-1", "BAAI/bge-m3", 0, 0),
+                make_sample_group("rerank-grp", "rerank-1", "BAAI/bge-reranker-v2-m3", 0, 0),
+            ],
+            agent: None,
+        }],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "embed-grp",
+        "embed-1",
+        FlareDetail {
+            url: mock_url.clone(),
+            model: ModelMetadata {
+                id: "BAAI/bge-m3".into(),
+                max_model_len: Some(8192),
+                embedding_dim: Some(1024),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "rerank-grp",
+        "rerank-1",
+        FlareDetail {
+            url: mock_url,
+            model: ModelMetadata {
+                id: "BAAI/bge-reranker-v2-m3".into(),
+                max_model_len: Some(8192),
+                score_dim: Some(1),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    assert_eq!(upstream_request_target("/v1", "/rerank"), "/rerank");
+    assert_eq!(
+        upstream_request_target("/proxy/v1", "/rerank?top_n=3"),
+        "/proxy/rerank?top_n=3"
+    );
+
+    // 1. /v1/models emits flare.embedding_dim and flare.score_dim.
+    let models_resp = router(app.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(models_resp.status(), StatusCode::OK);
+    let models_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(models_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let models = models_body["data"].as_array().unwrap();
+    let emb_m = models.iter().find(|m| m["id"] == "BAAI/bge-m3").unwrap();
+    assert_eq!(emb_m["flare"]["embedding_dim"], 1024);
+    let rrk_m = models
+        .iter()
+        .find(|m| m["id"] == "BAAI/bge-reranker-v2-m3")
+        .unwrap();
+    assert_eq!(rrk_m["flare"]["score_dim"], 1);
+
+    // 2. /v1/model/info advertises embedding / rerank modes and endpoints.
+    let info_resp = router(app.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/model/info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info_resp.status(), StatusCode::OK);
+    let info_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(info_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let entries = info_body["data"].as_array().unwrap();
+    let emb_info = entries
+        .iter()
+        .find(|e| e["model_name"] == "BAAI/bge-m3")
+        .unwrap();
+    assert_eq!(emb_info["model_info"]["mode"], "embedding");
+    assert_eq!(emb_info["model_info"]["embedding_dim"], 1024);
+    assert_eq!(emb_info["model_info"]["max_input_tokens"], 8192);
+    assert_eq!(
+        emb_info["model_info"]["supported_endpoints"],
+        json!(["/v1/embeddings"])
+    );
+    let rrk_info = entries
+        .iter()
+        .find(|e| e["model_name"] == "BAAI/bge-reranker-v2-m3")
+        .unwrap();
+    assert_eq!(rrk_info["model_info"]["mode"], "rerank");
+    assert_eq!(rrk_info["model_info"]["score_dim"], 1);
+    assert_eq!(
+        rrk_info["model_info"]["supported_endpoints"],
+        json!(["/v1/rerank", "/rerank"])
+    );
+
+    // 3. Both POST /v1/rerank and POST /rerank forward cleanly to the owning group.
+    for path in ["/v1/rerank", "/rerank"] {
+        let resp = router(app.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"BAAI/bge-reranker-v2-m3","query":"q","documents":["a","b"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path={path}");
+    }
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.as_slice(), &["/v1/rerank", "/rerank"]);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn openai_router_dual_and_duplicate_credential_headers_fail_closed() {
+    let (app, dir) = make_test_app(
+        "auth-1384",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: true,
+            api_keys: vec!["sk-secret-key".into()],
+            ..OpenAiRouterConfig::default()
+        },
+    );
+
+    // Matching Authorization + x-api-key succeeds.
+    let ok = router(app.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .header("authorization", "Bearer sk-secret-key")
+                .header("x-api-key", "sk-secret-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // Mismatched Authorization + x-api-key fails closed with 401.
+    let mismatch = router(app.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .header("authorization", "Bearer sk-secret-key")
+                .header("x-api-key", "sk-wrong")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), StatusCode::UNAUTHORIZED);
+
+    // Malformed Authorization with valid x-api-key fails closed with 401.
+    let bad_auth = router(app.clone())
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .header("authorization", "Basic dXNlcjpwYXNz")
+                .header("x-api-key", "sk-secret-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_auth.status(), StatusCode::UNAUTHORIZED);
+
+    // Duplicate conflicting x-api-key headers fail closed with 401.
+    let dup_xkey = router(app)
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .header("x-api-key", "sk-secret-key")
+                .header("x-api-key", "sk-other")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_xkey.status(), StatusCode::UNAUTHORIZED);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

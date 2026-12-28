@@ -3,7 +3,7 @@
 Step-by-step migration guide for clusters running Chaldea `v1.3.x` (or `v1.4.0`)
 upgrading to `v1.5.0`. Covers every breaking path/runtime change, new
 environment variables, the new `:3001` inference gateway cutover, HyperFlare
-`v0.7.9`–`v0.7.11` capabilities, and verification checks.
+`v0.7.9`–`v0.8.0` capabilities, and verification checks.
 
 ---
 
@@ -53,7 +53,7 @@ environment variables, the new `:3001` inference gateway cutover, HyperFlare
   - **Graceful Standby upgrade:** Existing Aurora deployments without
     `UPLINK_INFERENCE_URL` boot `:3000` normally without binding `:3001` or
     opening SQLite until you opt in.
-- **HyperFlare `v0.7.11+` integrations:**
+- **HyperFlare `v0.8.0+` integrations:**
   - **Orbit `Hello` live telemetry:** Per-node `cli_version`, `roce_transport`,
     `os`/`arch`, `instance_id`, and `self_update` capability streamed over the
     Orbit wire with zero SSH.
@@ -254,26 +254,30 @@ Full Nginx and Caddy templates are in [docs/gateways.md](../gateways.md).
 
 ---
 
-## 7. Step 5 — Optional HyperFlare `v0.7.11+` Feature Setup
+## 7. Step 5 — Optional HyperFlare `v0.8.0+` Feature Setup
 
 No extra configuration is required to stay on HyperFlare `v0.7.9`/`v0.7.10` —
-all `v0.7.11` features degrade gracefully. Once your Sparks run HyperFlare
-`v0.7.11+`:
+all `v0.8.0` features degrade gracefully. Once your Sparks run HyperFlare
+`v0.8.0+`:
 
 1. **Live Orbit `Hello` telemetry:** Automatically populates per-node
    `cli_version`, `roce_transport`, and `instance_id` on Overview (`NodeCard`)
    and System -> Fleet Parity with zero SSH.
 2. **Switch Fleet HyperFlare Updates to `Release Binary` channel:**
-   - Perform one final upgrade to `v0.7.11+` (via `Source Build` or
+   - Perform one final upgrade to `v0.8.0+` (via `Source Build` or
      `flare agent install`) so every Spark agent advertises `self_update = true`.
    - In Aurora **System -> Maintenance -> HyperFlare Updates**, switch Channel
-     to **Release Binary** (optionally pinning a target tag like `v0.7.11`).
-     Note that `selene` and `hyperflare-recipes` / `heliopause` remain on the
-     `Source Build` channel.
+     to **Release Binary** (optionally pinning a target tag like `v0.8.0`).
+     `flare selene` is built directly into the `flare` binary on `v0.8.0+`,
+     while `hyperflare-recipes` / `heliopause` remain on `Source Build`.
 3. **Catalog Hub Search:** Open **Catalog -> Cores -> Search Hub** to query
    Hugging Face models filtered to your cluster's detected GPU platform, TP
    degree, and topology (`flare models search --json`), then inspect or
    download in one click.
+4. **Stateless `ENCODE` cores (`/v1/embeddings`, `/v1/rerank`, `/rerank`):**
+   Embedding and rerank FLARE cores are automatically discovered on `/v1/models`
+   and `/v1/model/info` (`embedding_dim` / `score_dim`) and routed through both
+   Uplink `:7979` and Gateway `:3001`.
 
 ---
 

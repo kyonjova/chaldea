@@ -97,7 +97,7 @@ pub struct FlareUpdateConfig {
     pub enabled: bool,
     /// Delivery channel: `"source"` (git build, default) or `"release"` (`flare orbit update`).
     pub channel: FlareUpdateChannel,
-    /// Optional pinned release tag/version when `channel == "release"` (e.g. `"v0.7.11"`).
+    /// Optional pinned release tag/version when `channel == "release"` (e.g. `"v0.8.0"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_version: Option<String>,
     /// Optional command override for `chaldea-flare-update` (configurable only in `uplink.toml`,
@@ -109,7 +109,7 @@ pub struct FlareUpdateConfig {
     pub core_repo_url: String,
     /// Default git branch to build (e.g. `"main"` or `"develop"`).
     pub core_branch: String,
-    /// Also build and install `selene-manager` sharing `flare-cli/target`.
+    /// Verify `flare selene` availability (built into `flare` on v0.8.0+; compiles standalone `selene-manager` on older checkouts).
     pub build_selene: bool,
     /// Run `flare agent install` after all Sparks finish building.
     pub install_agent: bool,
@@ -396,13 +396,13 @@ pub fn validate_target_version(raw: &str) -> Result<String, String> {
         }
         if i == start {
             return Err(format!(
-                "invalid target_version '{trimmed}' (expected semver tag like v0.7.11)"
+                "invalid target_version '{trimmed}' (expected semver tag like v0.8.0)"
             ));
         }
         if part < 2 {
             if bytes.get(i) != Some(&b'.') {
                 return Err(format!(
-                    "invalid target_version '{trimmed}' (expected semver tag like v0.7.11)"
+                    "invalid target_version '{trimmed}' (expected semver tag like v0.8.0)"
                 ));
             }
             i += 1;
@@ -411,7 +411,7 @@ pub fn validate_target_version(raw: &str) -> Result<String, String> {
     if i < bytes.len() {
         if !matches!(bytes[i], b'.' | b'-') {
             return Err(format!(
-                "invalid target_version '{trimmed}' (expected semver tag like v0.7.11)"
+                "invalid target_version '{trimmed}' (expected semver tag like v0.8.0)"
             ));
         }
         let suffix = &body[i + 1..];
@@ -426,7 +426,7 @@ pub fn validate_target_version(raw: &str) -> Result<String, String> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
         {
             return Err(format!(
-                "invalid target_version '{trimmed}' (expected semver tag like v0.7.11)"
+                "invalid target_version '{trimmed}' (expected semver tag like v0.8.0)"
             ));
         }
     }

@@ -92,13 +92,26 @@
 	);
 	let producesMedia = $derived(producesImage || producesVideo);
 	let producesAudioSpeech = $derived(producesAudio && !producesMedia);
+	let servesEmbeddings = $derived(
+		(detail?.model?.embedding_dim ?? 0) > 0 ||
+			outputModalities.includes('embedding') ||
+			outputModalities.includes('embeddings')
+	);
+	let servesRerank = $derived(
+		(detail?.model?.score_dim ?? 0) > 0 ||
+			outputModalities.includes('rerank') ||
+			outputModalities.includes('score')
+	);
 	let producesText = $derived(
-		(outputModalities.length === 0 && !producesVideo) || outputModalities.includes('text')
+		(outputModalities.length === 0 && !producesVideo && !servesEmbeddings && !servesRerank) ||
+			outputModalities.includes('text')
 	);
 	let isPureVideo = $derived(producesVideo && !producesText && !producesImage);
 	let isPureDiffusion = $derived(producesMedia && !producesText);
 	let isOmni = $derived(producesMedia && producesText);
+	let isEncode = $derived((servesEmbeddings || servesRerank) && !producesText && !producesMedia);
 	let diffusion = $derived(detail?.diffusion ?? null);
+	let encodeDetail = $derived(detail?.encode ?? null);
 	let videoTotal = $derived(Math.max(diffusion?.videos_total ?? 0, latest?.completed ?? 0));
 
 	let kvTotal = $derived(latest?.kv_total_tokens ?? 0);
@@ -217,6 +230,27 @@
 					{:else if isOmni}
 						<span style="color: var(--c-muted)">·</span>
 						<span style="color: var(--c-cyan)">Omni</span>
+					{:else if isEncode}
+						<span style="color: var(--c-muted)">·</span>
+						<span style="color: var(--c-cyan)">
+							{#if servesEmbeddings && servesRerank}
+								Embed + Rerank
+							{:else if servesEmbeddings}
+								Embeddings{#if detail?.model?.embedding_dim}
+									({detail.model.embedding_dim}d){/if}
+							{:else}
+								Rerank
+							{/if}
+						</span>
+					{/if}
+					{#if encodeDetail && (encodeDetail.embeddings_total > 0 || encodeDetail.rerank_total > 0 || encodeDetail.encode_launches > 0)}
+						<span style="color: var(--c-muted)">·</span>
+						<span style="color: var(--c-subtext)">
+							{#if encodeDetail.embeddings_total > 0}{encodeDetail.embeddings_total} embed{/if}{#if encodeDetail.embeddings_total > 0 && encodeDetail.rerank_total > 0}
+								/
+							{/if}{#if encodeDetail.rerank_total > 0}{encodeDetail.rerank_total} rerank{/if}{#if encodeDetail.encode_launches > 0}
+								({encodeDetail.encode_launches} encode){/if}
+						</span>
 					{/if}
 					{#if detail?.model?.video_i2v}
 						<span style="color: var(--c-muted)">·</span>

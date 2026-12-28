@@ -40,6 +40,6 @@ test('formatAgentTooltip renders structured Orbit agent metadata', () => {
 	});
 	assert.equal(
 		minimal,
-		['RoCE transport: disabled', 'Self-update: unsupported (pre-v0.7.11)'].join('\n')
+		['RoCE transport: disabled', 'Self-update: unsupported (pre-v0.8.0)'].join('\n')
 	);
 });

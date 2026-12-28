@@ -154,6 +154,54 @@ fn parse_verify_output_extracts_all_markers() {
 }
 
 #[test]
+fn selene_builtin_passes_fleet_parity_for_v080_unified_cli() {
+    let mk = |selene: &str| FlareNodeParity {
+        core_sha: Some("a1b2c3d".into()),
+        built_core_sha: Some("a1b2c3d".into()),
+        core_branch: Some("main".into()),
+        recipes_sha: Some("skipped".into()),
+        diffusion_recipes_sha: Some("skipped".into()),
+        flare_version: Some("flare 0.8.0".into()),
+        selene_status: Some(selene.into()),
+        agent_state: Some("active".into()),
+    };
+
+    let builtin_fleet = vec![
+        ("spark-0".into(), MaintRole::Controller, mk("builtin")),
+        ("spark-1".into(), MaintRole::Peer, mk("builtin")),
+    ];
+    let (ok, mm) = compute_fleet_parity(
+        &builtin_fleet,
+        false,
+        false,
+        RecipesNodeScope::All,
+        true,
+        true,
+    );
+    assert!(ok, "builtin flare selene must pass parity: {mm:?}");
+
+    let missing_fleet = vec![
+        ("spark-0".into(), MaintRole::Controller, mk("builtin")),
+        ("spark-1".into(), MaintRole::Peer, mk("missing")),
+    ];
+    let (ok_miss, mm_miss) = compute_fleet_parity(
+        &missing_fleet,
+        false,
+        false,
+        RecipesNodeScope::All,
+        true,
+        true,
+    );
+    assert!(!ok_miss);
+    assert!(
+        mm_miss
+            .iter()
+            .any(|m| m.contains("spark-1: selene missing")),
+        "{mm_miss:?}"
+    );
+}
+
+#[test]
 fn built_sha_mismatch_and_remote_revision_comparison_work() {
     let node = |core: &str, built: Option<&str>, recipes: &str| FlareNodeParity {
         core_sha: Some(core.into()),

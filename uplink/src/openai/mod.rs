@@ -598,6 +598,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/chat/completions", post(proxy_v1_post))
         .route("/v1/completions", post(proxy_v1_post))
         .route("/v1/embeddings", post(proxy_v1_post))
+        .route("/v1/rerank", post(proxy_v1_post))
+        .route("/rerank", post(proxy_v1_post))
         .route("/v1/responses", post(create_response))
         .route(
             "/v1/responses/{id}",

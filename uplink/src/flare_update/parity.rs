@@ -141,12 +141,13 @@ pub(super) fn compute_fleet_parity(
         );
     }
 
-    // 4. Selene binary presence (when enabled)
+    // 4. Selene availability (when enabled): accepts standalone `~/.local/bin/selene`
+    //    ("installed", HyperFlare < v0.8.0) or built-in `flare selene` ("builtin", v0.8.0+).
     if build_selene {
         for (name, _, p) in nodes {
-            if p.selene_status.as_deref() != Some("installed") {
+            if !matches!(p.selene_status.as_deref(), Some("installed" | "builtin")) {
                 mismatches.push(format!(
-                    "{name}: selene binary {}",
+                    "{name}: selene {}",
                     p.selene_status.as_deref().unwrap_or("missing")
                 ));
             }
