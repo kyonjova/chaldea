@@ -1,7 +1,7 @@
 //! Zero-allocation HTTP header name classifiers, Chaldea wire header constants,
 //! and fail-closed multi-header credential extraction helpers.
 
-use http::{HeaderMap, header};
+use http::{HeaderMap, header, header::HeaderName};
 
 /// Response header reporting the Uplink group that served a request.
 pub const HEADER_CHALDEA_GROUP: &str = "x-chaldea-group";
@@ -13,21 +13,53 @@ pub const HEADER_CHALDEA_REQUEST_ID: &str = "x-chaldea-request-id";
 /// while Gateway forwards the prefix-stripped value to Uplink.
 pub const HEADER_CHALDEA_MODEL: &str = "x-chaldea-model";
 
-/// Return `true` for RFC 9110 hop-by-hop connection headers (ASCII case-insensitive).
+const FIXED_HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Return `true` for the fixed RFC 9110 hop-by-hop connection headers (ASCII case-insensitive).
 ///
 /// Includes `te`, so proxies strip incoming `te` and explicitly set `te: trailers` on
-/// outgoing HTTP/2 gRPC requests.
+/// outgoing HTTP/2 gRPC requests. This single-name predicate cannot inspect `Connection`
+/// header values; callers operating on a [`HeaderMap`] should use
+/// [`strip_hop_by_hop_headers`] so `Connection`-nominated headers are also removed.
 pub fn is_hop_by_hop_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("keep-alive")
-        || name.eq_ignore_ascii_case("proxy-connection")
-        || name.eq_ignore_ascii_case("proxy-authenticate")
-        || name.eq_ignore_ascii_case("proxy-authorization")
-        || name.eq_ignore_ascii_case("te")
-        || name.eq_ignore_ascii_case("trailer")
-        || name.eq_ignore_ascii_case("trailers")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("upgrade")
+    FIXED_HOP_BY_HOP_HEADERS
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h))
+}
+
+/// Remove all RFC 9110 §7.6.1 hop-by-hop headers from `headers`, including every
+/// comma-separated header name nominated by any `Connection` header (ASCII
+/// case-insensitive) as well as the fixed list matched by [`is_hop_by_hop_header`].
+pub fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
+    let mut nominated: Vec<HeaderName> = Vec::new();
+    for val in headers.get_all(header::CONNECTION) {
+        for raw_token in val.as_bytes().split(|&b| b == b',') {
+            let token = raw_token.trim_ascii();
+            if token.is_empty() {
+                continue;
+            }
+            if let Ok(name) = HeaderName::from_bytes(token) {
+                nominated.push(name);
+            }
+        }
+    }
+    for name in nominated {
+        headers.remove(&name);
+    }
+    for &fixed in FIXED_HOP_BY_HOP_HEADERS {
+        headers.remove(fixed);
+    }
 }
 
 /// Return `true` for request framing headers (`host`, `content-length`, `expect`) that
@@ -475,5 +507,51 @@ mod tests {
         );
         bad_utf8.insert("x-api-key", HeaderValue::from_bytes(b"\xff").unwrap());
         assert_eq!(extract_consistent_api_key(&bad_utf8), None);
+    }
+
+    #[test]
+    fn strip_hop_by_hop_headers_removes_connection_nominated_and_fixed_headers() {
+        use http::HeaderValue;
+
+        let mut h = HeaderMap::new();
+        h.append(
+            header::CONNECTION,
+            HeaderValue::from_static("x-custom-hop, keep-alive"),
+        );
+        h.append(
+            header::CONNECTION,
+            HeaderValue::from_static("  X-Second-Hop , , bad token "),
+        );
+        h.insert("x-custom-hop", HeaderValue::from_static("secret-hop"));
+        h.append("x-second-hop", HeaderValue::from_static("v1"));
+        h.append("x-second-hop", HeaderValue::from_static("v2"));
+        h.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        h.insert(header::TE, HeaderValue::from_static("trailers"));
+        h.insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        h.insert(header::RANGE, HeaderValue::from_static("bytes=0-1023"));
+
+        strip_hop_by_hop_headers(&mut h);
+
+        assert!(!h.contains_key(header::CONNECTION));
+        assert!(!h.contains_key("keep-alive"));
+        assert!(!h.contains_key("x-custom-hop"));
+        assert!(!h.contains_key("x-second-hop"));
+        assert!(!h.contains_key(header::TE));
+        assert!(!h.contains_key(header::TRANSFER_ENCODING));
+        assert_eq!(
+            h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(
+            h.get(header::RANGE).and_then(|v| v.to_str().ok()),
+            Some("bytes=0-1023")
+        );
     }
 }

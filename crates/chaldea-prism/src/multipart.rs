@@ -31,8 +31,172 @@ pub fn is_multipart_form_data(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .and_then(|ct| ct.split(';').next())
+        .is_some_and(is_multipart_content_type_str)
+}
+
+fn is_multipart_content_type_str(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("multipart/form-data"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MimeParam<'a> {
+    name: &'a str,
+    /// Unescaped parameter value (quoted-pairs `\"` / `\\` decoded).
+    value: String,
+    /// Raw value slice (inside enclosing quotes when `quoted == true`).
+    raw_value: &'a str,
+    quoted: bool,
+}
+
+/// RFC-aware MIME parameter iterator that splits only on unquoted `;`, treats
+/// double-quoted strings (with `\"` / `\\` escapes) as opaque, and fails closed
+/// on unbalanced quotes or trailing characters after a closing quote.
+struct MimeParamIter<'a> {
+    input: &'a str,
+    pos: usize,
+}
+
+fn split_mime_header(input: &str) -> (&str, MimeParamIter<'_>) {
+    match input.split_once(';') {
+        Some((head, rest)) => (
+            head.trim(),
+            MimeParamIter {
+                input: rest,
+                pos: 0,
+            },
+        ),
+        None => (input.trim(), MimeParamIter { input: "", pos: 0 }),
+    }
+}
+
+impl<'a> Iterator for MimeParamIter<'a> {
+    type Item = Result<MimeParam<'a>, MultipartError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.input.as_bytes();
+        loop {
+            while self.pos < bytes.len() && matches!(bytes[self.pos], b' ' | b'\t') {
+                self.pos += 1;
+            }
+            if self.pos >= bytes.len() {
+                return None;
+            }
+            if bytes[self.pos] == b';' {
+                self.pos += 1;
+                continue;
+            }
+
+            // Scan parameter name up to `=` or `;`.
+            let name_start = self.pos;
+            let mut eq_pos = None;
+            while self.pos < bytes.len() {
+                match bytes[self.pos] {
+                    b'=' => {
+                        eq_pos = Some(self.pos);
+                        self.pos += 1;
+                        break;
+                    }
+                    b';' => {
+                        let seg = &self.input[name_start..self.pos];
+                        self.pos += 1;
+                        if seg.contains('"') {
+                            return Some(Err(MultipartError::UnbalancedQuotes));
+                        }
+                        break;
+                    }
+                    b'"' => {
+                        self.pos = bytes.len();
+                        return Some(Err(MultipartError::UnbalancedQuotes));
+                    }
+                    _ => self.pos += 1,
+                }
+            }
+            let Some(eq_idx) = eq_pos else {
+                // Valueless parameter segment without quotes (e.g. trailing bare token).
+                continue;
+            };
+
+            let name = self.input[name_start..eq_idx].trim();
+            while self.pos < bytes.len() && matches!(bytes[self.pos], b' ' | b'\t') {
+                self.pos += 1;
+            }
+
+            if self.pos < bytes.len() && bytes[self.pos] == b'"' {
+                self.pos += 1; // consume opening `"`
+                let raw_start = self.pos;
+                let mut value = String::new();
+                let mut raw_end = None;
+                while self.pos < bytes.len() {
+                    match bytes[self.pos] {
+                        b'\\' => {
+                            self.pos += 1;
+                            if self.pos >= bytes.len() {
+                                return Some(Err(MultipartError::UnbalancedQuotes));
+                            }
+                            let ch = self.input[self.pos..].chars().next().unwrap();
+                            value.push(ch);
+                            self.pos += ch.len_utf8();
+                        }
+                        b'"' => {
+                            raw_end = Some(self.pos);
+                            self.pos += 1; // consume closing `"`
+                            break;
+                        }
+                        _ => {
+                            let ch = self.input[self.pos..].chars().next().unwrap();
+                            value.push(ch);
+                            self.pos += ch.len_utf8();
+                        }
+                    }
+                }
+                let Some(raw_end) = raw_end else {
+                    return Some(Err(MultipartError::UnbalancedQuotes));
+                };
+                // Only optional whitespace may follow the closing quote before `;` or end.
+                while self.pos < bytes.len() && matches!(bytes[self.pos], b' ' | b'\t') {
+                    self.pos += 1;
+                }
+                if self.pos < bytes.len() {
+                    if bytes[self.pos] == b';' {
+                        self.pos += 1;
+                    } else {
+                        self.pos = bytes.len();
+                        return Some(Err(MultipartError::UnbalancedQuotes));
+                    }
+                }
+                return Some(Ok(MimeParam {
+                    name,
+                    value,
+                    raw_value: &self.input[raw_start..raw_end],
+                    quoted: true,
+                }));
+            }
+
+            // Unquoted parameter value up to next `;` or end.
+            let val_start = self.pos;
+            while self.pos < bytes.len() && bytes[self.pos] != b';' {
+                if bytes[self.pos] == b'"' {
+                    self.pos = bytes.len();
+                    return Some(Err(MultipartError::UnbalancedQuotes));
+                }
+                self.pos += 1;
+            }
+            let val_end = self.pos;
+            if self.pos < bytes.len() && bytes[self.pos] == b';' {
+                self.pos += 1;
+            }
+            let raw = self.input[val_start..val_end].trim();
+            return Some(Ok(MimeParam {
+                name,
+                value: raw.to_owned(),
+                raw_value: raw,
+                quoted: false,
+            }));
+        }
+    }
 }
 
 /// Extract the `boundary` parameter from a `multipart/form-data` `Content-Type` value.
@@ -41,40 +205,24 @@ pub fn is_multipart_form_data(headers: &HeaderMap) -> bool {
 /// unbalanced quotes, or if the boundary violates RFC 2046 printable ASCII rules
 /// (rejecting `"`, `\`, `;`, control/non-ASCII bytes, and trailing spaces).
 pub fn extract_multipart_boundary(content_type: &str) -> Option<String> {
-    let mut parts = content_type.split(';');
-    let mime = parts.next()?.trim();
+    let (mime, params) = split_mime_header(content_type);
     if !mime.eq_ignore_ascii_case("multipart/form-data") {
         return None;
     }
     let mut boundary: Option<String> = None;
-    for param in parts {
-        let Some((k, v)) = param.split_once('=') else {
-            continue;
-        };
-        let raw = v.trim();
-        let is_quoted = if raw.starts_with('"') || raw.ends_with('"') {
-            if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
-                return None;
-            }
-            true
-        } else {
-            false
-        };
-        if !k.trim().eq_ignore_ascii_case("boundary") {
+    for param_res in params {
+        let param = param_res.ok()?;
+        if !param.name.eq_ignore_ascii_case("boundary") {
             continue;
         }
         if boundary.is_some() {
             return None;
         }
-        let val = if is_quoted {
-            &raw[1..raw.len() - 1]
-        } else {
-            raw
-        };
+        let val = param.raw_value;
         if val.is_empty() || val.len() > 256 || val.ends_with(' ') {
             return None;
         }
-        let valid_bytes = if is_quoted {
+        let valid_bytes = if param.quoted {
             val.bytes()
                 .all(|b| (0x20..=0x7E).contains(&b) && !matches!(b, b'"' | b'\\' | b';'))
         } else {
@@ -87,6 +235,54 @@ pub fn extract_multipart_boundary(content_type: &str) -> Option<String> {
         boundary = Some(val.to_owned());
     }
     boundary
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MultipartError {
+    ObsFoldHeaders,
+    DuplicateContentDisposition,
+    UnbalancedQuotes,
+    DuplicateNameParam,
+    TooManyParts,
+    FieldTooLong,
+    FieldNotUtf8,
+    ConflictingFields,
+}
+
+impl MultipartError {
+    const fn as_model_static_str(self) -> &'static str {
+        match self {
+            Self::ObsFoldHeaders => "Multipart part headers must not use obs-fold continuation",
+            Self::DuplicateContentDisposition => {
+                "Multipart part contains duplicate Content-Disposition headers"
+            }
+            Self::UnbalancedQuotes => {
+                "Multipart part Content-Disposition contains unbalanced quotes"
+            }
+            Self::DuplicateNameParam => {
+                "Multipart part Content-Disposition contains duplicate 'name' parameter"
+            }
+            Self::TooManyParts => "Multipart body exceeds maximum allowed part count (64)",
+            Self::FieldTooLong => {
+                "Multipart 'model' field exceeds maximum allowed length (1024 bytes)"
+            }
+            Self::FieldNotUtf8 => "Multipart 'model' field must be valid UTF-8",
+            Self::ConflictingFields => "Multipart body contains conflicting 'model' fields",
+        }
+    }
+
+    fn into_field_message(self, field_name: &str) -> String {
+        match self {
+            Self::FieldTooLong => format!(
+                "Multipart '{field_name}' field exceeds maximum allowed length ({MAX_MULTIPART_TEXT_FIELD_BYTES} bytes)"
+            ),
+            Self::FieldNotUtf8 => format!("Multipart '{field_name}' field must be valid UTF-8"),
+            Self::ConflictingFields => {
+                format!("Multipart body contains conflicting '{field_name}' fields")
+            }
+            other => other.as_model_static_str().to_owned(),
+        }
+    }
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
@@ -108,13 +304,31 @@ enum BoundaryKind {
     Closing,
 }
 
+/// Tri-state result of inspecting bytes immediately following a `--<boundary>` candidate.
+enum BoundaryClassification {
+    /// Bytes following the candidate do not form a valid multipart delimiter or part headers.
+    NotBoundary,
+    /// Established closing or part delimiter.
+    Boundary(BoundaryKind),
+    /// Candidate delimiter followed by malformed MIME headers (e.g. obs-fold continuation).
+    ///
+    /// Fatal on established framing boundaries (offset 0) or folded `Content-Disposition`
+    /// headers, and treated as `NotBoundary` during lookalike scans inside binary part bodies.
+    MalformedHeaders {
+        err: MultipartError,
+        has_disposition: bool,
+    },
+}
+
 enum PartHeaders {
     Valid {
         headers_end: usize,
         body_start: usize,
     },
     NotHeaders,
-    ObsFold,
+    ObsFold {
+        has_disposition: bool,
+    },
 }
 
 fn is_header_token_byte(b: u8) -> bool {
@@ -175,6 +389,7 @@ fn locate_part_headers(body: &[u8], pos: usize) -> PartHeaders {
     let header_block = &body[pos..headers_end];
     let mut saw_header = false;
     let mut saw_obs_fold = false;
+    let mut has_disposition = false;
     for raw_line in header_block.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.is_empty() {
@@ -196,13 +411,16 @@ fn locate_part_headers(body: &[u8], pos: usize) -> PartHeaders {
         if line[colon + 1..].contains(&0) {
             return PartHeaders::NotHeaders;
         }
+        if line[..colon].eq_ignore_ascii_case(b"content-disposition") {
+            has_disposition = true;
+        }
         saw_header = true;
     }
     if !saw_header {
         return PartHeaders::NotHeaders;
     }
     if saw_obs_fold {
-        return PartHeaders::ObsFold;
+        return PartHeaders::ObsFold { has_disposition };
     }
     PartHeaders::Valid {
         headers_end,
@@ -210,10 +428,7 @@ fn locate_part_headers(body: &[u8], pos: usize) -> PartHeaders {
     }
 }
 
-fn classify_boundary_after(
-    body: &[u8],
-    after_delim: usize,
-) -> Result<Option<BoundaryKind>, &'static str> {
+fn classify_boundary_after(body: &[u8], after_delim: usize) -> BoundaryClassification {
     let rest = &body[after_delim..];
     if let Some(after_close) = rest.strip_prefix(b"--") {
         let mut i = 0;
@@ -222,9 +437,9 @@ fn classify_boundary_after(
         }
         let tail = &after_close[i..];
         if tail.is_empty() || tail.starts_with(b"\r\n") || tail.starts_with(b"\n") {
-            return Ok(Some(BoundaryKind::Closing));
+            return BoundaryClassification::Boundary(BoundaryKind::Closing);
         }
-        return Ok(None);
+        return BoundaryClassification::NotBoundary;
     }
     let mut pos = after_delim;
     while pos < body.len() && matches!(body[pos], b' ' | b'\t') {
@@ -235,19 +450,22 @@ fn classify_boundary_after(
     } else if body[pos..].starts_with(b"\n") {
         pos += 1;
     } else {
-        return Ok(None);
+        return BoundaryClassification::NotBoundary;
     }
     match locate_part_headers(body, pos) {
         PartHeaders::Valid {
             headers_end,
             body_start,
-        } => Ok(Some(BoundaryKind::Part {
+        } => BoundaryClassification::Boundary(BoundaryKind::Part {
             headers_start: pos,
             headers_end,
             body_start,
-        })),
-        PartHeaders::NotHeaders => Ok(None),
-        PartHeaders::ObsFold => Err("Multipart part headers must not use obs-fold continuation"),
+        }),
+        PartHeaders::NotHeaders => BoundaryClassification::NotBoundary,
+        PartHeaders::ObsFold { has_disposition } => BoundaryClassification::MalformedHeaders {
+            err: MultipartError::ObsFoldHeaders,
+            has_disposition,
+        },
     }
 }
 
@@ -261,7 +479,7 @@ fn is_nonempty_rfc5987_value(raw: &str) -> bool {
     !trimmed.is_empty()
 }
 
-fn parse_disposition_field_name(headers_bytes: &[u8]) -> Result<Option<String>, &'static str> {
+fn parse_disposition_field_name(headers_bytes: &[u8]) -> Result<Option<String>, MultipartError> {
     let headers_text = String::from_utf8_lossy(headers_bytes);
     let mut saw_disposition = false;
     let mut resolved: Option<String> = None;
@@ -273,34 +491,26 @@ fn parse_disposition_field_name(headers_bytes: &[u8]) -> Result<Option<String>, 
             continue;
         }
         if saw_disposition {
-            return Err("Multipart part contains duplicate Content-Disposition headers");
+            return Err(MultipartError::DuplicateContentDisposition);
         }
         saw_disposition = true;
+        let (disp_type, params) = split_mime_header(v);
+        if disp_type.contains('"') {
+            return Err(MultipartError::UnbalancedQuotes);
+        }
         let mut field_name: Option<String> = None;
         let mut has_nonempty_filename = false;
-        for param in v.split(';').skip(1) {
-            let Some((pk, pv)) = param.split_once('=') else {
-                continue;
-            };
-            let pk = pk.trim();
-            let raw_pv = pv.trim();
-            let pv = if raw_pv.starts_with('"') || raw_pv.ends_with('"') {
-                if raw_pv.len() < 2 || !raw_pv.starts_with('"') || !raw_pv.ends_with('"') {
-                    return Err("Multipart part Content-Disposition contains unbalanced quotes");
-                }
-                &raw_pv[1..raw_pv.len() - 1]
-            } else {
-                raw_pv
-            };
-            if pk.eq_ignore_ascii_case("name") {
+        for param_res in params {
+            let param = param_res?;
+            if param.name.eq_ignore_ascii_case("name") {
                 if field_name.is_some() {
-                    return Err(
-                        "Multipart part Content-Disposition contains duplicate 'name' parameter",
-                    );
+                    return Err(MultipartError::DuplicateNameParam);
                 }
-                field_name = Some(pv.to_owned());
-            } else if (pk.eq_ignore_ascii_case("filename") && !pv.trim().is_empty())
-                || (pk.eq_ignore_ascii_case("filename*") && is_nonempty_rfc5987_value(pv))
+                field_name = Some(param.value);
+            } else if (param.name.eq_ignore_ascii_case("filename")
+                && !param.value.trim().is_empty())
+                || (param.name.eq_ignore_ascii_case("filename*")
+                    && is_nonempty_rfc5987_value(&param.value))
             {
                 has_nonempty_filename = true;
             }
@@ -316,13 +526,18 @@ fn scan_multipart_field(
     body: &[u8],
     boundary: &str,
     field_name: &str,
-) -> Result<MultipartScan, &'static str> {
+) -> Result<MultipartScan, MultipartError> {
     let delim = format!("--{boundary}");
     let delim_bytes = delim.as_bytes();
 
-    // Locate the first valid boundary delimiter at start of body or after a line break.
+    // Locate the first valid boundary delimiter at start of body (established framing)
+    // or after a line break in an optional preamble.
     let first_match = if body.starts_with(delim_bytes) {
-        classify_boundary_after(body, delim_bytes.len())?.map(|kind| (0usize, kind))
+        match classify_boundary_after(body, delim_bytes.len()) {
+            BoundaryClassification::Boundary(kind) => Some((0usize, kind)),
+            BoundaryClassification::MalformedHeaders { err, .. } => return Err(err),
+            BoundaryClassification::NotBoundary => None,
+        }
     } else {
         None
     };
@@ -333,12 +548,22 @@ fn scan_multipart_field(
             let mut found = None;
             while let Some(idx) = find_bytes(body, delim_bytes, scan) {
                 let after = idx + delim_bytes.len();
-                if idx > 0
-                    && body[idx - 1] == b'\n'
-                    && let Some(kind) = classify_boundary_after(body, after)?
-                {
-                    found = Some((idx, kind));
-                    break;
+                if idx > 0 && body[idx - 1] == b'\n' {
+                    match classify_boundary_after(body, after) {
+                        BoundaryClassification::Boundary(kind) => {
+                            found = Some((idx, kind));
+                            break;
+                        }
+                        BoundaryClassification::MalformedHeaders {
+                            err,
+                            has_disposition: true,
+                        } => return Err(err),
+                        BoundaryClassification::MalformedHeaders {
+                            has_disposition: false,
+                            ..
+                        }
+                        | BoundaryClassification::NotBoundary => {}
+                    }
                 }
                 scan = idx + 1;
             }
@@ -369,11 +594,12 @@ fn scan_multipart_field(
         };
         parts_seen += 1;
         if parts_seen > MAX_MULTIPART_PARTS {
-            return Err("Multipart body exceeds maximum allowed part count (64)");
+            return Err(MultipartError::TooManyParts);
         }
 
         // Find the next valid boundary delimiter framing the end of this part,
-        // skipping any `--<boundary>` lookalikes inside binary media payloads.
+        // skipping any `--<boundary>` lookalikes (including arbitrary non-disposition
+        // obs-fold byte sequences) inside binary media payloads.
         let mut scan = body_start;
         let next_boundary = loop {
             let Some(idx) = find_bytes(body, delim_bytes, scan) else {
@@ -382,11 +608,22 @@ fn scan_multipart_field(
             let after = idx + delim_bytes.len();
             let preceded_by_crlf = idx >= body_start + 2 && &body[idx - 2..idx] == b"\r\n";
             let preceded_by_lf = idx > body_start && body[idx - 1] == b'\n';
-            if (preceded_by_crlf || preceded_by_lf)
-                && let Some(next_kind) = classify_boundary_after(body, after)?
-            {
-                let end = if preceded_by_crlf { idx - 2 } else { idx - 1 };
-                break Some((end, next_kind));
+            if preceded_by_crlf || preceded_by_lf {
+                match classify_boundary_after(body, after) {
+                    BoundaryClassification::Boundary(next_kind) => {
+                        let end = if preceded_by_crlf { idx - 2 } else { idx - 1 };
+                        break Some((end, next_kind));
+                    }
+                    BoundaryClassification::MalformedHeaders {
+                        err,
+                        has_disposition: true,
+                    } => return Err(err),
+                    BoundaryClassification::MalformedHeaders {
+                        has_disposition: false,
+                        ..
+                    }
+                    | BoundaryClassification::NotBoundary => {}
+                }
             }
             scan = idx + 1;
         };
@@ -399,15 +636,15 @@ fn scan_multipart_field(
         if parse_disposition_field_name(headers_bytes)?.as_deref() == Some(field_name) {
             let raw_slice = &body[body_start..body_end];
             if raw_slice.len() > MAX_MULTIPART_TEXT_FIELD_BYTES {
-                return Err("Multipart text field exceeds maximum allowed length (1024 bytes)");
+                return Err(MultipartError::FieldTooLong);
             }
-            let raw_val = std::str::from_utf8(raw_slice)
-                .map_err(|_| "Multipart 'model' field must be valid UTF-8")?;
+            let raw_val =
+                std::str::from_utf8(raw_slice).map_err(|_| MultipartError::FieldNotUtf8)?;
             let trimmed = raw_val.trim();
             if !trimmed.is_empty() {
                 if let Some(prev) = &resolved_model {
                     if prev != trimmed {
-                        return Err("Multipart body contains conflicting 'model' fields");
+                        return Err(MultipartError::ConflictingFields);
                     }
                 } else {
                     resolved_model = Some(trimmed.to_owned());
@@ -431,25 +668,48 @@ pub fn scan_multipart_model_fields(
     body: &[u8],
     boundary: &str,
 ) -> Result<MultipartScan, &'static str> {
-    scan_multipart_field(body, boundary, "model")
+    scan_multipart_field(body, boundary, "model").map_err(MultipartError::as_model_static_str)
+}
+
+/// Extract a non-file UTF-8 text form field from a `multipart/form-data` body,
+/// returning `Err` on malformed `Content-Type` boundaries, malformed multipart
+/// framing/headers, conflicting duplicate values, non-UTF-8 text, or oversized fields.
+///
+/// Returns `Ok(None)` when `content_type` is not `multipart/form-data` or when
+/// `field_name` is absent.
+pub fn try_extract_multipart_field(
+    body: &[u8],
+    content_type: &str,
+    field_name: &str,
+) -> Result<Option<String>, String> {
+    if !is_multipart_content_type_str(content_type) {
+        return Ok(None);
+    }
+    let Some(boundary) = extract_multipart_boundary(content_type) else {
+        return Err(
+            "multipart/form-data Content-Type must include a valid boundary parameter".to_owned(),
+        );
+    };
+    scan_multipart_field(body, &boundary, field_name)
+        .map(|scan| scan.model)
+        .map_err(|err| err.into_field_message(field_name))
 }
 
 /// Peek a non-file UTF-8 text form field from a `multipart/form-data` body without mutating it.
+///
+/// Callers that need to distinguish absent fields from malformed multipart bodies
+/// should prefer [`try_extract_multipart_field`].
 pub fn extract_multipart_field(
     headers: &HeaderMap,
     body: &[u8],
     field_name: &str,
 ) -> Option<String> {
-    if !is_multipart_form_data(headers) {
-        return None;
-    }
-    let boundary = headers
+    let content_type = headers
         .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(extract_multipart_boundary)?;
-    scan_multipart_field(body, &boundary, field_name)
+        .and_then(|v| v.to_str().ok())?;
+    try_extract_multipart_field(body, content_type, field_name)
         .ok()
-        .and_then(|scan| scan.model)
+        .flatten()
 }
 
 /// Strip at most one leading `prefix` from `raw` when `prefix` is non-empty and the
@@ -807,5 +1067,141 @@ mod tests {
             "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{oversized}\r\n--B--\r\n"
         );
         assert!(scan_multipart_model_fields(oversized_body.as_bytes(), "B").is_err());
+    }
+
+    #[test]
+    fn accepts_quoted_semicolons_and_escapes_in_content_type_and_disposition() {
+        // Quoted semicolons and escaped quotes/backslashes in sibling Content-Type params.
+        assert_eq!(
+            extract_multipart_boundary("multipart/form-data; foo=\"a;b\"; boundary=X").as_deref(),
+            Some("X")
+        );
+        assert_eq!(
+            extract_multipart_boundary(
+                "multipart/form-data; foo=\"a\\\";b=c\"; bar=\"x\\\\\"; boundary=\"B-1\""
+            )
+            .as_deref(),
+            Some("B-1")
+        );
+        // Unbalanced escaped quote still fails closed.
+        assert_eq!(
+            extract_multipart_boundary("multipart/form-data; foo=\"a\\\"; boundary=X"),
+            None
+        );
+
+        // Quoted semicolons and escaped quotes in Content-Disposition filename/sibling params.
+        let body = concat!(
+            "--X\r\n",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"semi;colon.png\"\r\n",
+            "Content-Type: image/png\r\n\r\n",
+            "PNGDATA\r\n",
+            "--X\r\n",
+            "Content-Disposition: form-data; filename=\"quote\\\";semi.png\"; name=\"model\"\r\n\r\n",
+            "ignored-because-file\r\n",
+            "--X\r\n",
+            "Content-Disposition: form-data; note=\"a;b=c\"; name=\"model\"\r\n\r\n",
+            "cluster/flux-dev\r\n",
+            "--X--\r\n",
+        );
+        let scan = scan_multipart_model_fields(body.as_bytes(), "X").expect("valid multipart");
+        assert_eq!(scan.model.as_deref(), Some("cluster/flux-dev"));
+        assert_eq!(scan.model_ranges.len(), 1);
+    }
+
+    #[test]
+    fn skips_obs_fold_lookalike_bytes_inside_binary_png_and_mp4_payloads() {
+        let boundary = "BOUND_BIN";
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe];
+        // Arbitrary binary sequence matching `\r\n--<boundary>\r\nX: y\r\n folded\r\n\r\n`
+        // (and without trailing blank line).
+        png_bytes.extend_from_slice(b"\r\n--BOUND_BIN\r\nX: y\r\n folded\r\n\r\n");
+        png_bytes.extend_from_slice(b"\r\n--BOUND_BIN\r\nX: y\r\n folded");
+        png_bytes.extend_from_slice(&[0x00, 0xde, 0xad, 0xbe, 0xef]);
+
+        let mut mp4_bytes = vec![0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', 0x80, 0x90];
+        mp4_bytes
+            .extend_from_slice(b"\r\n--BOUND_BIN\r\nCustom-Hdr: val\r\n\tcontinuation\r\n\r\n");
+        mp4_bytes.extend_from_slice(&[0xfe, 0xed, 0xfa, 0xce]);
+
+        let mut body = Vec::new();
+        // Preamble with non-disposition obs-fold lookalike before first real part.
+        body.extend_from_slice(b"preamble\r\n--BOUND_BIN\r\nX: y\r\n folded\r\n\r\n");
+        body.extend_from_slice(
+            b"--BOUND_BIN\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a;b.png\"\r\nContent-Type: image/png\r\n\r\n",
+        );
+        body.extend_from_slice(&png_bytes);
+        body.extend_from_slice(
+            b"\r\n--BOUND_BIN\r\nContent-Disposition: form-data; name=\"video\"; filename=\"clip.mp4\"\r\nContent-Type: video/mp4\r\n\r\n",
+        );
+        body.extend_from_slice(&mp4_bytes);
+        body.extend_from_slice(
+            b"\r\n--BOUND_BIN\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nspark/wan-2.1\r\n--BOUND_BIN--\r\n",
+        );
+
+        let rewritten = rewrite_multipart_model_prefix(&body, boundary, "spark/")
+            .expect("binary lookalikes must not fail multipart scan")
+            .expect("model present");
+        assert!(rewritten.stripped);
+        assert_eq!(rewritten.rewritten_model, "wan-2.1");
+        let new_body = rewritten.rewritten_body.expect("rewritten body");
+        assert!(new_body.windows(png_bytes.len()).any(|w| w == png_bytes));
+        assert!(new_body.windows(mp4_bytes.len()).any(|w| w == mp4_bytes));
+
+        // Opening boundary at offset 0 with obs-fold headers is still rejected.
+        let bad_opening = b"--BOUND_BIN\r\nX: y\r\n folded\r\n\r\nbody\r\n--BOUND_BIN--\r\n";
+        assert!(scan_multipart_model_fields(bad_opening, boundary).is_err());
+    }
+
+    #[test]
+    fn try_extract_multipart_field_reports_parameterized_errors_and_absent_fields() {
+        let ct = "multipart/form-data; foo=\"a;b\"; boundary=BND";
+        let valid = b"--BND\r\nContent-Disposition: form-data; name=\"voice\"\r\n\r\nnarrator\r\n--BND--\r\n";
+        assert_eq!(
+            try_extract_multipart_field(valid, ct, "voice")
+                .unwrap()
+                .as_deref(),
+            Some("narrator")
+        );
+        assert_eq!(
+            try_extract_multipart_field(valid, ct, "model").unwrap(),
+            None
+        );
+        assert_eq!(
+            try_extract_multipart_field(valid, "application/json", "voice").unwrap(),
+            None
+        );
+
+        // Missing or invalid boundary on multipart/form-data returns Err.
+        assert!(try_extract_multipart_field(valid, "multipart/form-data", "voice").is_err());
+        assert!(
+            try_extract_multipart_field(
+                valid,
+                "multipart/form-data; boundary=a; boundary=b",
+                "voice"
+            )
+            .is_err()
+        );
+
+        // Oversized, non-UTF-8, and conflicting custom fields include the actual field name.
+        let oversized = "v".repeat(MAX_MULTIPART_TEXT_FIELD_BYTES + 1);
+        let oversized_body = format!(
+            "--BND\r\nContent-Disposition: form-data; name=\"voice\"\r\n\r\n{oversized}\r\n--BND--\r\n"
+        );
+        let err = try_extract_multipart_field(oversized_body.as_bytes(), ct, "voice").unwrap_err();
+        assert!(err.contains("'voice'"), "unexpected error: {err}");
+
+        let bad_utf8 =
+            b"--BND\r\nContent-Disposition: form-data; name=\"voice\"\r\n\r\n\xff\xfe\r\n--BND--\r\n";
+        let err = try_extract_multipart_field(bad_utf8, ct, "voice").unwrap_err();
+        assert!(err.contains("'voice'"), "unexpected error: {err}");
+
+        let conflict = b"--BND\r\nContent-Disposition: form-data; name=\"voice\"\r\n\r\na\r\n--BND\r\nContent-Disposition: form-data; name=\"voice\"\r\n\r\nb\r\n--BND--\r\n";
+        let err = try_extract_multipart_field(conflict, ct, "voice").unwrap_err();
+        assert!(err.contains("'voice'"), "unexpected error: {err}");
+
+        // Malformed headers (unbalanced quotes / duplicate name) surface as Err.
+        let bad_hdr =
+            b"--BND\r\nContent-Disposition: form-data; name=\"voice\r\n\r\nnarrator\r\n--BND--\r\n";
+        assert!(try_extract_multipart_field(bad_hdr, ct, "voice").is_err());
     }
 }

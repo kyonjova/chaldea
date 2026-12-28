@@ -277,23 +277,31 @@ fn parse_session_error_detail(sub: &[u8]) -> Option<String> {
     let mut field2: Option<String> = None;
     let valid_proto = visit_wire_fields(sub, |num, field| match (num, field) {
         (1, WireField::Len(bytes)) => {
-            if let Ok(s) = std::str::from_utf8(bytes)
-                && !s.trim().is_empty()
-            {
-                field1 = Some(s.trim().to_owned());
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                let trimmed = s.trim();
+                field1 = (!trimmed.is_empty()).then(|| trimmed.to_owned());
             }
         }
         (2, WireField::Len(bytes)) => {
-            if let Ok(s) = std::str::from_utf8(bytes)
-                && !s.trim().is_empty()
-            {
-                field2 = Some(s.trim().to_owned());
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                let trimmed = s.trim();
+                field2 = (!trimmed.is_empty()).then(|| trimmed.to_owned());
             }
         }
         _ => {}
     });
     if valid_proto {
-        return field1.or(field2);
+        match (field1, field2) {
+            (Some(code), Some(msg)) => {
+                if code == msg {
+                    return Some(code);
+                }
+                return Some(format!("{code}: {msg}"));
+            }
+            (Some(code), None) => return Some(code),
+            (None, Some(msg)) => return Some(msg),
+            (None, None) => {}
+        }
     }
     std::str::from_utf8(sub)
         .ok()
@@ -308,14 +316,13 @@ pub fn is_session_start_turn(msg: &[u8]) -> bool {
     let mut saw_start = false;
     let mut valid = true;
     let ok = visit_wire_fields(msg, |field_num, field| {
-        if field_num == 1 {
-            match field {
-                WireField::Len(sub) if visit_wire_fields(sub, |_, _| {}) => {
-                    saw_start = true;
-                }
-                _ => {
-                    valid = false;
-                }
+        if field_num == 1
+            && let WireField::Len(sub) = field
+        {
+            if visit_wire_fields(sub, |_, _| {}) {
+                saw_start = true;
+            } else {
+                valid = false;
             }
         }
     });
@@ -384,7 +391,7 @@ fn peek_nested_continuation_id(msg: &[u8], outer_field: u32) -> Option<String> {
             }
             if let Some(slice) = inner_slice {
                 match std::str::from_utf8(slice) {
-                    Ok("") => {}
+                    Ok("") => found = None,
                     Ok(s) if is_valid_continuation_id(s) => found = Some(s.to_owned()),
                     _ => valid = false,
                 }
@@ -392,6 +399,101 @@ fn peek_nested_continuation_id(msg: &[u8], outer_field: u32) -> Option<String> {
         }
     });
     (ok && valid).then_some(found).flatten()
+}
+
+/// Parsed continuation identity and model metadata from either a direct
+/// `ContinuationInfo` response or a wrapped response carrying `ContinuationInfo`
+/// in field `1`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContinuationResponseMeta {
+    pub id: Option<String>,
+    pub model_id: Option<String>,
+}
+
+/// Parse continuation identity (`id`) and `model_id` from either a direct
+/// `ContinuationInfo` message or a wrapped response carrying `ContinuationInfo`
+/// in field `1`.
+///
+/// Decides direct vs wrapped shape once so an all-ASCII nested `ContinuationInfo`
+/// submessage is never misparsed as a direct `continuation_id`. Returns `None` on
+/// malformed or truncated wire bytes.
+pub fn parse_continuation_response(msg: &[u8]) -> Option<ContinuationResponseMeta> {
+    let mut has_direct_other_fields = false;
+    let mut has_outer_field1 = false;
+    let mut direct = ContinuationInfo::default();
+    let mut direct_valid = true;
+    let mut nested = ContinuationInfo::default();
+    let mut nested_valid = true;
+
+    let ok = visit_wire_fields(msg, |field_num, field| match (field_num, field) {
+        (1, WireField::Len(bytes)) => {
+            has_outer_field1 = true;
+            match std::str::from_utf8(bytes) {
+                Ok(s) => direct.continuation_id = s.to_owned(),
+                Err(_) => direct_valid = false,
+            }
+            if !merge_continuation_info(bytes, &mut nested) {
+                nested_valid = false;
+            }
+        }
+        (2, WireField::Len(bytes)) => {
+            has_direct_other_fields = true;
+            match std::str::from_utf8(bytes) {
+                Ok(s) => direct.parent_continuation_id = s.to_owned(),
+                Err(_) => direct_valid = false,
+            }
+        }
+        (3, WireField::Varint(v)) => {
+            has_direct_other_fields = true;
+            direct.consumed_tokens = v;
+        }
+        (4, WireField::Varint(v)) => {
+            has_direct_other_fields = true;
+            direct.message_count = v;
+        }
+        (5, WireField::Varint(v)) => {
+            has_direct_other_fields = true;
+            direct.created_unix_ms = v;
+        }
+        (6, WireField::Len(bytes)) => {
+            has_direct_other_fields = true;
+            match std::str::from_utf8(bytes) {
+                Ok(s) => direct.model_id = s.to_owned(),
+                Err(_) => direct_valid = false,
+            }
+        }
+        _ => {}
+    });
+    if !ok {
+        return None;
+    }
+
+    let meta_from = |info: ContinuationInfo| ContinuationResponseMeta {
+        id: is_valid_continuation_id(&info.continuation_id).then_some(info.continuation_id),
+        model_id: (!info.model_id.is_empty()).then_some(info.model_id),
+    };
+
+    if has_direct_other_fields {
+        return direct_valid.then(|| meta_from(direct));
+    }
+    if !has_outer_field1 {
+        return Some(ContinuationResponseMeta::default());
+    }
+
+    if nested_valid {
+        let nested_meta = meta_from(nested);
+        if nested_meta.id.is_some() || nested_meta.model_id.is_some() {
+            return Some(nested_meta);
+        }
+    }
+
+    if direct_valid
+        && (direct.continuation_id.is_empty() || is_valid_continuation_id(&direct.continuation_id))
+    {
+        return Some(meta_from(direct));
+    }
+
+    nested_valid.then(ContinuationResponseMeta::default)
 }
 
 /// Peek direct field `1` (`continuation_id`) from `GetContinuationRequest`,
@@ -404,10 +506,7 @@ pub fn peek_continuation_id(msg: &[u8]) -> Option<String> {
 /// Peek `continuation_id` from a `CreateContinuation` response (`ContinuationInfo` field `1`,
 /// with fallback to a wrapped `field 1 -> field 1` message).
 pub fn peek_create_response_id(msg: &[u8]) -> Option<String> {
-    if let Some(id) = peek_continuation_id(msg) {
-        return Some(id);
-    }
-    peek_nested_continuation_id(msg, 1)
+    parse_continuation_response(msg)?.id
 }
 
 /// Peek `AppendRequest` field `1` (`AppendHeader`) -> field `1` (`parent_continuation_id`).
@@ -932,5 +1031,170 @@ mod tests {
         let mut trunc_nested = Vec::new();
         encode_len_field(6, &bad_tc, &mut trunc_nested);
         assert_eq!(parse_session_server_event_kind(&trunc_nested), None);
+    }
+
+    #[test]
+    fn session_error_detail_preserves_plain_text_and_combines_structured_fields() {
+        // Plain-text strings that happen to decode as valid proto3 wire fields (with no
+        // field 1 or 2) must fall back to UTF-8 text instead of returning None.
+        for plain in ["internal error", "user error", "backend_error"] {
+            let mut ev = Vec::new();
+            encode_len_field(7, plain.as_bytes(), &mut ev);
+            assert_eq!(
+                parse_session_server_event_kind(&ev),
+                Some(SessionServerEventKind::Error(Some(plain.to_owned()))),
+                "expected plain-text error detail for {plain:?}"
+            );
+        }
+
+        // Structured error with both distinct field 1 (code) and field 2 (message).
+        let mut err_both = Vec::new();
+        encode_len_field(1, b"resource_exhausted", &mut err_both);
+        encode_len_field(2, b"kv cache full", &mut err_both);
+        let mut ev_both = Vec::new();
+        encode_len_field(7, &err_both, &mut ev_both);
+        assert_eq!(
+            parse_session_server_event_kind(&ev_both),
+            Some(SessionServerEventKind::Error(Some(
+                "resource_exhausted: kv cache full".to_owned()
+            )))
+        );
+
+        // Identical field 1 and field 2 are not duplicated.
+        let mut err_same = Vec::new();
+        encode_len_field(1, b"overloaded", &mut err_same);
+        encode_len_field(2, b"overloaded", &mut err_same);
+        let mut ev_same = Vec::new();
+        encode_len_field(7, &err_same, &mut ev_same);
+        assert_eq!(
+            parse_session_server_event_kind(&ev_same),
+            Some(SessionServerEventKind::Error(Some("overloaded".to_owned())))
+        );
+
+        // Field 2 only is still returned.
+        let mut err_msg_only = Vec::new();
+        encode_len_field(2, b"upstream timed out", &mut err_msg_only);
+        let mut ev_msg_only = Vec::new();
+        encode_len_field(7, &err_msg_only, &mut ev_msg_only);
+        assert_eq!(
+            parse_session_server_event_kind(&ev_msg_only),
+            Some(SessionServerEventKind::Error(Some(
+                "upstream timed out".to_owned()
+            )))
+        );
+    }
+
+    #[test]
+    fn nested_peeker_applies_proto3_last_wins_clearing_and_start_turn_ignores_wrong_wire_type() {
+        // Repeated nested StartTurn where a later message explicitly clears parent_continuation_id.
+        let mut start_with_id = Vec::new();
+        encode_len_field(1, b"cont_old", &mut start_with_id);
+        let mut start_cleared = Vec::new();
+        encode_len_field(1, b"", &mut start_cleared);
+        let mut start_other_only = Vec::new();
+        encode_len_field(2, b"prompt", &mut start_other_only);
+
+        let mut cleared_msg = Vec::new();
+        encode_len_field(1, &start_with_id, &mut cleared_msg);
+        encode_len_field(1, &start_cleared, &mut cleared_msg);
+        assert_eq!(peek_session_start_parent_id(&cleared_msg), None);
+        assert_eq!(peek_append_parent_id(&cleared_msg), None);
+
+        // A later message that omits field 1 preserves the earlier ID (proto3 merge).
+        let mut preserved_msg = Vec::new();
+        encode_len_field(1, &start_with_id, &mut preserved_msg);
+        encode_len_field(1, &start_other_only, &mut preserved_msg);
+        assert_eq!(
+            peek_session_start_parent_id(&preserved_msg).as_deref(),
+            Some("cont_old")
+        );
+
+        // Explicit clear followed by a new ID yields the new ID.
+        let mut start_new = Vec::new();
+        encode_len_field(1, b"cont_new", &mut start_new);
+        let mut replaced_msg = cleared_msg.clone();
+        encode_len_field(1, &start_new, &mut replaced_msg);
+        assert_eq!(
+            peek_session_start_parent_id(&replaced_msg).as_deref(),
+            Some("cont_new")
+        );
+
+        // Wrong-wire-type field 1 before a valid Len StartTurn is treated as unknown.
+        let mut mixed_start = Vec::new();
+        encode_varint_field(1, 99, &mut mixed_start);
+        encode_len_field(1, &start_with_id, &mut mixed_start);
+        assert!(is_session_start_turn(&mixed_start));
+
+        // Only a wrong-wire-type field 1 is NOT a StartTurn.
+        let mut only_varint_f1 = Vec::new();
+        encode_varint_field(1, 99, &mut only_varint_f1);
+        assert!(!is_session_start_turn(&only_varint_f1));
+    }
+
+    #[test]
+    fn parse_continuation_response_distinguishes_direct_and_wrapped_shapes() {
+        // Direct full ContinuationInfo.
+        let direct = build_full_continuation_info();
+        assert_eq!(
+            parse_continuation_response(&direct),
+            Some(ContinuationResponseMeta {
+                id: Some("cont_child_1".to_owned()),
+                model_id: Some("qwen3-coder-30b".to_owned()),
+            })
+        );
+
+        // Direct minimal ContinuationInfo carrying only continuation_id.
+        let mut direct_id_only = Vec::new();
+        encode_len_field(1, b"cont_minimal", &mut direct_id_only);
+        assert_eq!(
+            parse_continuation_response(&direct_id_only),
+            Some(ContinuationResponseMeta {
+                id: Some("cont_minimal".to_owned()),
+                model_id: None,
+            })
+        );
+        assert_eq!(
+            peek_create_response_id(&direct_id_only).as_deref(),
+            Some("cont_minimal")
+        );
+
+        // Wrapped full ContinuationInfo.
+        let mut wrapped = Vec::new();
+        encode_len_field(1, &direct, &mut wrapped);
+        assert_eq!(
+            parse_continuation_response(&wrapped),
+            Some(ContinuationResponseMeta {
+                id: Some("cont_child_1".to_owned()),
+                model_id: Some("qwen3-coder-30b".to_owned()),
+            })
+        );
+
+        // Wrapped ContinuationInfo whose entire encoding is printable ASCII
+        // (field 6 tag `0x32 = '2'`, length `0x22 = '"'`, 34 ASCII chars) MUST be
+        // recognized as wrapped with `model_id` and `id: None`, NOT misparsed as a
+        // direct ASCII continuation_id!
+        let long_model = "my-long-model-name-with-34-chars!!";
+        assert_eq!(long_model.len(), 34);
+        let mut ascii_inner = Vec::new();
+        encode_len_field(6, long_model.as_bytes(), &mut ascii_inner);
+        assert!(ascii_inner.iter().all(|b| b.is_ascii_graphic()));
+        let mut ascii_wrapped = Vec::new();
+        encode_len_field(1, &ascii_inner, &mut ascii_wrapped);
+
+        assert_eq!(
+            parse_continuation_response(&ascii_wrapped),
+            Some(ContinuationResponseMeta {
+                id: None,
+                model_id: Some(long_model.to_owned()),
+            })
+        );
+        assert_eq!(peek_create_response_id(&ascii_wrapped), None);
+
+        // Truncated wrapped response fails closed.
+        let mut bad_inner = direct.clone();
+        bad_inner.truncate(bad_inner.len() - 2);
+        let mut bad_wrapped = Vec::new();
+        encode_len_field(1, &bad_inner, &mut bad_wrapped);
+        assert_eq!(parse_continuation_response(&bad_wrapped), None);
     }
 }

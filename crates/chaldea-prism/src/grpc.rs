@@ -148,11 +148,11 @@ pub fn peek_grpc_frame(frame: &[u8]) -> Option<GrpcFramePeek<'_>> {
 /// Event emitted by [`GrpcFrameTap::feed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TapFrameEvent<'a> {
-    /// Complete uncompressed protobuf frame payload (`compressed == 0`, `len <= MAX_TAP_FRAME_BYTES`).
+    /// Complete uncompressed protobuf frame payload (`compressed == 0`, `len <= max_frame_bytes`).
     Uncompressed(&'a [u8]),
     /// Frame with `compressed == 1`; its `len` payload bytes are skipped without buffering.
     SkippedCompressed { len: usize },
-    /// Uncompressed frame with `len > MAX_TAP_FRAME_BYTES`; its `len` payload bytes are skipped without buffering.
+    /// Uncompressed frame with `len > max_frame_bytes`; its `len` payload bytes are skipped without buffering.
     SkippedOversized { len: usize },
     /// Frame with invalid compression flag (`> 1`); the tap transitions permanently to poisoned state.
     MalformedCompressionFlag(u8),
@@ -171,6 +171,7 @@ enum TapState {
 #[derive(Debug)]
 pub struct GrpcFrameTap {
     state: TapState,
+    max_frame_bytes: usize,
 }
 
 impl Default for GrpcFrameTap {
@@ -180,14 +181,30 @@ impl Default for GrpcFrameTap {
 }
 
 impl GrpcFrameTap {
-    /// Create a fresh gRPC frame tap positioned at the start of a stream.
+    /// Create a fresh gRPC frame tap positioned at the start of a stream using
+    /// [`MAX_TAP_FRAME_BYTES`] as the per-frame buffering cap.
     pub fn new() -> Self {
+        Self::with_max_frame_bytes(MAX_TAP_FRAME_BYTES)
+    }
+
+    /// Create a fresh gRPC frame tap with a caller-configured per-frame buffering cap.
+    ///
+    /// Uncompressed frames with `len <= max_frame_bytes` are buffered lazily (starting at
+    /// most 4 KiB) and emitted via [`TapFrameEvent::Uncompressed`]; larger frames emit
+    /// [`TapFrameEvent::SkippedOversized`] and skip payload bytes without buffering.
+    pub fn with_max_frame_bytes(max_frame_bytes: usize) -> Self {
         Self {
             state: TapState::Header {
                 buf: [0u8; 5],
                 len: 0,
             },
+            max_frame_bytes,
         }
+    }
+
+    /// Return the configured maximum uncompressed frame size buffered by this tap.
+    pub fn max_frame_bytes(&self) -> usize {
+        self.max_frame_bytes
     }
 
     /// Return `true` after a malformed compression flag (`> 1`) permanently poisoned the tap.
@@ -220,7 +237,7 @@ impl GrpcFrameTap {
                                         buf: [0u8; 5],
                                         len: 0,
                                     };
-                                } else if msg_len <= MAX_TAP_FRAME_BYTES {
+                                } else if msg_len <= self.max_frame_bytes {
                                     self.state = TapState::Payload {
                                         buf: Vec::with_capacity(msg_len.min(4096)),
                                         remaining: msg_len,
@@ -499,5 +516,122 @@ mod tests {
             panic!("poisoned tap emitted event: {ev:?}");
         });
         assert!(tap.is_poisoned());
+    }
+
+    #[test]
+    fn tap_with_custom_cap_enforces_boundaries_and_mixed_chunk_splits() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&frame(0, b"")); // 0 bytes (<= 8)
+        stream.extend_from_slice(&frame(0, b"12345678")); // exact cap (8 == 8)
+        stream.extend_from_slice(&frame(0, b"123456789")); // cap + 1 (9 > 8) -> skipped
+        stream.extend_from_slice(&frame(1, b"comp")); // compressed -> skipped
+        stream.extend_from_slice(&frame(0, b"ok")); // resumed after skip
+
+        let expected = vec![
+            "ok:".to_owned(),
+            "ok:12345678".to_owned(),
+            "big:9".to_owned(),
+            "comp:4".to_owned(),
+            "ok:ok".to_owned(),
+        ];
+
+        for chunk_size in [1usize, 2, 3, 5, 7, 13, stream.len()] {
+            let mut tap = GrpcFrameTap::with_max_frame_bytes(8);
+            assert_eq!(tap.max_frame_bytes(), 8);
+            let mut events = Vec::new();
+            for chunk in stream.chunks(chunk_size) {
+                tap.feed(chunk, |ev| match ev {
+                    TapFrameEvent::Uncompressed(p) => {
+                        events.push(format!("ok:{}", std::str::from_utf8(p).unwrap()));
+                    }
+                    TapFrameEvent::SkippedCompressed { len } => {
+                        events.push(format!("comp:{len}"));
+                    }
+                    TapFrameEvent::SkippedOversized { len } => {
+                        events.push(format!("big:{len}"));
+                    }
+                    other => panic!("unexpected event for chunk_size={chunk_size}: {other:?}"),
+                });
+            }
+            assert!(!tap.is_poisoned());
+            assert_eq!(events, expected, "mismatch for chunk_size={chunk_size}");
+        }
+
+        // Zero cap still emits zero-length frames and skips any non-empty frame.
+        let mut zero_tap = GrpcFrameTap::with_max_frame_bytes(0);
+        let mut zero_stream = Vec::new();
+        zero_stream.extend_from_slice(&frame(0, b""));
+        zero_stream.extend_from_slice(&frame(0, b"x"));
+        zero_stream.extend_from_slice(&frame(0, b""));
+        let mut zero_events = Vec::new();
+        zero_tap.feed(&zero_stream, |ev| match ev {
+            TapFrameEvent::Uncompressed(p) => zero_events.push(format!("ok:{}", p.len())),
+            TapFrameEvent::SkippedOversized { len } => zero_events.push(format!("big:{len}")),
+            other => panic!("unexpected event: {other:?}"),
+        });
+        assert_eq!(zero_events, vec!["ok:0", "big:1", "ok:0"]);
+    }
+
+    #[test]
+    fn tap_with_64mib_cap_buffers_17mib_frame_and_skips_u32_max_without_prealloc() {
+        const CAP_64_MIB: usize = 64 * 1024 * 1024;
+        const LEN_17_MIB: usize = 17 * 1024 * 1024;
+
+        // Default 16 MiB tap skips 17 MiB while a 64 MiB tap buffers it cleanly.
+        let mut hdr_17 = [0u8; 5];
+        hdr_17[0] = 0;
+        hdr_17[1..5].copy_from_slice(&(LEN_17_MIB as u32).to_be_bytes());
+
+        let mut default_tap = GrpcFrameTap::new();
+        assert_eq!(default_tap.max_frame_bytes(), MAX_TAP_FRAME_BYTES);
+        let mut default_skipped = None;
+        default_tap.feed(&hdr_17, |ev| {
+            if let TapFrameEvent::SkippedOversized { len } = ev {
+                default_skipped = Some(len);
+            }
+        });
+        assert_eq!(default_skipped, Some(LEN_17_MIB));
+
+        let mut tap64 = GrpcFrameTap::with_max_frame_bytes(CAP_64_MIB);
+        assert_eq!(tap64.max_frame_bytes(), CAP_64_MIB);
+        let mut received_len = None;
+        let mut received_edge_bytes = None;
+        tap64.feed(&hdr_17, |ev| panic!("header alone should not emit: {ev:?}"));
+        let block = vec![0x5Au8; 1024 * 1024];
+        for i in 0..17 {
+            let chunk = if i == 0 {
+                let mut first = block.clone();
+                first[0] = 0xAA;
+                first
+            } else if i == 16 {
+                let mut last = block.clone();
+                *last.last_mut().unwrap() = 0xBB;
+                last
+            } else {
+                block.clone()
+            };
+            tap64.feed(&chunk, |ev| match ev {
+                TapFrameEvent::Uncompressed(p) => {
+                    received_len = Some(p.len());
+                    received_edge_bytes = Some((p[0], *p.last().unwrap()));
+                }
+                other => panic!("unexpected event: {other:?}"),
+            });
+        }
+        assert_eq!(received_len, Some(LEN_17_MIB));
+        assert_eq!(received_edge_bytes, Some((0xAA, 0xBB)));
+
+        // Top-of-u32 frame header is skipped cleanly without allocating.
+        let mut hdr_max = [0u8; 5];
+        hdr_max[0] = 0;
+        hdr_max[1..5].copy_from_slice(&u32::MAX.to_be_bytes());
+        let mut skipped_max = None;
+        tap64.feed(&hdr_max, |ev| {
+            if let TapFrameEvent::SkippedOversized { len } = ev {
+                skipped_max = Some(len);
+            }
+        });
+        assert_eq!(skipped_max, Some(u32::MAX as usize));
+        assert!(!tap64.is_poisoned());
     }
 }
