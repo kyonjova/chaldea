@@ -86,18 +86,52 @@ impl ContinuationRpc {
     }
 }
 
-/// Return `true` if `Content-Type` is `application/grpc`, `application/grpc+*`,
-/// or `application/grpc;*` (ASCII case-insensitive).
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Return `true` if `Content-Type` has media type `application/grpc` or
+/// `application/grpc+<token>` (ASCII case-insensitive, allowing RFC 9110 OWS
+/// around the media type and optional `;` parameters).
 pub fn is_grpc_content_type(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| {
-            let trimmed = ct.trim();
-            let bytes = trimmed.as_bytes();
-            bytes.len() >= 16
-                && bytes[..16].eq_ignore_ascii_case(b"application/grpc")
-                && bytes.get(16).is_none_or(|&b| b == b'+' || b == b';')
+            let media_type = ct
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c| c == ' ' || c == '\t');
+            let bytes = media_type.as_bytes();
+            if bytes.len() < 16 || !bytes[..16].eq_ignore_ascii_case(b"application/grpc") {
+                return false;
+            }
+            match bytes.get(16) {
+                None => true,
+                Some(&b'+') => {
+                    let suffix = &bytes[17..];
+                    !suffix.is_empty() && suffix.iter().all(|&b| is_http_tchar(b))
+                }
+                Some(_) => false,
+            }
         })
 }
 
@@ -361,6 +395,9 @@ mod tests {
             "APPLICATION/GRPC",
             "application/grpc+proto",
             "application/grpc; charset=utf-8",
+            "application/grpc ; charset=utf-8",
+            "application/grpc\t;\tcharset=utf-8",
+            "application/grpc+proto ; charset=utf-8",
             "  application/grpc+proto  ",
         ] {
             let mut h = HeaderMap::new();
@@ -371,6 +408,10 @@ mod tests {
             "application/json",
             "application/grpc-web",
             "application/grpcfoo",
+            "application/grpc+",
+            "application/grpc+ ; charset=utf-8",
+            "application/grpc+bad/sub",
+            "application/grpc+bad sub",
         ] {
             let mut h = HeaderMap::new();
             h.insert(header::CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());

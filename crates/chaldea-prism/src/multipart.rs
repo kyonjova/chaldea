@@ -199,11 +199,22 @@ impl<'a> Iterator for MimeParamIter<'a> {
     }
 }
 
+/// Maximum length of a multipart boundary per RFC 2046 §5.1.1.
+const MAX_MULTIPART_BOUNDARY_LEN: usize = 70;
+
+fn is_rfc2046_bcharsnospace(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'\'' | b'(' | b')' | b'+' | b'_' | b',' | b'-' | b'.' | b'/' | b':' | b'=' | b'?'
+        )
+}
+
 /// Extract the `boundary` parameter from a `multipart/form-data` `Content-Type` value.
 ///
 /// Fails closed (`None`) if `boundary` appears more than once, if any parameter has
-/// unbalanced quotes, or if the boundary violates RFC 2046 printable ASCII rules
-/// (rejecting `"`, `\`, `;`, control/non-ASCII bytes, and trailing spaces).
+/// unbalanced quotes, or if the boundary violates RFC 2046 §5.1.1 rules
+/// (length `1..=70`, characters in `bchars`, no trailing space, and no unquoted spaces).
 pub fn extract_multipart_boundary(content_type: &str) -> Option<String> {
     let (mime, params) = split_mime_header(content_type);
     if !mime.eq_ignore_ascii_case("multipart/form-data") {
@@ -219,15 +230,14 @@ pub fn extract_multipart_boundary(content_type: &str) -> Option<String> {
             return None;
         }
         let val = param.raw_value;
-        if val.is_empty() || val.len() > 256 || val.ends_with(' ') {
+        if val.is_empty() || val.len() > MAX_MULTIPART_BOUNDARY_LEN || val.ends_with(' ') {
             return None;
         }
         let valid_bytes = if param.quoted {
             val.bytes()
-                .all(|b| (0x20..=0x7E).contains(&b) && !matches!(b, b'"' | b'\\' | b';'))
+                .all(|b| is_rfc2046_bcharsnospace(b) || b == b' ')
         } else {
-            val.bytes()
-                .all(|b| (0x21..=0x7E).contains(&b) && !matches!(b, b'"' | b'\\' | b';'))
+            val.bytes().all(is_rfc2046_bcharsnospace)
         };
         if !valid_bytes {
             return None;
@@ -239,8 +249,11 @@ pub fn extract_multipart_boundary(content_type: &str) -> Option<String> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MultipartError {
+    MissingOpeningBoundary,
+    MissingClosingBoundary,
     ObsFoldHeaders,
     DuplicateContentDisposition,
+    InvalidContentDispositionType,
     UnbalancedQuotes,
     DuplicateNameParam,
     TooManyParts,
@@ -252,9 +265,14 @@ enum MultipartError {
 impl MultipartError {
     const fn as_model_static_str(self) -> &'static str {
         match self {
+            Self::MissingOpeningBoundary => "malformed multipart: missing opening boundary",
+            Self::MissingClosingBoundary => "malformed multipart: missing closing boundary",
             Self::ObsFoldHeaders => "Multipart part headers must not use obs-fold continuation",
             Self::DuplicateContentDisposition => {
                 "Multipart part contains duplicate Content-Disposition headers"
+            }
+            Self::InvalidContentDispositionType => {
+                "Multipart part Content-Disposition type must be 'form-data'"
             }
             Self::UnbalancedQuotes => {
                 "Multipart part Content-Disposition contains unbalanced quotes"
@@ -352,7 +370,113 @@ fn is_header_token_byte(b: u8) -> bool {
         )
 }
 
-fn locate_part_headers(body: &[u8], pos: usize) -> PartHeaders {
+/// Monotonic forward cursor for a blank-line terminator (`\r\n\r\n` or `\n\n`),
+/// ensuring each byte of the body is scanned at most once across all boundary candidates.
+struct BlankLineCursor {
+    needle: &'static [u8],
+    searched_from: usize,
+    next_match: Option<usize>,
+}
+
+impl BlankLineCursor {
+    const fn new(needle: &'static [u8]) -> Self {
+        Self {
+            needle,
+            searched_from: usize::MAX,
+            next_match: None,
+        }
+    }
+
+    fn find_within(&mut self, body: &[u8], pos: usize, max_bytes: usize) -> Option<(usize, usize)> {
+        let found = if pos >= self.searched_from {
+            match self.next_match {
+                Some(p) if p >= pos => Some(p),
+                None => None,
+                Some(_) => {
+                    let res = find_bytes(body, self.needle, pos);
+                    self.searched_from = pos;
+                    self.next_match = res;
+                    res
+                }
+            }
+        } else {
+            let res = find_bytes(body, self.needle, pos);
+            self.searched_from = pos;
+            self.next_match = res;
+            res
+        };
+        found
+            .filter(|&p| p + self.needle.len() <= pos.saturating_add(max_bytes))
+            .map(|p| (p, p + self.needle.len()))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CachedHeaderReject {
+    NotHeaders {
+        headers_end: usize,
+        bad_line_start: usize,
+    },
+    NonDispositionObsFold {
+        headers_end: usize,
+        last_fold_start: usize,
+    },
+}
+
+/// Shared scan cache keeping blank-line lookahead and header-block validation strictly `O(body.len())`.
+struct HeaderScanCache {
+    crlf: BlankLineCursor,
+    lf: BlankLineCursor,
+    cached_reject: Option<CachedHeaderReject>,
+}
+
+impl HeaderScanCache {
+    const fn new() -> Self {
+        Self {
+            crlf: BlankLineCursor::new(b"\r\n\r\n"),
+            lf: BlankLineCursor::new(b"\n\n"),
+            cached_reject: None,
+        }
+    }
+
+    fn check_rejected(&self, headers_end: usize, pos: usize) -> Option<PartHeaders> {
+        match self.cached_reject {
+            Some(CachedHeaderReject::NotHeaders {
+                headers_end: end,
+                bad_line_start,
+            }) if end == headers_end && pos <= bad_line_start => Some(PartHeaders::NotHeaders),
+            Some(CachedHeaderReject::NonDispositionObsFold {
+                headers_end: end,
+                last_fold_start,
+            }) if end == headers_end && pos <= last_fold_start => {
+                if pos == last_fold_start {
+                    Some(PartHeaders::NotHeaders)
+                } else {
+                    Some(PartHeaders::ObsFold {
+                        has_disposition: false,
+                    })
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn record_not_headers(&mut self, headers_end: usize, bad_line_start: usize) {
+        self.cached_reject = Some(CachedHeaderReject::NotHeaders {
+            headers_end,
+            bad_line_start,
+        });
+    }
+
+    fn record_non_disposition_obs_fold(&mut self, headers_end: usize, last_fold_start: usize) {
+        self.cached_reject = Some(CachedHeaderReject::NonDispositionObsFold {
+            headers_end,
+            last_fold_start,
+        });
+    }
+}
+
+fn locate_part_headers(body: &[u8], pos: usize, cache: &mut HeaderScanCache) -> PartHeaders {
     const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
     if body[pos..].starts_with(b"\r\n") {
         return PartHeaders::Valid {
@@ -366,10 +490,8 @@ fn locate_part_headers(body: &[u8], pos: usize) -> PartHeaders {
             body_start: pos + 1,
         };
     }
-    let search_end = (pos + MAX_PART_HEADER_BYTES).min(body.len());
-    let slice = &body[..search_end];
-    let crlf = find_bytes(slice, b"\r\n\r\n", pos).map(|p| (p, p + 4));
-    let lf = find_bytes(slice, b"\n\n", pos).map(|p| (p, p + 2));
+    let crlf = cache.crlf.find_within(body, pos, MAX_PART_HEADER_BYTES);
+    let lf = cache.lf.find_within(body, pos, MAX_PART_HEADER_BYTES);
     let (headers_end, body_start) = match (crlf, lf) {
         (Some(a), Some(b)) => {
             if a.0 <= b.0 {
@@ -382,6 +504,9 @@ fn locate_part_headers(body: &[u8], pos: usize) -> PartHeaders {
         (None, Some(b)) => b,
         (None, None) => return PartHeaders::NotHeaders,
     };
+    if let Some(cached) = cache.check_rejected(headers_end, pos) {
+        return cached;
+    }
     // Validate that every header line inside this candidate block is plausible MIME header syntax,
     // preventing binary image/video bytes following a `--boundary` lookalike from spoofing a part.
     // RFC 7230/9110 obsolete header folding (`obs-fold`) is rejected so folded `Content-Disposition`
@@ -390,25 +515,38 @@ fn locate_part_headers(body: &[u8], pos: usize) -> PartHeaders {
     let mut saw_header = false;
     let mut saw_obs_fold = false;
     let mut has_disposition = false;
+    let mut last_obs_fold_start: Option<usize> = None;
+    let mut line_start = pos;
     for raw_line in header_block.split(|&b| b == b'\n') {
+        let cur_line_start = line_start;
+        line_start += raw_line.len() + 1;
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.is_empty() {
+            cache.record_not_headers(headers_end, cur_line_start);
             return PartHeaders::NotHeaders;
         }
         if matches!(line[0], b' ' | b'\t') {
-            if !saw_header || line.contains(&0) {
+            if !saw_header {
+                return PartHeaders::NotHeaders;
+            }
+            if line.contains(&0) {
+                cache.record_not_headers(headers_end, cur_line_start);
                 return PartHeaders::NotHeaders;
             }
             saw_obs_fold = true;
+            last_obs_fold_start = Some(cur_line_start);
             continue;
         }
         let Some(colon) = line.iter().position(|&b| b == b':') else {
+            cache.record_not_headers(headers_end, cur_line_start);
             return PartHeaders::NotHeaders;
         };
         if colon == 0 || !line[..colon].iter().all(|&b| is_header_token_byte(b)) {
+            cache.record_not_headers(headers_end, cur_line_start);
             return PartHeaders::NotHeaders;
         }
         if line[colon + 1..].contains(&0) {
+            cache.record_not_headers(headers_end, cur_line_start);
             return PartHeaders::NotHeaders;
         }
         if line[..colon].eq_ignore_ascii_case(b"content-disposition") {
@@ -420,6 +558,9 @@ fn locate_part_headers(body: &[u8], pos: usize) -> PartHeaders {
         return PartHeaders::NotHeaders;
     }
     if saw_obs_fold {
+        if !has_disposition && let Some(fold_start) = last_obs_fold_start {
+            cache.record_non_disposition_obs_fold(headers_end, fold_start);
+        }
         return PartHeaders::ObsFold { has_disposition };
     }
     PartHeaders::Valid {
@@ -428,7 +569,11 @@ fn locate_part_headers(body: &[u8], pos: usize) -> PartHeaders {
     }
 }
 
-fn classify_boundary_after(body: &[u8], after_delim: usize) -> BoundaryClassification {
+fn classify_boundary_after(
+    body: &[u8],
+    after_delim: usize,
+    cache: &mut HeaderScanCache,
+) -> BoundaryClassification {
     let rest = &body[after_delim..];
     if let Some(after_close) = rest.strip_prefix(b"--") {
         let mut i = 0;
@@ -452,7 +597,7 @@ fn classify_boundary_after(body: &[u8], after_delim: usize) -> BoundaryClassific
     } else {
         return BoundaryClassification::NotBoundary;
     }
-    match locate_part_headers(body, pos) {
+    match locate_part_headers(body, pos, cache) {
         PartHeaders::Valid {
             headers_end,
             body_start,
@@ -498,6 +643,9 @@ fn parse_disposition_field_name(headers_bytes: &[u8]) -> Result<Option<String>, 
         if disp_type.contains('"') {
             return Err(MultipartError::UnbalancedQuotes);
         }
+        if !disp_type.eq_ignore_ascii_case("form-data") {
+            return Err(MultipartError::InvalidContentDispositionType);
+        }
         let mut field_name: Option<String> = None;
         let mut has_nonempty_filename = false;
         for param_res in params {
@@ -527,13 +675,22 @@ fn scan_multipart_field(
     boundary: &str,
     field_name: &str,
 ) -> Result<MultipartScan, MultipartError> {
+    if body.is_empty() {
+        return Ok(MultipartScan {
+            model: None,
+            model_ranges: Vec::new(),
+            first_boundary_offset: None,
+        });
+    }
+
     let delim = format!("--{boundary}");
     let delim_bytes = delim.as_bytes();
+    let mut header_cache = HeaderScanCache::new();
 
     // Locate the first valid boundary delimiter at start of body (established framing)
     // or after a line break in an optional preamble.
     let first_match = if body.starts_with(delim_bytes) {
-        match classify_boundary_after(body, delim_bytes.len()) {
+        match classify_boundary_after(body, delim_bytes.len(), &mut header_cache) {
             BoundaryClassification::Boundary(kind) => Some((0usize, kind)),
             BoundaryClassification::MalformedHeaders { err, .. } => return Err(err),
             BoundaryClassification::NotBoundary => None,
@@ -549,7 +706,7 @@ fn scan_multipart_field(
             while let Some(idx) = find_bytes(body, delim_bytes, scan) {
                 let after = idx + delim_bytes.len();
                 if idx > 0 && body[idx - 1] == b'\n' {
-                    match classify_boundary_after(body, after) {
+                    match classify_boundary_after(body, after, &mut header_cache) {
                         BoundaryClassification::Boundary(kind) => {
                             found = Some((idx, kind));
                             break;
@@ -572,11 +729,7 @@ fn scan_multipart_field(
     };
 
     let Some((first_boundary_offset, mut current_kind)) = first_match else {
-        return Ok(MultipartScan {
-            model: None,
-            model_ranges: Vec::new(),
-            first_boundary_offset: None,
-        });
+        return Err(MultipartError::MissingOpeningBoundary);
     };
 
     let mut resolved_model: Option<String> = None;
@@ -609,7 +762,7 @@ fn scan_multipart_field(
             let preceded_by_crlf = idx >= body_start + 2 && &body[idx - 2..idx] == b"\r\n";
             let preceded_by_lf = idx > body_start && body[idx - 1] == b'\n';
             if preceded_by_crlf || preceded_by_lf {
-                match classify_boundary_after(body, after) {
+                match classify_boundary_after(body, after, &mut header_cache) {
                     BoundaryClassification::Boundary(next_kind) => {
                         let end = if preceded_by_crlf { idx - 2 } else { idx - 1 };
                         break Some((end, next_kind));
@@ -629,7 +782,7 @@ fn scan_multipart_field(
         };
 
         let Some((body_end, next_kind)) = next_boundary else {
-            break;
+            return Err(MultipartError::MissingClosingBoundary);
         };
 
         let headers_bytes = &body[headers_start..headers_end];
@@ -693,23 +846,6 @@ pub fn try_extract_multipart_field(
     scan_multipart_field(body, &boundary, field_name)
         .map(|scan| scan.model)
         .map_err(|err| err.into_field_message(field_name))
-}
-
-/// Peek a non-file UTF-8 text form field from a `multipart/form-data` body without mutating it.
-///
-/// Callers that need to distinguish absent fields from malformed multipart bodies
-/// should prefer [`try_extract_multipart_field`].
-pub fn extract_multipart_field(
-    headers: &HeaderMap,
-    body: &[u8],
-    field_name: &str,
-) -> Option<String> {
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())?;
-    try_extract_multipart_field(body, content_type, field_name)
-        .ok()
-        .flatten()
 }
 
 /// Strip at most one leading `prefix` from `raw` when `prefix` is non-empty and the
@@ -924,17 +1060,18 @@ mod tests {
             rewrite_multipart_model_prefix(&no_model, boundary, "cluster-a/").unwrap(),
             None
         );
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("multipart/form-data; boundary=BOUND99"),
-        );
+        let ct = "multipart/form-data; boundary=BOUND99";
         let with_name = b"--BOUND99\r\nContent-Disposition: form-data; name=\"voice\"\r\n\r\nnarrator\r\n--BOUND99--\r\n";
         assert_eq!(
-            extract_multipart_field(&headers, with_name, "voice").as_deref(),
+            try_extract_multipart_field(with_name, ct, "voice")
+                .unwrap()
+                .as_deref(),
             Some("narrator")
         );
-        assert_eq!(extract_multipart_field(&headers, with_name, "model"), None);
+        assert_eq!(
+            try_extract_multipart_field(with_name, ct, "model").unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -1203,5 +1340,128 @@ mod tests {
         let bad_hdr =
             b"--BND\r\nContent-Disposition: form-data; name=\"voice\r\n\r\nnarrator\r\n--BND--\r\n";
         assert!(try_extract_multipart_field(bad_hdr, ct, "voice").is_err());
+    }
+
+    #[test]
+    fn enforces_rfc2046_boundary_length_and_charset() {
+        // Exactly 70 bchars is valid; 71 is rejected.
+        let b70 = "a".repeat(70);
+        assert_eq!(
+            extract_multipart_boundary(&format!("multipart/form-data; boundary={b70}")).as_deref(),
+            Some(b70.as_str())
+        );
+        let b71 = "a".repeat(71);
+        assert_eq!(
+            extract_multipart_boundary(&format!("multipart/form-data; boundary={b71}")),
+            None
+        );
+
+        // Full RFC 2046 bcharsnospace punctuation set (quoted because of `/`, `:`, `=`, `?`, etc.).
+        let punct = "A0'()+_,-./:=?";
+        assert_eq!(
+            extract_multipart_boundary(&format!("multipart/form-data; boundary=\"{punct}\""))
+                .as_deref(),
+            Some(punct)
+        );
+
+        // Illegal characters outside RFC 2046 bchars and trailing spaces are rejected.
+        for bad in [
+            "multipart/form-data; boundary=bad@boundary",
+            "multipart/form-data; boundary=\"bad@boundary\"",
+            "multipart/form-data; boundary=bad$boundary",
+            "multipart/form-data; boundary=\"bad$boundary\"",
+            "multipart/form-data; boundary=\"bad!boundary\"",
+            "multipart/form-data; boundary=\"trailing \"",
+            "multipart/form-data; boundary=\" \"",
+        ] {
+            assert_eq!(
+                extract_multipart_boundary(bad),
+                None,
+                "expected None for Content-Type={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn requires_form_data_content_disposition_type() {
+        let attachment =
+            b"--B\r\nContent-Disposition: attachment; name=\"model\"\r\n\r\nflux\r\n--B--\r\n";
+        assert!(scan_multipart_model_fields(attachment, "B").is_err());
+
+        let inline = b"--B\r\nContent-Disposition: inline; name=\"model\"\r\n\r\nflux\r\n--B--\r\n";
+        assert!(scan_multipart_model_fields(inline, "B").is_err());
+
+        let empty_type = b"--B\r\nContent-Disposition: ; name=\"model\"\r\n\r\nflux\r\n--B--\r\n";
+        assert!(scan_multipart_model_fields(empty_type, "B").is_err());
+
+        // Case-insensitive `form-data` is accepted.
+        let upper =
+            b"--B\r\nContent-Disposition: FORM-DATA; name=\"model\"\r\n\r\nflux\r\n--B--\r\n";
+        assert_eq!(
+            scan_multipart_model_fields(upper, "B")
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("flux")
+        );
+    }
+
+    #[test]
+    fn rejects_unterminated_and_boundaryless_multipart_bodies() {
+        // Single unterminated `model` part is rejected.
+        let unterminated_single =
+            b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux-a";
+        let err = scan_multipart_model_fields(unterminated_single, "B").unwrap_err();
+        assert!(err.contains("missing closing boundary"), "got: {err}");
+
+        // Complete first `model` part followed by an unterminated conflicting second `model` part is rejected.
+        let unterminated_conflict = b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux-a\r\n--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nflux-b";
+        let err = scan_multipart_model_fields(unterminated_conflict, "B").unwrap_err();
+        assert!(err.contains("missing closing boundary"), "got: {err}");
+
+        // Non-empty body with no boundary at all is rejected.
+        let err =
+            scan_multipart_model_fields(b"just plain text without boundaries", "B").unwrap_err();
+        assert!(err.contains("missing opening boundary"), "got: {err}");
+
+        // Empty body and properly closed 0-part multipart body return Ok with model = None.
+        let empty = scan_multipart_model_fields(b"", "B").unwrap();
+        assert_eq!(empty.model, None);
+        assert_eq!(empty.first_boundary_offset, None);
+
+        let closed_zero = scan_multipart_model_fields(b"--B--\r\n", "B").unwrap();
+        assert_eq!(closed_zero.model, None);
+        assert_eq!(closed_zero.first_boundary_offset, Some(0));
+    }
+
+    #[test]
+    fn adversarial_repeated_boundary_lookalikes_scan_in_linear_time() {
+        // 1.2 MiB body packed with 200,000 rejected boundary candidates and no blank line.
+        let body = "\n--B\nQ".repeat(200_000);
+        let started = std::time::Instant::now();
+        let res = scan_multipart_model_fields(body.as_bytes(), "B");
+        let elapsed = started.elapsed();
+        assert!(
+            res.is_err(),
+            "body with no valid boundary framing must fail closed"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "multipart scan took {elapsed:?} on 1.2 MiB adversarial lookalike payload"
+        );
+
+        // Adversarial colon-containing boundary followed by a failing header line before `\n\n`,
+        // verifying header validation also stays linear rather than re-scanning each 16 KiB window.
+        let mut colon_chunk = "\n--B:x".repeat(2_000);
+        colon_chunk.push_str("\nNOT_A_HEADER\n\n");
+        let colon_body = colon_chunk.repeat(20);
+        let started = std::time::Instant::now();
+        let res = scan_multipart_model_fields(colon_body.as_bytes(), "B:x");
+        let elapsed = started.elapsed();
+        assert!(res.is_err());
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "colon-boundary header-validation scan took {elapsed:?}"
+        );
     }
 }
