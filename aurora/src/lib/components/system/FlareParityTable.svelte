@@ -5,17 +5,18 @@
 
 	let {
 		parity,
-		targetChangedSummary,
+		staleSummary = '',
 		showDiffusionCol,
 		targetVersion = null
 	}: {
 		parity: FlareParityReport;
-		targetChangedSummary: string;
+		staleSummary?: string;
 		showDiffusionCol: boolean;
 		targetVersion?: string | null;
 	} = $props();
 
 	let isRelease = $derived(parity.channel === 'release');
+	let isStale = $derived(staleSummary.trim().length > 0);
 
 	function shasMatch(a?: string | null, b?: string | null): boolean {
 		const x = a?.trim() ?? '';
@@ -45,27 +46,41 @@
 </script>
 
 <!-- Fleet Parity Summary Strip (flat hairline, no nested boxes or pill confetti) -->
+{#if isStale}
+	<div
+		class="border-t border-l-2 py-1.5 pl-2.5 font-mono text-[11px]"
+		style="border-top-color: color-mix(in srgb, var(--c-border) 35%, transparent); border-left-color: var(--c-amber); color: var(--c-subtext)"
+	>
+		Parity report is stale for current selection ({staleSummary}) — click
+		<strong>Check Parity</strong> to verify the active target.
+	</div>
+{/if}
 {#if isRelease}
 	<div
 		class="flex flex-wrap items-center gap-x-3 gap-y-1 border-t pt-2.5 font-mono text-[11px]"
 		style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent); color: var(--c-subtext)"
 	>
 		<span style="color: var(--c-muted)">
-			Channel: <strong style="color: var(--c-text)">Release Binary (Orbit)</strong>
+			Verified channel: <strong style="color: var(--c-text)">Release Binary (Orbit)</strong>
 		</span>
-		{#if targetVersion}
-			<span>
-				· Target: <strong style="color: var(--c-text)">{targetVersion}</strong>
+		<span>
+			· Verified target:
+			<strong style="color: var(--c-text)">{targetVersion || 'saved default (latest)'}</strong>
+		</span>
+		{#if isStale}
+			<span class="font-semibold" style="color: var(--c-amber)">
+				· Stale for current selection
+			</span>
+		{:else}
+			<span
+				class="font-semibold"
+				style="color: {parity.parity_ok ? 'var(--c-ok)' : 'var(--c-amber)'}"
+			>
+				· {parity.parity_ok ? 'Fleet versions match' : 'Version or agent drift detected'}
 			</span>
 		{/if}
-		<span
-			class="font-semibold"
-			style="color: {parity.parity_ok ? 'var(--c-ok)' : 'var(--c-amber)'}"
-		>
-			· {parity.parity_ok ? 'Fleet versions match' : 'Version or agent drift detected'}
-		</span>
 	</div>
-{:else if parity.remote && !targetChangedSummary}
+{:else if parity.remote && !isStale}
 	{@const rem = parity.remote}
 	<div
 		class="flex flex-wrap items-center gap-x-3 gap-y-1 border-t pt-2.5 font-mono text-[11px]"
@@ -149,14 +164,6 @@
 				{/if}
 			</span>
 		{/if}
-	</div>
-{:else if parity.remote}
-	<div
-		class="border-t border-l-2 py-1.5 pl-2.5 font-mono text-[11px]"
-		style="border-top-color: color-mix(in srgb, var(--c-border) 35%, transparent); border-left-color: var(--c-amber); color: var(--c-subtext)"
-	>
-		Target changed ({targetChangedSummary}) — click <strong>Check Parity</strong> to compare against
-		the new remote.
 	</div>
 {/if}
 

@@ -7,6 +7,18 @@
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { stableJson } from '$lib/format';
 	import { finishedLogsAutoHideRemaining } from '$lib/flareUpdateLogs';
+	import {
+		buildParityTargetIdentity,
+		deriveParityIdentityFromSnapshot,
+		diffParityTargetIdentity,
+		effectiveSubsetNodes,
+		isNodeSelected,
+		pruneExcludedNodes,
+		selectedNodes,
+		shouldAcceptJobSnapshot,
+		toggleNodeSelection,
+		type FlareParityTargetIdentity
+	} from '$lib/flareUpdateSelection';
 	import { subscribeNodeLogs, type SseHandle } from '$lib/sse';
 	import { ChevronDown, Package, Play, Save, ShieldCheck, Square, Trash2, X } from '@lucide/svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -59,6 +71,11 @@
 	);
 	let flareUpdateJob = $state<FlareUpdateJob | null>(null);
 	let flareParity = $state<FlareParityReport | null>(null);
+	let flareParityIdentity = $state<FlareParityTargetIdentity | null>(null);
+	let loadSeq = 0;
+	let sseJobEpoch = 0;
+	let lastSseJobId: number | null = null;
+	let parityEpoch = 0;
 	let flareUpdateShowSettings = $state(false);
 	let flareUpdateSaving = $state(false);
 	let flareUpdateBusy = $state(false);
@@ -69,7 +86,7 @@
 	let trackedLogsKey = '';
 	let flareChannelOverride = $state<FlareUpdateChannel | null>(null);
 	let flareTargetVersionOverride = $state('');
-	let flareSelectedNodes = $state<string[]>([]);
+	let flareExcludedNodes = $state<string[]>([]);
 	type OverrideKey = 'core' | 'recipes' | 'diffusion';
 	let repoOverrides = $state<Record<OverrideKey, { repo: string; branch: string }>>({
 		core: { repo: '', branch: '' },
@@ -88,13 +105,18 @@
 		flareTargetVersionOverride.trim() || (flareUpdateActiveSettings.target_version ?? '').trim()
 	);
 	let allClusterNodeNames = $derived(cluster.sortedNodes.map(([n]) => n));
-	let effectiveNodeSubset = $derived.by(() => {
-		if (isReleaseChannel || flareSelectedNodes.length === 0) return [];
-		if (allClusterNodeNames.length > 0 && flareSelectedNodes.length >= allClusterNodeNames.length) {
-			return [];
-		}
-		return flareSelectedNodes;
-	});
+	let activeExcludedNodes = $derived(pruneExcludedNodes(flareExcludedNodes, allClusterNodeNames));
+	let selectedClusterNodes = $derived(selectedNodes(activeExcludedNodes, allClusterNodeNames));
+	let effectiveNodeSubset = $derived(
+		effectiveSubsetNodes(activeExcludedNodes, allClusterNodeNames, isReleaseChannel)
+	);
+	let targetNodeOptions = $derived(
+		allClusterNodeNames.map((name) => {
+			const checked = isReleaseChannel || isNodeSelected(activeExcludedNodes, name);
+			const isLastSelected = !isReleaseChannel && checked && selectedClusterNodes.length <= 1;
+			return { name, checked, isLastSelected };
+		})
+	);
 
 	function selectChannel(ch: FlareUpdateChannel) {
 		const savedCh = flareUpdateActiveSettings.channel ?? 'source';
@@ -103,11 +125,7 @@
 
 	function toggleSubsetNode(nodeName: string) {
 		if (isReleaseChannel) return;
-		if (flareSelectedNodes.includes(nodeName)) {
-			flareSelectedNodes = flareSelectedNodes.filter((n) => n !== nodeName);
-		} else {
-			flareSelectedNodes = [...flareSelectedNodes, nodeName];
-		}
+		flareExcludedNodes = toggleNodeSelection(flareExcludedNodes, allClusterNodeNames, nodeName);
 	}
 
 	function normalizeSettings(cfg: FlareUpdateSettings): FlareUpdateSettings {
@@ -189,21 +207,43 @@
 		)
 	);
 
-	let targetChangedSummary = $derived(
-		flareParity?.channel === 'release'
-			? ''
-			: repoOverrideTargets
-					.filter(
-						(t) =>
-							t.enabled &&
-							t.remoteChecked &&
-							(t.remoteRepo !== t.effectiveRepo || t.remoteBranch !== t.effectiveBranch)
-					)
-					.map(
-						(t) =>
-							`${t.label} ${t.effectiveRepo.replace(/^https:\/\/github\.com\//, '')}@${t.effectiveBranch}`
-					)
-					.join(' · ')
+	let currentParityTargetIdentity = $derived.by(() => {
+		const coreTarget = repoOverrideTargets.find((t) => t.key === 'core');
+		const recipesTarget = repoOverrideTargets.find((t) => t.key === 'recipes');
+		const diffusionTarget = repoOverrideTargets.find((t) => t.key === 'diffusion');
+		return buildParityTargetIdentity({
+			channel: effectiveChannel,
+			targetVersion: effectiveTargetVersion,
+			coreRepoUrl: coreTarget?.effectiveRepo ?? flareUpdateActiveSettings.core_repo_url,
+			coreBranch: coreTarget?.effectiveBranch ?? flareUpdateActiveSettings.core_branch,
+			recipesEnabled: flareUpdateActiveSettings.update_recipes,
+			recipesRepoUrl: recipesTarget?.effectiveRepo ?? flareUpdateActiveSettings.recipes_repo_url,
+			recipesBranch: recipesTarget?.effectiveBranch ?? flareUpdateActiveSettings.recipes_branch,
+			diffusionEnabled: flareUpdateActiveSettings.update_diffusion_recipes,
+			diffusionRepoUrl:
+				diffusionTarget?.effectiveRepo ?? flareUpdateActiveSettings.diffusion_recipes_repo_url,
+			diffusionBranch:
+				diffusionTarget?.effectiveBranch ?? flareUpdateActiveSettings.diffusion_recipes_branch,
+			nodes: effectiveNodeSubset,
+			allNodes: allClusterNodeNames
+		});
+	});
+
+	let parityStaleReasons = $derived(
+		flareParity && flareParityIdentity
+			? diffParityTargetIdentity(
+					flareParityIdentity,
+					currentParityTargetIdentity,
+					allClusterNodeNames
+				)
+			: []
+	);
+	let isParityStale = $derived(parityStaleReasons.length > 0);
+	let parityStaleSummary = $derived(parityStaleReasons.join(' · '));
+	let verifiedReleaseTargetVersion = $derived(
+		flareParity?.channel === 'release' && flareParityIdentity?.channel === 'release'
+			? flareParityIdentity.targetVersion || null
+			: null
 	);
 
 	function applyUpstreamMainOneRun() {
@@ -258,10 +298,14 @@
 		return flareUpdateJob.order[0] ?? '';
 	});
 
-	async function loadFlareUpdate(syncDraft = true) {
+	async function loadFlareUpdate(syncDraft = true, options: { allowJobUpdate?: boolean } = {}) {
+		const seq = ++loadSeq;
+		const startSseEpoch = sseJobEpoch;
+		const startParityEpoch = parityEpoch;
 		const res = await apiGet<FlareUpdateSnapshot>('/api/flare-update', {
 			fallbackError: 'Loading Flare update state failed'
 		});
+		if (seq !== loadSeq) return;
 		if (!res.ok) {
 			flareUpdateError = res.error;
 			return;
@@ -269,13 +313,41 @@
 		flareUpdateError = null;
 		const data = res.data;
 		flareUpdateHelperInstalled = Boolean(data.helper_installed);
-		flareUpdateJob = data.job ?? null;
-		flareParity = data.parity ?? null;
+		let activeSettings = flareUpdateActiveSettings;
 		if (data.config) {
 			const normalized = normalizeSettings(data.config);
 			flareUpdateSaved = { ...normalized };
+			activeSettings = normalized;
 			if (syncDraft) {
 				flareUpdateDraft = { ...normalized };
+			}
+		}
+		const incomingJob = data.job ?? null;
+		if (
+			shouldAcceptJobSnapshot(flareUpdateJob, incomingJob, {
+				startSseEpoch,
+				currentSseEpoch: sseJobEpoch,
+				lastSseJobId,
+				allowJobUpdate: options.allowJobUpdate
+			})
+		) {
+			flareUpdateJob = incomingJob;
+		}
+		if (startParityEpoch === parityEpoch) {
+			const incomingParity = data.parity ?? null;
+			if (!incomingParity) {
+				if (!flareParity) {
+					flareParity = null;
+					flareParityIdentity = null;
+				}
+			} else if (!flareParity || incomingParity.checked_at >= flareParity.checked_at) {
+				flareParity = incomingParity;
+				flareParityIdentity = deriveParityIdentityFromSnapshot(
+					incomingParity,
+					activeSettings,
+					flareUpdateJob ?? incomingJob,
+					allClusterNodeNames
+				);
 			}
 		}
 	}
@@ -286,19 +358,23 @@
 			'/api/flare-update/stream',
 			() => flareUpdateJob,
 			(next) => {
+				sseJobEpoch += 1;
+				lastSseJobId = next.id;
 				flareUpdateJob = next;
 			},
 			(job) => {
 				if (job.state === 'succeeded' || job.state === 'failed') {
-					void loadFlareUpdate(false);
+					void loadFlareUpdate(false, { allowJobUpdate: false });
 				}
 			},
 			{
 				beforeReconnect: () => cluster.ensureSessionAlive(),
 				onOpen: (isReconnect) => {
-					if (isReconnect) void loadFlareUpdate(false);
+					if (isReconnect) void loadFlareUpdate(false, { allowJobUpdate: true });
 				},
 				onCleared: () => {
+					sseJobEpoch += 1;
+					lastSseJobId = null;
 					flareUpdateJob = null;
 					flareLogsChoice = null;
 					flareLogsAutoHidden = false;
@@ -330,6 +406,8 @@
 				cluster.pushToast('err', res.error);
 				return;
 			}
+			sseJobEpoch += 1;
+			lastSseJobId = null;
 			flareUpdateJob = null;
 			flareLogsChoice = null;
 			flareLogsAutoHidden = false;
@@ -389,8 +467,16 @@
 
 	async function runFleetFlareVerify() {
 		flareUpdateVerifying = true;
+		const verifyingRelease = isReleaseChannel;
+		// Release-channel verify validates against saved settings.target_version, never a one-run override.
+		const verifiedIdentity = verifyingRelease
+			? buildParityTargetIdentity({
+					channel: 'release',
+					targetVersion: flareUpdateActiveSettings.target_version ?? ''
+				})
+			: currentParityTargetIdentity;
 		try {
-			const verifyBody: Record<string, unknown> = isReleaseChannel
+			const verifyBody: Record<string, unknown> = verifyingRelease
 				? { channel: 'release' }
 				: buildOverridePayload({
 						channel: 'source',
@@ -407,7 +493,11 @@
 				return;
 			}
 			const parity = res.data.parity;
-			if (parity) flareParity = parity;
+			if (parity) {
+				parityEpoch += 1;
+				flareParity = parity;
+				flareParityIdentity = verifiedIdentity;
+			}
 			const remoteUpdate = parity?.remote?.core_update_available === true;
 			cluster.pushToast(
 				parity?.parity_ok ? (remoteUpdate ? 'warn' : 'ok') : 'err',
@@ -446,7 +536,11 @@
 				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (res.data.job) flareUpdateJob = res.data.job;
+			if (res.data.job) {
+				sseJobEpoch += 1;
+				lastSseJobId = res.data.job.id;
+				flareUpdateJob = res.data.job;
+			}
 			cluster.pushToast(
 				'ok',
 				isReleaseChannel
@@ -536,17 +630,27 @@
 						{flareUpdateJob.state.replaceAll('_', ' ')}
 					</StatusBadge>
 					{#if flareParity}
-						<span
-							class="font-mono text-[11px] font-semibold"
-							style="color: {flareParity.parity_ok ? 'var(--c-ok)' : 'var(--c-amber)'}"
-						>
-							· {flareParity.parity_ok ? 'Parity: MATCH' : 'Parity: DRIFT'}
-						</span>
+						{#if isParityStale}
+							<span class="font-mono text-[11px] font-semibold" style="color: var(--c-amber)">
+								· Parity: STALE
+							</span>
+						{:else}
+							<span
+								class="font-mono text-[11px] font-semibold"
+								style="color: {flareParity.parity_ok ? 'var(--c-ok)' : 'var(--c-amber)'}"
+							>
+								· {flareParity.parity_ok ? 'Parity: MATCH' : 'Parity: DRIFT'}
+							</span>
+						{/if}
 					{/if}
 				{:else if flareParity}
-					<StatusBadge tone={flareParity.parity_ok ? 'ok' : 'amber'} size="xs" mono>
-						{flareParity.parity_ok ? 'Fleet Parity: MATCH' : 'Fleet Parity: DRIFT'}
-					</StatusBadge>
+					{#if isParityStale}
+						<StatusBadge tone="amber" size="xs" mono>Fleet Parity: STALE</StatusBadge>
+					{:else}
+						<StatusBadge tone={flareParity.parity_ok ? 'ok' : 'amber'} size="xs" mono>
+							{flareParity.parity_ok ? 'Fleet Parity: MATCH' : 'Fleet Parity: DRIFT'}
+						</StatusBadge>
+					{/if}
 				{/if}
 			</div>
 			<p class="text-xs" style="color: var(--c-muted)">
@@ -889,22 +993,22 @@
 		{#if allClusterNodeNames.length > 1}
 			<div class="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[11px]">
 				<span style="color: var(--c-muted)">Target nodes:</span>
-				{#each allClusterNodeNames as nodeName (nodeName)}
+				{#each targetNodeOptions as nodeOpt (nodeOpt.name)}
 					<label
-						class="inline-flex items-center gap-1 font-mono select-none {isReleaseChannel
+						class="inline-flex items-center gap-1 font-mono select-none {isReleaseChannel ||
+						nodeOpt.isLastSelected
 							? 'cursor-not-allowed opacity-50'
 							: 'cursor-pointer'}"
+						title={nodeOpt.isLastSelected ? 'At least one Spark must remain selected' : undefined}
 					>
 						<input
 							type="checkbox"
-							disabled={isReleaseChannel}
-							checked={isReleaseChannel ||
-								flareSelectedNodes.length === 0 ||
-								flareSelectedNodes.includes(nodeName)}
-							onchange={() => toggleSubsetNode(nodeName)}
+							disabled={isReleaseChannel || nodeOpt.isLastSelected}
+							checked={nodeOpt.checked}
+							onchange={() => toggleSubsetNode(nodeOpt.name)}
 							class="accent-[var(--c-cyan)]"
 						/>
-						<span style="color: var(--c-subtext)">{nodeName}</span>
+						<span style="color: var(--c-subtext)">{nodeOpt.name}</span>
 					</label>
 				{/each}
 				{#if isReleaseChannel}
@@ -916,7 +1020,7 @@
 						type="button"
 						class="transition hover:underline"
 						style="color: var(--c-subtext)"
-						onclick={() => (flareSelectedNodes = [])}
+						onclick={() => (flareExcludedNodes = [])}
 					>
 						All Sparks
 					</button>
@@ -1165,12 +1269,8 @@
 	{#if flareParity}
 		<FlareParityTable
 			parity={flareParity}
-			targetVersion={flareParity.channel === 'release'
-				? flareUpdateJob?.target.channel === 'release'
-					? flareUpdateJob.target.target_version || flareUpdateActiveSettings.target_version || null
-					: flareUpdateActiveSettings.target_version || null
-				: null}
-			{targetChangedSummary}
+			targetVersion={verifiedReleaseTargetVersion}
+			staleSummary={parityStaleSummary}
 			showDiffusionCol={flareUpdateActiveSettings.update_diffusion_recipes ||
 				Boolean(flareParity.remote?.diffusion_recipes_checked)}
 		/>

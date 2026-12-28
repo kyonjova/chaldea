@@ -8,6 +8,8 @@
 	import GatewayRequestsTab from '$lib/components/gateway/GatewayRequestsTab.svelte';
 	import GatewayUsageTab from '$lib/components/gateway/GatewayUsageTab.svelte';
 	import {
+		buildRequestsQueryParams,
+		serializeRequestFilters,
 		windowMsFor,
 		type GatewayRequestFilters,
 		type UsageWindowKey
@@ -35,24 +37,32 @@
 
 	// Sub-tab data
 	let usageWindow = $state<UsageWindowKey>('24h');
+	let loadedUsageWindow = $state<UsageWindowKey | null>(null);
 	let usage = $state<GatewayUsageSummary | null>(null);
+	let usageError = $state<string | null>(null);
 	let usageLoading = $state(false);
 	let usageSeq = 0;
 
 	let keys = $state<VirtualKeyRecord[]>([]);
 	let keysLoading = $state(false);
+	let keysSeq = 0;
 
 	let requestFilters = $state<GatewayRequestFilters>({
 		keyId: '',
 		model: '',
 		protocol: '',
+		status: '',
 		errorsOnly: false
 	});
+	let loadedRequestsQuery = $state<string | null>(null);
 	let requests = $state<GatewayRequestLog[]>([]);
+	let requestsError = $state<string | null>(null);
 	let nextCursor = $state<string | null>(null);
 	let requestsLoading = $state(false);
 	let loadingMoreRequests = $state(false);
 	let requestsSeq = 0;
+
+	let currentRequestsQuery = $derived(serializeRequestFilters(requestFilters));
 
 	let degradedSig = $derived(
 		status?.state === 'degraded'
@@ -64,14 +74,7 @@
 	);
 
 	function buildRequestsQuery(cursor: string | null): string {
-		const params = new URLSearchParams();
-		params.set('limit', '50');
-		if (requestFilters.keyId) params.set('key_id', requestFilters.keyId);
-		if (requestFilters.model) params.set('model', requestFilters.model);
-		if (requestFilters.protocol) params.set('protocol', requestFilters.protocol);
-		if (requestFilters.errorsOnly) params.set('errors_only', 'true');
-		if (cursor) params.set('cursor', cursor);
-		return params.toString();
+		return buildRequestsQueryParams(requestFilters, cursor);
 	}
 
 	async function fetchStatus(): Promise<GatewayStatus | null> {
@@ -89,12 +92,14 @@
 	}
 
 	async function fetchKeys(silentOn503 = false) {
+		const seq = ++keysSeq;
 		keysLoading = true;
 		try {
 			const res = await apiGet<{ keys: VirtualKeyRecord[] }>('/api/inference/keys', {
 				cache: 'no-store',
 				fallbackError: 'Failed to load virtual keys'
 			});
+			if (seq !== keysSeq) return;
 			if (!res.ok) {
 				if (!(silentOn503 && res.status === 503)) {
 					cluster.pushToast('err', res.error);
@@ -103,13 +108,16 @@
 			}
 			keys = res.data.keys ?? [];
 		} finally {
-			keysLoading = false;
+			if (seq === keysSeq) {
+				keysLoading = false;
+			}
 		}
 	}
 
 	async function fetchUsage(win: UsageWindowKey = usageWindow, silentOn503 = false) {
 		const seq = ++usageSeq;
 		usageLoading = true;
+		usageError = null;
 		try {
 			const toMs = Date.now();
 			const fromMs = toMs - windowMsFor(win);
@@ -122,12 +130,15 @@
 			);
 			if (seq !== usageSeq) return;
 			if (!res.ok) {
+				usageError = res.error;
 				if (!(silentOn503 && res.status === 503)) {
 					cluster.pushToast('err', res.error);
 				}
 				return;
 			}
+			usageError = null;
 			usage = res.data;
+			loadedUsageWindow = win;
 		} finally {
 			if (seq === usageSeq) {
 				usageLoading = false;
@@ -136,12 +147,21 @@
 	}
 
 	async function fetchRequests(append = false, silentOn503 = false) {
+		const queryKey = serializeRequestFilters(requestFilters);
 		if (append) {
-			if (!nextCursor || loadingMoreRequests || requestsLoading) return;
+			if (
+				!nextCursor ||
+				loadingMoreRequests ||
+				requestsLoading ||
+				loadedRequestsQuery !== queryKey
+			) {
+				return;
+			}
 			loadingMoreRequests = true;
 		} else {
 			requestsLoading = true;
 			loadingMoreRequests = false;
+			requestsError = null;
 		}
 		const seq = ++requestsSeq;
 		const cursor = append ? nextCursor : null;
@@ -154,11 +174,13 @@
 			});
 			if (seq !== requestsSeq) return;
 			if (!res.ok) {
+				requestsError = res.error;
 				if (!(silentOn503 && res.status === 503)) {
 					cluster.pushToast('err', res.error);
 				}
 				return;
 			}
+			requestsError = null;
 			if (append) {
 				const seen = new Set(requests.map((r) => r.id));
 				const fresh = (res.data.requests ?? []).filter((r) => !seen.has(r.id));
@@ -167,6 +189,7 @@
 				requests = res.data.requests ?? [];
 			}
 			nextCursor = res.data.next_cursor ?? null;
+			loadedRequestsQuery = queryKey;
 		} finally {
 			if (seq === requestsSeq) {
 				if (append) {
@@ -449,7 +472,10 @@
 				{usage}
 				loading={usageLoading}
 				windowKey={usageWindow}
+				loadedWindowKey={loadedUsageWindow}
+				error={usageError}
 				onWindowChange={handleWindowChange}
+				onRetry={() => fetchUsage(usageWindow, false)}
 			/>
 		{:else if activeTab === 'keys'}
 			<GatewayKeysTab {keys} loading={keysLoading} onChanged={handleKeysChanged} />
@@ -461,8 +487,12 @@
 				loading={requestsLoading}
 				loadingMore={loadingMoreRequests}
 				filters={requestFilters}
+				loadedQuery={loadedRequestsQuery}
+				currentQuery={currentRequestsQuery}
+				error={requestsError}
 				onFilterChange={handleFilterChange}
 				onLoadOlder={() => fetchRequests(true, false)}
+				onRetry={() => fetchRequests(false, false)}
 			/>
 		{/if}
 	{/if}

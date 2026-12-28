@@ -1,11 +1,13 @@
 <script lang="ts">
 	import { ChevronDown, ChevronRight, Search, X } from '@lucide/svelte';
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import { fmtBytes, fmtDateTime, fmtTokens } from '$lib/format';
 	import type { GatewayRequestLog, VirtualKeyRecord } from '$lib/types';
 	import {
 		formatCount,
 		formatDurationMs,
 		isRequestError,
+		parseStatusFilter,
 		type GatewayRequestFilters
 	} from './gateway-helpers';
 
@@ -26,8 +28,12 @@
 		loading = false,
 		loadingMore = false,
 		filters,
+		loadedQuery = null,
+		currentQuery = '',
+		error = null,
 		onFilterChange,
-		onLoadOlder
+		onLoadOlder,
+		onRetry
 	}: {
 		keys: VirtualKeyRecord[];
 		requests: GatewayRequestLog[];
@@ -35,22 +41,38 @@
 		loading?: boolean;
 		loadingMore?: boolean;
 		filters: GatewayRequestFilters;
+		loadedQuery?: string | null;
+		currentQuery?: string;
+		error?: string | null;
 		onFilterChange: (next: GatewayRequestFilters) => void;
 		onLoadOlder: () => void;
+		onRetry?: () => void;
 	} = $props();
 
 	let modelDraft = $state('');
+	let statusDraft = $state('');
 	let expandedId = $state<number | null>(null);
 
 	$effect(() => {
 		modelDraft = filters.model;
 	});
 
+	$effect(() => {
+		statusDraft = filters.status;
+	});
+
+	let statusValidation = $derived(parseStatusFilter(statusDraft));
+	let queryMatches = $derived(loadedQuery !== null && loadedQuery === currentQuery);
+	let visibleRequests = $derived(queryMatches ? requests : []);
+	let visibleNextCursor = $derived(queryMatches ? nextCursor : null);
+
 	let hasActiveFilters = $derived(
-		Boolean(filters.keyId || filters.model || filters.protocol || filters.errorsOnly)
+		Boolean(
+			filters.keyId || filters.model || filters.protocol || filters.status || filters.errorsOnly
+		)
 	);
 	let requestRows = $derived(
-		requests.map((row) => ({
+		visibleRequests.map((row) => ({
 			row,
 			err: isRequestError(row),
 			modelName: displayModel(row),
@@ -70,9 +92,25 @@
 		commitModelFilter();
 	}
 
+	function commitStatusFilter() {
+		const parsed = parseStatusFilter(statusDraft);
+		if (parsed.error) return;
+		const normalized = parsed.value !== null ? String(parsed.value) : '';
+		statusDraft = normalized;
+		if (normalized !== filters.status) {
+			onFilterChange({ ...filters, status: normalized });
+		}
+	}
+
+	function applyStatusFilter(e: SubmitEvent) {
+		e.preventDefault();
+		commitStatusFilter();
+	}
+
 	function clearFilters() {
 		modelDraft = '';
-		onFilterChange({ keyId: '', model: '', protocol: '', errorsOnly: false });
+		statusDraft = '';
+		onFilterChange({ keyId: '', model: '', protocol: '', status: '', errorsOnly: false });
 	}
 
 	function toggleRow(id: number) {
@@ -147,6 +185,24 @@
 			/>
 		</form>
 
+		<form class="flex items-center" onsubmit={applyStatusFilter}>
+			<input
+				type="text"
+				inputmode="numeric"
+				maxlength="3"
+				placeholder="Status (100–599)"
+				aria-label="Filter by HTTP status code"
+				aria-invalid={statusValidation.error ? 'true' : undefined}
+				title={statusValidation.error ?? 'Exact HTTP status code (100–599)'}
+				class="min-h-9 w-32 rounded-md border px-2.5 py-1 font-mono text-xs"
+				style="background: var(--c-bg); border-color: {statusValidation.error
+					? 'var(--c-crimson)'
+					: 'var(--c-border)'}; color: var(--c-text)"
+				bind:value={statusDraft}
+				onchange={commitStatusFilter}
+			/>
+		</form>
+
 		<button
 			type="button"
 			class="inline-flex min-h-9 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition"
@@ -174,15 +230,46 @@
 				Reset
 			</button>
 		{/if}
+		{#if statusValidation.error}
+			<span class="w-full text-[11px]" style="color: var(--c-crimson)" role="alert">
+				{statusValidation.error}
+			</span>
+		{/if}
 	</div>
+
+	{#if error}
+		<AlertBanner
+			tone="error"
+			title="Could not load request logs"
+			message={queryMatches ? `${error} — showing previously loaded rows.` : error}
+			autoHideMs={0}
+		>
+			{#snippet actions()}
+				{#if onRetry}
+					<button
+						type="button"
+						class="text-xs font-semibold underline"
+						style="color: var(--c-text)"
+						onclick={onRetry}
+					>
+						Retry
+					</button>
+				{/if}
+			{/snippet}
+		</AlertBanner>
+	{/if}
 
 	<!-- Flat divide-y request list (desktop columns + compact mobile stacked rows) -->
 	<section class="cockpit-card overflow-hidden">
-		{#if loading && requests.length === 0}
+		{#if loading && visibleRequests.length === 0}
 			<div class="px-4 py-10 text-center text-xs" style="color: var(--c-muted)">
 				Loading request logs…
 			</div>
-		{:else if requests.length === 0}
+		{:else if error && visibleRequests.length === 0}
+			<div class="px-4 py-10 text-center text-xs" style="color: var(--c-muted)">
+				Request logs for the selected filters could not be loaded.
+			</div>
+		{:else if visibleRequests.length === 0}
 			<div class="px-4 py-10 text-center text-xs" style="color: var(--c-muted)">
 				No requests match the current filters.
 			</div>
@@ -437,7 +524,7 @@
 				{/each}
 			</ul>
 
-			{#if nextCursor}
+			{#if visibleNextCursor}
 				<div
 					class="flex justify-center border-t px-4 py-3"
 					style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"

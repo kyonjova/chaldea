@@ -1,4 +1,5 @@
 <script lang="ts">
+	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import UPlotChart from '$lib/components/UPlotChart.svelte';
 	import { fmtDateTime, fmtTokens } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -19,20 +20,28 @@
 		usage,
 		loading = false,
 		windowKey,
-		onWindowChange
+		loadedWindowKey = null,
+		error = null,
+		onWindowChange,
+		onRetry
 	}: {
 		status: GatewayStatus;
 		usage: GatewayUsageSummary | null;
 		loading?: boolean;
 		windowKey: UsageWindowKey;
+		loadedWindowKey?: UsageWindowKey | null;
+		error?: string | null;
 		onWindowChange: (next: UsageWindowKey) => void;
+		onRetry?: () => void;
 	} = $props();
 
-	let totals = $derived(usage?.totals ?? null);
-	let dense = $derived(buildDenseHourlySeries(usage));
+	let usageMatchesWindow = $derived(usage !== null && loadedWindowKey === windowKey);
+	let visibleUsage = $derived(usageMatchesWindow ? usage : null);
+	let totals = $derived(visibleUsage?.totals ?? null);
+	let dense = $derived(buildDenseHourlySeries(visibleUsage));
 	let theme = $derived(cluster.activeTheme);
-	let topModels = $derived(usage?.top_models ?? []);
-	let topKeys = $derived(usage?.top_keys ?? []);
+	let topModels = $derived(visibleUsage?.top_models ?? []);
+	let topKeys = $derived(visibleUsage?.top_keys ?? []);
 
 	let requestSpecs = $derived([
 		{
@@ -88,12 +97,40 @@
 			</div>
 		</div>
 
-		{#if usage}
+		{#if visibleUsage}
 			<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
-				{fmtDateTime(usage.from_ms)} – {fmtDateTime(usage.to_ms)}
+				{fmtDateTime(visibleUsage.effective_from_ms ?? visibleUsage.from_ms)} – {fmtDateTime(
+					visibleUsage.effective_to_ms ?? visibleUsage.to_ms
+				)}
+			</span>
+		{:else if loading}
+			<span class="font-mono text-[11px]" style="color: var(--c-muted)">
+				Loading {windowKey}…
 			</span>
 		{/if}
 	</div>
+
+	{#if error}
+		<AlertBanner
+			tone="error"
+			title={`Could not load ${windowKey} usage metrics`}
+			message={usageMatchesWindow ? `${error} — showing last loaded ${windowKey} snapshot.` : error}
+			autoHideMs={0}
+		>
+			{#snippet actions()}
+				{#if onRetry}
+					<button
+						type="button"
+						class="text-xs font-semibold underline"
+						style="color: var(--c-text)"
+						onclick={onRetry}
+					>
+						Retry
+					</button>
+				{/if}
+			{/snippet}
+		</AlertBanner>
+	{/if}
 
 	<!-- Single-border KPI band (zero nested metric boxes) -->
 	<section class="cockpit-card overflow-hidden" aria-label="Gateway usage summary">
@@ -106,7 +143,7 @@
 					Total Requests
 				</dt>
 				<dd class="tabular mt-1 text-xl font-semibold tracking-tight" style="color: var(--c-text)">
-					{loading && !totals ? '…' : formatCount(totals?.requests ?? 0)}
+					{loading && !totals ? '…' : formatCount(totals?.requests)}
 				</dd>
 				<dd class="tabular mt-0.5 text-[11px]" style="color: var(--c-muted)">
 					Window {windowKey}
@@ -118,10 +155,10 @@
 					Total Tokens
 				</dt>
 				<dd class="tabular mt-1 text-xl font-semibold tracking-tight" style="color: var(--c-text)">
-					{loading && !totals ? '…' : fmtTokens(totals?.total_tokens ?? 0)}
+					{loading && !totals ? '…' : fmtTokens(totals?.total_tokens)}
 				</dd>
 				<dd class="tabular mt-0.5 text-[11px]" style="color: var(--c-muted)">
-					{fmtTokens(totals?.prompt_tokens ?? 0)} in · {fmtTokens(totals?.completion_tokens ?? 0)} out
+					{fmtTokens(totals?.prompt_tokens)} in · {fmtTokens(totals?.completion_tokens)} out
 				</dd>
 			</div>
 
@@ -133,7 +170,7 @@
 					{loading && !totals ? '…' : formatKvPrefixReusePct(totals)}
 				</dd>
 				<dd class="tabular mt-0.5 text-[11px]" style="color: var(--c-muted)">
-					{fmtTokens(totals?.cached_tokens ?? 0)} cached prompt
+					{fmtTokens(totals?.cached_tokens)} cached prompt
 				</dd>
 			</div>
 
@@ -148,7 +185,7 @@
 					{loading && !totals ? '…' : formatErrorRatePct(totals)}
 				</dd>
 				<dd class="tabular mt-0.5 text-[11px]" style="color: var(--c-muted)">
-					{formatCount(totals?.errors ?? 0)} failed
+					{formatCount(totals?.errors)} failed
 				</dd>
 			</div>
 

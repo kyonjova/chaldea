@@ -142,6 +142,7 @@
 				<input
 					type="text"
 					bind:value={query}
+					aria-label="Search Hugging Face FLARE models"
 					placeholder="Search FLARE cores (e.g. Qwen, Nemotron, FLUX)…"
 					maxlength="128"
 					class="min-h-9 w-full rounded-md border pr-3 pl-8 text-xs"

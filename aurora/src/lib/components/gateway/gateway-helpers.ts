@@ -9,7 +9,41 @@ export interface GatewayRequestFilters {
 	keyId: string;
 	model: string;
 	protocol: string;
+	status: string;
 	errorsOnly: boolean;
+}
+
+export function parseStatusFilter(raw: string): { value: number | null; error: string | null } {
+	const trimmed = raw.trim();
+	if (!trimmed) return { value: null, error: null };
+	if (!/^\d{3}$/.test(trimmed)) {
+		return { value: null, error: 'HTTP status must be a 3-digit code (100–599)' };
+	}
+	const code = Number.parseInt(trimmed, 10);
+	if (code < 100 || code > 599) {
+		return { value: null, error: 'HTTP status must be between 100 and 599' };
+	}
+	return { value: code, error: null };
+}
+
+export function buildRequestsQueryParams(
+	filters: GatewayRequestFilters,
+	cursor: string | null = null
+): string {
+	const params = new URLSearchParams();
+	params.set('limit', '50');
+	if (filters.keyId) params.set('key_id', filters.keyId);
+	if (filters.model) params.set('model', filters.model);
+	if (filters.protocol) params.set('protocol', filters.protocol);
+	const parsedStatus = parseStatusFilter(filters.status);
+	if (parsedStatus.value !== null) params.set('status', String(parsedStatus.value));
+	if (filters.errorsOnly) params.set('errors_only', 'true');
+	if (cursor) params.set('cursor', cursor);
+	return params.toString();
+}
+
+export function serializeRequestFilters(filters: GatewayRequestFilters): string {
+	return buildRequestsQueryParams(filters, null);
 }
 
 export interface DenseHourlySeries {
@@ -40,7 +74,8 @@ export function formatKvPrefixReusePct(totals: GatewayUsageTotals | null | undef
 }
 
 export function formatErrorRatePct(totals: GatewayUsageTotals | null | undefined): string {
-	if (!totals || totals.requests <= 0) return '0%';
+	if (!totals) return '—';
+	if (totals.requests <= 0) return '0%';
 	return `${((totals.errors / totals.requests) * 100).toFixed(1)}%`;
 }
 
