@@ -85,7 +85,7 @@ Review these four changes before upgrading:
 |---|---|---|---|
 | **Uplink source build path** | `uplink/target/release/chaldea` (`cd uplink && cargo build --release`) | `target/release/chaldea` (`cargo build --release --locked -p chaldea-uplink` from repo root) | Update any local build scripts and run `rm -rf uplink/target` after upgrading so stale binaries cannot be reinstalled. |
 | **Aurora Docker build context** | `context: .` inside `aurora/` (`docker compose build`) | Repo-root context (`context: ..`, `dockerfile: aurora/Dockerfile`) to compile `chaldea-gateway` alongside Aurora | Pull the updated `aurora/docker-compose.yml` (or pass `-f aurora/Dockerfile .` when building manually). |
-| **Bare-metal Aurora runtime** | Node 22+, `node build` | Node **`>= 24.2.0`**, `node server.ts` (`pnpm --dir aurora start`) | Upgrade Node to `24.2+` if running Aurora outside Docker. |
+| **Bare-metal Aurora runtime** | Node 22+, `node build` | Node **`>= 24.2.0`**, `node --env-file-if-exists=.env server.ts` (`pnpm --dir aurora start`) | Upgrade Node to `24.2+` if running Aurora outside Docker. |
 | **`/mobile` route** | Desktop iframe previewer at `/mobile` (`X-Frame-Options: SAMEORIGIN`) | Route removed; responsive UI served directly on `/` (`X-Frame-Options: DENY`) | Remove any bookmarks to `/mobile` and open `/` directly on phones. |
 
 ---
@@ -175,7 +175,9 @@ enable `:3001`.
 ### Bare-Metal Node
 Ensure `node --version` is `>= 24.2.0`, install the `chaldea-gateway` binary on
 `PATH` (from `chaldea-gateway-v1.5.0-linux-<arch>.tar.gz` or `CHALDEA_GATEWAY_BIN`),
-rebuild Aurora, and start via `node server.ts`:
+rebuild Aurora, and start via `pnpm --dir aurora start` (which runs
+`node --env-file-if-exists=.env server.ts`, loading `aurora/.env` automatically
+when present without overriding exported shell variables):
 
 ```sh
 pnpm --dir aurora install --frozen-lockfile
@@ -214,9 +216,11 @@ AURORA_INFERENCE_PORT=3001
 | `CHALDEA_GATEWAY_MODEL_PREFIX` | *(empty)* | Prefix added to published model IDs (e.g. `spark/`) and transparently stripped/echoed on requests |
 | `CHALDEA_GATEWAY_METRICS_TOKEN` | *(disabled)* | Bearer token enabling `GET :3001/metrics` Prometheus scraping |
 | `CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS` | `30` | Days to retain detailed `request_logs` rows (`0` disables pruning; `usage_hourly` is retained) |
-| `CHALDEA_GATEWAY_MAX_BODY_BYTES` | `33554432` (32 MiB) | Maximum buffered HTTP request body size on `:3001` |
+| `CHALDEA_GATEWAY_MAX_BODY_BYTES` | `33554432` (32 MiB) | Maximum HTTP request body size on `:3001` |
+| `CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES` | *(empty — `max(256 MiB, max_body_bytes)`)* | Optional upper bound in bytes for in-flight buffered bodies (HTTP requests/responses and gRPC frames) on `:3001` (must be `>= max(1 MiB, CHALDEA_GATEWAY_MAX_BODY_BYTES)` when set; leave empty unless tightening explicitly) |
+| `CHALDEA_GATEWAY_MAX_CONNECTIONS` | *(empty — `512`)* | Optional global concurrent connection limit on `:3001` |
 | `CHALDEA_GATEWAY_CA_CERT` | `NODE_EXTRA_CA_CERTS` | Custom PEM CA bundle for HTTPS `UPLINK_INFERENCE_URL` |
-| `CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS` | `25` | Graceful drain window for in-flight HTTP/gRPC streams on `SIGTERM` (also controls Aurora's parent shutdown wait for the child process) |
+| `CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS` | `25` | Graceful drain window (`1..=300` seconds) for in-flight HTTP/gRPC streams on `SIGTERM` (Aurora forwards the normalized value and waits `grace + 6s` before `SIGKILL`) |
 | `SHUTDOWN_TIMEOUT` | `30` | Aurora `:3000` HTTP/SSE graceful drain timeout in seconds on `SIGTERM` |
 
 *(Legacy `AURORA_GATEWAY_*` and `AURORA_METRICS_TOKEN` names are accepted as

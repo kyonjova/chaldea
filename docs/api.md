@@ -568,7 +568,7 @@ When Aurora runs with `UPLINK_INFERENCE_URL` and `UPLINK_INFERENCE_KEY` configur
 
 | Route (Aurora `:3000`, session auth) | Method | Description |
 |---|---|---|
-| `/api/inference/status` | `GET` | Returns `GatewayStatus` (`state: "running" \| "standby" \| "degraded"`, `listen_addr`, `model_prefix`, `active_streams`, `active_keys`, `total_keys`, `log_dropped_total`, `store_errors_total`, `parse_fallbacks_total`, `retention_days`, `uptime_secs`, plus optional `last_error` and `restart_count`). Returns `200 OK` even in `standby` or `degraded` states. |
+| `/api/inference/status` | `GET` | Returns `GatewayStatus` (`state: "running" \| "standby" \| "degraded"`, `listen_addr`, `model_prefix`, `active_streams`, `active_keys`, `total_keys`, `log_dropped_total`, `store_errors_total`, `parse_fallbacks_total`, `retention_days`, `uptime_secs`, plus optional `last_error`, `restart_count`, and `next_retry_at` epoch milliseconds when a supervised respawn is scheduled). Returns `200 OK` even in `standby` or `degraded` states. |
 | `/api/inference/keys` | `GET` / `POST` | `GET` returns `{ keys: VirtualKeyRecord[] }` with full `key_prefix` (`sk-chaldea-vk_<12-char-id>`, never exposing secret hashes). `POST` with `{ name, notes? }` (`name` 1..=80 chars) mints a key (`201 Created`) and returns `{ key, secret }` once. |
 | `/api/inference/keys/{id}` | `PATCH` / `DELETE` | `PATCH` updates `name`, `notes`, or `enabled` (`409` if revoked). `DELETE` permanently revokes the key (`enabled = false`, sets `revoked_at_ms`). |
 | `/api/inference/keys/{id}/rotate` | `POST` | Replaces the key's secret hash in place (`409` if revoked), invalidating the prior secret immediately and returning `{ key, secret }` once. |
