@@ -215,16 +215,31 @@
 				<div class="flex min-h-14 items-center justify-between gap-2 px-3 sm:px-5">
 					<!-- Mobile Brand -->
 					<div class="flex shrink-0 items-center gap-1.5 md:hidden">
-						<span class="text-base" style="color: var(--c-accent)">✦</span>
-						<span class="text-sm font-bold tracking-wide uppercase">Chaldea</span>
-						{#if data.mockMode}
-							<span
-								class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
-								style="background: color-mix(in srgb, var(--c-amber) 20%, transparent); color: var(--c-amber)"
-							>
-								DEMO
-							</span>
-						{/if}
+						<span class="text-base leading-none" style="color: var(--c-accent)">✦</span>
+						<div class="flex flex-col gap-0.5">
+							<span class="text-sm leading-none font-bold tracking-wide uppercase">Chaldea</span>
+							{#if formatVersion(data.version) || data.mockMode}
+								<div class="flex items-center gap-1 text-[11px] leading-none">
+									{#if formatVersion(data.version)}
+										<a
+											href="https://github.com/kyonjova/chaldea/blob/main/CHANGELOG.md"
+											target="_blank"
+											rel="noopener noreferrer"
+											class="tabular font-mono transition hover:underline"
+											style="color: {auroraVersionMismatch ? 'var(--c-crimson)' : 'var(--c-muted)'}"
+											title={`${versionTooltip(data.version, cluster.health?.version)} · Open changelog`}
+										>
+											{formatVersion(data.version)}
+										</a>
+									{/if}
+									{#if data.mockMode}
+										<span class="font-semibold uppercase" style="color: var(--c-amber)">
+											{formatVersion(data.version) ? '· DEMO' : 'DEMO'}
+										</span>
+									{/if}
+								</div>
+							{/if}
+						</div>
 					</div>
 
 					<!-- Live Telemetry Pill -->

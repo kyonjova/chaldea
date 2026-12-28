@@ -343,6 +343,13 @@ async function main() {
 			await mobilePage.getByRole('navigation', { name: 'Primary navigation' }).waitFor();
 			await assertNoHorizontalOverflow(mobilePage, `mobile 390x844 ${route}`);
 			if (route === '/') {
+				const mobileVersion = mobilePage.locator('header a[href*="CHANGELOG.md"]');
+				await mobileVersion.waitFor({ state: 'visible' });
+				const headerBox = await mobilePage.locator('header').first().boundingBox();
+				assert.ok(
+					headerBox && headerBox.height <= 64,
+					`mobile header with brand version lockup should stay compact (got ${headerBox?.height ?? 0}px)`
+				);
 				const heroTitle = mobilePage.locator('section.cockpit-card h2').first();
 				await heroTitle.waitFor({ state: 'visible' });
 				const box = await heroTitle.boundingBox();
