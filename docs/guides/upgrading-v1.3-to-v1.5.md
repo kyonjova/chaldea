@@ -242,7 +242,7 @@ curl -fsS http://127.0.0.1:3001/health
 ### Reverse-Proxy Split Routing
 If you front Aurora with Nginx, OpenResty, or Caddy, split inference and
 cockpit traffic cleanly:
-- Route `/v1/*`, `/tokenize`, `/v1/tokenize`, `/models*`, `/model/info`, and
+- Route `/v1/*`, `/tokenize`, `/v1/tokenize`, `/rerank`, `/models*`, `/model/info`, and
   HTTP/2 `h2c` `/flare.continuations.v1.ContinuationService/*` to **`:3001`**
   with streaming buffering disabled (`X-Accel-Buffering: no`), read timeout
   `>= 1860s` (for cold hotswaps), and body limit `>= 32m`.

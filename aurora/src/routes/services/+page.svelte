@@ -388,6 +388,7 @@
 				<div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
 					<button
 						type="button"
+						aria-pressed={nodeFilter === 'all'}
 						class="inline-flex min-h-8 items-center border-b-2 pb-1 font-medium transition"
 						style="
 							border-color: {nodeFilter === 'all' ? 'var(--c-accent)' : 'transparent'};
@@ -401,6 +402,7 @@
 						{@const count = liveServices.filter((s) => (s.node || 'controller') === n).length}
 						<button
 							type="button"
+							aria-pressed={nodeFilter === n}
 							class="inline-flex min-h-8 items-center border-b-2 pb-1 font-mono font-medium transition"
 							style="
 								border-color: {nodeFilter === n ? 'var(--c-accent)' : 'transparent'};
@@ -428,6 +430,7 @@
 					] as st (st.id)}
 						<button
 							type="button"
+							aria-pressed={stateFilter === st.id}
 							class="inline-flex min-h-8 items-center pb-1 transition"
 							style="
 								color: {stateFilter === st.id ? 'var(--c-text)' : 'var(--c-muted)'};
@@ -455,6 +458,7 @@
 					] as kd (kd.id)}
 						<button
 							type="button"
+							aria-pressed={kindFilter === kd.id}
 							class="inline-flex min-h-8 items-center pb-1 transition"
 							style="
 								color: {kindFilter === kd.id ? 'var(--c-text)' : 'var(--c-muted)'};

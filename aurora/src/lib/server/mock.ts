@@ -536,6 +536,9 @@ class MockCluster {
 								{ depth: 3, rate: 0.37, live: active },
 								{ depth: 4, rate: 0.21, live: active }
 							],
+							mtp_accept_rate: latest?.accept_rate ?? 0.62,
+							mean_toks_per_step: latest?.mean_toks_per_step ?? 2.54,
+							draft_rounds: Math.max(120, launch.completed * 42 + this.tick * 4),
 							speculative_draft_tokens: 4,
 							swapped_requests: 0,
 							finish_reasons: {
@@ -5310,11 +5313,11 @@ class MockCluster {
 			`[flare-update] === Fetching core (${job.target.core_repo_url} @ ${job.target.core_branch}) ===`,
 			`[flare-update] checking out pinned core commit ${coreSha}`,
 			'[flare-update] === Building flare (helios + flare-cli) ===',
-			'   Compiling flare-helios v0.4.0',
-			'   Compiling flare-cli v0.4.0',
+			'   Compiling flare-helios v0.8.0',
+			'   Compiling flare-cli v0.8.0',
 			'    Finished `release` profile [optimized] target(s) in 1m 42s',
 			...(job.target.build_selene
-				? ['[flare-update] === Building selene-manager (shared target dir) ===']
+				? ['[flare-update] === Selene built into flare binary (flare selene) ===']
 				: []),
 			...(job.target.update_recipes
 				? ['[flare-update] === Refreshing hyperflare-recipes uv env + heliopause & ignition ===']
@@ -5350,7 +5353,7 @@ class MockCluster {
 			if (job.target.build_selene) {
 				this.appendFlareUpdateLog(
 					n,
-					`[${n}] [flare-update] === Installing ~/.local/bin/selene ===`
+					`[${n}] [flare-update] === Verified built-in flare selene ===`
 				);
 			}
 			if (job.target.install_agent) {

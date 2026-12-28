@@ -4,6 +4,7 @@
 	import { apiGet } from '$lib/api';
 	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import ModalShell from '$lib/components/ModalShell.svelte';
+	import { fmtTokens } from '$lib/format';
 	import type { CatalogModelSearchResponse, CatalogSearchModelItem } from '$lib/types';
 
 	let {
@@ -35,13 +36,6 @@
 			void runSearch();
 		}
 	});
-
-	function fmtCount(n?: number): string {
-		if (n == null || !Number.isFinite(n)) return '—';
-		if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-		if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-		return String(n);
-	}
 
 	async function runSearch() {
 		const seq = ++searchSeq;
@@ -312,8 +306,8 @@
 							<div class="flex shrink-0 flex-wrap items-center gap-3 text-xs sm:justify-end">
 								{#if item.downloads != null || item.likes != null}
 									<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
-										{#if item.downloads != null}{fmtCount(item.downloads)} dl{/if}{#if item.downloads != null && item.likes != null}
-											{' · '}{/if}{#if item.likes != null}{fmtCount(item.likes)} ♥{/if}
+										{#if item.downloads != null}{fmtTokens(item.downloads)} dl{/if}{#if item.downloads != null && item.likes != null}
+											{' · '}{/if}{#if item.likes != null}{fmtTokens(item.likes)} ♥{/if}
 									</span>
 								{/if}
 								<button

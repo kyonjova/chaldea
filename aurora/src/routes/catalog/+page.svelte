@@ -51,7 +51,7 @@
 	let igniteOpen = $state(false);
 	let igniteRecipe = $state<RecipeCatalogItem | null>(null);
 	let igniteValidated = $state<IgnitionValidateResponse | null>(null);
-	let relocateNode = $state<string>('');
+	let selectedRelocateNode = $state<string>('');
 	let relocateDeleteSrc = $state<boolean>(true);
 	let relocatingDir = $state<string | null>(null);
 	let inspector = $state<ReturnType<typeof CoreInspectorCard> | null>(null);
@@ -59,12 +59,12 @@
 	let hubSearchOpen = $state(false);
 
 	let allClusterNodes = $derived(cluster.sortedNodes.map(([n]) => n));
-
-	$effect(() => {
-		if (!relocateNode && allClusterNodes.length > 0) {
-			relocateNode = allClusterNodes[1] ?? allClusterNodes[0];
-		}
-	});
+	let peerClusterNodes = $derived(allClusterNodes.slice(1));
+	let effectiveRelocateNode = $derived(
+		selectedRelocateNode && peerClusterNodes.includes(selectedRelocateNode)
+			? selectedRelocateNode
+			: (peerClusterNodes[0] ?? '')
+	);
 
 	// Confirm delete modal (with live dry-run preview)
 	let deleteTarget = $state<{ dir_name: string; target: 'models' | 'cores'; label: string } | null>(null);
@@ -280,18 +280,17 @@
 			if (rData) recipesData = rData;
 			if (iData) inventoryData = iData;
 			if (ignData && ignSeq === ignRefreshSeq) applyIgnitionSnapshot(ignData);
-			const peers = cluster.sortedNodes.map(([n]) => n).slice(1);
-			if (!relocateNode && peers.length > 0) relocateNode = peers[0];
 		} finally {
 			loading = false;
 		}
 	}
 
 	async function openRelocateModal(dirName: string, destination: 'node' | 'cold_storage') {
+		if (destination === 'node' && !effectiveRelocateNode) return;
 		const target = {
 			dir_name: dirName,
 			destination,
-			target_node: destination === 'node' ? relocateNode : undefined,
+			target_node: destination === 'node' ? effectiveRelocateNode : undefined,
 			delete_source: relocateDeleteSrc
 		};
 		relocateTarget = target;
@@ -708,6 +707,7 @@
 				] as chip (chip.id)}
 					<button
 						type="button"
+						aria-pressed={coreFilter === chip.id}
 						class="inline-flex min-h-8 items-center border-b pb-0.5 transition"
 						style="
 							border-color: {coreFilter === chip.id ? 'var(--c-accent)' : 'transparent'};
@@ -795,6 +795,7 @@
 				] as chip (chip.id)}
 					<button
 						type="button"
+						aria-pressed={recipeFilter === chip.id}
 						class="border-b pb-0.5 transition"
 						style="
 							border-color: {recipeFilter === chip.id ? 'var(--c-accent)' : 'transparent'};
@@ -843,8 +844,9 @@
 			{coresData}
 			{recipesData}
 			{inventoryData}
-			{allClusterNodes}
-			bind:relocateNode
+			{peerClusterNodes}
+			relocateNode={effectiveRelocateNode}
+			onSelectRelocateNode={(node) => (selectedRelocateNode = node)}
 			bind:relocateDeleteSrc
 			{relocatingDir}
 			{currentDl}

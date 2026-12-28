@@ -206,6 +206,7 @@
 				<div class="flex items-center gap-1 rounded-xl p-1 text-xs" style="background: var(--c-surface)">
 					<button
 						type="button"
+						aria-pressed={nodeChartMetric === 'utilization'}
 						class="min-h-8 rounded-lg px-2.5 py-1 font-medium transition"
 						style="
 							background: {nodeChartMetric === 'utilization' ? 'var(--c-surface-alt)' : 'transparent'};
@@ -217,6 +218,7 @@
 					</button>
 					<button
 						type="button"
+						aria-pressed={nodeChartMetric === 'temperature'}
 						class="min-h-8 rounded-lg px-2.5 py-1 font-medium transition"
 						style="
 							background: {nodeChartMetric === 'temperature' ? 'var(--c-surface-alt)' : 'transparent'};
@@ -232,6 +234,7 @@
 					{#each windows as w (w.sec)}
 						<button
 							type="button"
+							aria-pressed={cluster.historyWindow === w.sec}
 							class="min-h-8 rounded-lg px-2.5 py-1 font-mono font-medium transition"
 							style="
 								background: {cluster.historyWindow === w.sec ? 'var(--c-surface-alt)' : 'transparent'};

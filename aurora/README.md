@@ -66,7 +66,7 @@ Flare-update log auto-hide using the mock server.
    ```
 5. In **Nginx Proxy Manager** (or Caddy/Traefik):
    - Forward your HTTPS domain `/` and `/api/*` to `http://<docker-host>:3000` (or your configured `AURORA_PORT`).
-   - When using the built-in inference gateway (`UPLINK_INFERENCE_URL` + `UPLINK_INFERENCE_KEY`), route `/v1/*`, `/tokenize`, `/v1/tokenize`, `/models*`, `/model/info`, and HTTP/2 (`h2c` / `grpc_pass`) `/flare.continuations.v1.ContinuationService/*` to `127.0.0.1:3001` (`AURORA_INFERENCE_PORT`), keeping `:3001/metrics` internal-only. See [`docs/gateways.md`](../docs/gateways.md#2-aurora-inference-gateway-3001--reverse-proxy-split-routing) for full Caddy and Nginx templates.
+   - When using the built-in inference gateway (`UPLINK_INFERENCE_URL` + `UPLINK_INFERENCE_KEY`), route `/v1/*`, `/tokenize`, `/v1/tokenize`, `/rerank`, `/models*`, `/model/info`, and HTTP/2 (`h2c` / `grpc_pass`) `/flare.continuations.v1.ContinuationService/*` to `127.0.0.1:3001` (`AURORA_INFERENCE_PORT`), keeping `:3001/metrics` internal-only. See [`docs/gateways.md`](../docs/gateways.md#2-aurora-inference-gateway-3001--reverse-proxy-split-routing) for full Caddy and Nginx templates.
    - Manage virtual keys (`sk-chaldea-vk_...`), request logs, and KV prefix-reuse analytics in Aurora's **Gateway** page (`/gateway`).
    - Aurora sets `X-Accel-Buffering: no` and `Cache-Control: no-cache, no-transform` on all
      Server-Sent Event streams (`/api/*/stream`, `/api/*/logs`) so live telemetry, logs,

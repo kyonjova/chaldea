@@ -338,7 +338,15 @@ async function main() {
 			'Legacy /mobile iframe route must be removed and return 404'
 		);
 
-		for (const route of ['/', '/models', '/services', '/gateway', '/system']) {
+		for (const route of [
+			'/',
+			'/models',
+			'/services',
+			'/catalog',
+			'/benchmarks',
+			'/gateway',
+			'/system'
+		]) {
 			await mobilePage.goto(`${baseUrl}${route}`, { waitUntil: 'networkidle' });
 			await mobilePage.getByRole('navigation', { name: 'Primary navigation' }).waitFor();
 			await assertNoHorizontalOverflow(mobilePage, `mobile 390x844 ${route}`);

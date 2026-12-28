@@ -189,7 +189,7 @@ model-ID prefixing, request/KV-reuse logging, and Prometheus observability —
 supervised alongside SvelteKit/Node 24 Aurora (`:3000`) over a loopback admin
 API while Uplink stays the stateless Spark-side router (no Uplink gateway
 database or key store), paired with advisory placement previews and HyperFlare
-`v0.7.11`/main integrations.
+`v0.8.0` integrations.
 
 - [ ] **Root Cargo workspace, `crates/chaldea-prism`, and `rusqlite` gateway store**
       (`/Cargo.toml`, `crates/chaldea-prism/`, `gateway/`, `aurora/package.json`):
@@ -219,7 +219,7 @@ database or key store), paired with advisory placement previews and HyperFlare
       `aurora/docker-compose.yml`, `aurora/.env.example`, `/.dockerignore`):
       run `chaldea-gateway` on `:3001` (`hyper-util` `server-auto` with HTTP/2
       stream/header/read bounds, serving only `/health`, `/v1/*`, `/models*`,
-      `/model/info`, `/tokenize`, `/v1/tokenize`,
+      `/model/info`, `/tokenize`, `/v1/tokenize`, `/rerank`,
       `/flare.continuations.v1.ContinuationService/*`, and `/metrics` when
       enabled; `/api/*` returns `404`; Axum `{*id}` wildcards for slash model
       IDs; server-authoritative `x-chaldea-request-id`; separate HTTP/1.1 and
@@ -246,10 +246,12 @@ database or key store), paired with advisory placement previews and HyperFlare
       in-memory `RwLock<Arc<KeyMap>>` cache (zero SQL on the inference request
       path, zero locks held across `.await`) across both HTTP `/v1/*` and gRPC
       `flare.continuations.v1`. Accept `Authorization: Bearer` or `x-api-key`
-      (Bearer takes precedence; gRPC returns `grpc-status: 16`
-      `UNAUTHENTICATED`; `401`/`404` probes counted in Prometheus only and
-      never queued to SQLite), reject Uplink static inference keys and control
-      keys on `:3001`, support list/create (secret displayed once)/update/
+      with fail-closed multi-header consistency (rejecting duplicate or
+      conflicting `Authorization` and `x-api-key` headers with `401` /
+      `grpc-status: 16` `UNAUTHENTICATED`; `401`/`404` probes counted in
+      Prometheus only and never queued to SQLite), reject Uplink static
+      inference keys and control keys on `:3001`, support list/create (secret
+      displayed once)/update/
       rotate/enable-disable/revoke, batch `last_used` updates in memory, and
       append every mutation to `gateway-audit.jsonl`.
 - [ ] **Two-body zero-delay request/gRPC KV-reuse logging, Prometheus `/metrics`, and core Gateway UI**
@@ -320,9 +322,10 @@ database or key store), paired with advisory placement previews and HyperFlare
 - [ ] **Fast binary upgrades via `flare orbit update` (HyperFlare `#1398`, `#1409`)**
       (`uplink/src/flare_update/`): add an optional Release-binary channel
       alongside source builds so routine `flare` upgrades pull signed
-      `flare-linux-arm64.tgz` + `SHA256SUMS` in seconds while keeping source
-      builds for `selene`, `hyperflare-recipes`, and `main`.
-- [ ] **Published core discovery via `flare models search --json` (HyperFlare `v0.7.11`, `#1383`)**
+      `flare-linux-arm64.tgz` + `SHA256SUMS` in seconds (`flare selene` is
+      built into `flare` on `v0.8.0+`) while keeping source builds for
+      `hyperflare-recipes` and `main`.
+- [ ] **Published core discovery via `flare models search --json` (HyperFlare `v0.8.0`, `#1383`)**
       (`uplink/src/catalog/`, `aurora/src/routes/catalog/`): add hardware- and
       TP-aware Hugging Face core search in Catalog backed by
       `flare models search --json`.
@@ -388,6 +391,13 @@ multi-model Spark coexistence and prepared core rebuilds.
       admin-authorized Chaldea operations MCP server, to measure protocol,
       session, and SSRF scope before committing MCP to a release.
 - [ ] **Prepared core rebuild (`ignition rebuild`, Flare `v0.7.10` / `#1278`)**
+      (`uplink/src/catalog/`, `aurora/src/lib/components/catalog/CoresTab.svelte`):
+      expose a single-host **Rebuild Core** action for signed payload cores
+      carrying `PreparedWeightCatalog` so operators can re-target serving-profile
+      parameters (`--max-concurrency`, `--prefill-chunk-size`, etc.) directly
+      from the signed core without retaining the original HF source checkpoint,
+      gated on upstream `hyperflare-recipes` implementing `Recipe.rebuild`
+      callbacks.
 - [ ] **HyperFlare `v0.8.0` follow-ons** (`uplink/src/openai/responses.rs`,
       `uplink/src/services.rs`, `uplink/src/prom.rs`, `uplink/src/catalog/`):
       - **Multi-replica Codex Remote Compaction V2 affinity (`#1518`):** pin
@@ -405,13 +415,6 @@ multi-model Spark coexistence and prepared core rebuilds.
       - **Ignition `--compile-gpus` (`#1390`):** expose optional local
         multi-GPU compile shard list in the Ignition advanced options panel
         (single-host multi-GPU only).
-      (`uplink/src/catalog/`, `aurora/src/lib/components/catalog/CoresTab.svelte`):
-      expose a single-host **Rebuild Core** action for signed payload cores
-      carrying `PreparedWeightCatalog` so operators can re-target serving-profile
-      parameters (`--max-concurrency`, `--prefill-chunk-size`, etc.) directly
-      from the signed core without retaining the original HF source checkpoint,
-      gated on upstream `hyperflare-recipes` implementing `Recipe.rebuild`
-      callbacks.
 - [ ] **Empirical 2-Spark TP2 coexistence hardware report** (`docs/`): measure
       an always-on TP2 background LLM across `spark-0`/`spark-1` alongside
       on-demand single-Spark specialists (e.g., OCR, TTS, diffusion) launched

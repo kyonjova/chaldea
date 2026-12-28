@@ -24,7 +24,7 @@ include_http_services = false            # set true to also route kind="http" au
 # connect_timeout_seconds = 10           # 1..=60s upstream rank-0 TCP connect budget
 ```
 
-Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). Listener `:7979` runs dual HTTP/1.1 + HTTP/2 (`h2c`) and serves only `/health`, `/v1/models`, `/v1/model/info`, `/tokenize`, `/v1/*` inference routes — including chat, embeddings, stateful `/v1/responses` (`POST` with `previous_response_id` replica pinning, model-less chaining, and buffered/SSE response-ID capture, plus `GET /{id}` and `DELETE /{id}`), `/v1/images/*`, streaming `/v1/audio/speech` with multi-model `/v1/audio/voices` selection (`?model=`, `X-Chaldea-Model`, or multipart `model` field), and async `/v1/videos` (`POST`, `GET`, `GET /{id}`, `GET /{id}/content` with HTTP `Range`, and `DELETE /{id}` with sticky rank-0 job routing) plus the un-versioned `/models`, `/models/{*id}`, and `/model/info` aliases — and HTTP/2 (`h2c`) gRPC `flare.continuations.v1.ContinuationService` (`flare code`). Uplink strips browser `Origin` and `Sec-Fetch-*` headers before forwarding HTTP traffic to LAN Helios (preventing `403 Forbidden` origin rejections from Helios `v0.7.10+` when browser OpenAI clients connect through `:7979`), preserves `Cache-Control: no-store` upstream, emits `x-chaldea-group` on responses, and exposes zero `/api/*` cluster-control endpoints on this port.
+Keep inference bearer keys separate from Uplink's admin keys (`keys.toml`). Listener `:7979` runs dual HTTP/1.1 + HTTP/2 (`h2c`) and serves only `/health`, `/v1/models`, `/v1/model/info`, `/tokenize`, `/rerank`, `/v1/*` inference routes — including chat, embeddings, `/v1/rerank`, stateful `/v1/responses` (`POST` with `previous_response_id` replica pinning, model-less chaining, and buffered/SSE response-ID capture, plus `GET /{id}` and `DELETE /{id}`), `/v1/images/*`, streaming `/v1/audio/speech` with multi-model `/v1/audio/voices` selection (`?model=`, `X-Chaldea-Model`, or multipart `model` field), and async `/v1/videos` (`POST`, `GET`, `GET /{id}`, `GET /{id}/content` with HTTP `Range`, and `DELETE /{id}` with sticky rank-0 job routing) plus the un-versioned `/models`, `/models/{*id}`, and `/model/info` aliases — and HTTP/2 (`h2c`) gRPC `flare.continuations.v1.ContinuationService` (`flare code`). Uplink strips browser `Origin` and `Sec-Fetch-*` headers before forwarding HTTP traffic to LAN Helios (preventing `403 Forbidden` origin rejections from Helios `v0.7.10+` when browser OpenAI clients connect through `:7979`), preserves `Cache-Control: no-store` upstream, emits `x-chaldea-group` on responses, and exposes zero `/api/*` cluster-control endpoints on this port.
 
 ### Generating & Supplying the Inference API Key (`uplink.env`)
 
@@ -110,7 +110,7 @@ To serve both the Aurora operator UI and the OpenAI/Anthropic/gRPC inference gat
 
 | Path Prefix | Upstream | Notes |
 |---|---|---|
-| `/v1/*`, `/tokenize`, `/v1/tokenize`, `/models*`, `/model/info` | `http://127.0.0.1:3001` | Disable response buffering (`X-Accel-Buffering: no`), read timeout `>= 1860s`, preserve HTTP `Range` / `206`, body limit `> 32 MiB` (matching `CHALDEA_GATEWAY_MAX_BODY_BYTES`). |
+| `/v1/*`, `/tokenize`, `/v1/tokenize`, `/rerank`, `/models*`, `/model/info` | `http://127.0.0.1:3001` | Disable response buffering (`X-Accel-Buffering: no`), read timeout `>= 1860s`, preserve HTTP `Range` / `206`, body limit `> 32 MiB` (matching `CHALDEA_GATEWAY_MAX_BODY_BYTES`). |
 | `/flare.continuations.v1.ContinuationService/*` | `h2c://127.0.0.1:3001` | End-to-end HTTP/2 (`h2c` / `grpc_pass`) with trailer preservation (`grpc-status`, `grpc-message`), read/send timeout `>= 1860s`, and `>= 64 MiB` frame cap. |
 | `/` and `/api/*` | `http://127.0.0.1:3000` | Aurora cockpit UI, session auth, SSE telemetry streams, and `/api/inference/*` virtual-key management. |
 | `http://127.0.0.1:3001/metrics` | *(internal only — never proxy publicly)* | Optional Prometheus exposition gated by `Authorization: Bearer $CHALDEA_GATEWAY_METRICS_TOKEN`. Scrape directly on loopback or a private management network. |
@@ -124,7 +124,7 @@ Health check probes serve distinct roles:
 ```caddyfile
 chaldea.example.com {
     @inference_http {
-        path /v1/* /tokenize /v1/tokenize /models /models/* /model/info
+        path /v1/* /tokenize /v1/tokenize /rerank /models /models/* /model/info
     }
     handle @inference_http {
         reverse_proxy 127.0.0.1:3001 {
@@ -173,7 +173,7 @@ server {
         grpc_send_timeout 1860s;
     }
 
-    location ~ ^/(v1/|tokenize$|v1/tokenize$|models(/|$)|model/info$) {
+    location ~ ^/(v1/|tokenize$|v1/tokenize$|rerank$|models(/|$)|model/info$) {
         proxy_pass http://127.0.0.1:3001;
         proxy_http_version 1.1;
         proxy_set_header Host $host;

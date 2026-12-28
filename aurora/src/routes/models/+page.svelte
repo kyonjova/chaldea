@@ -30,7 +30,7 @@
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { apiDelete, apiPost, fetchJsonOrNull } from '$lib/api';
 	import { errorSignature, isSignatureDismissed } from '$lib/banners';
-	import { fmtTps } from '$lib/format';
+	import { classifyModelModalities, fmtTps } from '$lib/format';
 	import { idleUnloadLabel, idleUnloadOptions } from '$lib/idleUnload';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
@@ -351,32 +351,6 @@
 
 	function liveStats(name: string) {
 		return cluster.sample?.groups[name] ?? null;
-	}
-
-	function modelInputModalities(name: string): string[] {
-		const model = liveStats(name)?.detail?.model;
-		if (!model) return [];
-		const raw = model.input_modalities ?? [];
-		if (raw.length > 0) return raw.map((m) => m.trim().toLowerCase()).filter(Boolean);
-		const arrow = model.modality ?? '';
-		const arrowIdx = arrow.indexOf('->');
-		if (arrowIdx <= 0) return [];
-		return arrow
-			.slice(0, arrowIdx)
-			.split('+')
-			.map((m) => m.trim().toLowerCase())
-			.filter(Boolean);
-	}
-
-	function modelAcceptsVideo(name: string): boolean {
-		return modelInputModalities(name).includes('video');
-	}
-
-	function modelAcceptsImage(name: string): boolean {
-		const model = liveStats(name)?.detail?.model;
-		const out = model?.output_modalities ?? [];
-		const pureDiffusion = (out.includes('image') || out.includes('video')) && !out.includes('text');
-		return !pureDiffusion && modelInputModalities(name).includes('image');
 	}
 
 	function hasOverlap(g: SavedGroup): boolean {
@@ -890,6 +864,7 @@
 				{#each [{ id: 'all', label: `All (${cluster.groups.length})` }, { id: 'running', label: `Running (${cluster.groups.filter((g) => g.state === 'running').length})` }, { id: 'stopped', label: `Stopped (${cluster.groups.filter((g) => g.state !== 'running').length})` }, ...(hotswapAllowedSet.size > 0 ? [{ id: 'hotswap', label: `Hotswap (${cluster.groups.filter((g) => hotswapAllowedSet.has(g.name)).length})` }] : [])] as chip (chip.id)}
 					<button
 						type="button"
+						aria-pressed={modelFilter === chip.id}
 						class="tabular shrink-0 border-b-2 pb-2 font-medium whitespace-nowrap transition"
 						style="
 							border-color: {modelFilter === chip.id ? 'var(--c-accent)' : 'transparent'};
@@ -954,8 +929,9 @@
 				{@const deletingIn = pendingDeletes[g.name]}
 				{@const allowsSleepLevel1 = sleepAllowsLevel1(g)}
 				{@const groupSleepLevel = sleepLevelFor(g)}
-				{@const hasVision = isRunning && modelAcceptsImage(g.name)}
-				{@const hasVideoIn = isRunning && modelAcceptsVideo(g.name)}
+				{@const mod = classifyModelModalities(live?.detail?.model)}
+				{@const hasVision = isRunning && !mod.isPureDiffusion && mod.acceptsImage}
+				{@const hasVideoIn = isRunning && mod.acceptsVideo}
 				{@const isHotswapEligible =
 					!isRunning &&
 					gateway?.openai?.enabled &&

@@ -175,22 +175,26 @@
 						</div>
 					</div>
 					{#if node.reachable}
-						<div class="tabular shrink-0 text-right font-mono text-[10px] sm:text-right" style="color: var(--c-muted)">
-							{#if node.memUsedPct != null}
-								<div>
-									{node.memUsedPct}% RAM{#if node.util != null} · {Math.round(node.util)}% GPU{/if}{#if node.temp != null}<span class="sm:hidden"> · {Math.round(node.temp)}°C</span>{/if}
-								</div>
-							{:else if node.util != null}
-								<div>
-									{Math.round(node.util)}% GPU{#if node.temp != null}<span class="sm:hidden"> · {Math.round(node.temp)}°C</span>{/if}
-								</div>
-							{:else if node.temp != null}
-								<div class="sm:hidden">{Math.round(node.temp)}°C</div>
-							{/if}
-							{#if node.temp != null}
-								<div class="hidden sm:block">{Math.round(node.temp)}°C</div>
-							{/if}
-						</div>
+						{@const primaryStats = [
+							node.memUsedPct != null ? `${node.memUsedPct}% RAM` : null,
+							node.util != null ? `${Math.round(node.util)}% GPU` : null
+						].filter(Boolean)}
+						{#if primaryStats.length > 0 || node.temp != null}
+							<div
+								class="tabular flex shrink-0 items-center justify-end gap-x-1.5 font-mono text-[10px] sm:flex-col sm:items-end"
+								style="color: var(--c-muted)"
+							>
+								{#if primaryStats.length > 0}
+									<span>{primaryStats.join(' · ')}</span>
+								{/if}
+								{#if node.temp != null}
+									{#if primaryStats.length > 0}
+										<span class="sm:hidden" aria-hidden="true">·</span>
+									{/if}
+									<span>{Math.round(node.temp)}°C</span>
+								{/if}
+							</div>
+						{/if}
 					{/if}
 				</div>
 			{/each}

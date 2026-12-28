@@ -162,6 +162,22 @@ test('contract: GET /api/metrics matches Uplink history, request_metrics, series
 	assert.equal(typeof ds41f.detail.checkpoints, 'number');
 	assert.equal(typeof ds41f.detail.host_cache_mem_bytes, 'number');
 	assert.equal(typeof ds41f.detail.host_cache_disk_bytes, 'number');
+	const { mtp_accept_rate, mean_toks_per_step, draft_rounds } = ds41f.detail;
+	assert.equal(typeof mtp_accept_rate, 'number');
+	assert.ok(
+		typeof mtp_accept_rate === 'number' && mtp_accept_rate >= 0 && mtp_accept_rate <= 1,
+		`detail.mtp_accept_rate must be in [0, 1], got ${mtp_accept_rate}`
+	);
+	assert.equal(typeof mean_toks_per_step, 'number');
+	assert.ok(
+		typeof mean_toks_per_step === 'number' && mean_toks_per_step >= 1,
+		`detail.mean_toks_per_step must be >= 1, got ${mean_toks_per_step}`
+	);
+	assert.equal(typeof draft_rounds, 'number');
+	assert.ok(
+		typeof draft_rounds === 'number' && draft_rounds >= 0,
+		`detail.draft_rounds must be non-negative, got ${draft_rounds}`
+	);
 
 	const rm: RequestMetricsDetail | null | undefined = ds41f.detail.request_metrics;
 	assert.ok(rm, 'serving group detail.request_metrics must be populated');

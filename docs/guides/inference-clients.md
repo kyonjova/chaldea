@@ -15,7 +15,7 @@ break-glass access when Aurora is offline.)*
 - Uplink running on `spark-0` (`192.0.2.10`) with at least one saved HyperFlare
   Orbit group visible on Aurora **Models** (or `flare orbit ls`).
 - Aurora running on your gateway host (`192.0.2.20`) with a reverse proxy
-  splitting `/v1/*`, `/tokenize`, `/models*`, `/model/info`, and
+  splitting `/v1/*`, `/tokenize`, `/v1/tokenize`, `/rerank`, `/models*`, `/model/info`, and
   `/flare.continuations.v1.ContinuationService/*` to `:3001` (see
   [docs/gateways.md](../gateways.md#2-aurora-inference-gateway-3001--reverse-proxy-split-routing)).
 
@@ -101,9 +101,10 @@ virtual key.
   LAN Helios, so browser clients work without needing `--allow-origin` on
   Helios.
 - Supported routes include `/v1/chat/completions`, `/v1/completions`,
-  `/v1/embeddings`, stateful `/v1/responses` (`previous_response_id` chaining),
-  `/v1/images/*`, `/v1/audio/speech` + `/v1/audio/voices*`, async `/v1/videos*`
-  (with HTTP `Range`), `/tokenize`, and `/v1/tokenize`.
+  `/v1/embeddings`, `/v1/rerank`, `/rerank`, stateful `/v1/responses`
+  (`previous_response_id` chaining), `/v1/images/*`, `/v1/audio/speech` +
+  `/v1/audio/voices*`, async `/v1/videos*` (with HTTP `Range`), `/tokenize`,
+  and `/v1/tokenize`.
 
 ### Anthropic / Claude Code Clients (`/v1/messages`)
 - **Base URL (`ANTHROPIC_BASE_URL`):** `https://chaldea.example.com` (client

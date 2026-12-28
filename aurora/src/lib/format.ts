@@ -1,4 +1,4 @@
-import type { NodeAgentInfo } from './types.ts';
+import type { FlareDetail, NodeAgentInfo } from './types.ts';
 
 const KIB = 1024;
 const MIB = 1024 ** 2;
@@ -88,6 +88,95 @@ export function formatAgentTooltip(agent?: NodeAgentInfo | null): string {
 	lines.push(`Self-update: ${agent.self_update ? 'supported' : 'unsupported (pre-v0.8.0)'}`);
 	if (agent.instance_id) lines.push(`Instance ID: ${agent.instance_id}`);
 	return lines.join('\n');
+}
+
+export interface ModelModalityClassification {
+	inputModalities: string[];
+	outputModalities: string[];
+	acceptsImage: boolean;
+	acceptsVideo: boolean;
+	producesImage: boolean;
+	producesVideo: boolean;
+	producesAudio: boolean;
+	producesMedia: boolean;
+	producesAudioSpeech: boolean;
+	servesEmbeddings: boolean;
+	servesRerank: boolean;
+	producesText: boolean;
+	isPureVideo: boolean;
+	isPureDiffusion: boolean;
+	isOmni: boolean;
+	isEncode: boolean;
+}
+
+export function classifyModelModalities(
+	model?: FlareDetail['model'] | null
+): ModelModalityClassification {
+	const arrow = model?.modality ?? '';
+	const arrowIdx = arrow.indexOf('->');
+	const parseSide = (explicit: string[] | undefined, fallback: string): string[] => {
+		if (explicit && explicit.length > 0) {
+			return explicit.map((m) => m.trim().toLowerCase()).filter(Boolean);
+		}
+		if (!fallback) return [];
+		return fallback
+			.split('+')
+			.map((m) => m.trim().toLowerCase())
+			.filter(Boolean);
+	};
+
+	const inputModalities = parseSide(
+		model?.input_modalities,
+		arrowIdx > 0 ? arrow.slice(0, arrowIdx) : ''
+	);
+	const outputModalities = parseSide(
+		model?.output_modalities,
+		arrowIdx >= 0 ? arrow.slice(arrowIdx + 2) : ''
+	);
+
+	const acceptsImage = inputModalities.includes('image');
+	const acceptsVideo = inputModalities.includes('video');
+	const producesImage = outputModalities.includes('image');
+	const producesVideo =
+		outputModalities.includes('video') || (model?.video_variants?.length ?? 0) > 0;
+	const producesAudio =
+		outputModalities.includes('audio') || Boolean(model?.video_variants?.some((v) => v.has_audio));
+	const producesMedia = producesImage || producesVideo;
+	const producesAudioSpeech = producesAudio && !producesMedia;
+	const servesEmbeddings =
+		(model?.embedding_dim ?? 0) > 0 ||
+		outputModalities.includes('embedding') ||
+		outputModalities.includes('embeddings');
+	const servesRerank =
+		(model?.score_dim ?? 0) > 0 ||
+		outputModalities.includes('rerank') ||
+		outputModalities.includes('score');
+	const producesText =
+		(outputModalities.length === 0 && !producesVideo && !servesEmbeddings && !servesRerank) ||
+		outputModalities.includes('text');
+	const isPureVideo = producesVideo && !producesText && !producesImage;
+	const isPureDiffusion = producesMedia && !producesText;
+	const isOmni = producesMedia && producesText;
+	const isEncode = (servesEmbeddings || servesRerank) && !producesText && !producesMedia;
+
+	return {
+		inputModalities,
+		outputModalities,
+		acceptsImage,
+		acceptsVideo,
+		producesImage,
+		producesVideo,
+		producesAudio,
+		producesMedia,
+		producesAudioSpeech,
+		servesEmbeddings,
+		servesRerank,
+		producesText,
+		isPureVideo,
+		isPureDiffusion,
+		isOmni,
+		isEncode
+	};
 }
 
 /** Deterministic JSON serialization sorting object keys recursively for dirty-check comparisons. */
