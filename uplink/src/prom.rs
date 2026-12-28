@@ -220,6 +220,14 @@ impl ModelMetadata {
         self.produces_media() && !self.produces_text()
     }
 
+    /// Pure stateless ENCODE core (zero-KV `GraphOperation::ENCODE`): serves embeddings and/or
+    /// reranking without text generation or visual diffusion.
+    pub fn is_pure_encode(&self) -> bool {
+        (self.serves_embeddings() || self.serves_rerank())
+            && !self.produces_text()
+            && !self.produces_media()
+    }
+
     /// Multimodal omni core (`ServingRuntime::Text` with `OmniDiffusion`): produces text plus media.
     pub fn is_omni(&self) -> bool {
         self.produces_media() && self.produces_text()
@@ -1796,6 +1804,61 @@ impl Scraper {
     }
 }
 
+async fn poll_serving_groups(
+    serving: Vec<(String, String)>,
+    override_url: Option<&str>,
+    urls: &HashMap<String, String>,
+    orbit_addrs: &HashMap<String, String>,
+    scrapers: &mut HashMap<String, Scraper>,
+    last_warn: &mut HashMap<String, Instant>,
+    store: &Store,
+) {
+    let mut jobs = Vec::new();
+    for (name, launch) in serving {
+        let Some(url) = override_url
+            .or_else(|| urls.get(&name).map(String::as_str))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let mut scraper = scrapers.remove(&name).unwrap_or_default();
+        if scraper.launch != launch {
+            last_warn.remove(&name);
+        }
+        if scraper.launch != launch || scraper.url != url {
+            scraper.reset(&launch, &url);
+        }
+        jobs.push(async move {
+            let detail = scraper.poll_url_with_addrs(&url, orbit_addrs).await;
+            let ok = if let Some(detail) = detail {
+                store.set_group_detail(&name, &launch, detail);
+                true
+            } else {
+                false
+            };
+            (name, url, scraper, ok)
+        });
+    }
+
+    for (name, url, scraper, ok) in futures_util::future::join_all(jobs).await {
+        scrapers.insert(name.clone(), scraper);
+        if ok {
+            last_warn.remove(&name);
+        } else if last_warn
+            .get(&name)
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        {
+            last_warn.insert(name.clone(), Instant::now());
+            tracing::warn!(
+                group = %name,
+                url = %url,
+                timeout_ms = HTTP_TIMEOUT.as_millis() as u64,
+                "rank-0 Prometheus /metrics scrape returned no detail"
+            );
+        }
+    }
+}
+
 /// Background task that watches the store for serving groups, resolves each group's rank-zero
 /// URL (from `override_url`, ephemeral launch hints, `flare orbit ls --json`, or rank-0 node
 /// default port), maps peer hostnames via `orbit.toml`, and polls `/v1/models` + `/metrics`.
@@ -1819,6 +1882,7 @@ pub async fn supervise(
             scrapers.clear();
             urls.clear();
             known_launches.clear();
+            last_warn.clear();
             tokio::time::sleep(POLL_INTERVAL).await;
             continue;
         }
@@ -1826,6 +1890,7 @@ pub async fn supervise(
         // Prune stale scrapers when one of several concurrent groups stops.
         scrapers.retain(|name, _| serving.iter().any(|(n, _)| n == name));
         known_launches.retain(|name, _| serving.iter().any(|(n, _)| n == name));
+        last_warn.retain(|name, _| serving.iter().any(|(n, _)| n == name));
 
         // Drop cached URLs for groups whose launch ID changed so re-placed groups re-resolve.
         for (name, launch) in &serving {
@@ -1876,33 +1941,16 @@ pub async fn supervise(
             last_orbit_reload = Some(Instant::now());
         }
 
-        for (name, launch) in serving {
-            let Some(url) = override_url
-                .as_deref()
-                .or_else(|| urls.get(&name).map(String::as_str))
-            else {
-                continue;
-            };
-            let scraper = scrapers.entry(name.clone()).or_default();
-            if scraper.launch != launch || scraper.url != url {
-                scraper.reset(&launch, url);
-            }
-            if let Some(detail) = scraper.poll_url_with_addrs(url, &orbit_addrs).await {
-                last_warn.remove(&name);
-                store.set_group_detail(&name, &launch, detail);
-            } else if last_warn
-                .get(&name)
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
-            {
-                last_warn.insert(name.clone(), Instant::now());
-                tracing::warn!(
-                    group = %name,
-                    url = %url,
-                    timeout_ms = HTTP_TIMEOUT.as_millis() as u64,
-                    "rank-0 Prometheus /metrics scrape returned no detail"
-                );
-            }
-        }
+        poll_serving_groups(
+            serving,
+            override_url.as_deref(),
+            &urls,
+            &orbit_addrs,
+            &mut scrapers,
+            &mut last_warn,
+            &store,
+        )
+        .await;
 
         tokio::time::sleep(POLL_INTERVAL).await;
     }
@@ -2738,5 +2786,147 @@ flare_graph_launches_total{kind=\"encode\"} 49
         assert_eq!(enc.embeddings_total, 42);
         assert_eq!(enc.rerank_total, 7);
         assert_eq!(enc.encode_launches, 49);
+    }
+
+    #[tokio::test]
+    async fn poll_serving_groups_runs_concurrently_and_resets_last_warn_on_launch_change() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_mock_prom(
+            delay: Duration,
+            model_id: &'static str,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let body = if req.starts_with("GET /v1/models ") {
+                            format!(r#"{{"object":"list","data":[{{"id":"{model_id}"}}]}}"#)
+                        } else {
+                            "flare_active_requests 1\n".to_owned()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            (format!("http://{addr}"), handle)
+        }
+
+        let (url_a, srv_a) = spawn_mock_prom(Duration::from_millis(120), "model-a").await;
+        let (url_b, srv_b) = spawn_mock_prom(Duration::from_millis(120), "model-b").await;
+        // Closed port for a failing group to verify last_warn tracking and launch-change reset.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+        drop(dead_listener);
+
+        let mk_group = |name: &str, id: &str, model: &str| crate::flare::SampleGroup {
+            id: id.into(),
+            name: name.into(),
+            rank: 0,
+            running: true,
+            sleeping: false,
+            sleep_level: None,
+            exit: None,
+            uptime_seconds: 10,
+            metrics_at: Some(1_900_000_000_000),
+            metrics: Some(crate::flare::Counters::default()),
+            model: Some(model.into()),
+        };
+        let store = Store::new();
+        store.ingest(&crate::flare::Sample {
+            cluster: "sparks".into(),
+            at: 1_900_000_000_000,
+            nodes: vec![crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![
+                    mk_group("grp-a", "a-1", "model-a"),
+                    mk_group("grp-b", "b-1", "model-b"),
+                    mk_group("grp-dead", "d-1", "model-dead"),
+                ],
+                agent: None,
+            }],
+        });
+
+        let urls = HashMap::from([
+            ("grp-a".into(), url_a),
+            ("grp-b".into(), url_b),
+            ("grp-dead".into(), dead_url),
+        ]);
+        let orbit_addrs = HashMap::new();
+        let mut scrapers = HashMap::new();
+        let mut last_warn = HashMap::new();
+
+        // Warm up /v1/models + /metrics concurrently (each hits 2 requests x 120ms = ~240ms if
+        // concurrent, vs ~480ms if sequential).
+        let started = Instant::now();
+        poll_serving_groups(
+            vec![
+                ("grp-a".into(), "a-1".into()),
+                ("grp-b".into(), "b-1".into()),
+                ("grp-dead".into(), "d-1".into()),
+            ],
+            None,
+            &urls,
+            &orbit_addrs,
+            &mut scrapers,
+            &mut last_warn,
+            &store,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(420),
+            "expected concurrent scrape of sibling groups (<420ms), took {elapsed:?}"
+        );
+
+        let live = store.live();
+        assert_eq!(live["groups"]["grp-a"]["detail"]["model"]["id"], "model-a");
+        assert_eq!(live["groups"]["grp-b"]["detail"]["model"]["id"], "model-b");
+        assert!(!last_warn.contains_key("grp-a"));
+        assert!(!last_warn.contains_key("grp-b"));
+        let first_warn = *last_warn
+            .get("grp-dead")
+            .expect("dead group should record last_warn");
+
+        // Launch ID change clears prior last_warn before polling so a fresh failure warns immediately.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        poll_serving_groups(
+            vec![("grp-dead".into(), "d-2".into())],
+            None,
+            &urls,
+            &orbit_addrs,
+            &mut scrapers,
+            &mut last_warn,
+            &store,
+        )
+        .await;
+        let second_warn = *last_warn
+            .get("grp-dead")
+            .expect("new launch failure should re-insert fresh last_warn");
+        assert!(
+            second_warn > first_warn,
+            "expected last_warn to reset on launch change"
+        );
+
+        srv_a.abort();
+        srv_b.abort();
     }
 }

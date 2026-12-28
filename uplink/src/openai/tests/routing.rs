@@ -2282,3 +2282,215 @@ async fn openai_router_dual_and_duplicate_credential_headers_fail_closed() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn encode_and_rerank_route_active_alias_and_omitted_model_alongside_chat_llm() {
+    let hits = Arc::new(std::sync::Mutex::new(Vec::<(String, String, String)>::new()));
+    let mk_upstream =
+        |tag: &'static str, hits: Arc<std::sync::Mutex<Vec<(String, String, String)>>>| {
+            let handler = move |uri: axum::http::Uri, body: Bytes| {
+                let hits = hits.clone();
+                async move {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let model = parsed
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    hits.lock()
+                        .unwrap()
+                        .push((tag.to_owned(), uri.path().to_owned(), model));
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(format!(r#"{{"backend":"{tag}"}}"#)))
+                        .unwrap()
+                }
+            };
+            Router::new()
+                .route("/v1/chat/completions", post(handler.clone()))
+                .route("/v1/embeddings", post(handler.clone()))
+                .route("/v1/rerank", post(handler.clone()))
+                .route("/rerank", post(handler))
+        };
+
+    let mut urls = Vec::new();
+    let mut servers = Vec::new();
+    for tag in ["chat", "embed", "rerank"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app_srv = mk_upstream(tag, hits.clone());
+        servers.push(tokio::spawn(async move {
+            let _ = axum::serve(listener, app_srv).await;
+        }));
+        urls.push(format!("http://{addr}"));
+    }
+
+    let (app, dir) = make_test_app(
+        "encode-alias-omitted",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            active_model_alias: Some("active".into()),
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_003_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![
+                make_sample_group("chat-grp", "chat-1", "Qwen3-32B", 0, 0),
+                make_sample_group("embed-grp", "embed-1", "BAAI/bge-m3", 0, 0),
+                make_sample_group("rerank-grp", "rerank-1", "BAAI/bge-reranker-v2-m3", 0, 0),
+            ],
+            agent: None,
+        }],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "chat-grp",
+        "chat-1",
+        FlareDetail {
+            url: urls[0].clone(),
+            model: ModelMetadata {
+                id: "Qwen3-32B".into(),
+                max_model_len: Some(65_536),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "embed-grp",
+        "embed-1",
+        FlareDetail {
+            url: urls[1].clone(),
+            model: ModelMetadata {
+                id: "BAAI/bge-m3".into(),
+                max_model_len: Some(8192),
+                embedding_dim: Some(1024),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "rerank-grp",
+        "rerank-1",
+        FlareDetail {
+            url: urls[2].clone(),
+            model: ModelMetadata {
+                id: "BAAI/bge-reranker-v2-m3".into(),
+                max_model_len: Some(8192),
+                score_dim: Some(1),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app);
+    let cases = [
+        // Active model alias picks capability-matching backend (never the chat LLM for embed/rerank).
+        (
+            "/v1/chat/completions",
+            r#"{"model":"active","messages":[{"role":"user","content":"hi"}]}"#,
+            "chat",
+            "Qwen3-32B",
+        ),
+        (
+            "/v1/embeddings",
+            r#"{"model":"active","input":"hello"}"#,
+            "embed",
+            "BAAI/bge-m3",
+        ),
+        (
+            "/v1/rerank",
+            r#"{"model":"active","query":"q","documents":["a"]}"#,
+            "rerank",
+            "BAAI/bge-reranker-v2-m3",
+        ),
+        (
+            "/rerank",
+            r#"{"model":"active","query":"q","documents":["a"]}"#,
+            "rerank",
+            "BAAI/bge-reranker-v2-m3",
+        ),
+        // Omitted `model` resolves by capability and injects the served model ID into the body.
+        (
+            "/v1/embeddings",
+            r#"{"input":"hello without model"}"#,
+            "embed",
+            "BAAI/bge-m3",
+        ),
+        (
+            "/v1/rerank",
+            r#"{"query":"q","documents":["a","b"]}"#,
+            "rerank",
+            "BAAI/bge-reranker-v2-m3",
+        ),
+        (
+            "/rerank",
+            r#"{"query":"q","documents":["a","b"]}"#,
+            "rerank",
+            "BAAI/bge-reranker-v2-m3",
+        ),
+    ];
+
+    for (path, payload, expected_backend, expected_model) in cases {
+        hits.lock().unwrap().clear();
+        let resp = r
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "path={path} payload={payload}"
+        );
+        let captured = hits.lock().unwrap().clone();
+        assert_eq!(
+            captured,
+            vec![(
+                expected_backend.to_owned(),
+                path.to_owned(),
+                expected_model.to_owned()
+            )],
+            "path={path} payload={payload}"
+        );
+    }
+
+    // Omitted `model` on chat still requires an explicit model (400 missing_model).
+    let chat_no_model = r
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_no_model.status(), StatusCode::BAD_REQUEST);
+
+    for s in servers {
+        s.abort();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

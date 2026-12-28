@@ -47,48 +47,6 @@ fn constant_time_key_matches(presented: &str, valid_keys: &[String]) -> bool {
     matched
 }
 
-/// Extract a single consistent credential from `Authorization: Bearer` and/or `x-api-key`
-/// headers, failing closed (`None`) on any malformed header or mismatch across presented
-/// credential headers (matching HyperFlare v0.8.0 `#1384`).
-pub(super) fn extract_consistent_api_key(headers: &HeaderMap) -> Option<&str> {
-    let mut token: Option<&str> = None;
-
-    for auth_val in headers.get_all(header::AUTHORIZATION) {
-        let raw = auth_val.to_str().ok()?.trim();
-        let (scheme, tok) = raw.split_once(|c: char| c.is_ascii_whitespace())?;
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return None;
-        }
-        let tok = tok.trim();
-        if tok.is_empty() {
-            return None;
-        }
-        if let Some(prev) = token {
-            if !constant_time_str_eq(prev, tok) {
-                return None;
-            }
-        } else {
-            token = Some(tok);
-        }
-    }
-
-    for key_val in headers.get_all("x-api-key") {
-        let tok = key_val.to_str().ok()?.trim();
-        if tok.is_empty() {
-            return None;
-        }
-        if let Some(prev) = token {
-            if !constant_time_str_eq(prev, tok) {
-                return None;
-            }
-        } else {
-            token = Some(tok);
-        }
-    }
-
-    token
-}
-
 pub(super) fn openai_error(
     status: StatusCode,
     err_type: &str,
@@ -131,7 +89,7 @@ pub(super) async fn authorize_openai(
             "OpenAI router requires authentication ([openai].require_auth = true) but no api_keys or api_key_env is configured",
         );
     }
-    let presented = extract_consistent_api_key(request.headers());
+    let presented = chaldea_prism::headers::extract_consistent_api_key(request.headers());
     if let Some(tok) = presented
         && constant_time_key_matches(tok, &valid_keys)
     {

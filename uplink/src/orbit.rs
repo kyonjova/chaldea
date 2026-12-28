@@ -724,11 +724,14 @@ fn extract_port(args: &[String]) -> Option<u16> {
     let mut found = None;
     for (i, arg) in args.iter().enumerate() {
         if (arg == "--port" || arg == "-p")
-            && let Some(p) = args.get(i + 1).and_then(|v| v.parse::<u16>().ok())
+            && let Some(p) = args
+                .get(i + 1)
+                .and_then(|v| v.parse::<u16>().ok())
+                .filter(|&p| p > 0)
         {
             found = Some(p);
         } else if let Some(rest) = arg.strip_prefix("--port=")
-            && let Ok(p) = rest.parse::<u16>()
+            && let Some(p) = rest.parse::<u16>().ok().filter(|&p| p > 0)
         {
             found = Some(p);
         }
@@ -1702,5 +1705,33 @@ pub(crate) mod tests {
         assert!(hello.self_update);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_port_supports_short_flag_rejects_zero_and_falls_back_to_serving() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+
+        assert_eq!(extract_port(&s(&["-p", "7777"])), Some(7777));
+        assert_eq!(extract_port(&s(&["--port", "7778"])), Some(7778));
+        assert_eq!(extract_port(&s(&["--port=7779"])), Some(7779));
+
+        // Port 0 is rejected for all flag forms.
+        assert_eq!(extract_port(&s(&["--port", "0"])), None);
+        assert_eq!(extract_port(&s(&["-p", "0"])), None);
+        assert_eq!(extract_port(&s(&["--port=0"])), None);
+
+        // A valid earlier port is not clobbered by a trailing `--port 0`.
+        assert_eq!(extract_port(&s(&["-p", "7780", "--port", "0"])), Some(7780));
+
+        // Matches `ls_sync` resolution order: rank_zero -> serving -> 8000.
+        let resolve = |rank_zero: &[&str], serving: &[&str]| {
+            extract_port(&s(rank_zero))
+                .or_else(|| extract_port(&s(serving)))
+                .unwrap_or(8000)
+        };
+        assert_eq!(resolve(&["--port", "0"], &["-p", "7788"]), 7788);
+        assert_eq!(resolve(&[], &["--port=7789"]), 7789);
+        assert_eq!(resolve(&["-p", "7790"], &["-p", "7788"]), 7790);
+        assert_eq!(resolve(&["--port=0"], &["-p", "0"]), 8000);
     }
 }

@@ -907,7 +907,7 @@ fn configure_flare_update(
             "core {} @ {} in {}",
             base.core_repo_url, base.core_branch, base.core_dir
         ),
-        "selene-manager and flare-agent install = true".to_owned(),
+        "flare selene verification and flare-agent install = true".to_owned(),
         format!(
             "recipes {} @ {} in {} (nodes={}); diffusion recipes = disabled",
             base.recipes_repo_url,

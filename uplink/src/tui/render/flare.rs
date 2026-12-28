@@ -95,6 +95,7 @@ struct FlareHeaderFlags {
     is_busy: bool,
     is_pure_diffusion: bool,
     is_pure_video: bool,
+    is_pure_encode: bool,
     is_omni: bool,
     is_audio_speech: bool,
     sleeping: bool,
@@ -140,6 +141,8 @@ fn build_flare_header(
         format!(" {}[VIDEO]{}", fg(t.violet), RESET)
     } else if flags.is_pure_diffusion {
         format!(" {}[DIFFUSION]{}", fg(t.violet), RESET)
+    } else if flags.is_pure_encode {
+        format!(" {}[ENC]{}", fg(t.aqua), RESET)
     } else if flags.is_omni {
         format!(" {}[OMNI]{}", fg(t.aqua), RESET)
     } else if flags.is_audio_speech {
@@ -209,6 +212,12 @@ fn build_flare_header(
         }
         if d.model.produces_audio() {
             meta.push("AUD".to_owned());
+        }
+        if let Some(dim) = d.model.embedding_dim {
+            meta.push(format!("dim {dim}"));
+        }
+        if let Some(sdim) = d.model.score_dim {
+            meta.push(format!("score {sdim}"));
         }
         if !flags.is_pure_diffusion
             && let Some(ctx_len) = d.model.max_model_len
@@ -287,6 +296,7 @@ fn push_flare_kpi_pills(
     is_busy: bool,
     is_pure_diffusion: bool,
     is_pure_video: bool,
+    is_pure_encode: bool,
     body: &mut Vec<String>,
 ) {
     let t = ctx.theme;
@@ -477,6 +487,35 @@ fn push_flare_kpi_pills(
             body.push(kpi_row);
         } else {
             body.push(format!("{p_img} {p_req}"));
+            body.push(p_lat);
+        }
+    } else if is_pure_encode {
+        let enc = detail.and_then(|d| d.encode.as_ref());
+        let emb_total = enc.map_or(0, |e| e.embeddings_total);
+        let rrk_total = enc.map_or(0, |e| e.rerank_total);
+        let p_enc = render_pill(
+            &format!(
+                "{}ENC{} {}{}{emb_total}{} emb {}·{} {}{}{rrk_total}{} rrk",
+                fg(t.subtext),
+                RESET,
+                fg(t.aqua),
+                BOLD,
+                RESET,
+                fg(t.sep),
+                RESET,
+                fg(t.violet),
+                BOLD,
+                RESET,
+            ),
+            if is_busy { t.hero_bg } else { t.pill_bg },
+            ctx.caps,
+            false,
+        );
+        let kpi_row = format!("{p_enc} {p_lat} {p_req}");
+        if visible_len(&kpi_row) <= inner_w {
+            body.push(kpi_row);
+        } else {
+            body.push(format!("{p_enc} {p_req}"));
             body.push(p_lat);
         }
     } else {
@@ -776,6 +815,56 @@ fn push_flare_diffusion_row(
                 RESET
             ));
         }
+    }
+    let mut first = true;
+    for bit in parts {
+        let cand = if first {
+            format!("{row}{bit}")
+        } else {
+            format!("{row}{sep}{bit}")
+        };
+        if first || visible_len(&cand) <= inner_w {
+            row = cand;
+            first = false;
+        }
+    }
+    body.push(row);
+}
+
+fn push_flare_encode_row(
+    t: &Theme,
+    d: &crate::prom::FlareDetail,
+    inner_w: usize,
+    body: &mut Vec<String>,
+) {
+    let mut row = format!("{}{}ENC {} ", fg(t.subtext), BOLD, RESET);
+    let sep = format!(" {}·{} ", fg(t.sep), RESET);
+    let mut parts: Vec<String> = Vec::new();
+    let mode_lbl = if let Some(mod_str) = d.model.modality.as_deref() {
+        mod_str
+    } else if d.model.serves_embeddings() && d.model.serves_rerank() {
+        "embeddings+rerank"
+    } else if d.model.serves_embeddings() {
+        "embeddings"
+    } else {
+        "rerank"
+    };
+    parts.push(format!("{}{}{mode_lbl}{}", fg(t.aqua), BOLD, RESET));
+    if let Some(dim) = d.model.embedding_dim {
+        parts.push(format!("{}dim {dim}{}", fg(t.text), RESET));
+    }
+    if let Some(sdim) = d.model.score_dim {
+        parts.push(format!("{}score {sdim}{}", fg(t.text), RESET));
+    }
+    if let Some(enc) = &d.encode
+        && enc.encode_launches > 0
+    {
+        parts.push(format!(
+            "{}graphs enc:{}{}",
+            fg(t.muted),
+            fmt_compact_int(enc.encode_launches as f64),
+            RESET
+        ));
     }
     let mut first = true;
     for bit in parts {
@@ -1318,6 +1407,7 @@ fn render_active_flare_card(
     let is_busy = active_reqs > 0 || dec_val > 1.0 || pre_val > 1.0;
     let is_pure_diffusion = detail.is_some_and(|d| d.model.is_pure_diffusion());
     let is_pure_video = detail.is_some_and(|d| d.model.is_pure_video());
+    let is_pure_encode = detail.is_some_and(|d| d.model.is_pure_encode());
     let is_omni = detail.is_some_and(|d| d.model.is_omni());
     let is_audio_speech = detail.is_some_and(|d| d.model.produces_audio_speech());
     let sleeping = grp.sleeping || detail.is_some_and(|d| d.sleeping);
@@ -1327,6 +1417,7 @@ fn render_active_flare_card(
         is_busy: is_busy && !sleeping,
         is_pure_diffusion,
         is_pure_video,
+        is_pure_encode,
         is_omni,
         is_audio_speech,
         sleeping,
@@ -1351,14 +1442,15 @@ fn render_active_flare_card(
         is_busy,
         is_pure_diffusion,
         is_pure_video,
+        is_pure_encode,
         &mut body,
     );
-    if !is_pure_diffusion {
+    if !is_pure_diffusion && !is_pure_encode {
         push_flare_waveform(ctx, group_name, grp, dec_val, max_rows, inner_w, &mut body);
     }
 
-    // 3. Stacked KV cache bar (suppressed for zero-KV pure-diffusion cores)
-    if !is_pure_diffusion {
+    // 3. Stacked KV cache bar (suppressed for zero-KV pure-diffusion and pure-encode cores)
+    if !is_pure_diffusion && !is_pure_encode {
         push_flare_kv_row(ctx, grp, inner_w, &mut body);
     }
 
@@ -1367,6 +1459,13 @@ fn render_active_flare_card(
         && (is_pure_diffusion || is_omni)
     {
         push_flare_diffusion_row(t, d, inner_w, is_pure_diffusion, is_pure_video, &mut body);
+    }
+
+    // 3c. Stateless ENCODE (embeddings / rerank) summary row
+    if let Some(d) = detail
+        && is_pure_encode
+    {
+        push_flare_encode_row(t, d, inner_w, &mut body);
     }
 
     // 4. Optional request histograms/pressure, DRAM/NVMe host cache, KV pages, process & Engram

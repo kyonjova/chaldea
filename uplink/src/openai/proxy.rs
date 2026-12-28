@@ -59,6 +59,8 @@ pub(super) enum RouteKind {
     Image,
     VideoCreate,
     AudioSpeech,
+    Embeddings,
+    Rerank,
     Tokenize,
 }
 
@@ -70,6 +72,10 @@ impl RouteKind {
             Self::VideoCreate
         } else if path == "/v1/audio/speech" {
             Self::AudioSpeech
+        } else if path == "/v1/embeddings" {
+            Self::Embeddings
+        } else if matches!(path, "/v1/rerank" | "/rerank") {
+            Self::Rerank
         } else if path == "/tokenize" {
             Self::Tokenize
         } else {
@@ -77,8 +83,11 @@ impl RouteKind {
         }
     }
 
-    fn is_media_route(self) -> bool {
-        matches!(self, Self::Image | Self::VideoCreate | Self::AudioSpeech)
+    fn supports_capability_omitted_model(self) -> bool {
+        matches!(
+            self,
+            Self::Image | Self::VideoCreate | Self::AudioSpeech | Self::Embeddings | Self::Rerank
+        )
     }
 
     fn label(self) -> &'static str {
@@ -86,6 +95,8 @@ impl RouteKind {
             Self::Image => "image",
             Self::VideoCreate => "video",
             Self::AudioSpeech => "audio-speech",
+            Self::Embeddings => "embedding",
+            Self::Rerank => "rerank",
             Self::Chat | Self::Tokenize => "text",
         }
     }
@@ -95,6 +106,8 @@ impl RouteKind {
             Self::Image => meta.produces_image(),
             Self::VideoCreate => meta.produces_video(),
             Self::AudioSpeech => meta.produces_audio_speech(),
+            Self::Embeddings => meta.serves_embeddings(),
+            Self::Rerank => meta.serves_rerank(),
             Self::Chat | Self::Tokenize => meta.produces_text(),
         }
     }
@@ -102,7 +115,11 @@ impl RouteKind {
     fn matches_active_alias(self, meta: Option<&ModelMetadata>) -> bool {
         match self {
             Self::Chat | Self::Tokenize => meta.is_none_or(ModelMetadata::produces_text),
-            _ => meta.is_some_and(|meta| self.matches_meta(meta)),
+            Self::Image
+            | Self::VideoCreate
+            | Self::AudioSpeech
+            | Self::Embeddings
+            | Self::Rerank => meta.is_some_and(|meta| self.matches_meta(meta)),
         }
     }
 }
@@ -140,7 +157,8 @@ pub(super) fn rank_post_wake_targets<'a>(
 }
 
 /// Rank currently serving targets for `active_model_alias`, preferring targets matching the
-/// requested endpoint modality (image/video/text) when mixed models are loaded simultaneously.
+/// requested endpoint modality (image/video/audio-speech/embedding/rerank/text) when mixed models
+/// are loaded simultaneously.
 pub(super) fn rank_active_alias_targets<'a>(
     targets: &'a [RouteTarget],
     route_kind: RouteKind,
@@ -373,7 +391,7 @@ pub(super) async fn proxy_v1_post(
     let is_tokenize = route_kind == RouteKind::Tokenize;
     let requested_model = match explicit_model {
         Some(m) => m,
-        None if route_kind.is_media_route() => {
+        None if route_kind.supports_capability_omitted_model() => {
             let kind_label = route_kind.label();
             let matches_route = |target: &RouteTarget| {
                 target
@@ -381,16 +399,16 @@ pub(super) async fn proxy_v1_post(
                     .as_ref()
                     .is_some_and(|meta| route_kind.matches_meta(meta))
             };
-            let media_models: Vec<String> = targets
+            let matched_models: Vec<String> = targets
                 .iter()
                 .filter(|target| matches_route(target))
                 .map(|t| t.model.clone())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            if media_models.len() == 1 {
-                media_models.into_iter().next().unwrap()
-            } else if media_models.is_empty()
+            if matched_models.len() == 1 {
+                matched_models.into_iter().next().unwrap()
+            } else if matched_models.is_empty()
                 && let Some(ref policy) = policy
             {
                 let live_ids: BTreeSet<String> = targets.iter().map(|t| t.model.clone()).collect();
@@ -418,14 +436,14 @@ pub(super) async fn proxy_v1_post(
                 }
             } else {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                let msg = if media_models.is_empty() {
+                let msg = if matched_models.is_empty() {
                     format!(
                         "Request omitted 'model' and no active {kind_label}-producing model is currently served"
                     )
                 } else {
                     format!(
                         "Request omitted 'model' and multiple {kind_label}-producing models are active ({}); specify 'model' explicitly",
-                        media_models.join(", ")
+                        matched_models.join(", ")
                     )
                 };
                 return openai_error(
@@ -615,8 +633,9 @@ pub(super) async fn proxy_v1_post(
     app.store.touch_group_activity(&target.group);
 
     // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*`,
-    // `POST /v1/videos`, `POST /v1/audio/speech`, or `POST /tokenize` and auto-routed, so strict
-    // OpenAI/Helios upstreams always receive the exact served model ID.
+    // `POST /v1/videos`, `POST /v1/audio/speech`, `POST /v1/embeddings`, `POST /v1/rerank`,
+    // `POST /rerank`, or `POST /tokenize` and auto-routed, so strict OpenAI/Helios upstreams
+    // always receive the exact served model ID.
     let needs_model_write = !model_was_explicit || requested_model != target.model;
     let forward_body: Bytes = if needs_model_write {
         match parsed_body {
@@ -996,9 +1015,9 @@ pub(super) async fn write_and_read_upstream_head(
     })
 }
 
-/// Build the upstream request target for an incoming path. Root-level `/tokenize` keeps any
-/// reverse-proxy prefix but drops a trailing `/v1` from the base path, because vLLM/Helios serve
-/// it beside `/v1`, not under it.
+/// Build the upstream request target for an incoming path. Root-level `/tokenize` and `/rerank`
+/// keep any reverse-proxy prefix but drop a trailing `/v1` from the base path, because
+/// vLLM/Helios serve them beside `/v1`, not under it.
 pub(super) fn upstream_request_target(base_path: &str, incoming_pq: &str) -> String {
     let root_path = incoming_pq == "/tokenize"
         || incoming_pq.starts_with("/tokenize?")

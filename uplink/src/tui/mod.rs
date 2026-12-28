@@ -1591,4 +1591,110 @@ mod tests {
             "video-input VLM must not display video-generation [VIDEO] badge: {plain}"
         );
     }
+
+    #[test]
+    fn flare_card_renders_pure_encode_badge_summary_and_suppresses_decode_and_kv() {
+        use crate::prom::{EncodeDetail, FlareDetail, ModelMetadata};
+
+        let theme = find_theme("obsidian").unwrap();
+        let render_plain = |state: &ClusterState| {
+            let ctx = RenderCtx {
+                theme,
+                caps: CapStyle::Round,
+                state,
+                logs: None,
+                modal: None,
+                toast: None,
+                paused: false,
+                now_s: 10.0,
+            };
+            strip_ansi(
+                &render_frame(&ctx, 140, 36)
+                    .replace("\x1b[H", "")
+                    .replace("\x1b[J", ""),
+            )
+        };
+
+        // 1. Pure embedding ENCODE core.
+        let mut st = demo_state();
+        let grp = st.groups.values_mut().next().unwrap();
+        grp.model = Some("BAAI/bge-m3".into());
+        grp.latest.as_mut().unwrap().kv_total_tokens = 500_000;
+        grp.latest.as_mut().unwrap().kv_free_tokens = 400_000;
+        grp.latest.as_mut().unwrap().kv_cached_tokens = 50_000;
+        grp.latest.as_mut().unwrap().generation_tps = 88.0;
+        grp.detail = Some(FlareDetail {
+            url: "http://192.0.2.10:7777".into(),
+            model: ModelMetadata {
+                id: "BAAI/bge-m3".into(),
+                max_model_len: Some(8192),
+                embedding_dim: Some(1024),
+                ..ModelMetadata::default()
+            },
+            encode: Some(EncodeDetail {
+                embeddings_total: 42,
+                rerank_total: 0,
+                encode_launches: 120,
+            }),
+            ..FlareDetail::default()
+        });
+        let plain = render_plain(&st);
+        assert!(plain.contains("[ENC]"), "missing [ENC] badge: {plain}");
+        assert!(
+            plain.contains("42 emb") && plain.contains("0 rrk"),
+            "missing ENC KPI pill counts: {plain}"
+        );
+        assert!(
+            plain.contains("ENC ")
+                && plain.contains("dim 1024")
+                && plain.contains("graphs enc:120"),
+            "missing ENC summary row: {plain}"
+        );
+        assert!(
+            !plain.contains("TOK/S"),
+            "pure encode core must suppress TOK/S waveform: {plain}"
+        );
+        assert!(
+            !plain.contains("KV   "),
+            "pure encode core must suppress KV bar: {plain}"
+        );
+
+        // 2. Pure rerank ENCODE core.
+        let grp = st.groups.values_mut().next().unwrap();
+        grp.model = Some("BAAI/bge-reranker-v2-m3".into());
+        grp.detail = Some(FlareDetail {
+            url: "http://192.0.2.10:7778".into(),
+            model: ModelMetadata {
+                id: "BAAI/bge-reranker-v2-m3".into(),
+                max_model_len: Some(8192),
+                score_dim: Some(1),
+                ..ModelMetadata::default()
+            },
+            encode: Some(EncodeDetail {
+                embeddings_total: 0,
+                rerank_total: 19,
+                encode_launches: 64,
+            }),
+            ..FlareDetail::default()
+        });
+        let plain_rrk = render_plain(&st);
+        assert!(
+            plain_rrk.contains("[ENC]"),
+            "missing [ENC] badge: {plain_rrk}"
+        );
+        assert!(
+            plain_rrk.contains("0 emb") && plain_rrk.contains("19 rrk"),
+            "missing rerank ENC KPI pill counts: {plain_rrk}"
+        );
+        assert!(
+            plain_rrk.contains("rerank")
+                && plain_rrk.contains("score 1")
+                && plain_rrk.contains("graphs enc:64"),
+            "missing rerank ENC summary row: {plain_rrk}"
+        );
+        assert!(
+            !plain_rrk.contains("TOK/S") && !plain_rrk.contains("KV   "),
+            "pure rerank core must suppress TOK/S and KV bar: {plain_rrk}"
+        );
+    }
 }

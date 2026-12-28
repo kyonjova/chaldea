@@ -1310,13 +1310,32 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                 .or_else(|| {
                     group
                         .get("latest")
-                        .and_then(|l| l.get("acceptance"))
+                        .and_then(|l| l.get("accept_rate"))
                         .and_then(json_f64)
                 })
             {
                 b.gauge(
                     "chaldea_cluster_group_mtp_accept_ratio",
                     "Speculative decoding (MTP) draft token acceptance ratio (0..1).",
+                    &glbl,
+                    v,
+                );
+            }
+
+            if let Some(v) = group
+                .get("detail")
+                .and_then(|d| d.get("mean_toks_per_step"))
+                .and_then(json_f64)
+                .or_else(|| {
+                    group
+                        .get("latest")
+                        .and_then(|l| l.get("mean_toks_per_step"))
+                        .and_then(json_f64)
+                })
+            {
+                b.gauge(
+                    "chaldea_cluster_group_mtp_tokens_per_step",
+                    "Mean emitted tokens per speculative decode step.",
                     &glbl,
                     v,
                 );
@@ -1335,14 +1354,6 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                     b.gauge(
                         "chaldea_cluster_group_prefix_cache_hit_ratio",
                         "Prefix KV cache hit ratio (0..1).",
-                        &glbl,
-                        v,
-                    );
-                }
-                if let Some(v) = detail.get("mean_toks_per_step").and_then(json_f64) {
-                    b.gauge(
-                        "chaldea_cluster_group_mtp_tokens_per_step",
-                        "Mean emitted tokens per speculative decode step.",
                         &glbl,
                         v,
                     );
@@ -1953,7 +1964,18 @@ mod tests {
                     "running": true,
                     "serving": true,
                     "model": "mtp-model",
-                    "latest": { "acceptance": 0.625, "completed": -5, "failed": 1 }
+                    "latest": {
+                        "accept_rate": 0.625,
+                        "mean_toks_per_step": 2.48,
+                        "completed": -5,
+                        "failed": 1
+                    }
+                },
+                "legacy-acceptance-only": {
+                    "running": true,
+                    "serving": true,
+                    "model": "legacy-mtp",
+                    "latest": { "acceptance": 1.48 }
                 }
             }
         });
@@ -1988,8 +2010,16 @@ mod tests {
                 .contains("chaldea_cluster_group_generation_tokens_per_second{group=\"stopped-g\"")
         );
         assert!(!text.contains("chaldea_cluster_group_uptime_seconds{group=\"stopped-g\""));
-        // Running group without detail falls back to latest.acceptance and drops negative counters.
+        // Running group without detail falls back to latest.accept_rate & latest.mean_toks_per_step
+        // and drops negative counters; legacy mean-accepted-per-round `acceptance` (>1) is NOT
+        // emitted as the 0..1 `mtp_accept_ratio`.
         assert!(text.contains("chaldea_cluster_group_mtp_accept_ratio{group=\"active-no-detail\",model=\"mtp-model\"} 0.625\n"));
+        assert!(text.contains("chaldea_cluster_group_mtp_tokens_per_step{group=\"active-no-detail\",model=\"mtp-model\"} 2.48\n"));
+        assert!(
+            !text.contains(
+                "chaldea_cluster_group_mtp_accept_ratio{group=\"legacy-acceptance-only\""
+            )
+        );
         assert!(!text.contains("chaldea_cluster_group_completed_requests_total"));
         assert!(text.contains("chaldea_cluster_group_failed_requests_total{group=\"active-no-detail\",model=\"mtp-model\"} 1\n"));
         // Stale UPS reports reachable=0 and data_stale=1, omitting cached on_line / battery_charge.

@@ -97,6 +97,71 @@ async fn health_is_open_and_everything_else_needs_a_key() {
 }
 
 #[tokio::test]
+async fn control_api_fails_closed_on_conflicting_or_malformed_authorization_headers() {
+    let ta = app("auth-dup", None);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
+
+    // Identical duplicate Authorization: Bearer headers succeed.
+    let dup_same = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/groups")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_same.status(), StatusCode::OK);
+
+    // Conflicting duplicate Authorization: Bearer headers fail closed with 401.
+    let dup_conflict = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/groups")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .header(header::AUTHORIZATION, "Bearer chu_wrong_second")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_conflict.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid Bearer paired with a malformed second Authorization header fails closed with 401.
+    let dup_malformed = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/groups")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_malformed.status(), StatusCode::UNAUTHORIZED);
+
+    // Control plane :7575 remains strictly Bearer-only: x-api-key alone must return 401.
+    let x_api_key_only = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/groups")
+                .header("x-api-key", key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(x_api_key_only.status(), StatusCode::UNAUTHORIZED);
+    ta.cleanup();
+}
+
+#[tokio::test]
 async fn key_revocation_takes_effect_asynchronously() {
     let ta = TestApp::builder("api-revoke")
         .scoped_key("test", KeyScope::Admin)

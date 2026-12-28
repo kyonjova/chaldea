@@ -988,17 +988,7 @@ fn required_scope(method: &Method, path: &str) -> KeyScope {
 struct LogKeyName(String);
 
 async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
-    let presented = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            let (scheme, token) = value.trim().split_once(|c: char| c.is_ascii_whitespace())?;
-            scheme
-                .eq_ignore_ascii_case("bearer")
-                .then_some(token.trim())
-                .filter(|t| !t.is_empty())
-        });
+    let presented = chaldea_prism::headers::extract_consistent_bearer_token(request.headers());
     let verified = if let Some(key) = presented {
         refresh_keys(&app).await;
         let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());

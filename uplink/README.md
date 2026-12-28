@@ -211,7 +211,7 @@ avoiding any meaningful impact on Spark unified memory / KV cache.
   # core_dir = "~/hyperflare/repos/hyperflare-inference"
   # core_repo_url = "https://github.com/NVIDIA/hyperflare-inference.git"  # or your fork
   # core_branch = "main"                  # e.g. "develop"
-  # build_selene = true                   # also build selene-manager sharing flare-cli/target
+  # build_selene = true                   # verify built-in `flare selene` (v0.8.0+) or build legacy selene-manager
   # install_agent = true                  # run `flare agent install` only after all Sparks build cleanly
   # update_recipes = true                 # also sync hyperflare-recipes + uv sync + heliopause/ignition overlay
   # recipes_nodes = "all"                 # "all" (for multi-node Ignition) or "controller"

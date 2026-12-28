@@ -151,7 +151,7 @@ fn sanitize_search_stderr(bytes: &[u8]) -> String {
         .to_owned()
 }
 
-/// Search Hugging Face FLARE models via local `flare models search --json` (HyperFlare v0.7.11+)
+/// Search Hugging Face FLARE models via local `flare models search --json` (HyperFlare v0.8.0+)
 /// with automatic cluster hardware/TP/topology defaults and strict flag-injection isolation.
 pub async fn search_flare_models(
     app: &App,

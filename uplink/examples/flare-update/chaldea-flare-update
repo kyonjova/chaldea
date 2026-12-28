@@ -9,10 +9,13 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 expand_home() {
   local p="$1"
   case "$p" in
-    "~") printf '%s\n' "$HOME" ;;
-    "~/"*) printf '%s/%s\n' "$HOME" "${p#\~/}" ;;
-    *) printf '%s\n' "$p" ;;
+    "~") p="$HOME" ;;
+    "~/"*) p="$HOME/${p#\~/}" ;;
   esac
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "$p"
 }
 
 validate_safe_dir() {
@@ -441,21 +444,24 @@ EOF
       fi
     fi
 
-    flare_ver="-"
+    flare_bin=""
     if [ -x "$HOME/.local/bin/flare" ]; then
-      flare_ver="$("$HOME/.local/bin/flare" --version 2>/dev/null | head -n 1 | tr '\r\n' ' ' | sed 's/ *$//' || echo "-")"
+      flare_bin="$HOME/.local/bin/flare"
     elif command -v flare >/dev/null 2>&1; then
-      flare_ver="$(flare --version 2>/dev/null | head -n 1 | tr '\r\n' ' ' | sed 's/ *$//' || echo "-")"
+      flare_bin="$(command -v flare)"
+    fi
+
+    flare_ver="-"
+    if [ -n "$flare_bin" ]; then
+      flare_ver="$("$flare_bin" --version 2>/dev/null | head -n 1 | tr '\r\n' ' ' | sed 's/ *$//' || echo "-")"
     fi
 
     selene_state="skipped"
     if [ "$BUILD_SELENE" = "1" ]; then
-      if [ ! -f "$CORE_ABS/selene-manager/src/main.rs" ] && [ -x "$HOME/.local/bin/flare" ] && "$HOME/.local/bin/flare" selene --help >/dev/null 2>&1; then
+      if [ -n "$flare_bin" ] && "$flare_bin" selene --help >/dev/null 2>&1; then
         selene_state="builtin"
       elif [ -x "$HOME/.local/bin/selene" ]; then
         selene_state="installed"
-      elif [ -x "$HOME/.local/bin/flare" ] && "$HOME/.local/bin/flare" selene --help >/dev/null 2>&1; then
-        selene_state="builtin"
       else
         selene_state="missing"
       fi

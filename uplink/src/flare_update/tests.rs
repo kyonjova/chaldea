@@ -951,3 +951,159 @@ fn unlink_stale_built_sha_marker_prevents_false_binary_modified_in_verify() {
     assert_eq!(parsed.built_core_sha, None);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn flare_update_helper_strips_trailing_slash_in_expand_home_and_verifies_selene_via_path_fallback()
+{
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    let root = std::env::temp_dir().join(format!("chaldea-flare-update-u5-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let core_dir = root.join("hyperflare-inference");
+    let release_dir = core_dir.join("flare-cli/target/release");
+    let local_bin = root.join(".local/bin");
+    let path_bin = root.join("extra-bin");
+    std::fs::create_dir_all(&release_dir).unwrap();
+    std::fs::create_dir_all(&local_bin).unwrap();
+    std::fs::create_dir_all(&path_bin).unwrap();
+
+    // Fake built flare binary inside core_dir + stale selene symlink pointing at core_dir/flare-cli/target/release/selene.
+    let built_flare = release_dir.join("flare");
+    std::fs::write(
+        &built_flare,
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"--version\" ]; then echo 'flare 0.8.0'; exit 0; fi\nif [ \"${1:-}\" = \"selene\" ]; then echo 'selene builtin'; exit 0; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&built_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let expected_selene = release_dir.join("selene");
+    symlink(&expected_selene, local_bin.join("selene")).unwrap();
+
+    let helper = root.join("chaldea-flare-update");
+    std::fs::write(
+        &helper,
+        include_str!("../../examples/flare-update/chaldea-flare-update"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Passing --core-dir with a trailing slash must still strip it so stale ~/.local/bin/selene is removed.
+    let core_with_slash = format!("{}/", core_dir.display());
+    let install_out = Command::new(&helper)
+        .args([
+            "install",
+            "--core-dir",
+            &core_with_slash,
+            "--build-selene",
+            "1",
+            "--install-agent",
+            "0",
+        ])
+        .env("HOME", &root)
+        .output()
+        .unwrap();
+    assert!(
+        install_out.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+    assert!(
+        local_bin.join("selene").symlink_metadata().is_err(),
+        "stale ~/.local/bin/selene symlink should be removed even with trailing slash on --core-dir"
+    );
+
+    // Verify with flare only on PATH (not in ~/.local/bin) detects both flare_ver and builtin selene.
+    std::fs::remove_file(local_bin.join("flare")).unwrap();
+    let path_flare = path_bin.join("flare");
+    std::fs::copy(&built_flare, &path_flare).unwrap();
+    std::fs::set_permissions(&path_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let verify_builtin = Command::new(&helper)
+        .args([
+            "verify",
+            "--core-dir",
+            &core_with_slash,
+            "--update-recipes",
+            "0",
+            "--update-diffusion-recipes",
+            "0",
+            "--build-selene",
+            "1",
+        ])
+        .env("HOME", &root)
+        .env("PATH", format!("{}:/usr/bin:/bin", path_bin.display()))
+        .output()
+        .unwrap();
+    assert!(
+        verify_builtin.status.success(),
+        "verify builtin failed: {}",
+        String::from_utf8_lossy(&verify_builtin.stderr)
+    );
+    let parsed_builtin = parse_verify_output(
+        &String::from_utf8_lossy(&verify_builtin.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(parsed_builtin.flare_version.as_deref(), Some("flare 0.8.0"));
+    assert_eq!(parsed_builtin.selene_status.as_deref(), Some("builtin"));
+
+    // Legacy flare without `selene` subcommand + executable ~/.local/bin/selene reports `installed`.
+    std::fs::write(
+        &path_flare,
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"--version\" ]; then echo 'flare 0.7.11'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let standalone_selene = local_bin.join("selene");
+    std::fs::write(&standalone_selene, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    std::fs::set_permissions(&standalone_selene, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let verify_installed = Command::new(&helper)
+        .args([
+            "verify",
+            "--core-dir",
+            &core_with_slash,
+            "--update-recipes",
+            "0",
+            "--update-diffusion-recipes",
+            "0",
+            "--build-selene",
+            "1",
+        ])
+        .env("HOME", &root)
+        .env("PATH", format!("{}:/usr/bin:/bin", path_bin.display()))
+        .output()
+        .unwrap();
+    assert!(verify_installed.status.success());
+    assert!(
+        String::from_utf8_lossy(&verify_installed.stdout)
+            .contains("CHALDEA_VERIFY_SELENE=installed")
+    );
+
+    // Removing ~/.local/bin/selene reports `missing`.
+    std::fs::remove_file(&standalone_selene).unwrap();
+    let verify_missing = Command::new(&helper)
+        .args([
+            "verify",
+            "--core-dir",
+            &core_with_slash,
+            "--update-recipes",
+            "0",
+            "--update-diffusion-recipes",
+            "0",
+            "--build-selene",
+            "1",
+        ])
+        .env("HOME", &root)
+        .env("PATH", format!("{}:/usr/bin:/bin", path_bin.display()))
+        .output()
+        .unwrap();
+    assert!(verify_missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&verify_missing.stdout).contains("CHALDEA_VERIFY_SELENE=missing")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
