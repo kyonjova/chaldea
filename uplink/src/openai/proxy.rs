@@ -1040,7 +1040,11 @@ pub(super) fn upstream_request_target(base_path: &str, incoming_pq: &str) -> Str
     if is_v1_prefixed && let Some(root) = base_norm.strip_suffix("/v1") {
         return format!("{root}{incoming_pq}");
     }
-    if !base_norm.is_empty() && !incoming_pq.starts_with(base_norm) {
+    let already_prefixed = incoming_path == base_norm
+        || incoming_path
+            .strip_prefix(base_norm)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if !base_norm.is_empty() && !already_prefixed {
         format!("{base_norm}{incoming_pq}")
     } else {
         incoming_pq.to_owned()

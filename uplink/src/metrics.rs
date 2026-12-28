@@ -350,9 +350,10 @@ struct Inner {
     launches: BTreeMap<String, Launch>,
     /// Per-node extra telemetry (local host/NVML on controller, optional SSH on peer nodes).
     node_extras: BTreeMap<String, (HostSample, Vec<NvmlGpuExtra>)>,
-    /// Per-node Orbit `HELLO` agent telemetry (kept separate from `nodes` so agent-only probes
-    /// never fabricate placeholder `reachable: true` empty-GPU `NodeHistory` entries).
-    node_agents: BTreeMap<String, Option<NodeAgentInfo>>,
+    /// Per-node Orbit `HELLO` agent telemetry with monotonic observation timestamp (kept separate
+    /// from `nodes` so agent-only probes never fabricate placeholder `reachable: true` empty-GPU
+    /// `NodeHistory` entries).
+    node_agents: BTreeMap<String, (Option<NodeAgentInfo>, Instant)>,
     /// Most recent unexpected exit of a serving group.
     last_crash: Option<GroupExit>,
     /// Latest ComfyUI state when `[comfy]` is configured.
@@ -899,11 +900,11 @@ impl Inner {
             history.reachable = node.reachable;
             history.error.clone_from(&node.error);
             if !node.reachable {
-                self.node_agents.insert(node.name.clone(), None);
+                self.node_agents.insert(node.name.clone(), (None, now_inst));
                 continue;
             }
             self.node_agents
-                .insert(node.name.clone(), node.agent.clone());
+                .insert(node.name.clone(), (node.agent.clone(), now_inst));
             history.gpus = node
                 .gpus
                 .iter()
@@ -1011,14 +1012,14 @@ impl Inner {
         })
     }
 
-    fn upsert_node_agent(&mut self, name: &str, agent: Option<NodeAgentInfo>) {
+    fn upsert_node_agent(&mut self, name: &str, agent: Option<NodeAgentInfo>, now: Instant) {
         match agent {
             Some(info) => {
-                self.node_agents.insert(name.to_owned(), Some(info));
+                self.node_agents.insert(name.to_owned(), (Some(info), now));
             }
             None => {
                 if let Some(slot) = self.node_agents.get_mut(name) {
-                    *slot = None;
+                    *slot = (None, now);
                 }
             }
         }
@@ -1031,7 +1032,7 @@ impl Inner {
                 .find(|(k, _)| matches_local_host(name, k))
                 .map(|(_, v)| v)
         });
-        let agent = self.node_agents.get(name).and_then(|a| a.as_ref());
+        let agent = self.node_agents.get(name).and_then(|(a, _)| a.as_ref());
         match extra {
             Some((host, nvml)) => node.live(Some(host), nvml, agent),
             None => node.live(None, &[], agent),
@@ -1870,21 +1871,47 @@ impl Store {
     }
 
     /// Cached Orbit `HELLO` agent telemetry per node name (cleared when a node goes unreachable).
+    #[allow(dead_code)]
     pub fn node_agents(&self) -> BTreeMap<String, Option<NodeAgentInfo>> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .node_agents
-            .clone()
+            .iter()
+            .map(|(name, (agent, _))| (name.clone(), agent.clone()))
+            .collect()
+    }
+
+    /// Cached Orbit `HELLO` agent telemetry observed within `max_age`.
+    /// Entries older than `max_age` are omitted so callers fail closed or refresh.
+    pub fn fresh_node_agents(&self, max_age: Duration) -> BTreeMap<String, Option<NodeAgentInfo>> {
+        let now = Instant::now();
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .node_agents
+            .iter()
+            .filter(|(_, (_, observed_at))| now.saturating_duration_since(*observed_at) <= max_age)
+            .map(|(name, (agent, _))| (name.clone(), agent.clone()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_node_agent_observed_at(&self, name: &str, observed_at: Instant) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, ts)) = inner.node_agents.get_mut(name) {
+            *ts = observed_at;
+        }
     }
 
     /// Update cached Orbit `HELLO` agent metadata from a direct peer probe.
     /// Clears stale cached agent info when a peer is unreachable or omits v0.7.11+ telemetry,
     /// without creating placeholder `NodeHistory` entries for unsampled nodes.
     pub fn sync_node_agents(&self, agents: &[(String, Option<NodeAgentInfo>)]) {
+        let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for (name, agent) in agents {
-            inner.upsert_node_agent(name, agent.clone());
+            inner.upsert_node_agent(name, agent.clone(), now);
         }
     }
 
@@ -1893,6 +1920,7 @@ impl Store {
     /// the next 1 Hz metrics sample, and clear stale agent info whenever a node is unreachable or
     /// stops advertising agent telemetry.
     pub fn sync_node_agents_from_ls(&self, nodes: &[crate::flare::LsNode]) {
+        let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for node in nodes {
             let agent = if node.reachable {
@@ -1900,7 +1928,7 @@ impl Store {
             } else {
                 None
             };
-            inner.upsert_node_agent(&node.name, agent);
+            inner.upsert_node_agent(&node.name, agent, now);
         }
     }
 
@@ -3177,5 +3205,36 @@ pub(crate) mod tests {
             store.live()["nodes"]["spark-0"]["agent"]["cli_version"],
             "0.7.11"
         );
+
+        // `fresh_node_agents` returns recently observed entries and omits stale ones while
+        // `node_agents` retains them for display.
+        assert_eq!(
+            store
+                .fresh_node_agents(Duration::from_secs(60))
+                .get("spark-0"),
+            Some(&Some(agent.clone()))
+        );
+        store.set_node_agent_observed_at(
+            "spark-0",
+            Instant::now()
+                .checked_sub(Duration::from_secs(120))
+                .unwrap_or_else(Instant::now),
+        );
+        if Instant::now()
+            .checked_sub(Duration::from_secs(120))
+            .is_some()
+        {
+            assert!(
+                !store
+                    .fresh_node_agents(Duration::from_secs(60))
+                    .contains_key("spark-0"),
+                "stale node_agents entry must be excluded from fresh_node_agents"
+            );
+            assert_eq!(
+                store.node_agents().get("spark-0"),
+                Some(&Some(agent)),
+                "node_agents() should still retain display telemetry"
+            );
+        }
     }
 }

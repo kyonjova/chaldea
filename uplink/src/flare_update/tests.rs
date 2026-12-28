@@ -922,7 +922,7 @@ fn release_built_sha_marker_lifecycle_avoids_false_binary_modified_and_detects_r
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // 1. Writing the release marker records `release:0.7.11 <bin_sha256>`.
-    runner::write_release_built_sha_marker(&root, Some("v0.7.11"));
+    runner::write_release_built_sha_marker(&root, Some("v0.7.11")).unwrap();
     let marker_text = std::fs::read_to_string(bin_dir.join(".chaldea-flare-built-sha")).unwrap();
     let mut parts = marker_text.split_whitespace();
     assert_eq!(parts.next(), Some("release:0.7.11"));
@@ -1044,10 +1044,68 @@ fn release_built_sha_marker_lifecycle_avoids_false_binary_modified_and_detects_r
     );
 
     // 6. Passing `None` unlinks any stale marker cleanly.
-    runner::write_release_built_sha_marker(&root, None);
+    runner::write_release_built_sha_marker(&root, None).unwrap();
     assert!(!bin_dir.join(".chaldea-flare-built-sha").exists());
 
+    // 7. Write failure (e.g. marker path blocked by a directory) returns Err instead of silently succeeding.
+    let marker_dir = bin_dir.join(".chaldea-flare-built-sha");
+    std::fs::create_dir(&marker_dir).unwrap();
+    let err = runner::write_release_built_sha_marker(&root, Some("v0.7.12"))
+        .expect_err("write to blocked marker path must return Err");
+    assert!(err.contains("failed to write"), "{err}");
+
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn verify_helper_fallback_classifier_falls_back_only_when_helper_is_missing_or_unsupported() {
+    // Missing or unsupported helper on binary-only peers falls back cleanly.
+    assert!(runner::should_fallback_from_verify_helper(
+        Some(127),
+        "bash: /home/u/.local/bin/chaldea-flare-update: No such file or directory"
+    ));
+    assert!(runner::should_fallback_from_verify_helper(
+        None,
+        "No such file or directory (os error 2)"
+    ));
+    assert!(runner::should_fallback_from_verify_helper(
+        Some(2),
+        "usage: chaldea-flare-update {build|install} [flags]"
+    ));
+    assert!(runner::should_fallback_from_verify_helper(
+        Some(2),
+        "unknown subcommand: verify"
+    ));
+
+    // Timeouts, SSH transport failures, cancellations, and runtime errors must NOT fall back.
+    assert!(!runner::should_fallback_from_verify_helper(
+        None,
+        "timed out after 30s"
+    ));
+    assert!(!runner::should_fallback_from_verify_helper(
+        Some(255),
+        "ssh: connect to host 192.0.2.10 port 22: Connection timed out"
+    ));
+    assert!(!runner::should_fallback_from_verify_helper(
+        Some(255),
+        "No such file or directory"
+    ));
+    assert!(!runner::should_fallback_from_verify_helper(
+        None,
+        "cancelled"
+    ));
+    assert!(!runner::should_fallback_from_verify_helper(
+        Some(1),
+        "permission denied reading repo"
+    ));
+    assert!(!runner::should_fallback_from_verify_helper(
+        Some(1),
+        "foo: No such file or directory"
+    ));
+    assert!(!runner::should_fallback_from_verify_helper(
+        Some(1),
+        "bar: command not found"
+    ));
 }
 
 #[tokio::test]
@@ -1239,6 +1297,294 @@ fn peer_remote_mark_release_cmdline_updates_marker_with_and_without_helper() {
     // safely falls back to clearing stale marker (never interpolated).
     let bad_cmdline = runner::build_remote_mark_release_cmdline(Some("v0.7.11;touch pwned"));
     assert!(!bad_cmdline.contains("pwned"));
+
+    // Case 4: Older peer helper lacking `mark-release` (exits 2) falls back to the inline writer
+    // and updates the marker cleanly.
+    let peer_old_helper = root.join("peer-old-helper");
+    let peer_old_bin = peer_old_helper.join(".local/bin");
+    std::fs::create_dir_all(&peer_old_bin).unwrap();
+    std::fs::write(
+        peer_old_bin.join("flare"),
+        "#!/bin/sh\necho 'flare 0.7.11'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        peer_old_bin.join("flare"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        peer_old_bin.join("chaldea-flare-update"),
+        "#!/bin/sh\necho 'usage: chaldea-flare-update {build|install|verify}' >&2\nexit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        peer_old_bin.join("chaldea-flare-update"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let out_old = Command::new("sh")
+        .args(["-c", &cmdline])
+        .env("HOME", &peer_old_helper)
+        .output()
+        .unwrap();
+    assert!(
+        out_old.status.success(),
+        "exit-2 helper should fall back to inline writer: {}",
+        String::from_utf8_lossy(&out_old.stderr)
+    );
+    let marker_old =
+        std::fs::read_to_string(peer_old_bin.join(".chaldea-flare-built-sha")).unwrap();
+    assert!(
+        marker_old.starts_with("release:0.7.11 "),
+        "fallback writer should persist release:0.7.11, got: {marker_old:?}"
+    );
+
+    // Case 5: Peer helper returning non-2 error (e.g. exit 1) propagates its exit code and stderr
+    // without falling back to the inline writer or touching the prior marker.
+    let peer_err_helper = root.join("peer-err-helper");
+    let peer_err_bin = peer_err_helper.join(".local/bin");
+    std::fs::create_dir_all(&peer_err_bin).unwrap();
+    std::fs::write(
+        peer_err_bin.join("flare"),
+        "#!/bin/sh\necho 'flare 0.7.11'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        peer_err_bin.join("flare"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        peer_err_bin.join("chaldea-flare-update"),
+        "#!/bin/sh\necho 'helper disk full' >&2\nexit 17\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        peer_err_bin.join("chaldea-flare-update"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let prior_err_marker =
+        "deadbee 2222222222222222222222222222222222222222222222222222222222222222\n";
+    std::fs::write(
+        peer_err_bin.join(".chaldea-flare-built-sha"),
+        prior_err_marker,
+    )
+    .unwrap();
+    let out_err = Command::new("sh")
+        .args(["-c", &cmdline])
+        .env("HOME", &peer_err_helper)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_err.status.code(),
+        Some(17),
+        "non-2 helper exit code must propagate: {:?}",
+        out_err.status
+    );
+    assert!(
+        String::from_utf8_lossy(&out_err.stderr).contains("helper disk full"),
+        "non-2 helper stderr must be preserved: {}",
+        String::from_utf8_lossy(&out_err.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(peer_err_bin.join(".chaldea-flare-built-sha")).unwrap(),
+        prior_err_marker,
+        "prior marker must remain untouched when helper fails"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn mark_release_inline_and_helper_propagate_write_errors_without_destroying_prior_state() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let root = std::env::temp_dir().join(format!(
+        "chaldea-mark-release-err-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let helper_bin = root.join("chaldea-flare-update");
+    std::fs::write(
+        &helper_bin,
+        include_str!("../../examples/flare-update/chaldea-flare-update"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cmdline = runner::build_remote_mark_release_cmdline(Some("v0.7.11"));
+    let prior_marker = "deadbee 3333333333333333333333333333333333333333333333333333333333333333\n";
+
+    // 1. Blocked marker path (`.chaldea-flare-built-sha` is a directory containing a sentinel file):
+    //    both `build_remote_mark_release_cmdline` (inline) and `chaldea-flare-update mark-release`
+    //    must fail non-zero with diagnostic stderr and leave the directory + sentinel intact.
+    for (label, use_helper) in [("inline", false), ("helper", true)] {
+        let home = root.join(format!("blocked-{label}"));
+        let bin_dir = home.join(".local/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("flare"), "#!/bin/sh\necho 'flare 0.7.11'\n").unwrap();
+        std::fs::set_permissions(
+            bin_dir.join("flare"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let marker_dir = bin_dir.join(".chaldea-flare-built-sha");
+        std::fs::create_dir(&marker_dir).unwrap();
+        std::fs::write(marker_dir.join("keep"), "sentinel").unwrap();
+
+        let out = if use_helper {
+            Command::new(&helper_bin)
+                .args(["mark-release", "--version", "v0.7.11"])
+                .env("HOME", &home)
+                .output()
+                .unwrap()
+        } else {
+            Command::new("sh")
+                .args(["-c", &cmdline])
+                .env("HOME", &home)
+                .output()
+                .unwrap()
+        };
+        assert!(
+            !out.status.success(),
+            "{label}: blocked marker path must fail non-zero"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("directory"),
+            "{label}: blocked marker failure must emit directory diagnostic, got: {stderr:?}"
+        );
+        assert!(
+            marker_dir.is_dir(),
+            "{label}: blocked marker directory must remain intact"
+        );
+        assert_eq!(
+            std::fs::read_to_string(marker_dir.join("keep")).unwrap(),
+            "sentinel",
+            "{label}: sentinel inside blocked marker directory must remain untouched"
+        );
+    }
+
+    // 2. Missing sha256 tool (empty hash branch) against a pre-existing marker file:
+    //    must fail non-zero and NEVER fall through to `rm -f "$marker"`.
+    //    Provide only `sh` on PATH (no `sha256sum` or `shasum`) so `sh -c <cmdline>` executes
+    //    the inner `sh -c` and hits the empty-hash guard.
+    let no_hash_path = root.join("no-hash-path");
+    std::fs::create_dir_all(&no_hash_path).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", no_hash_path.join("sh")).unwrap();
+    let bash_bin = if std::path::Path::new("/bin/bash").exists() {
+        "/bin/bash"
+    } else {
+        "/usr/bin/bash"
+    };
+    for (label, use_helper) in [("inline", false), ("helper", true)] {
+        let home = root.join(format!("nohash-{label}"));
+        let bin_dir = home.join(".local/bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("flare"), "#!/bin/sh\necho 'flare 0.7.11'\n").unwrap();
+        std::fs::set_permissions(
+            bin_dir.join("flare"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let marker_path = bin_dir.join(".chaldea-flare-built-sha");
+        std::fs::write(&marker_path, prior_marker).unwrap();
+
+        let out = if use_helper {
+            Command::new(bash_bin)
+                .args([
+                    helper_bin.to_str().unwrap(),
+                    "mark-release",
+                    "--version",
+                    "v0.7.11",
+                ])
+                .env("HOME", &home)
+                .env("PATH", &no_hash_path)
+                .output()
+                .unwrap()
+        } else {
+            Command::new("/bin/sh")
+                .args(["-c", &cmdline])
+                .env("HOME", &home)
+                .env("PATH", &no_hash_path)
+                .output()
+                .unwrap()
+        };
+        assert!(
+            !out.status.success(),
+            "{label}: missing sha256 tool must fail non-zero"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("sha256"),
+            "{label}: missing sha256 failure must emit sha256 diagnostic, got: {stderr:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker_path).unwrap(),
+            prior_marker,
+            "{label}: pre-existing marker must not be removed on hash failure"
+        );
+    }
+
+    // 3. Unwritable `.local/bin` directory containing a pre-existing marker file:
+    //    `mktemp` fails, must exit non-zero and keep the pre-existing marker intact.
+    //    (Skip permission assertion only if running as root where mode 0555 remains writable.)
+    let probe_ro = root.join("probe-ro");
+    std::fs::create_dir_all(&probe_ro).unwrap();
+    std::fs::set_permissions(&probe_ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_enforced = std::fs::write(probe_ro.join("test"), "x").is_err();
+    std::fs::set_permissions(&probe_ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if ro_enforced {
+        for (label, use_helper) in [("inline", false), ("helper", true)] {
+            let home = root.join(format!("ro-{label}"));
+            let bin_dir = home.join(".local/bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::write(bin_dir.join("flare"), "#!/bin/sh\necho 'flare 0.7.11'\n").unwrap();
+            std::fs::set_permissions(
+                bin_dir.join("flare"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            let marker_path = bin_dir.join(".chaldea-flare-built-sha");
+            std::fs::write(&marker_path, prior_marker).unwrap();
+            std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            let out = if use_helper {
+                Command::new(&helper_bin)
+                    .args(["mark-release", "--version", "v0.7.11"])
+                    .env("HOME", &home)
+                    .output()
+                    .unwrap()
+            } else {
+                Command::new("sh")
+                    .args(["-c", &cmdline])
+                    .env("HOME", &home)
+                    .output()
+                    .unwrap()
+            };
+
+            std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                !out.status.success(),
+                "{label}: unwritable .local/bin must fail non-zero"
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).trim().is_empty(),
+                "{label}: unwritable .local/bin must emit diagnostic stderr"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&marker_path).unwrap(),
+                prior_marker,
+                "{label}: pre-existing marker must remain intact on mktemp failure"
+            );
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

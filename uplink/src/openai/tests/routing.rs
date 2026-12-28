@@ -304,6 +304,22 @@ async fn rewrites_group_alias_model_rejects_https_and_preserves_base_path() {
         upstream_request_target("/v1", "/v1/chat/completions"),
         "/v1/chat/completions"
     );
+    assert_eq!(
+        upstream_request_target("/proxy", "/proxyfoo/bar"),
+        "/proxy/proxyfoo/bar"
+    );
+    assert_eq!(
+        upstream_request_target("/proxy", "/proxy/bar"),
+        "/proxy/bar"
+    );
+    assert_eq!(
+        upstream_request_target("/proxy", "/proxy?x=1"),
+        "/proxy?x=1"
+    );
+    assert_eq!(
+        upstream_request_target("/proxy/", "/proxyfoo/bar?x=1"),
+        "/proxy/proxyfoo/bar?x=1"
+    );
 
     // 2. Routing by group alias ("dsv4f") rewrites `"model"` to served model ID.
     let seen_model = Arc::new(Mutex::new(None::<String>));

@@ -1784,7 +1784,11 @@ impl Scraper {
         let sock_addr = if let Ok(ip) = mapped.parse::<std::net::IpAddr>() {
             std::net::SocketAddr::new(ip, port)
         } else {
-            tokio::net::lookup_host((mapped, port)).await.ok()?.next()?
+            tokio::time::timeout(HTTP_TIMEOUT, tokio::net::lookup_host((mapped, port)))
+                .await
+                .ok()?
+                .ok()?
+                .next()?
         };
         if let Some((ref cached_host, cached_addr, ref client)) = self.resolved_https_client
             && cached_host == raw_host

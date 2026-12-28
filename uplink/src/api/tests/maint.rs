@@ -2342,3 +2342,632 @@ async fn flare_update_release_records_markers_on_both_controller_and_peer_via_he
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flare_update_release_precheck_always_probes_wire_and_refreshes_stale_cli_cache() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let dir = temp_test_dir("flare-release-fresh-precheck");
+    let local = crate::sys::hostname_short();
+    let controller_seed = [0x91u8; 32];
+    let controller_kp = Ed25519KeyPair::from_seed_unchecked(&controller_seed).unwrap();
+    let controller_pk: [u8; 32] = controller_kp.public_key().as_ref().try_into().unwrap();
+    let node_seed = [0x92u8; 32];
+    let node_kp = Ed25519KeyPair::from_seed_unchecked(&node_seed).unwrap();
+    let node_pk_hex = crate::orbit::tests::hex_bytes(node_kp.public_key().as_ref());
+    let key_path = dir.join("controller.key");
+    std::fs::write(&key_path, crate::orbit::tests::hex_bytes(&controller_seed)).unwrap();
+
+    let ready_agent = crate::flare::NodeAgentInfo {
+        cli_version: Some("0.7.11".into()),
+        os: Some("linux".into()),
+        arch: Some("aarch64".into()),
+        instance_id: Some("cached-ready".into()),
+        self_update: true,
+        roce_transport: true,
+    };
+
+    // 1. OrbitWire mode: a cached `self_update=true` in Store MUST NOT bypass a fresh HELLO probe
+    //    when the live agent was downgraded to `self_update=false`.
+    let downgraded_addr = crate::orbit::tests::spawn_mock_agent_with_hello(
+        7,
+        node_seed,
+        controller_pk,
+        local.clone(),
+        None,
+        4,
+    );
+    let orbit_downgraded = dir.join("orbit-downgraded.toml");
+    std::fs::write(
+        &orbit_downgraded,
+        format!(
+            "[[node]]\nname = \"{local}\"\npublic_key = \"{node_pk_hex}\"\naddress = \"{downgraded_addr}\"\n\
+             [cluster.sparks]\nnodes = [\"{local}\"]\n"
+        ),
+    )
+    .unwrap();
+    let wire_store = Arc::new(crate::metrics::Store::new());
+    wire_store.sync_node_agents(&[(local.clone(), Some(ready_agent.clone()))]);
+    let ta_wire = TestApp::builder("flare-release-wire-downgraded")
+        .dir(dir.join("wire-downgraded"))
+        .store(wire_store.clone())
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![],
+            backend: crate::config::OrbitBackend::Wire,
+            wire: Some(crate::orbit::OrbitWire {
+                orbit_config: Some(orbit_downgraded),
+                controller_key: Some(key_path.clone()),
+                cluster: Some("sparks".into()),
+                protocol_version: Some(7),
+            }),
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+        })
+        .build();
+    let (st_down, err_down) = post_json(
+        &ta_wire.router,
+        "/api/flare-update/start",
+        &ta_wire.key,
+        r#"{"channel":"release"}"#,
+    )
+    .await;
+    assert_eq!(st_down, StatusCode::CONFLICT, "{err_down}");
+    assert!(
+        err_down["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("self_update=false"),
+        "cached self_update=true must not bypass fresh wire probe: {err_down}"
+    );
+
+    // 2. OrbitWire mode: cached `self_update=true` MUST NOT bypass a fresh probe when agent is
+    //    unreachable.
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let orbit_dead = dir.join("orbit-dead.toml");
+    std::fs::write(
+        &orbit_dead,
+        format!(
+            "[[node]]\nname = \"{local}\"\npublic_key = \"{node_pk_hex}\"\naddress = \"{dead_addr}\"\n\
+             [cluster.sparks]\nnodes = [\"{local}\"]\n"
+        ),
+    )
+    .unwrap();
+    let dead_store = Arc::new(crate::metrics::Store::new());
+    dead_store.sync_node_agents(&[(local.clone(), Some(ready_agent.clone()))]);
+    let ta_dead = TestApp::builder("flare-release-wire-dead")
+        .dir(dir.join("wire-dead"))
+        .store(dead_store)
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![],
+            backend: crate::config::OrbitBackend::Wire,
+            wire: Some(crate::orbit::OrbitWire {
+                orbit_config: Some(orbit_dead),
+                controller_key: Some(key_path),
+                cluster: Some("sparks".into()),
+                protocol_version: Some(7),
+            }),
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+        })
+        .build();
+    let (st_dead, err_dead) = post_json(
+        &ta_dead.router,
+        "/api/flare-update/start",
+        &ta_dead.key,
+        r#"{"channel":"release"}"#,
+    )
+    .await;
+    assert_eq!(st_dead, StatusCode::CONFLICT, "{err_dead}");
+    assert!(
+        err_dead["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unreachable"),
+        "cached self_update=true must not bypass unreachable wire probe: {err_dead}"
+    );
+
+    // 3. CLI-only mode: a stale Store entry older than RELEASE_PRECHECK_CACHE_MAX_AGE triggers a
+    //    fresh `flare orbit ls` check and fails closed when agent metadata is unavailable.
+    if let Some(stale_ts) = std::time::Instant::now().checked_sub(Duration::from_secs(120)) {
+        let cluster_dir = dir.join("cluster");
+        std::fs::create_dir_all(&cluster_dir).unwrap();
+        let stale_store = Arc::new(crate::metrics::Store::new());
+        stale_store.sync_node_agents(&[(local.clone(), Some(ready_agent))]);
+        stale_store.set_node_agent_observed_at(&local, stale_ts);
+        let ta_stale = TestApp::builder("flare-release-cli-stale")
+            .dir(dir.join("cli-stale"))
+            .store(stale_store)
+            .flare(Flare {
+                program: fake_flare_path(),
+                cluster: Some("sparks".into()),
+                environment: vec![
+                    ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
+                    ("FAKE_FLARE_NODES".into(), local.clone()),
+                ],
+                backend: crate::config::OrbitBackend::Cli,
+                wire: None,
+            })
+            .with_config(|cfg| {
+                cfg.maintenance.nodes = vec![local.clone()];
+                cfg.flare_update.enabled = true;
+                cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            })
+            .build();
+        let (st_stale, err_stale) = post_json(
+            &ta_stale.router,
+            "/api/flare-update/start",
+            &ta_stale.key,
+            r#"{"channel":"release"}"#,
+        )
+        .await;
+        assert_eq!(st_stale, StatusCode::CONFLICT, "{err_stale}");
+        assert!(
+            err_stale["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("cannot verify self_update"),
+            "stale CLI-mode node_agents must refresh via ls and fail closed: {err_stale}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flare_update_release_skips_marker_on_parity_failure_and_surfaces_marker_and_helper_errors()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("flare-release-marker-and-helper-errors");
+    let local = crate::sys::hostname_short();
+    let ready_agent = crate::flare::NodeAgentInfo {
+        cli_version: Some("0.7.10".into()),
+        os: Some("linux".into()),
+        arch: Some("aarch64".into()),
+        instance_id: Some("inst-1".into()),
+        self_update: true,
+        roce_transport: true,
+    };
+
+    // 1. Parity failure (flare stays on 0.7.10 despite requesting v0.7.11):
+    //    MUST NOT overwrite or unlink the existing `.chaldea-flare-built-sha` marker!
+    let fake_home_fail = dir.join("home-fail");
+    let fake_bin_fail = fake_home_fail.join(".local/bin");
+    std::fs::create_dir_all(&fake_bin_fail).unwrap();
+    let flare_bin_fail = fake_bin_fail.join("flare");
+    std::fs::write(&flare_bin_fail, "#!/bin/sh\necho 'flare 0.7.10'\n").unwrap();
+    std::fs::set_permissions(&flare_bin_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let prior_marker = "deadbee 0000000000000000000000000000000000000000000000000000000000000000\n";
+    let marker_fail_path = fake_bin_fail.join(".chaldea-flare-built-sha");
+    std::fs::write(&marker_fail_path, prior_marker).unwrap();
+
+    // Custom flare script whose `orbit update` exits 0 without updating version from 0.7.10.
+    let noop_flare = dir.join("noop-flare");
+    std::fs::write(
+        &noop_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo 'flare 0.7.10'; exit 0; fi\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"update\" ]; then echo 'noop update'; exit 0; fi\n\
+             if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"ls\" ]; then\n\
+               echo '{{\"cluster\":\"sparks\",\"saved\":[],\"nodes\":[{{\"name\":\"{local}\",\"reachable\":true,\"groups\":[]}}]}}'; exit 0;\n\
+             fi\n\
+             exit 0\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&noop_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let store_mismatch = Arc::new(crate::metrics::Store::new());
+    store_mismatch.sync_node_agents(&[(local.clone(), Some(ready_agent.clone()))]);
+    let ta_mismatch = TestApp::builder("flare-release-parity-mismatch")
+        .dir(dir.join("mismatch"))
+        .store(store_mismatch)
+        .flare(Flare {
+            program: noop_flare,
+            cluster: Some("sparks".into()),
+            environment: vec![("HOME".into(), fake_home_fail.display().to_string())],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.skip_ls_remote = true;
+        })
+        .build();
+    let (st_m, _) = post_json(
+        &ta_mismatch.router,
+        "/api/flare-update/start",
+        &ta_mismatch.key,
+        r#"{"channel":"release","target_version":"v0.7.11"}"#,
+    )
+    .await;
+    assert_eq!(st_m, StatusCode::ACCEPTED);
+    let done_m = wait_for_json(
+        &ta_mismatch.router,
+        "/api/flare-update",
+        Some(&ta_mismatch.key),
+        |cur| cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed",
+    )
+    .await["job"]
+        .clone();
+    assert_eq!(done_m["state"], "failed", "{done_m}");
+    assert_eq!(done_m["parity_ok"], false, "{done_m}");
+    let marker_after =
+        std::fs::read_to_string(&marker_fail_path).expect("prior marker must remain untouched");
+    assert_eq!(
+        marker_after, prior_marker,
+        "failed parity node must not have its marker overwritten or removed"
+    );
+
+    // 2. Marker write failure on a verified node is surfaced in job logs and job warning instead
+    //    of silently swallowed.
+    let cluster_dir = dir.join("cluster");
+    std::fs::create_dir_all(&cluster_dir).unwrap();
+    std::fs::write(cluster_dir.join("version.txt"), "flare 0.7.10\n").unwrap();
+    let failing_mark_helper = dir.join("fail-mark-helper.sh");
+    std::fs::write(
+        &failing_mark_helper,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"verify\" ]; then\n\
+           echo 'CHALDEA_VERIFY_FLARE_VERSION=flare 0.7.11'\n\
+           echo 'CHALDEA_VERIFY_AGENT_STATE=active'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = \"mark-release\" ]; then\n\
+           echo 'disk full writing release marker' >&2\n\
+           exit 1\n\
+         fi\n\
+         exit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&failing_mark_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let store_mark_err = Arc::new(crate::metrics::Store::new());
+    store_mark_err.sync_node_agents(&[(local.clone(), Some(ready_agent))]);
+    let ta_mark_err = TestApp::builder("flare-release-mark-err")
+        .dir(dir.join("mark-err"))
+        .store(store_mark_err)
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![
+                ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
+                ("FAKE_FLARE_NODES".into(), local.clone()),
+                ("HOME".into(), dir.join("empty-home").display().to_string()),
+            ],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.helper_cmd = vec![failing_mark_helper.display().to_string()];
+            cfg.flare_update.skip_ls_remote = true;
+        })
+        .build();
+    let (st_me, _) = post_json(
+        &ta_mark_err.router,
+        "/api/flare-update/start",
+        &ta_mark_err.key,
+        r#"{"channel":"release","target_version":"v0.7.11"}"#,
+    )
+    .await;
+    assert_eq!(st_me, StatusCode::ACCEPTED);
+    let done_me = wait_for_json(
+        &ta_mark_err.router,
+        "/api/flare-update",
+        Some(&ta_mark_err.key),
+        |cur| cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed",
+    )
+    .await["job"]
+        .clone();
+    assert_eq!(done_me["state"], "succeeded", "{done_me}");
+    assert_eq!(done_me["parity_ok"], true, "{done_me}");
+    let node_logs = done_me["nodes"][&local]["log"].as_array().unwrap();
+    assert!(
+        node_logs.iter().any(|l| {
+            l.as_str()
+                .unwrap_or("")
+                .contains("failed to persist release marker")
+        }),
+        "marker write failure must be logged in job node log: {node_logs:?}"
+    );
+    assert!(
+        done_me["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("failed to persist release marker"),
+        "marker write failure must be surfaced on job warning: {done_me}"
+    );
+
+    // 3. Helper verify transport/runtime error is surfaced as `probe_error` instead of masked by
+    //    fallback, whereas exit 127 (missing helper) falls back cleanly.
+    let err_verify_helper = dir.join("err-verify-helper.sh");
+    std::fs::write(
+        &err_verify_helper,
+        "#!/bin/sh\necho 'ssh transport reset by peer' >&2\nexit 255\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&err_verify_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ta_helper_err = TestApp::builder("flare-release-helper-err")
+        .dir(dir.join("helper-err"))
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![
+                ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
+                ("FAKE_FLARE_NODES".into(), local.clone()),
+            ],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.helper_cmd = vec![err_verify_helper.display().to_string()];
+        })
+        .build();
+    let (vst_e, vbody_e) = post_json(
+        &ta_helper_err.router,
+        "/api/flare-update/verify",
+        &ta_helper_err.key,
+        r#"{"channel":"release"}"#,
+    )
+    .await;
+    assert_eq!(vst_e, StatusCode::OK, "{vbody_e}");
+    assert_eq!(vbody_e["parity"]["parity_ok"], false, "{vbody_e}");
+    assert_eq!(
+        vbody_e["parity"]["nodes"][&local]["agent_state"], "probe_error",
+        "{vbody_e}"
+    );
+    let mismatches_e = vbody_e["parity"]["mismatches"].as_array().unwrap();
+    assert!(
+        mismatches_e.iter().any(|m| {
+            m.as_str()
+                .unwrap_or("")
+                .contains("ssh transport reset by peer")
+        }),
+        "helper transport failure must be surfaced in mismatches: {mismatches_e:?}"
+    );
+
+    // Missing helper (exit 127) falls back cleanly to `probe_node_flare_version_fallback`.
+    let missing_helper = dir.join("missing-helper.sh");
+    std::fs::write(
+        &missing_helper,
+        "#!/bin/sh\necho 'chaldea-flare-update: command not found' >&2\nexit 127\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&missing_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ta_missing_helper = TestApp::builder("flare-release-missing-helper")
+        .dir(dir.join("missing-helper"))
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![
+                ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
+                ("FAKE_FLARE_NODES".into(), local.clone()),
+            ],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.helper_cmd = vec![missing_helper.display().to_string()];
+        })
+        .build();
+    let (vst_m, vbody_m) = post_json(
+        &ta_missing_helper.router,
+        "/api/flare-update/verify",
+        &ta_missing_helper.key,
+        r#"{"channel":"release"}"#,
+    )
+    .await;
+    assert_eq!(vst_m, StatusCode::OK, "{vbody_m}");
+    assert_eq!(vbody_m["parity"]["parity_ok"], true, "{vbody_m}");
+    assert_eq!(
+        vbody_m["parity"]["nodes"][&local]["flare_version"],
+        "flare 0.7.11"
+    );
+    assert_eq!(vbody_m["parity"]["nodes"][&local]["agent_state"], "active");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flare_update_release_unpinned_drift_preserves_prior_source_markers() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("flare-release-unpinned-drift");
+    let local = crate::sys::hostname_short();
+    let controller_seed = [0x95u8; 32];
+    let controller_kp = Ed25519KeyPair::from_seed_unchecked(&controller_seed).unwrap();
+    let controller_pk: [u8; 32] = controller_kp.public_key().as_ref().try_into().unwrap();
+    let key_path = dir.join("controller.key");
+    std::fs::write(&key_path, crate::orbit::tests::hex_bytes(&controller_seed)).unwrap();
+
+    let node_a_seed = [0x96u8; 32];
+    let node_a_kp = Ed25519KeyPair::from_seed_unchecked(&node_a_seed).unwrap();
+    let node_a_pk_hex = crate::orbit::tests::hex_bytes(node_a_kp.public_key().as_ref());
+    let node_b_seed = [0x97u8; 32];
+    let node_b_kp = Ed25519KeyPair::from_seed_unchecked(&node_b_seed).unwrap();
+    let node_b_pk_hex = crate::orbit::tests::hex_bytes(node_b_kp.public_key().as_ref());
+
+    let noop_flare = dir.join("noop-flare");
+    std::fs::write(
+        &noop_flare,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then echo 'flare 0.7.11'; exit 0; fi\n\
+         if [ \"$1\" = \"orbit\" ] && [ \"$2\" = \"update\" ]; then echo 'partial cluster update'; exit 0; fi\n\
+         exit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&noop_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let prior_marker = "deadbee 0000000000000000000000000000000000000000000000000000000000000000\n";
+
+    // Test both orientations of a 2-node unpinned (`target_version: None`) drift where one node
+    // upgrades to 0.7.11 and the other stays on 0.7.10:
+    //  - `ctrl_upgraded`: controller reports 0.7.11, lagging peer (`spark-1`) stays on 0.7.10
+    //  - `ctrl_lagging`: upgraded peer (`spark-0`) reports 0.7.11, lagging controller stays on 0.7.10
+    // In both cases `parity_ok` MUST be `false` and prior source markers MUST stay untouched
+    // (neither overwritten on the controller nor attempted on the peer).
+    let peer_for_upgraded_ctrl = if local == "spark-1" {
+        "spark-2"
+    } else {
+        "spark-1"
+    };
+    let peer_for_lagging_ctrl = if local == "spark-0" {
+        "spark-2"
+    } else {
+        "spark-0"
+    };
+    let cases = [
+        (
+            "ctrl-upgraded",
+            local.as_str(),
+            "0.7.11",
+            peer_for_upgraded_ctrl,
+            "0.7.10",
+        ),
+        (
+            "ctrl-lagging",
+            peer_for_lagging_ctrl,
+            "0.7.11",
+            local.as_str(),
+            "0.7.10",
+        ),
+    ];
+
+    for (label, node_0, ver_0, node_1, ver_1) in cases {
+        let fake_home = dir.join(format!("home-{label}"));
+        let fake_bin = fake_home.join(".local/bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let flare_bin = fake_bin.join("flare");
+        std::fs::write(&flare_bin, "#!/bin/sh\necho 'flare 0.7.10'\n").unwrap();
+        std::fs::set_permissions(&flare_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let marker_path = fake_bin.join(".chaldea-flare-built-sha");
+        std::fs::write(&marker_path, prior_marker).unwrap();
+
+        let addr_0 = crate::orbit::tests::spawn_mock_agent_with_hello(
+            7,
+            node_a_seed,
+            controller_pk,
+            node_0.to_owned(),
+            Some(crate::flare::NodeAgentInfo {
+                cli_version: Some(ver_0.to_owned()),
+                os: Some("linux".into()),
+                arch: Some("aarch64".into()),
+                instance_id: Some(format!("inst-{label}-0")),
+                self_update: true,
+                roce_transport: true,
+            }),
+            6,
+        );
+        let addr_1 = crate::orbit::tests::spawn_mock_agent_with_hello(
+            7,
+            node_b_seed,
+            controller_pk,
+            node_1.to_owned(),
+            Some(crate::flare::NodeAgentInfo {
+                cli_version: Some(ver_1.to_owned()),
+                os: Some("linux".into()),
+                arch: Some("aarch64".into()),
+                instance_id: Some(format!("inst-{label}-1")),
+                self_update: true,
+                roce_transport: true,
+            }),
+            6,
+        );
+
+        let orbit_cfg = dir.join(format!("orbit-{label}.toml"));
+        std::fs::write(
+            &orbit_cfg,
+            format!(
+                "[[node]]\nname = \"{node_0}\"\npublic_key = \"{node_a_pk_hex}\"\naddress = \"{addr_0}\"\n\
+                 [[node]]\nname = \"{node_1}\"\npublic_key = \"{node_b_pk_hex}\"\naddress = \"{addr_1}\"\n\
+                 [cluster.sparks]\nnodes = [\"{node_0}\", \"{node_1}\"]\n"
+            ),
+        )
+        .unwrap();
+
+        let ta = TestApp::builder(&format!("flare-release-drift-{label}"))
+            .dir(dir.join(format!("app-{label}")))
+            .flare(Flare {
+                program: noop_flare.clone(),
+                cluster: Some("sparks".into()),
+                environment: vec![("HOME".into(), fake_home.display().to_string())],
+                backend: crate::config::OrbitBackend::Wire,
+                wire: Some(crate::orbit::OrbitWire {
+                    orbit_config: Some(orbit_cfg),
+                    controller_key: Some(key_path.clone()),
+                    cluster: Some("sparks".into()),
+                    protocol_version: Some(7),
+                }),
+            })
+            .with_config(|cfg| {
+                cfg.maintenance.nodes.clear();
+                cfg.flare_update.enabled = true;
+                cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+                cfg.flare_update.target_version = None;
+                cfg.flare_update.skip_ls_remote = true;
+            })
+            .build();
+
+        let (st, body) = post_json(
+            &ta.router,
+            "/api/flare-update/start",
+            &ta.key,
+            r#"{"channel":"release"}"#,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{label}: {body}");
+        let done = wait_for_json(&ta.router, "/api/flare-update", Some(&ta.key), |cur| {
+            cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed"
+        })
+        .await["job"]
+            .clone();
+
+        assert_eq!(done["state"], "failed", "{label}: {done}");
+        assert_eq!(done["parity_ok"], false, "{label}: {done}");
+        let mismatches = done["parity_mismatches"].as_array().unwrap();
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| m.as_str().unwrap_or("").contains("mismatch")),
+            "{label}: expected fleet version mismatch, got {mismatches:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker_path).unwrap(),
+            prior_marker,
+            "{label}: prior source marker must remain untouched on unpinned fleet drift"
+        );
+        assert!(
+            !done["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("failed to persist release marker"),
+            "{label}: no marker write should be attempted during unpinned fleet drift: {done}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

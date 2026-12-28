@@ -401,6 +401,7 @@ async fn finalize_verified_job(
     parity_ok: bool,
     mismatches: Vec<String>,
     extra_failures: Vec<String>,
+    warnings: Vec<String>,
 ) {
     record_parity_report(
         app,
@@ -419,6 +420,9 @@ async fn finalize_verified_job(
         if !parity_ok {
             reasons.extend(mismatches.clone());
         }
+        for warn in warnings {
+            reasons.push(format!("warning: {warn}"));
+        }
         let err = reasons.join("; ");
         if let Some(snap) = app.flare_update.update_job(job_id, |j| {
             j.state = FlareUpdateState::Failed;
@@ -435,6 +439,9 @@ async fn finalize_verified_job(
         j.state = FlareUpdateState::Succeeded;
         j.parity_ok = Some(true);
         j.parity_mismatches.clear();
+        if !warnings.is_empty() {
+            j.error = Some(format!("warning: {}", warnings.join("; ")));
+        }
         j.finished_at = Some(now_millis());
     }) {
         audit_flare_update(app, &snap, "flare_update_finished").await;
@@ -467,26 +474,33 @@ fn file_sha256_hex(path: &std::path::Path) -> Option<String> {
 }
 
 /// Record a `release:<normalized_version> <bin_sha256>` marker in
-/// `<home>/.local/bin/.chaldea-flare-built-sha` after a successful `release` upgrade, or unlink
-/// any stale source-build marker if the version or binary hash is unavailable.
+/// `<home>/.local/bin/.chaldea-flare-built-sha` after a verified `release` upgrade, or unlink
+/// any stale source-build marker when `version` is `None` or `~/.local/bin/flare` is absent.
 ///
 /// This prevents a subsequent source-mode `chaldea-flare-update verify` from emitting false
 /// `binary-modified` drift against an old source checkout while still detecting unexpected
 /// post-install binary modifications.
-pub(super) fn write_release_built_sha_marker(home: &std::path::Path, version: Option<&str>) {
+pub(super) fn write_release_built_sha_marker(
+    home: &std::path::Path,
+    version: Option<&str>,
+) -> Result<(), String> {
     let bin_dir = home.join(".local/bin");
     let marker = bin_dir.join(".chaldea-flare-built-sha");
     let flare_bin = bin_dir.join("flare");
     if let Some(norm) = version.and_then(parity::normalize_release_version)
         && flare_bin.is_file()
-        && let Some(hash) = file_sha256_hex(&flare_bin)
     {
+        let hash = file_sha256_hex(&flare_bin)
+            .ok_or_else(|| format!("failed to hash {} for release marker", flare_bin.display()))?;
         let content = format!("release:{norm} {hash}\n");
-        if crate::config::write_atomic_bytes_0600(&marker, content.as_bytes()).is_ok() {
-            return;
-        }
+        return crate::config::write_atomic_bytes_0600(&marker, content.as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", marker.display()));
     }
-    let _ = fs::remove_file(marker);
+    match fs::remove_file(&marker) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed to remove stale {}: {e}", marker.display())),
+    }
 }
 
 fn effective_flare_home(app: &App) -> Option<PathBuf> {
@@ -501,35 +515,60 @@ fn effective_flare_home(app: &App) -> Option<PathBuf> {
 
 /// Fixed POSIX script executed on peer nodes via SSH with the validated release version passed as
 /// positional argument `$1` (never interpolated). Delegates to `chaldea-flare-update mark-release`
-/// when present and up-to-date, otherwise writes `release:<ver> <bin_sha256>` (or unlinks a stale
-/// source marker) directly.
+/// when present and up-to-date (falling back to the inline writer only when an older helper exits
+/// `2`), otherwise writes `release:<ver> <bin_sha256>` (or unlinks a stale source marker) directly.
 const REMOTE_MARK_RELEASE_SCRIPT: &str = "\
 ver=\"$1\"; \
 if [ -x \"$HOME/.local/bin/chaldea-flare-update\" ]; then \
+  rc=0; \
   if [ -n \"$ver\" ]; then \
-    \"$HOME/.local/bin/chaldea-flare-update\" mark-release --version \"$ver\" >/dev/null 2>&1 && exit 0; \
+    \"$HOME/.local/bin/chaldea-flare-update\" mark-release --version \"$ver\" >/dev/null || rc=$?; \
   else \
-    \"$HOME/.local/bin/chaldea-flare-update\" mark-release >/dev/null 2>&1 && exit 0; \
+    \"$HOME/.local/bin/chaldea-flare-update\" mark-release >/dev/null || rc=$?; \
   fi; \
+  if [ \"$rc\" -eq 0 ]; then exit 0; fi; \
+  if [ \"$rc\" -ne 2 ]; then exit \"$rc\"; fi; \
 fi; \
 bin=\"$HOME/.local/bin/flare\"; \
 marker=\"$HOME/.local/bin/.chaldea-flare-built-sha\"; \
 if [ -n \"$ver\" ] && [ -f \"$bin\" ]; then \
+  if [ -d \"$marker\" ]; then \
+    echo \"failed to write $marker: path is a directory\" >&2; \
+    exit 1; \
+  fi; \
   hash=''; \
   if command -v sha256sum >/dev/null 2>&1; then \
     hash=\"$(sha256sum \"$bin\" 2>/dev/null | awk '{print $1}')\"; \
   elif command -v shasum >/dev/null 2>&1; then \
     hash=\"$(shasum -a 256 \"$bin\" 2>/dev/null | awk '{print $1}')\"; \
   fi; \
-  if [ -n \"$hash\" ]; then \
-    mkdir -p \"$HOME/.local/bin\"; \
-    tmp=\"$(mktemp \"$HOME/.local/bin/.chaldea-flare-built-sha.XXXXXX\")\" && \
-      printf 'release:%s %s\\n' \"$ver\" \"$hash\" > \"$tmp\" && \
-      mv -f \"$tmp\" \"$marker\" && exit 0; \
-    rm -f \"${tmp:-}\"; \
+  if [ -z \"$hash\" ]; then \
+    echo \"failed to compute sha256 for $bin\" >&2; \
+    exit 1; \
   fi; \
-fi; \
-rm -f \"$marker\"";
+  if ! mkdir -p \"$HOME/.local/bin\"; then \
+    echo \"failed to create $HOME/.local/bin\" >&2; \
+    exit 1; \
+  fi; \
+  tmp=\"$(mktemp \"$HOME/.local/bin/.chaldea-flare-built-sha.XXXXXX\")\" || { \
+    echo \"failed to create temporary release marker\" >&2; \
+    exit 1; \
+  }; \
+  if ! printf 'release:%s %s\\n' \"$ver\" \"$hash\" > \"$tmp\" || ! mv -f \"$tmp\" \"$marker\"; then \
+    rm -f \"$tmp\"; \
+    echo \"failed to write $marker\" >&2; \
+    exit 1; \
+  fi; \
+else \
+  if [ -d \"$marker\" ]; then \
+    echo \"failed to remove stale $marker: path is a directory\" >&2; \
+    exit 1; \
+  fi; \
+  rm -f \"$marker\" || { \
+    echo \"failed to remove stale $marker\" >&2; \
+    exit 1; \
+  }; \
+fi";
 
 pub(super) fn build_remote_mark_release_cmdline(version: Option<&str>) -> String {
     let safe_ver = version
@@ -547,17 +586,14 @@ async fn record_release_marker_on_node(
     job_id: u64,
     node: &str,
     role: MaintRole,
-    version: Option<&str>,
+    version: &str,
     orbit_addrs: &HashMap<String, String>,
-) {
-    let norm = version.and_then(parity::normalize_release_version);
+) -> Result<(), String> {
+    let norm = parity::normalize_release_version(version)
+        .ok_or_else(|| format!("invalid observed release version '{version}'"))?;
     if !app.flare_update.helper_cmd.is_empty() {
-        let mut args = vec!["mark-release".to_owned()];
-        if let Some(ref v) = norm {
-            args.push("--version".to_owned());
-            args.push(v.clone());
-        }
-        let _ = run_node_phase(
+        let args = vec!["mark-release".to_owned(), "--version".to_owned(), norm];
+        return run_node_phase(
             app.clone(),
             Some(job_id),
             node,
@@ -567,63 +603,88 @@ async fn record_release_marker_on_node(
             None,
             orbit_addrs,
         )
-        .await;
-        return;
+        .await
+        .map(|_| ())
+        .map_err(|(code, msg)| match code {
+            Some(c) => format!("mark-release helper exited {c}: {msg}"),
+            None => format!("mark-release helper failed: {msg}"),
+        });
     }
 
     if role == MaintRole::Controller {
-        if let Some(home) = effective_flare_home(app) {
-            let norm_c = norm.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                write_release_built_sha_marker(&home, norm_c.as_deref());
-            })
-            .await;
-        }
-        return;
+        let Some(home) = effective_flare_home(app) else {
+            return Err("cannot determine controller HOME directory".to_owned());
+        };
+        return tokio::task::spawn_blocking(move || {
+            write_release_built_sha_marker(&home, Some(&norm))
+        })
+        .await
+        .map_err(|e| format!("marker write task failed: {e}"))?;
     }
 
-    let remote_cmdline = build_remote_mark_release_cmdline(norm.as_deref());
+    let remote_cmdline = build_remote_mark_release_cmdline(Some(&norm));
     let cands = candidate_targets(node, &app.config.ssh, orbit_addrs);
+    if cands.is_empty() {
+        return Err(format!("no SSH target resolved for peer {node}"));
+    }
+    let mut last_err = String::new();
     for target in cands {
         let cmd = crate::ssh::build_peer_ssh_command(&target, &remote_cmdline, 5, false);
-        if let Ok(crate::proc_runner::BoundedOutcome::Exited(out)) =
-            crate::proc_runner::run_bounded_output(cmd, VERIFY_TIMEOUT, 8 * 1024).await
-            && out.status.success()
-        {
-            return;
+        match crate::proc_runner::run_bounded_output(cmd, VERIFY_TIMEOUT, 8 * 1024).await {
+            Ok(crate::proc_runner::BoundedOutcome::Exited(out)) if out.status.success() => {
+                return Ok(());
+            }
+            Ok(crate::proc_runner::BoundedOutcome::Exited(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                last_err = if stderr.is_empty() {
+                    format!("ssh {target} exited with status {:?}", out.status.code())
+                } else {
+                    format!("ssh {target} exited {:?}: {stderr}", out.status.code())
+                };
+            }
+            Ok(crate::proc_runner::BoundedOutcome::TimedOut) => {
+                last_err = format!("ssh {target} timed out after {}s", VERIFY_TIMEOUT.as_secs());
+            }
+            Err(err) => {
+                last_err = format!("ssh {target} failed: {err}");
+            }
         }
     }
+    Err(last_err)
 }
 
 async fn record_release_markers_across_nodes(
     app: &Arc<App>,
     job_id: u64,
-    all_nodes: &[(String, MaintRole)],
-    per_node_version: &HashMap<String, Option<String>>,
+    verified_nodes: &[(String, MaintRole, String)],
     orbit_addrs: &HashMap<String, String>,
-) {
-    let mut handles = Vec::with_capacity(all_nodes.len());
-    for (node, role) in all_nodes {
+) -> Vec<(String, String)> {
+    let mut handles = Vec::with_capacity(verified_nodes.len());
+    for (node, role, observed_ver) in verified_nodes {
         let app_c = app.clone();
         let node_c = node.clone();
         let role_c = *role;
-        let ver_c = per_node_version.get(node).cloned().flatten();
+        let ver_c = observed_ver.clone();
         let orbit_c = orbit_addrs.clone();
-        handles.push(tokio::spawn(async move {
-            record_release_marker_on_node(
-                &app_c,
-                job_id,
-                &node_c,
-                role_c,
-                ver_c.as_deref(),
-                &orbit_c,
-            )
-            .await;
-        }));
+        handles.push((
+            node.clone(),
+            tokio::spawn(async move {
+                record_release_marker_on_node(&app_c, job_id, &node_c, role_c, &ver_c, &orbit_c)
+                    .await
+            }),
+        ));
     }
-    for h in handles {
-        let _ = h.await;
+    let mut failures = Vec::new();
+    for (node, h) in handles {
+        match h.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => failures.push((node, err)),
+            Err(join_err) => {
+                failures.push((node, format!("marker task failed: {join_err}")));
+            }
+        }
     }
+    failures
 }
 
 /// Result of verifying a single target node inside [`verify_fanout`].
@@ -737,44 +798,49 @@ fn resolve_release_target_nodes(
     resolve_target_nodes(app, requested, local_short)
 }
 
+/// Maximum age of cached `Store` `NodeAgentInfo` accepted by CLI-only release prechecks before
+/// forcing a live `flare orbit ls` refresh.
+pub(super) const RELEASE_PRECHECK_CACHE_MAX_AGE: Duration = Duration::from_secs(60);
+
 /// Precheck `self_update == true` across all target nodes before starting a `release` upgrade.
-/// Fails closed (`409 Conflict`) whenever any target node lacks positive `self_update == true`
-/// confirmation from cached `Store` `NodeAgentInfo` or a fresh Orbit wire `HELLO` probe.
+///
+/// When `OrbitWire` is available, always performs a fresh `HELLO` probe at operation time so
+/// cached telemetry never bypasses capability verification for a cluster-wide upgrade. In
+/// CLI-only mode (no `OrbitWire`), requires fresh `Store` telemetry within
+/// [`RELEASE_PRECHECK_CACHE_MAX_AGE`] and refreshes via `flare orbit ls` when any target is
+/// missing or stale. Fails closed (`409 Conflict`) whenever any target lacks positive
+/// `self_update == true` confirmation.
 async fn precheck_release_self_update(
     app: &App,
     target_nodes: &[String],
 ) -> Result<(), MaintError> {
-    let cached_agents = app.store.node_agents();
-    let needs_probe = target_nodes
-        .iter()
-        .any(|n| !find_node_entry(&cached_agents, n).is_some_and(Option::is_some));
-
-    let probed_hellos =
-        if needs_probe && let Some(wire) = app.flare.wire.as_ref().filter(|w| w.is_available()) {
-            match wire.probe_all_hellos().await {
-                Ok(map) => Some(map),
-                Err(err) => {
-                    return Err(MaintError::Conflict(format!(
-                        "cannot probe Orbit agents before release-channel update: {err}"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-
     let mut unsupported = Vec::new();
     let mut unreachable = Vec::new();
     let mut unverified = Vec::new();
-    for node in target_nodes {
-        if let Some(Some(agent)) = find_node_entry(&cached_agents, node) {
-            if !agent.self_update {
-                unsupported.push(node.clone());
+
+    if let Some(wire) = app.flare.wire.as_ref().filter(|w| w.is_available()) {
+        let probed = wire.probe_all_hellos().await.map_err(|err| {
+            MaintError::Conflict(format!(
+                "cannot probe Orbit agents before release-channel update: {err}"
+            ))
+        })?;
+
+        let mut synced = Vec::with_capacity(probed.len());
+        for (node, res) in &probed {
+            match res {
+                Ok(hello) => synced.push((
+                    node.clone(),
+                    crate::flare::NodeAgentInfo::from_orbit_hello(hello),
+                )),
+                Err(_) => synced.push((node.clone(), None)),
             }
-            continue;
         }
-        if let Some(ref probed) = probed_hellos {
-            match find_node_entry(probed, node) {
+        if !synced.is_empty() {
+            app.store.sync_node_agents(&synced);
+        }
+
+        for node in target_nodes {
+            match find_node_entry(&probed, node) {
                 Some(Ok(hello)) => {
                     if !hello.self_update {
                         unsupported.push(node.clone());
@@ -783,8 +849,28 @@ async fn precheck_release_self_update(
                 Some(Err(err)) => unreachable.push(format!("{node} ({err})")),
                 None => unverified.push(format!("{node} (not listed in orbit.toml)")),
             }
-        } else {
-            unverified.push(format!("{node} (no Orbit agent telemetry available)"));
+        }
+    } else {
+        let mut cached = app.store.fresh_node_agents(RELEASE_PRECHECK_CACHE_MAX_AGE);
+        let needs_refresh = target_nodes
+            .iter()
+            .any(|n| !find_node_entry(&cached, n).is_some_and(Option::is_some));
+        if needs_refresh && let Ok(ls) = app.flare.ls().await {
+            app.store.sync_node_agents_from_ls(&ls.nodes);
+            cached = app.store.fresh_node_agents(RELEASE_PRECHECK_CACHE_MAX_AGE);
+        }
+
+        for node in target_nodes {
+            match find_node_entry(&cached, node) {
+                Some(Some(agent)) => {
+                    if !agent.self_update {
+                        unsupported.push(node.clone());
+                    }
+                }
+                Some(None) | None => {
+                    unverified.push(format!("{node} (no Orbit agent telemetry available)"));
+                }
+            }
         }
     }
 
@@ -895,6 +981,7 @@ async fn probe_node_flare_version_fallback(
                 .iter()
                 .find(|n| crate::sys::same_spark_node(&n.name, node))
         {
+            // `ls_node.reachable` verifies live Orbit RPC connectivity to `flare-agent`.
             if ls_node.reachable {
                 "active".to_owned()
             } else {
@@ -926,14 +1013,76 @@ async fn probe_node_flare_version_fallback(
     }
 }
 
+/// Return `true` only when `chaldea-flare-update verify` failed because the helper script is
+/// absent or does not support the `verify` subcommand (binary-only peer install). Transport
+/// failures (e.g. SSH exit 255), timeouts, and helper runtime errors return `false` so callers
+/// surface the root error instead of burning another full `VERIFY_TIMEOUT` in fallback probing.
+pub(super) fn should_fallback_from_verify_helper(code: Option<i32>, msg: &str) -> bool {
+    if code == Some(255) {
+        return false;
+    }
+    if code == Some(127) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.starts_with("timed out") || lower == "cancelled" {
+        return false;
+    }
+    if code.is_none()
+        && (lower.contains("no such file or directory")
+            || lower.contains("command not found")
+            || lower.contains("not found"))
+    {
+        return true;
+    }
+    if code == Some(2)
+        && (lower.contains("usage:") || lower.contains("unknown") || lower.contains("unrecognized"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Collected parity data and probe errors for a `release` channel verification pass.
+pub(super) struct ReleaseParityResult {
+    pub(super) inputs: Vec<(String, MaintRole, FlareNodeParity)>,
+    pub(super) nodes: BTreeMap<String, FlareNodeParity>,
+    /// Fleet-wide probe error (for example, `OrbitWire::probe_all_hellos()` failing globally).
+    pub(super) fleet_probe_error: Option<String>,
+    /// Per-node helper or task probe errors recorded when fallback probing is skipped.
+    pub(super) node_probe_errors: BTreeMap<String, String>,
+}
+
+/// Evaluate fleet-wide release parity while preserving explicit fleet-level and per-node probe
+/// errors in the mismatch list.
+fn evaluate_release_parity_result(
+    res: &ReleaseParityResult,
+    target_version: Option<&str>,
+) -> (bool, Vec<String>) {
+    if let Some(ref err) = res.fleet_probe_error {
+        return (false, vec![err.clone()]);
+    }
+    let (mut ok, mut mismatches) = compute_release_fleet_parity(&res.inputs, target_version);
+    for (node, err) in &res.node_probe_errors {
+        ok = false;
+        let prefix = format!("{node}: ");
+        if let Some(existing) = mismatches.iter_mut().find(|m| m.starts_with(&prefix)) {
+            *existing = format!("{node}: {err}");
+        } else {
+            mismatches.push(format!("{node}: {err}"));
+        }
+    }
+    (ok, mismatches)
+}
+
 /// Collect `FlareNodeParity` across `all_nodes` in `release` mode.
 /// Prefers a fresh Orbit wire `HELLO` probe (zero SSH or `chaldea-flare-update` helper required),
 /// falling back to `chaldea-flare-update verify` or `flare --version` only when `OrbitWire` is inactive.
 ///
-/// Returns `(parity_inputs, parity_map, probe_error)`. When `wire.probe_all_hellos()` fails at the
-/// probe level on every attempt (e.g. unreadable controller key or malformed `orbit.toml`),
-/// preserves existing cached `NodeAgentInfo` in `app.store` and returns `probe_error = Some(...)`
-/// instead of misreporting every peer as unreachable.
+/// When `wire.probe_all_hellos()` fails at the probe level on every attempt (e.g. unreadable
+/// controller key or malformed `orbit.toml`), preserves existing cached `NodeAgentInfo` in
+/// `app.store` and sets `fleet_probe_error = Some(...)` instead of misreporting every peer as
+/// unreachable.
 async fn collect_release_parity(
     app: &Arc<App>,
     job_id: Option<u64>,
@@ -941,11 +1090,7 @@ async fn collect_release_parity(
     orbit_addrs: &HashMap<String, String>,
     retry_for_restart: bool,
     expected_norm: Option<&str>,
-) -> (
-    Vec<(String, MaintRole, FlareNodeParity)>,
-    BTreeMap<String, FlareNodeParity>,
-    Option<String>,
-) {
+) -> ReleaseParityResult {
     if let Some(wire) = app.flare.wire.as_ref().filter(|w| w.is_available()) {
         let attempts = if retry_for_restart { 5 } else { 1 };
         let mut last_probe: Option<BTreeMap<String, Result<crate::orbit::OrbitHello, String>>> =
@@ -996,7 +1141,12 @@ async fn collect_release_parity(
                 inputs.push((node.clone(), *role, parity.clone()));
                 map.insert(node.clone(), parity);
             }
-            return (inputs, map, Some(probe_msg));
+            return ReleaseParityResult {
+                inputs,
+                nodes: map,
+                fleet_probe_error: Some(probe_msg),
+                node_probe_errors: BTreeMap::new(),
+            };
         };
 
         let mut probed_agents: Vec<(String, Option<crate::flare::NodeAgentInfo>)> = Vec::new();
@@ -1038,7 +1188,12 @@ async fn collect_release_parity(
         if !probed_agents.is_empty() {
             app.store.sync_node_agents(&probed_agents);
         }
-        return (inputs, map, None);
+        return ReleaseParityResult {
+            inputs,
+            nodes: map,
+            fleet_probe_error: None,
+            node_probe_errors: BTreeMap::new(),
+        };
     }
 
     let settings = app.flare_update.settings();
@@ -1058,7 +1213,7 @@ async fn collect_release_parity(
         let args = verify_phase_args(&verify_spec, role_c);
         let orbit_c = orbit_addrs.clone();
         async move {
-            let parity = if use_helper {
+            if use_helper {
                 match run_node_phase(
                     app_c.clone(),
                     job_id,
@@ -1071,26 +1226,68 @@ async fn collect_release_parity(
                 )
                 .await
                 {
-                    Ok(lines) => parse_verify_output(&lines),
-                    Err(_) => {
-                        probe_node_flare_version_fallback(&app_c, &node_c, role_c, &orbit_c).await
+                    Ok(lines) => (parse_verify_output(&lines), None),
+                    Err((code, msg)) => {
+                        let err_detail = match code {
+                            Some(c) => format!("verify helper exited {c}: {msg}"),
+                            None => format!("verify helper failed: {msg}"),
+                        };
+                        tracing::warn!(
+                            node = %node_c,
+                            exit_code = ?code,
+                            error = %msg,
+                            "release verify helper failed"
+                        );
+                        if let Some(id) = job_id {
+                            app_c.flare_update.append_line(
+                                id,
+                                &node_c,
+                                "stderr",
+                                format!("[chaldea] warning: {err_detail}"),
+                            );
+                        }
+                        if should_fallback_from_verify_helper(code, &msg) {
+                            let parity = probe_node_flare_version_fallback(
+                                &app_c, &node_c, role_c, &orbit_c,
+                            )
+                            .await;
+                            (parity, None)
+                        } else {
+                            (
+                                FlareNodeParity {
+                                    agent_state: Some("probe_error".to_owned()),
+                                    ..FlareNodeParity::default()
+                                },
+                                Some((code, err_detail)),
+                            )
+                        }
                     }
                 }
             } else {
-                probe_node_flare_version_fallback(&app_c, &node_c, role_c, &orbit_c).await
-            };
-            (parity, None)
+                let parity =
+                    probe_node_flare_version_fallback(&app_c, &node_c, role_c, &orbit_c).await;
+                (parity, None)
+            }
         }
     })
     .await;
 
     let mut inputs = Vec::with_capacity(outcomes.len());
     let mut map = BTreeMap::new();
+    let mut node_probe_errors = BTreeMap::new();
     for outcome in outcomes {
         inputs.push((outcome.node.clone(), outcome.role, outcome.parity.clone()));
-        map.insert(outcome.node, outcome.parity);
+        map.insert(outcome.node.clone(), outcome.parity);
+        if let Some((_, err)) = outcome.error {
+            node_probe_errors.insert(outcome.node, err);
+        }
     }
-    (inputs, map, None)
+    ReleaseParityResult {
+        inputs,
+        nodes: map,
+        fleet_probe_error: None,
+        node_probe_errors,
+    }
 }
 
 /// Start a two-stage atomic fleet HyperFlare update (`202 Accepted`).
@@ -1471,16 +1668,8 @@ async fn run_fleet_flare_release_update(
         .target_version
         .as_deref()
         .and_then(parity::normalize_release_version);
-    if let Some(ref exp_ver) = expected_norm {
-        let versions: HashMap<String, Option<String>> = all_nodes
-            .iter()
-            .map(|(n, _)| (n.clone(), Some(exp_ver.clone())))
-            .collect();
-        record_release_markers_across_nodes(&app, job_id, &all_nodes, &versions, &orbit_addrs)
-            .await;
-    }
 
-    let (parity_inputs, parity_map, probe_error) = collect_release_parity(
+    let parity_res = collect_release_parity(
         &app,
         Some(job_id),
         &all_nodes,
@@ -1490,30 +1679,36 @@ async fn run_fleet_flare_release_update(
     )
     .await;
 
-    if expected_norm.is_none() {
-        let versions: HashMap<String, Option<String>> = all_nodes
-            .iter()
-            .map(|(n, _)| {
-                let ver = parity_map
-                    .get(n)
-                    .and_then(|p| p.flare_version.as_deref())
-                    .and_then(parity::normalize_release_version);
-                (n.clone(), ver)
-            })
-            .collect();
-        record_release_markers_across_nodes(&app, job_id, &all_nodes, &versions, &orbit_addrs)
-            .await;
-    }
+    let (parity_ok, mismatches) =
+        evaluate_release_parity_result(&parity_res, target.target_version.as_deref());
 
-    app.invalidate_flare_version().await;
-    app.tool_cache.invalidate("flare").await;
-    app.invalidate().await;
-
-    for (node, parity) in &parity_map {
-        let p = parity.clone();
-        let node_err = probe_error
+    // Record release built-sha markers ONLY for nodes that passed release parity verification,
+    // using each node's observed normalized version. When `target_version` is unpinned
+    // (`expected_norm.is_none()`), fail closed unless fleet-wide `parity_ok` holds so lagging
+    // nodes never have prior source-build markers overwritten with `release:<old_ver>`.
+    // Failed or unreachable nodes are never written or unlinked.
+    let mut verified_for_markers: Vec<(String, MaintRole, String)> = Vec::new();
+    for (node, role) in &all_nodes {
+        let Some(parity) = parity_res.nodes.get(node) else {
+            continue;
+        };
+        let (node_err, observed_ver) = match parity_res
+            .fleet_probe_error
             .clone()
-            .or_else(|| parity::check_release_node_parity(&p, expected_norm.as_deref()).err());
+            .or_else(|| parity_res.node_probe_errors.get(node).cloned())
+        {
+            Some(err) => (Some(err), None),
+            None => match parity::check_release_node_parity(parity, expected_norm.as_deref()) {
+                Ok(ver) => (None, Some(ver)),
+                Err(err) => (Some(err), None),
+            },
+        };
+        if let Some(ver) = observed_ver
+            && (expected_norm.is_some() || parity_ok)
+        {
+            verified_for_markers.push((node.clone(), *role, ver));
+        }
+        let p = parity.clone();
         app.flare_update.update_job(job_id, |j| {
             if let Some(ns) = j.nodes.get_mut(node) {
                 ns.parity = p;
@@ -1527,20 +1722,42 @@ async fn run_fleet_flare_release_update(
         });
     }
 
-    let (parity_ok, mismatches) = if let Some(err) = probe_error {
-        (false, vec![err])
-    } else {
-        compute_release_fleet_parity(&parity_inputs, target.target_version.as_deref())
-    };
+    let mut marker_warnings = Vec::new();
+    if !verified_for_markers.is_empty() {
+        let marker_failures =
+            record_release_markers_across_nodes(&app, job_id, &verified_for_markers, &orbit_addrs)
+                .await;
+        for (node, err) in marker_failures {
+            tracing::warn!(
+                job_id,
+                node = %node,
+                error = %err,
+                "failed to persist release built-sha marker after verified release update"
+            );
+            app.flare_update.append_line(
+                job_id,
+                &node,
+                "stderr",
+                format!("[chaldea] warning: failed to persist release marker on {node}: {err}"),
+            );
+            marker_warnings.push(format!("failed to persist release marker on {node}: {err}"));
+        }
+    }
+
+    app.invalidate_flare_version().await;
+    app.tool_cache.invalidate("flare").await;
+    app.invalidate().await;
+
     finalize_verified_job(
         &app,
         job_id,
         FlareUpdateChannel::Release,
         all_nodes.iter().map(|(n, _)| n.clone()).collect(),
-        parity_map,
+        parity_res.nodes,
         parity_ok,
         mismatches,
         Vec::new(),
+        marker_warnings,
     )
     .await;
 }
@@ -1916,6 +2133,7 @@ async fn run_fleet_flare_update(
         parity_ok,
         mismatches,
         install_failed,
+        Vec::new(),
     )
     .await;
 }
@@ -2033,7 +2251,7 @@ pub async fn verify_fleet_parity(
             .target_version
             .as_deref()
             .and_then(parity::normalize_release_version);
-        let (inputs, nodes_map, probe_error) = collect_release_parity(
+        let parity_res = collect_release_parity(
             app,
             None,
             &all_nodes,
@@ -2042,11 +2260,8 @@ pub async fn verify_fleet_parity(
             expected_norm.as_deref(),
         )
         .await;
-        let (parity_ok, mismatches) = if let Some(err) = probe_error {
-            (false, vec![err])
-        } else {
-            compute_release_fleet_parity(&inputs, settings.target_version.as_deref())
-        };
+        let (parity_ok, mismatches) =
+            evaluate_release_parity_result(&parity_res, settings.target_version.as_deref());
         let report = record_parity_report(
             app,
             ParityReport {
@@ -2055,7 +2270,7 @@ pub async fn verify_fleet_parity(
                 parity_ok,
                 mismatches,
                 order: all_nodes.into_iter().map(|(n, _)| n).collect(),
-                nodes: nodes_map,
+                nodes: parity_res.nodes,
                 remote: None,
             },
         );

@@ -402,23 +402,44 @@ case "$phase" in
       echo "[flare-update] error: invalid release version: $RELEASE_VERSION" >&2
       exit 2
     fi
+    bin="$HOME/.local/bin/flare"
     marker="$HOME/.local/bin/.chaldea-flare-built-sha"
-    if [ -n "$ver" ] && [ -f "$HOME/.local/bin/flare" ]; then
-      BIN_HASH="$(file_sha256 "$HOME/.local/bin/flare" || true)"
-      if [ -n "$BIN_HASH" ]; then
-        mkdir -p "$HOME/.local/bin"
-        TMP_SHA="$(mktemp "$HOME/.local/bin/.chaldea-flare-built-sha.XXXXXX")"
-        if printf 'release:%s %s\n' "$ver" "$BIN_HASH" > "$TMP_SHA"; then
-          mv -f "$TMP_SHA" "$marker"
-          echo "[flare-update] recorded release marker release:$ver"
-          exit 0
-        else
-          rm -f "$TMP_SHA"
-        fi
+    if [ -n "$ver" ] && [ -f "$bin" ]; then
+      if [ -d "$marker" ]; then
+        echo "[flare-update] error: release marker path is a directory: $marker" >&2
+        exit 1
       fi
+      BIN_HASH="$(file_sha256 "$bin" || true)"
+      if [ -z "$BIN_HASH" ]; then
+        echo "[flare-update] error: failed to compute sha256 for $bin" >&2
+        exit 1
+      fi
+      if ! mkdir -p "$HOME/.local/bin"; then
+        echo "[flare-update] error: failed to create $HOME/.local/bin" >&2
+        exit 1
+      fi
+      TMP_SHA=""
+      if ! TMP_SHA="$(mktemp "$HOME/.local/bin/.chaldea-flare-built-sha.XXXXXX")"; then
+        echo "[flare-update] error: failed to create temporary release marker" >&2
+        exit 1
+      fi
+      if ! printf 'release:%s %s\n' "$ver" "$BIN_HASH" > "$TMP_SHA" || ! mv -f "$TMP_SHA" "$marker"; then
+        rm -f "$TMP_SHA"
+        echo "[flare-update] error: failed to write release marker $marker" >&2
+        exit 1
+      fi
+      echo "[flare-update] recorded release marker release:$ver"
+    else
+      if [ -d "$marker" ]; then
+        echo "[flare-update] error: release marker path is a directory: $marker" >&2
+        exit 1
+      fi
+      if ! rm -f "$marker"; then
+        echo "[flare-update] error: failed to remove stale marker $marker" >&2
+        exit 1
+      fi
+      echo "[flare-update] cleared stale source build marker"
     fi
-    rm -f "$marker"
-    echo "[flare-update] cleared stale source build marker"
     ;;
 
   verify)
