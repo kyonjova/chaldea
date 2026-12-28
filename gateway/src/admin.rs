@@ -374,6 +374,8 @@ struct UsageByKeyEnriched {
 struct UsageResponse {
     from_ms: i64,
     to_ms: i64,
+    effective_from_ms: i64,
+    effective_to_ms: i64,
     totals: UsageTotals,
     buckets: Vec<UsageBucket>,
     top_models: Vec<UsageByModel>,
@@ -447,6 +449,8 @@ async fn handle_usage(
         axum::Json(UsageResponse {
             from_ms,
             to_ms,
+            effective_from_ms: summary.effective_from_ms,
+            effective_to_ms: summary.effective_to_ms,
             totals: summary.totals,
             buckets: summary.buckets,
             top_models: summary.top_models,
@@ -463,8 +467,118 @@ pub async fn bind_loopback_admin_tcp() -> std::io::Result<(TcpListener, String)>
     Ok((listener, format!("http://{addr}")))
 }
 
-/// Bind a Unix domain socket for the admin API (bare-metal systemd deployment).
+/// RAII guard that serializes process-wide `umask` changes and restores the previous
+/// mask unconditionally on drop (used on non-Linux Unix targets where `fchmod` before
+/// `bind` does not govern the created socket inode mode).
+#[cfg(not(target_os = "linux"))]
+struct UmaskGuard {
+    prev: libc::mode_t,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl UmaskGuard {
+    fn set(mask: libc::mode_t) -> Self {
+        static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = unsafe { libc::umask(mask) };
+        Self { prev, _lock: lock }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::umask(self.prev);
+        }
+    }
+}
+
+/// Bind a `std::os::unix::net::UnixListener` atomically with mode `0600`.
+///
+/// On Linux, `unix_bind_bsd()` initializes the created socket inode's permissions from
+/// `SOCK_INODE(sock)->i_mode & ~current_umask()`, so calling `fchmod(sock_fd, 0o600)`
+/// *before* `bind()` creates the socket atomically with mode `0600` without any
+/// post-bind path `chmod` symlink TOCTOU and without mutating process-wide `umask(0o177)`
+/// (which would race with concurrent `mkdir` calls on other threads).
+#[cfg(target_os = "linux")]
+fn bind_unix_listener_0600(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid unix socket path",
+        ));
+    }
+
+    // SAFETY: `sockaddr_un` is a plain C struct; zero-initialization is valid.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "unix socket path exceeds {} bytes: {}",
+                addr.sun_path.len() - 1,
+                path.display()
+            ),
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let addr_len =
+        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` was just returned by `socket()` and is exclusively owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::listen(fd.as_raw_fd(), 1024) } != 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+
+    Ok(std::os::unix::net::UnixListener::from(fd))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_unix_listener_0600(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+    let _umask = UmaskGuard::set(0o177);
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
 pub fn bind_admin_unix_socket(path: &Path) -> std::io::Result<(UnixListener, String)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         Some(_) => Path::new("."),
@@ -497,8 +611,29 @@ pub fn bind_admin_unix_socket(path: &Path) -> std::io::Result<(UnixListener, Str
         ));
     }
 
+    let euid = unsafe { libc::geteuid() };
+    if parent_meta.uid() != euid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "admin unix socket parent directory {} must be owned by current user (uid {euid}, found {})",
+                parent.display(),
+                parent_meta.uid()
+            ),
+        ));
+    }
+    if (parent_meta.mode() & 0o002) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "admin unix socket parent directory {} must not be world-writable (mode {:04o})",
+                parent.display(),
+                parent_meta.mode() & 0o7777
+            ),
+        ));
+    }
+
     if let Some(meta) = reject_symlink(path)? {
-        use std::os::unix::fs::FileTypeExt;
         if !meta.file_type().is_socket() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -536,13 +671,22 @@ pub fn bind_admin_unix_socket(path: &Path) -> std::io::Result<(UnixListener, Str
         }
     }
 
-    let listener = UnixListener::bind(path)?;
-    // Fail closed if strict owner-only permissions cannot be applied to the socket.
-    use std::os::unix::fs::PermissionsExt;
-    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+    // Bind under umask(0o177) so the socket inode is created atomically with mode 0600
+    // (0777 & !0177) without relying on a post-bind path chmod symlink race.
+    let std_listener = bind_unix_listener_0600(path)?;
+    std_listener.set_nonblocking(true)?;
+    let listener = UnixListener::from_std(std_listener)?;
+    let bound_meta = std::fs::symlink_metadata(path)?;
+    if !bound_meta.file_type().is_socket() || (bound_meta.permissions().mode() & 0o777) != 0o600 {
         drop(listener);
         let _ = std::fs::remove_file(path);
-        return Err(err);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "admin unix socket at {} did not bind with strict 0600 permissions",
+                path.display()
+            ),
+        ));
     }
     Ok((listener, format!("unix://{}", path.display())))
 }
@@ -567,6 +711,8 @@ mod tests {
             ));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).expect("create temp dir");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                .expect("set temp dir 0700");
             Self(path)
         }
     }
@@ -633,6 +779,15 @@ mod tests {
         let err = bind_admin_unix_socket(&dir.0.join("missing/admin.sock"))
             .expect_err("must reject missing parent");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        // Reject world-writable parent directory (e.g. /tmp-style 0777).
+        let world_dir = dir.0.join("world_writable");
+        fs::create_dir(&world_dir).unwrap();
+        fs::set_permissions(&world_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = bind_admin_unix_socket(&world_dir.join("admin.sock"))
+            .expect_err("must reject world-writable parent");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!world_dir.join("admin.sock").exists());
     }
 
     #[tokio::test]

@@ -128,11 +128,11 @@ fn write_ready_payload(
     Ok(())
 }
 
-fn spawn_lifecycle_stdin_watcher(shutdown_tx: watch::Sender<bool>) {
+fn spawn_lifecycle_stdin_watcher(shutdown_tx: watch::Sender<bool>) -> Result<(), String> {
     // Deliberately run on a detached OS thread reading blocking `std::io::stdin()`,
     // never `tokio::io::stdin()`, so Tokio runtime shutdown cannot stall and fd 0 is
     // never switched to `O_NONBLOCK`.
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("gateway-lifecycle-stdin".to_owned())
         .spawn(move || {
             let mut stdin = std::io::stdin();
@@ -158,7 +158,9 @@ fn spawn_lifecycle_stdin_watcher(shutdown_tx: watch::Sender<bool>) {
                     }
                 }
             }
-        });
+        })
+        .map(|_| ())
+        .map_err(|err| format!("failed to spawn lifecycle-stdin watcher thread: {err}"))
 }
 
 async fn run_serve(
@@ -241,25 +243,34 @@ async fn run_serve(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    if lifecycle_stdin {
-        spawn_lifecycle_stdin_watcher(shutdown_tx.clone());
+    if lifecycle_stdin && let Err(err) = spawn_lifecycle_stdin_watcher(shutdown_tx.clone()) {
+        drop(admin_listener);
+        if let Some(sock_path) = admin_unix_socket_path {
+            let _ = std::fs::remove_file(&sock_path);
+        }
+        return Err(err);
     }
+
+    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        Ok(sig) => sig,
+        Err(err) => {
+            drop(admin_listener);
+            if let Some(sock_path) = admin_unix_socket_path {
+                let _ = std::fs::remove_file(&sock_path);
+            }
+            return Err(format!("failed to register SIGTERM signal handler: {err}"));
+        }
+    };
 
     {
         let sig_tx = shutdown_tx.clone();
         tokio::spawn(async move {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
                     tracing::info!("received SIGINT; initiating graceful shutdown");
                 }
-                _ = async {
-                    match sigterm.as_mut() {
-                        Some(s) => { s.recv().await; }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
+                _ = sigterm.recv() => {
                     tracing::info!("received SIGTERM; initiating graceful shutdown");
                 }
             }

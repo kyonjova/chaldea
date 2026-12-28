@@ -10,8 +10,49 @@ use http::uri::{Authority, Scheme, Uri};
 pub const DEFAULT_BIND: &str = "0.0.0.0";
 pub const DEFAULT_PORT: u16 = 3001;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 33_554_432; // 32 MiB
+pub const DEFAULT_MAX_BUFFERED_BODY_BYTES: usize = 268_435_456; // 256 MiB
+pub const MIN_MAX_BUFFERED_BODY_BYTES: usize = 1_048_576; // 1 MiB
 pub const DEFAULT_REQUEST_RETENTION_DAYS: u32 = 30;
 pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 25;
+
+/// Validate `CHALDEA_GATEWAY_MODEL_PREFIX` so every catalog-advertised model ID can
+/// safely round-trip through `rewrite_model_path_id`.
+///
+/// Rules:
+/// - Empty string is allowed (disables model prefixing).
+/// - Must consist solely of printable ASCII (`0x20..=0x7E`) excluding backslash (`\`).
+/// - Must not start with `/`, contain empty internal segments (`//`), or contain `.`/`..` segments.
+/// - At most one trailing `/` is permitted.
+pub fn validate_model_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    if prefix
+        .bytes()
+        .any(|b| !(0x20..=0x7E).contains(&b) || b == b'\\')
+    {
+        return Err(
+            "model prefix must contain only printable ASCII characters and no backslashes"
+                .to_owned(),
+        );
+    }
+    if prefix.starts_with('/') {
+        return Err("model prefix must not start with '/'".to_owned());
+    }
+    let body = prefix.strip_suffix('/').unwrap_or(prefix);
+    if body.is_empty() || body.ends_with('/') {
+        return Err("model prefix must not be '/' or contain multiple trailing slashes".to_owned());
+    }
+    for seg in body.split('/') {
+        if seg.is_empty() {
+            return Err("model prefix must not contain empty path segments ('//')".to_owned());
+        }
+        if seg == "." || seg == ".." {
+            return Err("model prefix must not contain '.' or '..' path segments".to_owned());
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
@@ -66,7 +107,7 @@ impl UpstreamBaseUrl {
         }
         let uri: Uri = trimmed.parse().map_err(|err| ConfigError::InvalidEnv {
             key: "UPLINK_INFERENCE_URL",
-            message: format!("invalid URI '{trimmed}': {err}"),
+            message: format!("invalid URI: {err}"),
         })?;
         let scheme = uri
             .scheme()
@@ -88,6 +129,14 @@ impl UpstreamBaseUrl {
                 key: "UPLINK_INFERENCE_URL",
                 message: "URL must include a host".to_owned(),
             })?;
+        if authority.as_str().contains('@') {
+            return Err(ConfigError::InvalidEnv {
+                key: "UPLINK_INFERENCE_URL",
+                message:
+                    "base URL must not contain userinfo credentials; configure UPLINK_INFERENCE_KEY instead"
+                        .to_owned(),
+            });
+        }
         if uri.query().is_some() {
             return Err(ConfigError::InvalidEnv {
                 key: "UPLINK_INFERENCE_URL",
@@ -152,6 +201,7 @@ pub struct GatewayConfig {
     pub metrics_token: Option<String>,
     pub model_prefix: String,
     pub max_body_bytes: usize,
+    pub max_buffered_body_bytes: usize,
     pub request_retention_days: u32,
     pub shutdown_grace_secs: u64,
     pub admin_token: String,
@@ -175,6 +225,7 @@ impl fmt::Debug for GatewayConfig {
             )
             .field("model_prefix", &self.model_prefix)
             .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_buffered_body_bytes", &self.max_buffered_body_bytes)
             .field("request_retention_days", &self.request_retention_days)
             .field("shutdown_grace_secs", &self.shutdown_grace_secs)
             .field("admin_token", &"[REDACTED]")
@@ -282,6 +333,12 @@ impl GatewayConfig {
         )
         .map(|(_, v)| v)
         .unwrap_or_default();
+        if let Err(message) = validate_model_prefix(&model_prefix) {
+            return Err(ConfigError::InvalidEnv {
+                key: "CHALDEA_GATEWAY_MODEL_PREFIX",
+                message,
+            });
+        }
 
         let max_body_bytes = match lookup_trimmed(
             &get,
@@ -304,6 +361,32 @@ impl GatewayConfig {
                 parsed
             }
             None => DEFAULT_MAX_BODY_BYTES,
+        };
+
+        let max_buffered_body_bytes = match lookup_trimmed(
+            &get,
+            "CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES",
+            None,
+        ) {
+            Some((key, val)) => {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|err| ConfigError::InvalidEnv {
+                        key,
+                        message: format!("invalid byte limit '{val}': {err}"),
+                    })?;
+                let min_required = MIN_MAX_BUFFERED_BODY_BYTES.max(max_body_bytes);
+                if parsed < min_required {
+                    return Err(ConfigError::InvalidEnv {
+                        key,
+                        message: format!(
+                            "max buffered body bytes ({parsed}) must be at least {min_required} bytes (max of 1 MiB and max_body_bytes)"
+                        ),
+                    });
+                }
+                parsed
+            }
+            None => DEFAULT_MAX_BUFFERED_BODY_BYTES.max(max_body_bytes),
         };
 
         let request_retention_days = match lookup_trimmed(
@@ -353,6 +436,7 @@ impl GatewayConfig {
             metrics_token,
             model_prefix,
             max_body_bytes,
+            max_buffered_body_bytes,
             request_retention_days,
             shutdown_grace_secs,
             admin_token,
@@ -485,6 +569,7 @@ mod tests {
         assert_eq!(cfg.metrics_token.as_deref(), Some("metrics-tok"));
         assert_eq!(cfg.model_prefix, "spark/");
         assert_eq!(cfg.max_body_bytes, 1_048_576);
+        assert_eq!(cfg.max_buffered_body_bytes, DEFAULT_MAX_BUFFERED_BODY_BYTES);
         assert_eq!(cfg.request_retention_days, 14);
         assert_eq!(cfg.shutdown_grace_secs, DEFAULT_SHUTDOWN_GRACE_SECS);
         assert_eq!(
@@ -508,5 +593,116 @@ mod tests {
                 "/etc/ssl/explicit-ca.pem"
             )))
         );
+    }
+
+    #[test]
+    fn rejects_upstream_url_userinfo_without_leaking_credentials() {
+        for raw in [
+            "http://user:supersecret@192.0.2.10:7979/v1",
+            "https://tokenonly@198.51.100.5:7979",
+            "http://@192.0.2.10:7979",
+        ] {
+            let err = UpstreamBaseUrl::parse(raw).expect_err("must reject URL userinfo");
+            assert!(matches!(
+                err,
+                ConfigError::InvalidEnv {
+                    key: "UPLINK_INFERENCE_URL",
+                    ..
+                }
+            ));
+            let msg = err.to_string();
+            assert!(!msg.contains("supersecret"), "error must not leak password");
+            assert!(!msg.contains("tokenonly"), "error must not leak userinfo");
+        }
+    }
+
+    #[test]
+    fn validates_model_prefix_and_round_trips_catalog_to_retrieve_path() {
+        use crate::prefix::{apply_model_prefix, percent_encode_unreserved, rewrite_model_path_id};
+
+        for valid in ["", "spark/", "spark", "org/spark/", "team-1.prod/v2/"] {
+            let mut env = base_env();
+            env.insert("CHALDEA_GATEWAY_MODEL_PREFIX", valid);
+            let cfg = load(&env).expect("valid model prefix must load");
+            assert_eq!(cfg.model_prefix, valid);
+
+            let published = apply_model_prefix("Qwen/Qwen3-32B", &cfg.model_prefix);
+            let encoded = percent_encode_unreserved(&published);
+            let rw = rewrite_model_path_id(&encoded, &cfg.model_prefix)
+                .expect("published catalog model ID must round-trip through model retrieve");
+            assert_eq!(rw.stripped_model, "Qwen/Qwen3-32B");
+            assert_eq!(rw.client_sent_prefix, !valid.is_empty());
+        }
+
+        for invalid in [
+            "/",
+            "/spark/",
+            "spark//",
+            "a//b/",
+            ".",
+            "..",
+            "../spark/",
+            "./spark/",
+            "spark/../",
+            "spark/./",
+            "spark\\evil/",
+            "spark\x00/",
+            "spark\n/",
+            "spark\x7f/",
+            "spärk/",
+        ] {
+            let mut env = base_env();
+            env.insert("CHALDEA_GATEWAY_MODEL_PREFIX", invalid);
+            let err = load(&env).expect_err(&format!("must reject invalid prefix {invalid:?}"));
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::InvalidEnv {
+                        key: "CHALDEA_GATEWAY_MODEL_PREFIX",
+                        ..
+                    }
+                ),
+                "unexpected error for {invalid:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_max_buffered_body_bytes() {
+        // Default is 256 MiB.
+        let env = base_env();
+        let cfg = load(&env).unwrap();
+        assert_eq!(cfg.max_buffered_body_bytes, DEFAULT_MAX_BUFFERED_BODY_BYTES);
+
+        // Explicit valid value >= max(1 MiB, max_body_bytes).
+        let mut ok_env = base_env();
+        ok_env.insert("CHALDEA_GATEWAY_MAX_BODY_BYTES", "2097152");
+        ok_env.insert("CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES", "8388608");
+        let cfg_ok = load(&ok_env).unwrap();
+        assert_eq!(cfg_ok.max_buffered_body_bytes, 8_388_608);
+
+        // Below 1 MiB fails closed even if max_body_bytes is small.
+        let mut small_env = base_env();
+        small_env.insert("CHALDEA_GATEWAY_MAX_BODY_BYTES", "65536");
+        small_env.insert("CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES", "524288");
+        assert!(matches!(
+            load(&small_env),
+            Err(ConfigError::InvalidEnv {
+                key: "CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES",
+                ..
+            })
+        ));
+
+        // Below max_body_bytes fails closed.
+        let mut under_env = base_env();
+        under_env.insert("CHALDEA_GATEWAY_MAX_BODY_BYTES", "33554432");
+        under_env.insert("CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES", "16777216");
+        assert!(matches!(
+            load(&under_env),
+            Err(ConfigError::InvalidEnv {
+                key: "CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES",
+                ..
+            })
+        ));
     }
 }

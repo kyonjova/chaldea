@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -13,8 +13,8 @@ use std::time::Instant;
 use bytes::{Bytes, BytesMut};
 use chaldea_prism::grpc::{ContinuationRpc, GrpcFrameTap, TapFrameEvent};
 use chaldea_prism::proto::{
-    SessionServerEventKind, WireField, is_session_start_turn, parse_append_response,
-    parse_continuation_info, parse_session_server_event_kind, visit_wire_fields,
+    SessionServerEventKind, is_session_start_turn, parse_append_response,
+    parse_continuation_response, parse_session_server_event_kind,
 };
 use http::HeaderMap;
 use http_body::{Body as HttpBody, Frame};
@@ -29,6 +29,8 @@ use crate::store::{LogHandle, RequestLogEvent, now_unix_ms};
 
 /// Maximum buffered size for non-streaming JSON responses before spilling zero-copy (2 MiB).
 pub const MAX_JSON_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum buffered size for catalog JSON responses requiring prefix rewriting (16 MiB).
+pub const MAX_CATALOG_JSON_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum line length buffered by `SseTransformBody` before spilling raw (256 KiB).
 pub const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
 /// Maximum per-frame payload bytes accepted on streaming gRPC `Append` / `Session` requests (64 MiB).
@@ -89,6 +91,7 @@ pub struct RequestLogFinalizer {
     pub media_meta_json: Option<String>,
     pub logs: LogHandle,
     pub metrics: Arc<GatewayMetrics>,
+    pub completed: bool,
     pub emitted: bool,
 }
 
@@ -129,6 +132,7 @@ impl RequestLogFinalizer {
             media_meta_json: None,
             logs,
             metrics,
+            completed: false,
             emitted: false,
         }
     }
@@ -136,7 +140,13 @@ impl RequestLogFinalizer {
     pub fn fail(&mut self, status: u16, error_code: impl Into<String>) {
         self.status = status;
         self.error_code = Some(error_code.into());
+        self.completed = true;
         self.emit();
+    }
+
+    pub fn suppress_drop_emit(&mut self) {
+        self.completed = true;
+        self.emitted = true;
     }
 
     pub fn mark_ttft_if_unset(&mut self) {
@@ -150,6 +160,7 @@ impl RequestLogFinalizer {
         if self.emitted {
             return;
         }
+        self.completed = true;
         self.emitted = true;
         let ended_at_ms = now_unix_ms();
         let duration_ms =
@@ -199,6 +210,13 @@ impl RequestLogFinalizer {
 
 impl Drop for RequestLogFinalizer {
     fn drop(&mut self) {
+        if !self.emitted && !self.completed {
+            if (200..300).contains(&self.status) {
+                self.status = 499;
+            }
+            self.error_code
+                .get_or_insert_with(|| "client_disconnected".to_owned());
+        }
         self.emit();
     }
 }
@@ -228,15 +246,20 @@ fn emit_event_and_metrics(
 }
 
 /// Non-destructive bounded reader that buffers a response body up to `max_bytes`
-/// and spills into a zero-copy replay body if the stream exceeds `max_bytes`.
+/// (preserving any trailing HTTP trailers) and spills into a zero-copy replay body if
+/// the stream exceeds `max_bytes`.
 pub enum BufferedOrSpilled<B> {
-    Buffered(Bytes),
+    Buffered {
+        body: Bytes,
+        trailers: Option<HeaderMap>,
+    },
     Spilled(SpilledBody<B>),
 }
 
-/// Replays already-read prefix chunks verbatim before streaming the remainder of `rest`.
+/// Replays already-read prefix frames verbatim (both data and trailers) before streaming
+/// the remainder of `rest`.
 pub struct SpilledBody<B> {
-    prefix: VecDeque<Bytes>,
+    prefix: VecDeque<Frame<Bytes>>,
     rest: B,
 }
 
@@ -252,16 +275,17 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        if let Some(chunk) = this.prefix.pop_front() {
-            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        if let Some(frame) = this.prefix.pop_front() {
+            return Poll::Ready(Some(Ok(frame)));
         }
         Pin::new(&mut this.rest).poll_frame(cx)
     }
 }
 
 /// Read up to `max_bytes` from `body`. If the body ends within `max_bytes`, returns
-/// `Buffered(Bytes)`. If a frame would push the buffered total over `max_bytes`,
-/// returns `Spilled(SpilledBody)` without dropping or truncating a single byte.
+/// `Buffered { body, trailers }` preserving any HTTP trailers. If a frame would push
+/// the buffered total over `max_bytes`, returns `Spilled(SpilledBody)` without dropping
+/// or truncating a single byte or trailer frame.
 pub async fn read_bounded_or_spill<B>(
     mut body: B,
     max_bytes: usize,
@@ -270,36 +294,61 @@ where
     B: HttpBody<Data = Bytes> + Unpin,
 {
     let mut chunks: VecDeque<Bytes> = VecDeque::new();
+    let mut trailers: Option<HeaderMap> = None;
     let mut total: usize = 0;
 
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res?;
-        if let Ok(data) = frame.into_data() {
-            if data.is_empty() {
-                continue;
-            }
-            if total.saturating_add(data.len()) > max_bytes {
+        match frame.into_data() {
+            Ok(data) => {
+                if data.is_empty() {
+                    continue;
+                }
+                if total.saturating_add(data.len()) > max_bytes {
+                    let mut prefix: VecDeque<Frame<Bytes>> =
+                        chunks.into_iter().map(Frame::data).collect();
+                    if let Some(tr) = trailers.take() {
+                        prefix.push_back(Frame::trailers(tr));
+                    }
+                    prefix.push_back(Frame::data(data));
+                    return Ok(BufferedOrSpilled::Spilled(SpilledBody {
+                        prefix,
+                        rest: body,
+                    }));
+                }
+                total += data.len();
                 chunks.push_back(data);
-                return Ok(BufferedOrSpilled::Spilled(SpilledBody {
-                    prefix: chunks,
-                    rest: body,
-                }));
             }
-            total += data.len();
-            chunks.push_back(data);
+            Err(frame) => {
+                if let Ok(tr) = frame.into_trailers() {
+                    match trailers.as_mut() {
+                        Some(existing) => {
+                            for (k, v) in tr {
+                                if let Some(name) = k {
+                                    existing.append(name, v);
+                                }
+                            }
+                        }
+                        None => trailers = Some(tr),
+                    }
+                }
+            }
         }
     }
 
-    if chunks.len() == 1 {
-        return Ok(BufferedOrSpilled::Buffered(
-            chunks.pop_front().unwrap_or_default(),
-        ));
-    }
-    let mut merged = BytesMut::with_capacity(total);
-    for c in chunks {
-        merged.extend_from_slice(&c);
-    }
-    Ok(BufferedOrSpilled::Buffered(merged.freeze()))
+    let body_bytes = if chunks.len() == 1 {
+        chunks.pop_front().unwrap_or_default()
+    } else {
+        let mut merged = BytesMut::with_capacity(total);
+        for c in chunks {
+            merged.extend_from_slice(&c);
+        }
+        merged.freeze()
+    };
+    Ok(BufferedOrSpilled::Buffered {
+        body: body_bytes,
+        trailers,
+    })
 }
 
 /// Zero-copy passthrough response body wrapper with byte accounting and RAII finalization.
@@ -401,25 +450,31 @@ struct OpenAiUsageWire {
     completion_tokens_details: Option<TokenDetailsWire>,
 }
 
+fn clamp_non_neg_token(v: Option<i64>) -> Option<i64> {
+    v.map(|n| n.max(0))
+}
+
 impl OpenAiUsageWire {
     fn into_extracted(self) -> ExtractedUsage {
-        let total =
-            self.total_tokens
-                .or_else(|| match (self.prompt_tokens, self.completion_tokens) {
-                    (Some(p), Some(c)) => Some(p + c),
-                    (Some(p), None) => Some(p),
-                    _ => None,
-                });
-        let cached = self
-            .prompt_tokens_details
-            .and_then(|d| d.cached_tokens)
-            .or(self.prompt_cache_hit_tokens);
-        let reasoning = self
-            .completion_tokens_details
-            .and_then(|d| d.reasoning_tokens);
+        let prompt = clamp_non_neg_token(self.prompt_tokens);
+        let completion = clamp_non_neg_token(self.completion_tokens);
+        let total = clamp_non_neg_token(self.total_tokens).or_else(|| match (prompt, completion) {
+            (Some(p), Some(c)) => Some(p.saturating_add(c)),
+            (Some(p), None) => Some(p),
+            _ => None,
+        });
+        let cached = clamp_non_neg_token(
+            self.prompt_tokens_details
+                .and_then(|d| d.cached_tokens)
+                .or(self.prompt_cache_hit_tokens),
+        );
+        let reasoning = clamp_non_neg_token(
+            self.completion_tokens_details
+                .and_then(|d| d.reasoning_tokens),
+        );
         ExtractedUsage {
-            prompt_tokens: self.prompt_tokens,
-            completion_tokens: self.completion_tokens,
+            prompt_tokens: prompt,
+            completion_tokens: completion,
             total_tokens: total,
             cached_tokens: cached,
             reasoning_tokens: reasoning,
@@ -455,18 +510,22 @@ struct ResponsesUsageWire {
 
 impl ResponsesUsageWire {
     fn into_extracted(self) -> ExtractedUsage {
-        let total = self
-            .total_tokens
-            .or_else(|| match (self.input_tokens, self.output_tokens) {
-                (Some(i), Some(o)) => Some(i + o),
-                _ => None,
-            });
+        let prompt = clamp_non_neg_token(self.input_tokens);
+        let completion = clamp_non_neg_token(self.output_tokens);
+        let total = clamp_non_neg_token(self.total_tokens).or_else(|| match (prompt, completion) {
+            (Some(i), Some(o)) => Some(i.saturating_add(o)),
+            _ => None,
+        });
         ExtractedUsage {
-            prompt_tokens: self.input_tokens,
-            completion_tokens: self.output_tokens,
+            prompt_tokens: prompt,
+            completion_tokens: completion,
             total_tokens: total,
-            cached_tokens: self.input_tokens_details.and_then(|d| d.cached_tokens),
-            reasoning_tokens: self.output_tokens_details.and_then(|d| d.reasoning_tokens),
+            cached_tokens: clamp_non_neg_token(
+                self.input_tokens_details.and_then(|d| d.cached_tokens),
+            ),
+            reasoning_tokens: clamp_non_neg_token(
+                self.output_tokens_details.and_then(|d| d.reasoning_tokens),
+            ),
         }
     }
 }
@@ -637,23 +696,26 @@ pub fn extract_json_usage_and_model(
 }
 
 fn extract_responses_usage_obj(usage_obj: &Map<String, Value>) -> ExtractedUsage {
-    let input = usage_obj.get("input_tokens").and_then(Value::as_i64);
-    let output = usage_obj.get("output_tokens").and_then(Value::as_i64);
-    let total = usage_obj
-        .get("total_tokens")
-        .and_then(Value::as_i64)
-        .or_else(|| match (input, output) {
-            (Some(i), Some(o)) => Some(i + o),
+    let input = clamp_non_neg_token(usage_obj.get("input_tokens").and_then(Value::as_i64));
+    let output = clamp_non_neg_token(usage_obj.get("output_tokens").and_then(Value::as_i64));
+    let total = clamp_non_neg_token(usage_obj.get("total_tokens").and_then(Value::as_i64)).or_else(
+        || match (input, output) {
+            (Some(i), Some(o)) => Some(i.saturating_add(o)),
             _ => None,
-        });
-    let cached = usage_obj
-        .get("input_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_i64);
-    let reasoning = usage_obj
-        .get("output_tokens_details")
-        .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(Value::as_i64);
+        },
+    );
+    let cached = clamp_non_neg_token(
+        usage_obj
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_i64),
+    );
+    let reasoning = clamp_non_neg_token(
+        usage_obj
+            .get("output_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(Value::as_i64),
+    );
     ExtractedUsage {
         prompt_tokens: input,
         completion_tokens: output,
@@ -664,29 +726,33 @@ fn extract_responses_usage_obj(usage_obj: &Map<String, Value>) -> ExtractedUsage
 }
 
 fn extract_openai_usage_obj(usage_obj: &Map<String, Value>) -> ExtractedUsage {
-    let prompt = usage_obj.get("prompt_tokens").and_then(Value::as_i64);
-    let completion = usage_obj.get("completion_tokens").and_then(Value::as_i64);
-    let total = usage_obj
-        .get("total_tokens")
-        .and_then(Value::as_i64)
-        .or_else(|| match (prompt, completion) {
-            (Some(p), Some(c)) => Some(p + c),
+    let prompt = clamp_non_neg_token(usage_obj.get("prompt_tokens").and_then(Value::as_i64));
+    let completion =
+        clamp_non_neg_token(usage_obj.get("completion_tokens").and_then(Value::as_i64));
+    let total = clamp_non_neg_token(usage_obj.get("total_tokens").and_then(Value::as_i64)).or_else(
+        || match (prompt, completion) {
+            (Some(p), Some(c)) => Some(p.saturating_add(c)),
             (Some(p), None) => Some(p),
             _ => None,
-        });
-    let cached = usage_obj
-        .get("prompt_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            usage_obj
-                .get("prompt_cache_hit_tokens")
-                .and_then(Value::as_i64)
-        });
-    let reasoning = usage_obj
-        .get("completion_tokens_details")
-        .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(Value::as_i64);
+        },
+    );
+    let cached = clamp_non_neg_token(
+        usage_obj
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                usage_obj
+                    .get("prompt_cache_hit_tokens")
+                    .and_then(Value::as_i64)
+            }),
+    );
+    let reasoning = clamp_non_neg_token(
+        usage_obj
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(Value::as_i64),
+    );
     ExtractedUsage {
         prompt_tokens: prompt,
         completion_tokens: completion,
@@ -726,24 +792,24 @@ impl AnthropicUsageAcc {
         output: Option<i64>,
     ) {
         if let Some(v) = input {
-            self.input_tokens = v;
+            self.input_tokens = v.max(0);
             self.saw_prompt = true;
             self.saw_any = true;
         }
         if let Some(v) = cache_read {
-            self.cache_read_input_tokens = v;
+            self.cache_read_input_tokens = v.max(0);
             self.saw_cache_read = true;
             self.saw_prompt = true;
             self.saw_any = true;
         }
         if let Some(v) = cache_creation {
-            self.cache_creation_input_tokens = v;
+            self.cache_creation_input_tokens = v.max(0);
             self.saw_prompt = true;
             self.saw_any = true;
         }
         // Anthropic message_delta.usage.output_tokens is cumulative: always OVERWRITE, never sum!
         if let Some(v) = output {
-            self.output_tokens = Some(v);
+            self.output_tokens = Some(v.max(0));
             self.saw_any = true;
         }
     }
@@ -772,11 +838,13 @@ impl AnthropicUsageAcc {
             return ExtractedUsage::default();
         }
         let prompt = self.saw_prompt.then_some(
-            self.input_tokens + self.cache_read_input_tokens + self.cache_creation_input_tokens,
+            self.input_tokens
+                .saturating_add(self.cache_read_input_tokens)
+                .saturating_add(self.cache_creation_input_tokens),
         );
         let completion = self.output_tokens;
         let total = match (prompt, completion) {
-            (Some(p), Some(c)) => Some(p + c),
+            (Some(p), Some(c)) => Some(p.saturating_add(c)),
             (Some(p), None) => Some(p),
             (None, Some(c)) => Some(c),
             (None, None) => None,
@@ -832,6 +900,7 @@ pub struct SseTransformBody<B> {
     line_buf: Vec<u8>,
     out_buf: BytesMut,
     spilling_line: bool,
+    pending_cr: bool,
     swallow_next_blank: bool,
     pending_trailers: Option<HeaderMap>,
     upstream_done: bool,
@@ -859,6 +928,7 @@ impl<B> SseTransformBody<B> {
             line_buf: Vec::with_capacity(4096),
             out_buf: BytesMut::with_capacity(4096),
             spilling_line: false,
+            pending_cr: false,
             swallow_next_blank: false,
             pending_trailers: None,
             upstream_done: false,
@@ -868,13 +938,67 @@ impl<B> SseTransformBody<B> {
         }
     }
 
+    fn process_buffered_line(&mut self) {
+        let mut line = std::mem::take(&mut self.line_buf);
+        self.process_complete_line(&line);
+        line.clear();
+        if line.capacity() > 64 * 1024 {
+            line.shrink_to(4096);
+        }
+        self.line_buf = line;
+    }
+
     fn process_chunk(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
-            if self.spilling_line {
-                if let Some(nl) = data.iter().position(|&b| b == b'\n') {
-                    self.out_buf.extend_from_slice(&data[..=nl]);
+            if self.pending_cr {
+                self.pending_cr = false;
+                if self.spilling_line {
                     self.spilling_line = false;
-                    data = &data[nl + 1..];
+                    if data[0] == b'\n' {
+                        self.out_buf.extend_from_slice(b"\n");
+                        data = &data[1..];
+                    }
+                    continue;
+                }
+                if data[0] == b'\n' {
+                    if self.line_buf.len().saturating_add(1) > MAX_SSE_LINE_BYTES {
+                        self.out_buf.extend_from_slice(&self.line_buf);
+                        self.out_buf.extend_from_slice(b"\n");
+                        self.line_buf.clear();
+                        self.swallow_next_blank = false;
+                        self.finalizer.metrics.inc_parse_fallbacks();
+                    } else {
+                        self.line_buf.push(b'\n');
+                        self.process_buffered_line();
+                    }
+                    data = &data[1..];
+                    continue;
+                }
+                // Previous trailing `\r` was a lone CR line terminator.
+                self.process_buffered_line();
+                continue;
+            }
+
+            if self.spilling_line {
+                if let Some(pos) = data.iter().position(|&b| b == b'\r' || b == b'\n') {
+                    if data[pos] == b'\n' {
+                        self.out_buf.extend_from_slice(&data[..=pos]);
+                        self.spilling_line = false;
+                        data = &data[pos + 1..];
+                    } else if pos + 1 < data.len() {
+                        let end = if data[pos + 1] == b'\n' {
+                            pos + 2
+                        } else {
+                            pos + 1
+                        };
+                        self.out_buf.extend_from_slice(&data[..end]);
+                        self.spilling_line = false;
+                        data = &data[end..];
+                    } else {
+                        self.out_buf.extend_from_slice(&data[..=pos]);
+                        self.pending_cr = true;
+                        return;
+                    }
                 } else {
                     self.out_buf.extend_from_slice(data);
                     return;
@@ -882,9 +1006,40 @@ impl<B> SseTransformBody<B> {
                 continue;
             }
 
-            if let Some(nl) = data.iter().position(|&b| b == b'\n') {
-                let seg = &data[..=nl];
-                if self.line_buf.len().saturating_add(seg.len()) > MAX_SSE_LINE_BYTES {
+            if let Some(pos) = data.iter().position(|&b| b == b'\r' || b == b'\n') {
+                if data[pos] == b'\r' && pos + 1 == data.len() {
+                    // Trailing `\r` at chunk boundary: wait for next byte (or EOF) to
+                    // distinguish `\r\n` from lone `\r` without altering original EOL bytes.
+                    if self.line_buf.len().saturating_add(data.len()) > MAX_SSE_LINE_BYTES {
+                        self.out_buf.extend_from_slice(&self.line_buf);
+                        self.out_buf.extend_from_slice(data);
+                        self.line_buf.clear();
+                        self.spilling_line = true;
+                        self.pending_cr = true;
+                        self.swallow_next_blank = false;
+                        self.finalizer.metrics.inc_parse_fallbacks();
+                    } else {
+                        self.line_buf.extend_from_slice(data);
+                        self.pending_cr = true;
+                    }
+                    return;
+                }
+
+                let end = if data[pos] == b'\r' && data[pos + 1] == b'\n' {
+                    pos + 2
+                } else {
+                    pos + 1
+                };
+                let seg = &data[..end];
+                if self.line_buf.is_empty() {
+                    if seg.len() > MAX_SSE_LINE_BYTES {
+                        self.out_buf.extend_from_slice(seg);
+                        self.swallow_next_blank = false;
+                        self.finalizer.metrics.inc_parse_fallbacks();
+                    } else {
+                        self.process_complete_line(seg);
+                    }
+                } else if self.line_buf.len().saturating_add(seg.len()) > MAX_SSE_LINE_BYTES {
                     self.out_buf.extend_from_slice(&self.line_buf);
                     self.out_buf.extend_from_slice(seg);
                     self.line_buf.clear();
@@ -892,10 +1047,9 @@ impl<B> SseTransformBody<B> {
                     self.finalizer.metrics.inc_parse_fallbacks();
                 } else {
                     self.line_buf.extend_from_slice(seg);
-                    let line = std::mem::take(&mut self.line_buf);
-                    self.process_complete_line(&line);
+                    self.process_buffered_line();
                 }
-                data = &data[nl + 1..];
+                data = &data[end..];
             } else {
                 if self.line_buf.len().saturating_add(data.len()) > MAX_SSE_LINE_BYTES {
                     self.out_buf.extend_from_slice(&self.line_buf);
@@ -913,9 +1067,9 @@ impl<B> SseTransformBody<B> {
     }
 
     fn flush_trailing_line(&mut self) {
+        self.pending_cr = false;
         if !self.line_buf.is_empty() {
-            let line = std::mem::take(&mut self.line_buf);
-            self.process_complete_line(&line);
+            self.process_buffered_line();
         }
     }
 
@@ -924,6 +1078,8 @@ impl<B> SseTransformBody<B> {
             (s, b"\r\n")
         } else if let Some(s) = raw_line.strip_suffix(b"\n") {
             (s, b"\n")
+        } else if let Some(s) = raw_line.strip_suffix(b"\r") {
+            (s, b"\r")
         } else {
             (raw_line, b"")
         };
@@ -1240,35 +1396,91 @@ where
     }
 }
 
+#[derive(Debug, Default)]
+struct TurnState {
+    active: bool,
+    started: Option<(i64, Instant)>,
+    generation: u64,
+    turn_bytes_in: VecDeque<u64>,
+}
+
 /// Shared state between `GrpcRequestTapBody` and `GrpcTapBody` for streaming RPCs.
 pub struct GrpcStreamShared {
     pub bytes_in: AtomicU64,
-    pub turn_in_progress: AtomicBool,
-    pub turn_started: Mutex<Option<(i64, Instant)>>,
+    turn: Mutex<TurnState>,
 }
 
 impl GrpcStreamShared {
     pub fn new(initial_bytes_in: u64) -> Self {
         Self {
             bytes_in: AtomicU64::new(initial_bytes_in),
-            turn_in_progress: AtomicBool::new(false),
-            turn_started: Mutex::new(None),
+            turn: Mutex::new(TurnState::default()),
         }
     }
 
-    pub fn mark_turn_started(&self) {
-        self.turn_in_progress.store(true, Ordering::Release);
-        let mut guard = self.turn_started.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some((now_unix_ms(), Instant::now()));
+    pub fn mark_turn_started(&self) -> u64 {
+        let mut guard = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.active {
+            guard.active = true;
+            guard.generation = guard.generation.saturating_add(1);
+            guard.started = Some((now_unix_ms(), Instant::now()));
+        } else if guard.started.is_none() {
+            guard.started = Some((now_unix_ms(), Instant::now()));
+        }
+        guard.generation
+    }
+
+    pub fn record_session_request_frame(&self, is_start_turn: bool, wire_bytes: u64) {
+        let mut guard = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        if is_start_turn {
+            if !guard.active {
+                guard.active = true;
+                guard.generation = guard.generation.saturating_add(1);
+                guard.started = Some((now_unix_ms(), Instant::now()));
+            }
+            guard.turn_bytes_in.push_back(wire_bytes);
+        } else if let Some(last) = guard.turn_bytes_in.back_mut() {
+            *last = last.saturating_add(wire_bytes);
+        } else {
+            guard.turn_bytes_in.push_back(wire_bytes);
         }
     }
 
-    pub fn take_turn_started(&self) -> Option<(i64, Instant)> {
-        self.turn_started
+    /// Atomically complete the active turn, returning its start timestamp and any
+    /// per-turn request byte count attributed via `record_session_request_frame`.
+    pub fn complete_turn(&self) -> (Option<(i64, Instant)>, Option<u64>) {
+        let mut guard = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active = false;
+        let started = guard.started.take();
+        let bytes_in = guard.turn_bytes_in.pop_front();
+        (started, bytes_in)
+    }
+
+    pub fn is_turn_active(&self) -> bool {
+        self.turn.lock().unwrap_or_else(|e| e.into_inner()).active
+    }
+
+    pub fn turn_started_instant(&self) -> Option<Instant> {
+        self.turn
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
+            .started
+            .map(|(_, inst)| inst)
+    }
+
+    pub fn turn_started_ms(&self) -> Option<i64> {
+        self.turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .started
+            .map(|(ts, _)| ts)
+    }
+
+    pub fn turn_generation(&self) -> u64 {
+        self.turn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
     }
 }
 
@@ -1289,7 +1501,7 @@ impl<B> GrpcRequestTapBody<B> {
             inner,
             rpc,
             shared,
-            tap: GrpcFrameTap::new(),
+            tap: GrpcFrameTap::with_max_frame_bytes(MAX_GRPC_FRAME_BYTES),
         }
     }
 }
@@ -1320,12 +1532,23 @@ where
                         }
                         match ev {
                             TapFrameEvent::Uncompressed(msg) => {
-                                if rpc == ContinuationRpc::Session && is_session_start_turn(msg) {
-                                    shared.mark_turn_started();
+                                if rpc == ContinuationRpc::Session {
+                                    let wire_bytes = 5u64.saturating_add(msg.len() as u64);
+                                    shared.record_session_request_frame(
+                                        is_session_start_turn(msg),
+                                        wire_bytes,
+                                    );
                                 }
                             }
-                            TapFrameEvent::SkippedOversized { len }
-                            | TapFrameEvent::SkippedCompressed { len } => {
+                            TapFrameEvent::SkippedOversized { len } => {
+                                frame_err = Some(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!(
+                                        "gRPC request frame exceeds limit ({len} > {MAX_GRPC_FRAME_BYTES} bytes)"
+                                    ),
+                                ));
+                            }
+                            TapFrameEvent::SkippedCompressed { len } => {
                                 if len > MAX_GRPC_FRAME_BYTES {
                                     frame_err = Some(std::io::Error::new(
                                         std::io::ErrorKind::InvalidData,
@@ -1333,6 +1556,11 @@ where
                                             "gRPC request frame exceeds limit ({len} > {MAX_GRPC_FRAME_BYTES} bytes)"
                                         ),
                                     ));
+                                } else if rpc == ContinuationRpc::Session {
+                                    shared.record_session_request_frame(
+                                        false,
+                                        5u64.saturating_add(len as u64),
+                                    );
                                 }
                             }
                             TapFrameEvent::MalformedCompressionFlag(flag) => {
@@ -1361,24 +1589,14 @@ where
 }
 
 /// Extract `model_id` from a direct `ContinuationInfo` payload or a wrapped
-/// response carrying `ContinuationInfo` in field 1.
+/// response carrying `ContinuationInfo` in field 1 using `chaldea-prism`.
 fn extract_continuation_model_id(msg: &[u8]) -> Option<String> {
-    if let Some(info) = parse_continuation_info(msg)
-        && !info.model_id.is_empty()
-    {
-        return Some(info.model_id);
-    }
-    let mut nested: Option<String> = None;
-    let ok = visit_wire_fields(msg, |field_num, field| {
-        if field_num == 1
-            && let WireField::Len(sub) = field
-            && let Some(info) = parse_continuation_info(sub)
-            && !info.model_id.is_empty()
-        {
-            nested = Some(info.model_id);
-        }
-    });
-    ok.then_some(nested).flatten()
+    parse_continuation_response(msg).and_then(|meta| meta.model_id)
+}
+
+enum SessionFrameItem {
+    Event(SessionServerEventKind, u64),
+    Unparsed(u64),
 }
 
 /// Zero-copy gRPC response body tap for `flare.continuations.v1.ContinuationService`.
@@ -1394,6 +1612,7 @@ pub struct GrpcTapBody<B> {
     saw_grpc_status: Option<String>,
     turn_idx: u64,
     turn_bytes_out: u64,
+    attributed_bytes_out: u64,
     turn_ttft_ms: Option<i64>,
     finalizer: RequestLogFinalizer,
     finalized: bool,
@@ -1412,11 +1631,12 @@ impl<B> GrpcTapBody<B> {
         Self {
             upstream,
             rpc,
-            tap: GrpcFrameTap::new(),
+            tap: GrpcFrameTap::with_max_frame_bytes(MAX_GRPC_FRAME_BYTES),
             shared,
             saw_grpc_status: initial_grpc_status,
             turn_idx: 0,
             turn_bytes_out: 0,
+            attributed_bytes_out: 0,
             turn_ttft_ms: None,
             finalizer,
             finalized: false,
@@ -1434,7 +1654,8 @@ impl<B> GrpcTapBody<B> {
         proto_elapsed_ms: Option<i64>,
     ) {
         let ended_at_ms = now_unix_ms();
-        let (started_at_ms, elapsed_local) = match self.shared.take_turn_started() {
+        let (started_opt, turn_bytes_in_opt) = self.shared.complete_turn();
+        let (started_at_ms, elapsed_local) = match started_opt {
             Some((ts, inst)) => (
                 ts,
                 i64::try_from(inst.elapsed().as_millis()).unwrap_or(i64::MAX),
@@ -1449,6 +1670,23 @@ impl<B> GrpcTapBody<B> {
         let ttft_ms = proto_ttft_ms.filter(|&v| v > 0).or(self.turn_ttft_ms);
         let req_id = format!("{}:t{}", self.finalizer.request_id, self.turn_idx);
         self.turn_idx += 1;
+
+        let bytes_in = match turn_bytes_in_opt {
+            Some(n) => {
+                // Keep shared.bytes_in drained in lockstep if no other counter consumes it.
+                let mut cur = self.shared.bytes_in.load(Ordering::Acquire);
+                while let Err(next) = self.shared.bytes_in.compare_exchange_weak(
+                    cur,
+                    cur.saturating_sub(n),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    cur = next;
+                }
+                n
+            }
+            None => self.shared.bytes_in.swap(0, Ordering::AcqRel),
+        };
 
         let ev = RequestLogEvent {
             request_id: req_id,
@@ -1479,14 +1717,13 @@ impl<B> GrpcTapBody<B> {
             total_tokens: usage.total_tokens,
             cached_tokens: usage.cached_tokens,
             reasoning_tokens: usage.reasoning_tokens,
-            bytes_in: self.shared.bytes_in.swap(0, Ordering::AcqRel),
+            bytes_in,
             bytes_out: self.turn_bytes_out,
             media_kind: None,
             media_meta_json: None,
         };
         self.turn_bytes_out = 0;
         self.turn_ttft_ms = None;
-        self.shared.turn_in_progress.store(false, Ordering::Release);
         emit_event_and_metrics(
             &self.finalizer.logs,
             &self.finalizer.metrics,
@@ -1499,49 +1736,56 @@ impl<B> GrpcTapBody<B> {
 
     fn handle_response_chunk(&mut self, data: &[u8]) {
         self.finalizer.bytes_out = self.finalizer.bytes_out.saturating_add(data.len() as u64);
-        self.turn_bytes_out = self.turn_bytes_out.saturating_add(data.len() as u64);
 
-        let mut session_events: Vec<SessionServerEventKind> = Vec::new();
+        let mut session_events: Vec<SessionFrameItem> = Vec::new();
         let mut parse_fallback = false;
         let mut append_update: Option<(Option<String>, ExtractedUsage)> = None;
         let mut cont_model: Option<String> = None;
 
         let rpc = self.rpc;
         self.tap.feed(data, |ev| match ev {
-            TapFrameEvent::Uncompressed(msg) => match rpc {
-                ContinuationRpc::Append => {
-                    if let Some(resp) = parse_append_response(msg) {
-                        let model = resp
-                            .continuation
-                            .map(|c| c.model_id)
-                            .filter(|m| !m.is_empty());
-                        let prompt = i64::try_from(resp.prompt_tokens).unwrap_or(i64::MAX);
-                        let reused = i64::try_from(resp.reused_tokens).unwrap_or(i64::MAX);
-                        append_update = Some((
-                            model,
-                            ExtractedUsage {
-                                prompt_tokens: Some(prompt),
-                                completion_tokens: Some(0),
-                                total_tokens: Some(prompt),
-                                cached_tokens: Some(reused),
-                                reasoning_tokens: None,
-                            },
-                        ));
-                    } else {
-                        parse_fallback = true;
+            TapFrameEvent::Uncompressed(msg) => {
+                let wire_bytes = 5u64.saturating_add(msg.len() as u64);
+                match rpc {
+                    ContinuationRpc::Append => {
+                        if let Some(resp) = parse_append_response(msg) {
+                            let model = resp
+                                .continuation
+                                .map(|c| c.model_id)
+                                .filter(|m| !m.is_empty());
+                            let prompt = i64::try_from(resp.prompt_tokens).unwrap_or(i64::MAX);
+                            let reused = i64::try_from(resp.reused_tokens).unwrap_or(i64::MAX);
+                            append_update = Some((
+                                model,
+                                ExtractedUsage {
+                                    prompt_tokens: Some(prompt),
+                                    completion_tokens: Some(0),
+                                    total_tokens: Some(prompt),
+                                    cached_tokens: Some(reused),
+                                    reasoning_tokens: None,
+                                },
+                            ));
+                        } else {
+                            parse_fallback = true;
+                        }
                     }
-                }
-                ContinuationRpc::CreateContinuation | ContinuationRpc::GetContinuation => {
-                    if let Some(model) = extract_continuation_model_id(msg) {
-                        cont_model = Some(model);
+                    ContinuationRpc::CreateContinuation | ContinuationRpc::GetContinuation => {
+                        if let Some(model) = extract_continuation_model_id(msg) {
+                            cont_model = Some(model);
+                        }
                     }
+                    ContinuationRpc::Session => match parse_session_server_event_kind(msg) {
+                        Some(kind) => {
+                            session_events.push(SessionFrameItem::Event(kind, wire_bytes));
+                        }
+                        None => {
+                            parse_fallback = true;
+                            session_events.push(SessionFrameItem::Unparsed(wire_bytes));
+                        }
+                    },
+                    ContinuationRpc::GetCapabilities | ContinuationRpc::DeleteContinuation => {}
                 }
-                ContinuationRpc::Session => match parse_session_server_event_kind(msg) {
-                    Some(kind) => session_events.push(kind),
-                    None => parse_fallback = true,
-                },
-                ContinuationRpc::GetCapabilities | ContinuationRpc::DeleteContinuation => {}
-            },
+            }
             TapFrameEvent::SkippedCompressed { .. }
             | TapFrameEvent::SkippedOversized { .. }
             | TapFrameEvent::MalformedCompressionFlag(_) => {
@@ -1563,73 +1807,85 @@ impl<B> GrpcTapBody<B> {
         }
 
         // Apply SessionServerEvent transitions strictly in wire order so coalesced HTTP/2
-        // DATA frames (e.g. [Turn 1 Completed, Turn 2 Started]) never reorder state resets.
-        for kind in session_events {
-            match kind {
-                SessionServerEventKind::Started => {
-                    self.shared.mark_turn_started();
+        // DATA frames (e.g. [Turn 1 Completed, Turn 2 Started]) attribute bytes accurately
+        // per decoded frame and never reorder state resets.
+        for item in session_events {
+            match item {
+                SessionFrameItem::Unparsed(wire_bytes) => {
+                    self.turn_bytes_out = self.turn_bytes_out.saturating_add(wire_bytes);
+                    self.attributed_bytes_out =
+                        self.attributed_bytes_out.saturating_add(wire_bytes);
                 }
-                SessionServerEventKind::TextDelta
-                | SessionServerEventKind::ReasoningDelta
-                | SessionServerEventKind::ToolCallDelta => {
-                    if self.turn_ttft_ms.is_none() {
-                        let started = self
-                            .shared
-                            .turn_started
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .map(|(_, inst)| inst)
-                            .unwrap_or(self.finalizer.started_instant);
-                        self.turn_ttft_ms =
-                            Some(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
+                SessionFrameItem::Event(kind, wire_bytes) => {
+                    self.turn_bytes_out = self.turn_bytes_out.saturating_add(wire_bytes);
+                    self.attributed_bytes_out =
+                        self.attributed_bytes_out.saturating_add(wire_bytes);
+                    match kind {
+                        SessionServerEventKind::Started => {
+                            self.shared.mark_turn_started();
+                        }
+                        SessionServerEventKind::TextDelta
+                        | SessionServerEventKind::ReasoningDelta
+                        | SessionServerEventKind::ToolCallDelta => {
+                            if self.turn_ttft_ms.is_none() {
+                                let started = self
+                                    .shared
+                                    .turn_started_instant()
+                                    .unwrap_or(self.finalizer.started_instant);
+                                self.turn_ttft_ms = Some(
+                                    i64::try_from(started.elapsed().as_millis())
+                                        .unwrap_or(i64::MAX),
+                                );
+                            }
+                        }
+                        SessionServerEventKind::Completed(tc) => {
+                            let model = tc
+                                .continuation
+                                .map(|c| c.model_id)
+                                .filter(|m| !m.is_empty());
+                            if let Some(ref m) = model {
+                                self.finalizer.served_model = Some(m.clone());
+                            }
+                            let prompt = i64::try_from(tc.prompt_tokens).unwrap_or(i64::MAX);
+                            let reused = i64::try_from(tc.reused_tokens).unwrap_or(i64::MAX);
+                            let output = i64::try_from(tc.output_tokens).unwrap_or(i64::MAX);
+                            let usage = ExtractedUsage {
+                                prompt_tokens: Some(prompt),
+                                completion_tokens: Some(output),
+                                total_tokens: Some(prompt.saturating_add(output)),
+                                cached_tokens: Some(reused),
+                                reasoning_tokens: None,
+                            };
+                            self.emit_session_turn_row(
+                                200,
+                                None,
+                                model,
+                                usage,
+                                Some(i64::try_from(tc.ttft_ms).unwrap_or(i64::MAX)),
+                                Some(i64::try_from(tc.elapsed_ms).unwrap_or(i64::MAX)),
+                            );
+                        }
+                        SessionServerEventKind::Error(detail) => {
+                            let code = detail
+                                .map(|d| {
+                                    d.chars()
+                                        .take(MAX_SESSION_ERROR_DETAIL_CHARS)
+                                        .collect::<String>()
+                                })
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "session_turn_error".to_owned());
+                            self.emit_session_turn_row(
+                                self.finalizer.status,
+                                Some(code),
+                                None,
+                                ExtractedUsage::default(),
+                                None,
+                                None,
+                            );
+                        }
+                        SessionServerEventKind::Unknown => {}
                     }
                 }
-                SessionServerEventKind::Completed(tc) => {
-                    let model = tc
-                        .continuation
-                        .map(|c| c.model_id)
-                        .filter(|m| !m.is_empty());
-                    if let Some(ref m) = model {
-                        self.finalizer.served_model = Some(m.clone());
-                    }
-                    let prompt = i64::try_from(tc.prompt_tokens).unwrap_or(i64::MAX);
-                    let reused = i64::try_from(tc.reused_tokens).unwrap_or(i64::MAX);
-                    let output = i64::try_from(tc.output_tokens).unwrap_or(i64::MAX);
-                    let usage = ExtractedUsage {
-                        prompt_tokens: Some(prompt),
-                        completion_tokens: Some(output),
-                        total_tokens: Some(prompt.saturating_add(output)),
-                        cached_tokens: Some(reused),
-                        reasoning_tokens: None,
-                    };
-                    self.emit_session_turn_row(
-                        200,
-                        None,
-                        model,
-                        usage,
-                        Some(i64::try_from(tc.ttft_ms).unwrap_or(i64::MAX)),
-                        Some(i64::try_from(tc.elapsed_ms).unwrap_or(i64::MAX)),
-                    );
-                }
-                SessionServerEventKind::Error(detail) => {
-                    let code = detail
-                        .map(|d| {
-                            d.chars()
-                                .take(MAX_SESSION_ERROR_DETAIL_CHARS)
-                                .collect::<String>()
-                        })
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "session_turn_error".to_owned());
-                    self.emit_session_turn_row(
-                        self.finalizer.status,
-                        Some(code),
-                        None,
-                        ExtractedUsage::default(),
-                        None,
-                        None,
-                    );
-                }
-                SessionServerEventKind::Unknown => {}
             }
         }
     }
@@ -1648,8 +1904,14 @@ impl<B> GrpcTapBody<B> {
         };
 
         if self.rpc == ContinuationRpc::Session {
-            let in_progress = self.shared.turn_in_progress.load(Ordering::Acquire);
-            if in_progress || (self.turn_idx == 0 && !grpc_ok) {
+            let in_progress = self.shared.is_turn_active();
+            if in_progress || !grpc_ok {
+                let leftover = self
+                    .finalizer
+                    .bytes_out
+                    .saturating_sub(self.attributed_bytes_out);
+                self.turn_bytes_out = self.turn_bytes_out.saturating_add(leftover);
+                self.attributed_bytes_out = self.finalizer.bytes_out;
                 let code = self
                     .finalizer
                     .error_code
@@ -1666,7 +1928,7 @@ impl<B> GrpcTapBody<B> {
                 );
             }
             // Prevent RequestLogFinalizer::drop from emitting a duplicate session-level row.
-            self.finalizer.emitted = true;
+            self.finalizer.suppress_drop_emit();
             return;
         }
 
@@ -2004,17 +2266,14 @@ mod tests {
         encode_varint_field(1, 2, &mut ev_started);
         encode_len_field(2, b"", &mut ev_started);
 
-        let mut coalesced = grpc_frame_bytes(&ev_completed);
-        coalesced.extend_from_slice(&grpc_frame_bytes(&ev_started));
+        let t1_frame = grpc_frame_bytes(&ev_completed);
+        let t2_frame = grpc_frame_bytes(&ev_started);
+        let mut coalesced = t1_frame.clone();
+        coalesced.extend_from_slice(&t2_frame);
 
         let shared = Arc::new(GrpcStreamShared::new(64));
         shared.mark_turn_started();
-        let t1_start_ms = shared
-            .turn_started
-            .lock()
-            .unwrap()
-            .map(|(ts, _)| ts)
-            .unwrap();
+        let t1_start_ms = shared.turn_started_ms().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
@@ -2048,12 +2307,9 @@ mod tests {
         assert!(frame.is_data());
 
         // Turn 2 must still be in progress with a fresh start timestamp!
-        assert!(shared.turn_in_progress.load(Ordering::Acquire));
+        assert!(shared.is_turn_active());
         let t2_start_ms = shared
-            .turn_started
-            .lock()
-            .unwrap()
-            .map(|(ts, _)| ts)
+            .turn_started_ms()
             .expect("Turn 2 must have a fresh start timestamp");
         assert!(t2_start_ms >= t1_start_ms);
 
@@ -2080,6 +2336,11 @@ mod tests {
         assert_eq!(t0.cached_tokens, Some(300));
         assert_eq!(t0.completion_tokens, Some(40));
         assert_eq!(t0.served_model.as_deref(), Some("qwen3-coder-30b"));
+        assert_eq!(
+            t0.bytes_out,
+            t1_frame.len() as u64,
+            "Turn 1 bytes_out must reflect only Turn 1's frame bytes, not coalesced Turn 2 bytes"
+        );
 
         let t1 = page
             .items
@@ -2089,6 +2350,11 @@ mod tests {
         assert_eq!(t1.status, 200);
         assert!(t1.error_code.is_some());
         assert_eq!(t1.started_at_ms, t2_start_ms);
+        assert_eq!(
+            t1.bytes_out,
+            t2_frame.len() as u64,
+            "Turn 2 bytes_out must reflect Turn 2's frame bytes from the coalesced chunk"
+        );
 
         store.shutdown().await.unwrap();
     }
@@ -2290,5 +2556,361 @@ mod tests {
             Arc::new(GrpcStreamShared::new(0)),
         );
         assert!(tap_bad.collect().await.is_err());
+
+        // 4. A 17 MiB uncompressed StartTurn frame (in (16 MiB, 64 MiB]) is inspected by the
+        //    64 MiB tap and marks the turn active instead of being skipped as oversized.
+        let mut big_start = Vec::with_capacity(17 * 1024 * 1024 + 64);
+        let mut inner_start = Vec::new();
+        encode_len_field(1, b"cont_parent_17m", &mut inner_start);
+        encode_len_field(99, &vec![b'z'; 17 * 1024 * 1024], &mut inner_start);
+        encode_len_field(1, &inner_start, &mut big_start);
+        let framed_17m = grpc_frame_bytes(&big_start);
+        let shared = Arc::new(GrpcStreamShared::new(0));
+        let tap_17m = GrpcRequestTapBody::new(
+            http_body_util::Full::new(Bytes::from(framed_17m)),
+            ContinuationRpc::Session,
+            Arc::clone(&shared),
+        );
+        let _ = tap_17m
+            .collect()
+            .await
+            .expect("17 MiB frame within 64 MiB cap");
+        assert!(
+            shared.is_turn_active(),
+            "17 MiB StartTurn frame must be inspected and mark turn active"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_and_passthrough_client_disconnect_logs_499_client_disconnected() {
+        let dir = TempDir::new("client-disc");
+        let store = GatewayStore::open(&dir.0).unwrap();
+        let key = store
+            .admin()
+            .create_key(CreateKeyInput {
+                name: "disc".to_owned(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let metrics = Arc::new(GatewayMetrics::new());
+
+        // 1. Mid-flight SSE drop before EOF records status=499 + error_code="client_disconnected".
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+        tx.send(Ok(Frame::data(Bytes::from_static(
+            b"data: {\"id\":\"c1\",\"model\":\"qwen3-32b\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        ))))
+        .await
+        .unwrap();
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let fin = make_finalizer(
+            &store,
+            &key.key.id,
+            Arc::clone(&metrics),
+            "/v1/chat/completions",
+            "openai",
+        );
+        let mut sse_body = SseTransformBody::new(
+            StreamBody::new(Box::pin(stream)),
+            SseProtocol::OpenAiChat,
+            String::new(),
+            false,
+            false,
+            fin,
+            ActiveStreamGuard::new(Arc::clone(&metrics)),
+        );
+        let first = sse_body.frame().await.unwrap().unwrap();
+        assert!(first.is_data());
+        // Simulate client disconnecting while stream is still open!
+        drop(sse_body);
+        drop(tx);
+
+        // 2. Mid-flight PassthroughTapBody drop before EOF also logs 499 client_disconnected.
+        let (ptx, prx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+        ptx.send(Ok(Frame::data(Bytes::from_static(b"chunk-1"))))
+            .await
+            .unwrap();
+        let pstream = futures_util::stream::unfold(prx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let mut pfin = make_finalizer(
+            &store,
+            &key.key.id,
+            Arc::clone(&metrics),
+            "/v1/videos/{id}/content",
+            "media",
+        );
+        pfin.request_id = "req_pass_drop".to_owned();
+        let mut pass_body = PassthroughTapBody::new(
+            StreamBody::new(Box::pin(pstream)),
+            pfin,
+            false,
+            Some(ActiveStreamGuard::new(Arc::clone(&metrics))),
+        );
+        let _ = pass_body.frame().await.unwrap().unwrap();
+        drop(pass_body);
+        drop(ptx);
+
+        store.logs().flush().await.unwrap();
+        let page = store
+            .read_pool()
+            .query_requests(RequestLogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        for row in &page.items {
+            assert_eq!(
+                row.status, 499,
+                "disconnect row must have status 499: {row:?}"
+            );
+            assert_eq!(row.error_code.as_deref(), Some("client_disconnected"));
+        }
+        let prom = metrics.render_prometheus(0, 0);
+        assert!(prom.contains("outcome=\"error\""));
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_post_turn_grpc_error_emits_final_error_row() {
+        let dir = TempDir::new("session-post-err");
+        let store = GatewayStore::open(&dir.0).unwrap();
+        let key = store
+            .admin()
+            .create_key(CreateKeyInput {
+                name: "post-err".to_owned(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let metrics = Arc::new(GatewayMetrics::new());
+
+        let mut info = Vec::new();
+        encode_len_field(1, b"cont_1", &mut info);
+        encode_len_field(6, b"qwen3-coder-30b", &mut info);
+        let mut tc = Vec::new();
+        encode_len_field(1, &info, &mut tc);
+        encode_len_field(2, b"stop", &mut tc);
+        encode_varint_field(3, 100, &mut tc);
+        encode_varint_field(4, 50, &mut tc);
+        encode_varint_field(5, 20, &mut tc);
+        let mut ev_completed = Vec::new();
+        encode_varint_field(1, 1, &mut ev_completed);
+        encode_len_field(6, &tc, &mut ev_completed);
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+        tx.send(Ok(Frame::data(Bytes::from(grpc_frame_bytes(
+            &ev_completed,
+        )))))
+        .await
+        .unwrap();
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", http::HeaderValue::from_static("13"));
+        tx.send(Ok(Frame::trailers(trailers))).await.unwrap();
+        drop(tx);
+
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let shared = Arc::new(GrpcStreamShared::new(32));
+        shared.mark_turn_started();
+        let fin = make_finalizer(
+            &store,
+            &key.key.id,
+            Arc::clone(&metrics),
+            ContinuationRpc::Session.full_path(),
+            "continuations",
+        );
+        let body = GrpcTapBody::new(
+            StreamBody::new(Box::pin(stream)),
+            ContinuationRpc::Session,
+            None,
+            shared,
+            fin,
+            ActiveStreamGuard::new(Arc::clone(&metrics)),
+        );
+        let _ = body.collect().await.unwrap();
+
+        store.logs().flush().await.unwrap();
+        let page = store
+            .read_pool()
+            .query_requests(RequestLogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        let t0 = page
+            .items
+            .iter()
+            .find(|r| r.request_id == "req_test_1:t0")
+            .unwrap();
+        assert_eq!(t0.error_code, None);
+        assert_eq!(t0.prompt_tokens, Some(100));
+
+        let t1 = page
+            .items
+            .iter()
+            .find(|r| r.request_id == "req_test_1:t1")
+            .expect("post-turn grpc-status: 13 must emit final error row");
+        assert_eq!(t1.error_code.as_deref(), Some("grpc_13"));
+        assert_eq!(t1.prompt_tokens, None);
+        assert_eq!(t1.completion_tokens, None);
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_supports_lone_cr_line_endings_and_reuses_line_buffer() {
+        let dir = TempDir::new("sse-cr");
+        let store = GatewayStore::open(&dir.0).unwrap();
+        let key = store
+            .admin()
+            .create_key(CreateKeyInput {
+                name: "cr".to_owned(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let metrics = Arc::new(GatewayMetrics::new());
+
+        let raw_sse = concat!(
+            ": ping\r",
+            "\r",
+            "data: {\"id\":\"c1\",\"model\":\"qwen3-32b\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\r",
+            "\r",
+            "data: {\"id\":\"c1\",\"model\":\"qwen3-32b\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\r",
+            "\r",
+            "data: [DONE]\r\r"
+        );
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+        let bytes_owned = raw_sse.as_bytes().to_vec();
+        tokio::spawn(async move {
+            for b in bytes_owned {
+                tx.send(Ok(Frame::data(Bytes::copy_from_slice(&[b]))))
+                    .await
+                    .unwrap();
+            }
+        });
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        let fin = make_finalizer(
+            &store,
+            &key.key.id,
+            Arc::clone(&metrics),
+            "/v1/chat/completions",
+            "openai",
+        );
+        let mut body = SseTransformBody::new(
+            StreamBody::new(Box::pin(stream)),
+            SseProtocol::OpenAiChat,
+            "spark/".to_owned(),
+            true,
+            false,
+            fin,
+            ActiveStreamGuard::new(Arc::clone(&metrics)),
+        );
+        let initial_cap = body.line_buf.capacity();
+        assert!(initial_cap >= 4096);
+
+        let mut out = Vec::new();
+        while let Some(frame) = body.frame().await {
+            if let Some(d) = frame.unwrap().data_ref() {
+                out.extend_from_slice(d);
+            }
+        }
+        assert!(
+            body.line_buf.capacity() >= 4096,
+            "line_buf capacity must be retained across lines without per-line reallocation"
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("\"model\":\"spark/qwen3-32b\""));
+        assert!(!text.contains("\"choices\":[]"));
+        assert!(text.contains("data: [DONE]\r"));
+        assert_eq!(metrics.parse_fallbacks_total(), 0);
+
+        store.logs().flush().await.unwrap();
+        let page = store
+            .read_pool()
+            .query_requests(RequestLogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(page.items[0].prompt_tokens, Some(10));
+        assert_eq!(page.items[0].completion_tokens, Some(5));
+        assert_eq!(page.items[0].total_tokens, Some(15));
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn token_extraction_clamps_negatives_and_saturates_overflow() {
+        let neg_openai = br#"{"model":"m","usage":{"prompt_tokens":-5,"completion_tokens":-3,"prompt_cache_hit_tokens":-1}}"#;
+        let (_, u_neg) = extract_json_usage_and_model_bytes(neg_openai, "openai").unwrap();
+        assert_eq!(u_neg.prompt_tokens, Some(0));
+        assert_eq!(u_neg.completion_tokens, Some(0));
+        assert_eq!(u_neg.total_tokens, Some(0));
+        assert_eq!(u_neg.cached_tokens, Some(0));
+
+        let max_val = i64::MAX;
+        let max_openai = format!(
+            r#"{{"model":"m","usage":{{"prompt_tokens":{max_val},"completion_tokens":100}}}}"#
+        );
+        let (_, u_max) =
+            extract_json_usage_and_model_bytes(max_openai.as_bytes(), "openai").unwrap();
+        assert_eq!(u_max.total_tokens, Some(i64::MAX));
+
+        let max_anth = format!(
+            r#"{{"model":"m","usage":{{"input_tokens":{max_val},"cache_read_input_tokens":50,"cache_creation_input_tokens":20,"output_tokens":10}}}}"#
+        );
+        let (_, u_anth) =
+            extract_json_usage_and_model_bytes(max_anth.as_bytes(), "anthropic").unwrap();
+        assert_eq!(u_anth.prompt_tokens, Some(i64::MAX));
+        assert_eq!(u_anth.total_tokens, Some(i64::MAX));
+
+        let max_resp = format!(
+            r#"{{"model":"m","usage":{{"input_tokens":{max_val},"output_tokens":50,"input_tokens_details":{{"cached_tokens":-10}}}}}}"#
+        );
+        let (_, u_resp) =
+            extract_json_usage_and_model_bytes(max_resp.as_bytes(), "responses").unwrap();
+        assert_eq!(u_resp.total_tokens, Some(i64::MAX));
+        assert_eq!(u_resp.cached_tokens, Some(0));
+    }
+
+    #[tokio::test]
+    async fn read_bounded_or_spill_preserves_trailers_on_buffered_and_spilled() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+        tx.send(Ok(Frame::data(Bytes::from_static(b"{\"ok\":true}"))))
+            .await
+            .unwrap();
+        let mut tr = HeaderMap::new();
+        tr.insert(
+            "x-trailer-digest",
+            http::HeaderValue::from_static("sha256=abc"),
+        );
+        tx.send(Ok(Frame::trailers(tr))).await.unwrap();
+        drop(tx);
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        match read_bounded_or_spill(StreamBody::new(Box::pin(stream)), 1024)
+            .await
+            .unwrap()
+        {
+            BufferedOrSpilled::Buffered { body, trailers } => {
+                assert_eq!(&body[..], b"{\"ok\":true}");
+                assert_eq!(
+                    trailers
+                        .as_ref()
+                        .and_then(|t| t.get("x-trailer-digest"))
+                        .and_then(|v| v.to_str().ok()),
+                    Some("sha256=abc")
+                );
+            }
+            BufferedOrSpilled::Spilled(_) => panic!("expected Buffered"),
+        }
     }
 }

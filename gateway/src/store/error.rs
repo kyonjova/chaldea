@@ -19,6 +19,7 @@ pub enum StoreError {
     IntegrityCheckFailed(Vec<String>),
     BackupConflict(String),
     Crypto(String),
+    Internal(String),
 }
 
 impl fmt::Display for StoreError {
@@ -43,6 +44,7 @@ impl fmt::Display for StoreError {
             }
             Self::BackupConflict(msg) => write!(f, "backup path conflict: {msg}"),
             Self::Crypto(msg) => write!(f, "cryptographic error: {msg}"),
+            Self::Internal(msg) => write!(f, "internal storage error: {msg}"),
         }
     }
 }

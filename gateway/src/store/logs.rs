@@ -212,6 +212,8 @@ pub struct UsageByKey {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UsageSummary {
+    pub effective_from_ms: i64,
+    pub effective_to_ms: i64,
     pub totals: UsageTotals,
     pub buckets: Vec<UsageBucket>,
     pub top_models: Vec<UsageByModel>,
@@ -222,6 +224,7 @@ pub struct UsageSummary {
 pub struct PruneReport {
     pub deleted_rows: usize,
     pub cutoff_ms: i64,
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +250,7 @@ enum LogControlCmd {
     },
     Prune {
         cutoff_ms: i64,
+        max_batches: Option<usize>,
         reply: oneshot::Sender<Result<PruneReport, StoreError>>,
     },
     Shutdown,
@@ -271,6 +275,35 @@ pub struct LogsReadPool {
 
 pub fn hour_bucket_ms(started_at_ms: i64) -> i64 {
     started_at_ms.max(0).div_euclid(HOUR_MS) * HOUR_MS
+}
+
+/// Compute `(first_bucket_ms, last_bucket_ms, effective_from_ms, effective_to_ms)` for an
+/// hourly-rollup usage query covering `[from_ms, to_ms]`.
+///
+/// - `first_bucket_ms` / `effective_from_ms` are floored to the start of the hour containing `from_ms`.
+/// - When `to_ms > from_ms` and `to_ms` falls exactly on an hour boundary (`to_ms % HOUR_MS == 0`),
+///   that boundary is treated as an exclusive upper bound so the next full hour is NOT quietly included.
+/// - `effective_to_ms` is the exclusive end of the last included hour bucket (`last_bucket_ms + HOUR_MS`).
+/// - Returns `None` when `from_ms > to_ms`.
+pub fn usage_bucket_bounds(from_ms: i64, to_ms: i64) -> Option<(i64, i64, i64, i64)> {
+    if from_ms > to_ms {
+        return None;
+    }
+    let first_bucket = hour_bucket_ms(from_ms);
+    let raw_to_bucket = hour_bucket_ms(to_ms);
+    let last_bucket = if to_ms > from_ms && to_ms == raw_to_bucket {
+        raw_to_bucket.saturating_sub(HOUR_MS).max(first_bucket)
+    } else {
+        raw_to_bucket
+    };
+    let effective_from_ms = first_bucket;
+    let effective_to_ms = last_bucket.saturating_add(HOUR_MS);
+    Some((
+        first_bucket,
+        last_bucket,
+        effective_from_ms,
+        effective_to_ms,
+    ))
 }
 
 fn canonical_cluster_id(raw: &str) -> &str {
@@ -319,10 +352,12 @@ fn try_flush_last_used(
     let batch: Vec<(String, i64)> = pending.drain().collect();
     match admin_tx.try_send(AdminCmd::FlushLastUsed { batch }) {
         Ok(()) => {}
-        Err(std_mpsc::TrySendError::Full(AdminCmd::FlushLastUsed { batch })) => {
-            merge_last_used(pending, batch);
+        Err(std_mpsc::TrySendError::Full(cmd)) => {
+            if let AdminCmd::FlushLastUsed { batch } = cmd {
+                merge_last_used(pending, batch);
+            }
         }
-        Err(std_mpsc::TrySendError::Full(_)) | Err(std_mpsc::TrySendError::Disconnected(_)) => {}
+        Err(std_mpsc::TrySendError::Disconnected(_)) => {}
     }
 }
 
@@ -469,7 +504,7 @@ fn commit_event_batch(
 
 struct ActivePrune {
     cutoff_ms: i64,
-    remaining_batches: usize,
+    remaining_batches: Option<usize>,
     total_deleted: usize,
     reply: Option<oneshot::Sender<Result<PruneReport, StoreError>>>,
 }
@@ -482,6 +517,15 @@ fn prune_one_batch(conn: &mut Connection, cutoff_ms: i64) -> Result<usize, Store
         params![cutoff_ms, PRUNE_BATCH_LIMIT as i64],
     )?;
     Ok(deleted_rows)
+}
+
+fn has_more_prunable_rows(conn: &Connection, cutoff_ms: i64) -> Result<bool, StoreError> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM request_logs WHERE started_at_ms < ?1)",
+        [cutoff_ms],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
 }
 
 fn finish_prune_maintenance(conn: &Connection, total_deleted: usize) -> Result<(), StoreError> {
@@ -505,6 +549,7 @@ fn fill_and_commit_batch(
     conn: &mut Connection,
     event_rx: &mut mpsc::Receiver<RequestLogEvent>,
     pending_last_used: &mut HashMap<String, i64>,
+    dropped_total: &AtomicU64,
     store_errors_total: &AtomicU64,
     batch: &mut Vec<RequestLogEvent>,
 ) -> bool {
@@ -519,6 +564,7 @@ fn fill_and_commit_batch(
     }
     if let Err(err) = commit_event_batch(conn, batch, pending_last_used) {
         store_errors_total.fetch_add(1, Ordering::Relaxed);
+        dropped_total.fetch_add(batch.len() as u64, Ordering::Relaxed);
         tracing::warn!(error = %err, batch_len = batch.len(), "failed to commit request log batch");
     }
     let full_batch = batch.len() == LOG_BATCH_MAX;
@@ -530,6 +576,7 @@ fn drain_queued_events(
     conn: &mut Connection,
     event_rx: &mut mpsc::Receiver<RequestLogEvent>,
     pending_last_used: &mut HashMap<String, i64>,
+    dropped_total: &AtomicU64,
     store_errors_total: &AtomicU64,
 ) {
     let mut batch = Vec::with_capacity(LOG_BATCH_MAX);
@@ -537,6 +584,7 @@ fn drain_queued_events(
         conn,
         event_rx,
         pending_last_used,
+        dropped_total,
         store_errors_total,
         &mut batch,
     ) {}
@@ -553,6 +601,7 @@ pub fn spawn_log_writer(
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<LogControlCmd>(16);
     let dropped_total = Arc::new(AtomicU64::new(0));
     let store_errors_total = Arc::new(AtomicU64::new(0));
+    let thread_dropped = Arc::clone(&dropped_total);
     let thread_errors = Arc::clone(&store_errors_total);
 
     let join_handle = thread::Builder::new()
@@ -593,6 +642,7 @@ pub fn spawn_log_writer(
                                         &mut conn,
                                         &mut event_rx,
                                         &mut pending_last_used,
+                                        &thread_dropped,
                                         &thread_errors,
                                         &mut batch,
                                     );
@@ -607,24 +657,29 @@ pub fn spawn_log_writer(
                                         &mut conn,
                                         &mut event_rx,
                                         &mut pending_last_used,
+                                        &thread_dropped,
                                         &thread_errors,
                                     );
                                     try_flush_last_used(&admin_tx, &mut pending_last_used);
                                     let _ = reply.send(Ok(()));
                                 }
-                                Some(LogControlCmd::Prune { cutoff_ms, reply }) => {
+                                Some(LogControlCmd::Prune { cutoff_ms, max_batches, reply }) => {
                                     drain_queued_events(
                                         &mut conn,
                                         &mut event_rx,
                                         &mut pending_last_used,
+                                        &thread_dropped,
                                         &thread_errors,
                                     );
                                     if let Some(prev) = active_prune.take() {
+                                        let complete = !has_more_prunable_rows(&conn, prev.cutoff_ms)
+                                            .unwrap_or(true);
                                         let maint = finish_prune_maintenance(&conn, prev.total_deleted);
                                         if let Some(prev_reply) = prev.reply {
                                             let _ = prev_reply.send(maint.map(|()| PruneReport {
                                                 deleted_rows: prev.total_deleted,
                                                 cutoff_ms: prev.cutoff_ms,
+                                                complete,
                                             }));
                                         } else if let Err(err) = maint {
                                             thread_errors.fetch_add(1, Ordering::Relaxed);
@@ -633,7 +688,7 @@ pub fn spawn_log_writer(
                                     }
                                     active_prune = Some(ActivePrune {
                                         cutoff_ms,
-                                        remaining_batches: PRUNE_MAX_BATCHES_PER_CYCLE,
+                                        remaining_batches: max_batches,
                                         total_deleted: 0,
                                         reply: Some(reply),
                                     });
@@ -662,7 +717,7 @@ pub fn spawn_log_writer(
                                 let cutoff_ms = now_unix_ms().saturating_sub(retention_ms);
                                 active_prune = Some(ActivePrune {
                                     cutoff_ms,
-                                    remaining_batches: PRUNE_MAX_BATCHES_PER_CYCLE,
+                                    remaining_batches: Some(PRUNE_MAX_BATCHES_PER_CYCLE),
                                     total_deleted: 0,
                                     reply: None,
                                 });
@@ -670,13 +725,35 @@ pub fn spawn_log_writer(
                         }
                         _ = tokio::task::yield_now(), if active_prune.is_some() => {
                             if let Some(mut prune) = active_prune.take() {
+                                if prune.remaining_batches == Some(0) {
+                                    let complete = !has_more_prunable_rows(&conn, prune.cutoff_ms)
+                                        .unwrap_or(true);
+                                    let maint = finish_prune_maintenance(&conn, prune.total_deleted);
+                                    if let Some(reply) = prune.reply {
+                                        let _ = reply.send(maint.map(|()| PruneReport {
+                                            deleted_rows: prune.total_deleted,
+                                            cutoff_ms: prune.cutoff_ms,
+                                            complete,
+                                        }));
+                                    }
+                                    continue;
+                                }
                                 match prune_one_batch(&mut conn, prune.cutoff_ms) {
                                     Ok(deleted) => {
                                         prune.total_deleted += deleted;
-                                        prune.remaining_batches = prune.remaining_batches.saturating_sub(1);
-                                        if deleted == PRUNE_BATCH_LIMIT && prune.remaining_batches > 0 {
+                                        if let Some(rem) = prune.remaining_batches.as_mut() {
+                                            *rem = rem.saturating_sub(1);
+                                        }
+                                        let budget_left = prune.remaining_batches.is_none_or(|rem| rem > 0);
+                                        if deleted == PRUNE_BATCH_LIMIT && budget_left {
                                             active_prune = Some(prune);
                                         } else {
+                                            let complete = if deleted < PRUNE_BATCH_LIMIT {
+                                                true
+                                            } else {
+                                                !has_more_prunable_rows(&conn, prune.cutoff_ms)
+                                                    .unwrap_or(true)
+                                            };
                                             let maint = finish_prune_maintenance(&conn, prune.total_deleted);
                                             if let Err(ref err) = maint {
                                                 thread_errors.fetch_add(1, Ordering::Relaxed);
@@ -688,6 +765,7 @@ pub fn spawn_log_writer(
                                                 let _ = reply.send(maint.map(|()| PruneReport {
                                                     deleted_rows: prune.total_deleted,
                                                     cutoff_ms: prune.cutoff_ms,
+                                                    complete,
                                                 }));
                                             }
                                         }
@@ -711,6 +789,7 @@ pub fn spawn_log_writer(
                     &mut conn,
                     &mut event_rx,
                     &mut pending_last_used,
+                    &thread_dropped,
                     &thread_errors,
                 );
                 flush_last_used_blocking(&admin_tx, &mut pending_last_used);
@@ -780,7 +859,28 @@ impl LogHandle {
     pub async fn prune_older_than(&self, cutoff_ms: i64) -> Result<PruneReport, StoreError> {
         let (reply, rx) = oneshot::channel();
         self.ctrl_tx
-            .send(LogControlCmd::Prune { cutoff_ms, reply })
+            .send(LogControlCmd::Prune {
+                cutoff_ms,
+                max_batches: None,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Closed)?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn prune_older_than_bounded(
+        &self,
+        cutoff_ms: i64,
+        max_batches: usize,
+    ) -> Result<PruneReport, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(LogControlCmd::Prune {
+                cutoff_ms,
+                max_batches: Some(max_batches),
+                reply,
+            })
             .await
             .map_err(|_| StoreError::Closed)?;
         rx.await.map_err(|_| StoreError::Closed)?
@@ -951,7 +1051,9 @@ fn query_requests_sync(
         sql.push_str(&format!(" AND status = ?{}", values.len()));
     }
     if filter.errors_only {
-        sql.push_str(" AND (status >= 400 OR error_code IS NOT NULL)");
+        sql.push_str(
+            " AND (CASE WHEN status >= 400 OR error_code IS NOT NULL THEN 1 ELSE 0 END) = 1",
+        );
     }
     if let Some(ref protocol) = filter.protocol {
         values.push(SqlValue::Text(protocol.clone()));
@@ -1005,12 +1107,15 @@ fn query_requests_sync(
     Ok(RequestLogPage { items, next_cursor })
 }
 
-fn build_usage_where(filter: &UsageFilter) -> (String, Vec<SqlValue>) {
-    let from_bucket = hour_bucket_ms(filter.from_ms);
+fn build_usage_where(
+    filter: &UsageFilter,
+    first_bucket: i64,
+    last_bucket: i64,
+) -> (String, Vec<SqlValue>) {
     let mut clause = String::from("WHERE hour_bucket_ms >= ?1 AND hour_bucket_ms <= ?2");
     let mut values = vec![
-        SqlValue::Integer(from_bucket),
-        SqlValue::Integer(filter.to_ms),
+        SqlValue::Integer(first_bucket),
+        SqlValue::Integer(last_bucket),
     ];
 
     if let Some(ref key_id) = filter.key_id {
@@ -1030,10 +1135,12 @@ fn build_usage_where(filter: &UsageFilter) -> (String, Vec<SqlValue>) {
 }
 
 fn query_usage_sync(conn: &Connection, filter: &UsageFilter) -> Result<UsageSummary, StoreError> {
-    if filter.from_ms > filter.to_ms {
+    let Some((first_bucket, last_bucket, effective_from_ms, effective_to_ms)) =
+        usage_bucket_bounds(filter.from_ms, filter.to_ms)
+    else {
         return Ok(UsageSummary::default());
-    }
-    let (where_clause, values) = build_usage_where(filter);
+    };
+    let (where_clause, values) = build_usage_where(filter, first_bucket, last_bucket);
 
     let totals_sql = format!(
         "SELECT
@@ -1177,6 +1284,8 @@ fn query_usage_sync(conn: &Connection, filter: &UsageFilter) -> Result<UsageSumm
     }
 
     Ok(UsageSummary {
+        effective_from_ms,
+        effective_to_ms,
         totals,
         buckets,
         top_models,
@@ -1381,6 +1490,7 @@ mod tests {
         // Prune rows older than h2 -> deletes the 2 hour-1 rows, keeps the 2 hour-2 rows.
         let prune = logs.prune_older_than(h2).await.expect("prune old logs");
         assert_eq!(prune.deleted_rows, 2);
+        assert!(prune.complete);
         let after_prune = pool
             .query_requests(RequestLogFilter::default())
             .await
@@ -1507,6 +1617,7 @@ mod tests {
             .await
             .expect("multi-batch prune");
         assert_eq!(report.deleted_rows, expired_count);
+        assert!(report.complete);
 
         let remaining = pool
             .query_requests(RequestLogFilter {
@@ -1686,5 +1797,298 @@ mod tests {
         admin.request_shutdown().await;
         drop(admin);
         admin_thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn explain_query_plan_uses_dedicated_v2_indexes_for_selective_filters() {
+        let dir = TempDir::new("eqp-indexes");
+        let mut conn = open_and_migrate_logs_db(dir.path()).unwrap();
+        let mut pending = HashMap::new();
+
+        // Seed enough rows across models/protocols/endpoints/errors so SQLite's planner
+        // prefers index seeks over full table scans.
+        let mut batch = Vec::new();
+        for i in 0..200 {
+            let mut ev = sample_event(
+                &format!("req_eqp_{i}"),
+                "k1",
+                1_700_000_000_000 + i * 1000,
+                if i % 10 == 0 { 500 } else { 200 },
+                if i % 10 == 0 { Some("http_500") } else { None },
+            );
+            ev.protocol = if i % 3 == 0 {
+                "anthropic".to_string()
+            } else {
+                "openai".to_string()
+            };
+            ev.endpoint = if i % 4 == 0 {
+                "/v1/messages".to_string()
+            } else {
+                "/v1/chat/completions".to_string()
+            };
+            ev.served_model = Some(format!("model-{}", i % 5));
+            batch.push(ev);
+        }
+        commit_event_batch(&mut conn, &batch, &mut pending).unwrap();
+        conn.execute_batch("ANALYZE;").unwrap();
+
+        let explain = |where_sql: &str| -> String {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN SELECT id FROM request_logs WHERE 1 = 1 {where_sql} ORDER BY started_at_ms DESC, id DESC LIMIT 51"
+            );
+            let mut stmt = conn.prepare(&sql).unwrap();
+            let details: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            details.join(" | ")
+        };
+
+        let model_plan = explain(
+            "AND COALESCE(NULLIF(served_model, ''), NULLIF(requested_model, ''), '_unknown') = 'model-1'",
+        );
+        assert!(
+            model_plan.contains("idx_request_logs_canonical_model"),
+            "expected canonical model index, got: {model_plan}"
+        );
+
+        let error_plan = explain(
+            "AND (CASE WHEN status >= 400 OR error_code IS NOT NULL THEN 1 ELSE 0 END) = 1",
+        );
+        assert!(
+            error_plan.contains("idx_request_logs_is_error"),
+            "expected is_error index, got: {error_plan}"
+        );
+
+        let proto_plan = explain("AND protocol = 'anthropic'");
+        assert!(
+            proto_plan.contains("idx_request_logs_protocol"),
+            "expected protocol index, got: {proto_plan}"
+        );
+
+        let ep_plan = explain("AND endpoint = '/v1/messages'");
+        assert!(
+            ep_plan.contains("idx_request_logs_endpoint"),
+            "expected endpoint index, got: {ep_plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_range_bounds_align_exact_hour_boundaries_and_same_hour_windows() {
+        let dir = TempDir::new("usage-bounds");
+        let (admin, admin_thread) = spawn_admin_writer(dir.path()).unwrap();
+        let created = admin
+            .create_key(CreateKeyInput {
+                name: "bounds-key".to_string(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let key_id = created.key.id.clone();
+
+        let (logs, log_thread) = spawn_log_writer(
+            dir.path(),
+            admin.sender(),
+            LogWriterConfig {
+                retention_days: 30,
+                last_used_flush_interval: Duration::from_secs(60),
+                prune_interval: Duration::from_secs(3600),
+            },
+        )
+        .unwrap();
+        let pool = LogsReadPool::open(&dir.path().join(GATEWAY_LOGS_DB_FILENAME)).unwrap();
+
+        let h1 = 1_700_000_000_000i64 - (1_700_000_000_000i64 % HOUR_MS);
+        let h2 = h1 + HOUR_MS;
+        let h3 = h2 + HOUR_MS;
+
+        assert!(logs.record(sample_event("req_b_h1", &key_id, h1 + 10_000, 200, None)));
+        assert!(logs.record(sample_event("req_b_h2", &key_id, h2 + 10_000, 200, None)));
+        assert!(logs.record(sample_event("req_b_h3", &key_id, h3 + 10_000, 200, None)));
+        logs.flush().await.unwrap();
+
+        // 1. Exact hour boundary [h1, h2] must include ONLY bucket h1 (NOT h2!).
+        let exact = pool
+            .query_usage(UsageFilter {
+                from_ms: h1,
+                to_ms: h2,
+                key_id: Some(key_id.clone()),
+                model: None,
+                cluster_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(exact.effective_from_ms, h1);
+        assert_eq!(exact.effective_to_ms, h2);
+        assert_eq!(exact.totals.requests, 1);
+        assert_eq!(exact.buckets.len(), 1);
+        assert_eq!(exact.buckets[0].hour_bucket_ms, h1);
+
+        // 2. Same-hour sub-range [h1 + 15m, h1 + 45m] aligns cleanly to [h1, h2).
+        let same_hour = pool
+            .query_usage(UsageFilter {
+                from_ms: h1 + 15 * 60_000,
+                to_ms: h1 + 45 * 60_000,
+                key_id: Some(key_id.clone()),
+                model: None,
+                cluster_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(same_hour.effective_from_ms, h1);
+        assert_eq!(same_hour.effective_to_ms, h2);
+        assert_eq!(same_hour.totals.requests, 1);
+
+        // 3. Cross-hour range [h1 + 45m, h2 + 15m] aligns to [h1, h3) and excludes h3.
+        let cross = pool
+            .query_usage(UsageFilter {
+                from_ms: h1 + 45 * 60_000,
+                to_ms: h2 + 15 * 60_000,
+                key_id: Some(key_id.clone()),
+                model: None,
+                cluster_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(cross.effective_from_ms, h1);
+        assert_eq!(cross.effective_to_ms, h3);
+        assert_eq!(cross.totals.requests, 2);
+        assert_eq!(cross.buckets.len(), 2);
+
+        // 4. Exact point [h2, h2] covers the single hour bucket [h2, h3).
+        let point = pool
+            .query_usage(UsageFilter {
+                from_ms: h2,
+                to_ms: h2,
+                key_id: Some(key_id),
+                model: None,
+                cluster_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(point.effective_from_ms, h2);
+        assert_eq!(point.effective_to_ms, h3);
+        assert_eq!(point.totals.requests, 1);
+        assert_eq!(point.buckets[0].hour_bucket_ms, h2);
+
+        pool.close_all().await;
+        logs.request_shutdown().await;
+        drop(logs);
+        log_thread.join().unwrap().unwrap();
+        admin.request_shutdown().await;
+        drop(admin);
+        admin_thread.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounded_prune_reports_incomplete_until_all_expired_rows_drained() {
+        let dir = TempDir::new("prune-complete-flag");
+        let (admin, admin_thread) = spawn_admin_writer(dir.path()).unwrap();
+        let created = admin
+            .create_key(CreateKeyInput {
+                name: "prune-cap-key".to_string(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let key_id = created.key.id.clone();
+
+        let now = now_unix_ms();
+        let expired_ts = now - 40 * 86_400_000;
+        let expired_count = PRUNE_BATCH_LIMIT + 350;
+
+        {
+            let mut conn = open_and_migrate_logs_db(dir.path()).unwrap();
+            let mut pending = HashMap::new();
+            let mut batch = Vec::with_capacity(500);
+            for i in 0..expired_count {
+                batch.push(sample_event(
+                    &format!("req_cap_old_{i}"),
+                    &key_id,
+                    expired_ts + (i as i64),
+                    200,
+                    None,
+                ));
+                if batch.len() == 500 {
+                    commit_event_batch(&mut conn, &batch, &mut pending).unwrap();
+                    batch.clear();
+                }
+            }
+            if !batch.is_empty() {
+                commit_event_batch(&mut conn, &batch, &mut pending).unwrap();
+            }
+        }
+
+        let (logs, log_thread) = spawn_log_writer(
+            dir.path(),
+            admin.sender(),
+            LogWriterConfig {
+                retention_days: 30,
+                last_used_flush_interval: Duration::from_secs(60),
+                prune_interval: Duration::from_secs(3600),
+            },
+        )
+        .unwrap();
+
+        let cutoff = now - 30 * 86_400_000;
+        let first = logs
+            .prune_older_than_bounded(cutoff, 1)
+            .await
+            .expect("first bounded prune");
+        assert_eq!(first.deleted_rows, PRUNE_BATCH_LIMIT);
+        assert!(
+            !first.complete,
+            "prune stopping at batch cap with remaining rows must report complete=false"
+        );
+
+        let second = logs
+            .prune_older_than_bounded(cutoff, 1)
+            .await
+            .expect("second bounded prune");
+        assert_eq!(second.deleted_rows, 350);
+        assert!(
+            second.complete,
+            "prune draining remaining rows must report complete=true"
+        );
+
+        logs.request_shutdown().await;
+        drop(logs);
+        log_thread.join().unwrap().unwrap();
+        admin.request_shutdown().await;
+        drop(admin);
+        admin_thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn commit_failure_increments_store_errors_and_dropped_total_by_batch_len() {
+        let dir = TempDir::new("commit-fail-drop");
+        let mut conn = open_and_migrate_logs_db(dir.path()).unwrap();
+        // Force a SQLite write failure inside commit_event_batch by dropping request_logs.
+        conn.execute("DROP TABLE request_logs", []).unwrap();
+
+        let (tx, mut rx) = mpsc::channel::<RequestLogEvent>(16);
+        let mut batch = Vec::with_capacity(LOG_BATCH_MAX);
+        batch.push(sample_event("req_f1", "k1", 1000, 200, None));
+        tx.try_send(sample_event("req_f2", "k1", 1001, 200, None))
+            .unwrap();
+        tx.try_send(sample_event("req_f3", "k1", 1002, 200, None))
+            .unwrap();
+
+        let mut pending = HashMap::new();
+        let dropped = AtomicU64::new(0);
+        let errors = AtomicU64::new(0);
+        fill_and_commit_batch(
+            &mut conn,
+            &mut rx,
+            &mut pending,
+            &dropped,
+            &errors,
+            &mut batch,
+        );
+
+        assert_eq!(errors.load(Ordering::Relaxed), 1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 3);
+        assert!(batch.is_empty());
     }
 }

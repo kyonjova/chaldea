@@ -349,7 +349,7 @@ fn load_active_cache(conn: &Connection) -> Result<HashMap<String, CachedKey>, St
         let key_prefix: String = row.get(2)?;
         let hash_blob: Vec<u8> = row.get(3)?;
         let secret_hash: [u8; 32] = hash_blob.try_into().map_err(|_| {
-            StoreError::InvalidInput(format!("corrupt secret_hash length for key id {id}"))
+            StoreError::Internal(format!("corrupt secret_hash length for key id {id}"))
         })?;
         map.insert(
             id.clone(),
@@ -476,9 +476,10 @@ impl AdminWriterState {
              ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?6, NULL, NULL, NULL)",
             params![id, name, key_prefix, secret_hash.as_slice(), notes, now],
         )?;
-        tx.commit()?;
 
-        if let Err(err) = self.audit.append(&AuditEvent {
+        // Append the audit event BEFORE committing SQLite so any audit failure rolls back
+        // the transaction automatically with zero DB or auth-cache mutation.
+        self.audit.append(&AuditEvent {
             ts_ms: now,
             action: "key.create".to_string(),
             target_id: Some(id.clone()),
@@ -486,19 +487,9 @@ impl AdminWriterState {
                 "name": name,
                 "key_prefix": key_prefix,
             }),
-        }) {
-            if let Err(del_err) = self
-                .conn
-                .execute("DELETE FROM virtual_keys WHERE id = ?1", [&id])
-            {
-                tracing::warn!(
-                    error = %del_err,
-                    key_id = %id,
-                    "failed to roll back unissued virtual key after audit failure"
-                );
-            }
-            return Err(err.into());
-        }
+        })?;
+
+        tx.commit()?;
 
         swap_cache_entry(
             &self.cache,
@@ -568,12 +559,12 @@ impl AdminWriterState {
             [id],
             |r| r.get(0),
         )?;
-        let secret_hash: [u8; 32] = secret_hash_blob
-            .try_into()
-            .map_err(|_| StoreError::InvalidInput(format!("corrupt secret_hash for key {id}")))?;
-        tx.commit()?;
+        let secret_hash: [u8; 32] = secret_hash_blob.try_into().map_err(|_| {
+            StoreError::Internal(format!("corrupt secret_hash length for key {id}"))
+        })?;
 
-        let audit_res = self.audit.append(&AuditEvent {
+        // Append audit BEFORE committing so failure rolls back SQLite and leaves cache untouched.
+        self.audit.append(&AuditEvent {
             ts_ms: now,
             action: "key.update".to_string(),
             target_id: Some(id.to_string()),
@@ -581,10 +572,10 @@ impl AdminWriterState {
                 "name": new_name,
                 "enabled": new_enabled,
             }),
-        });
+        })?;
 
-        // SQLite is the committed source of truth: update the in-memory auth cache
-        // unconditionally before propagating any audit-log write error.
+        tx.commit()?;
+
         if new_enabled {
             swap_cache_entry(
                 &self.cache,
@@ -599,8 +590,6 @@ impl AdminWriterState {
         } else {
             swap_cache_entry(&self.cache, id, None);
         }
-
-        audit_res?;
 
         query_key_by_id(&self.conn, id)?
             .ok_or_else(|| StoreError::NotFound(format!("virtual key disappeared: {id}")))
@@ -628,19 +617,20 @@ impl AdminWriterState {
              WHERE id = ?1",
             params![id, secret_hash.as_slice(), now],
         )?;
-        tx.commit()?;
 
-        let audit_res = self.audit.append(&AuditEvent {
+        // Append audit BEFORE committing so an audit failure rolls back cleanly without
+        // invalidating the old secret or losing the new secret.
+        self.audit.append(&AuditEvent {
             ts_ms: now,
             action: "key.rotate".to_string(),
             target_id: Some(existing.id.clone()),
             detail: serde_json::json!({
                 "key_prefix": existing.key_prefix,
             }),
-        });
+        })?;
 
-        // SQLite is the committed source of truth: install the rotated hash or evict
-        // unconditionally so the previous secret can never stay valid in memory.
+        tx.commit()?;
+
         if existing.enabled {
             swap_cache_entry(
                 &self.cache,
@@ -655,8 +645,6 @@ impl AdminWriterState {
         } else {
             swap_cache_entry(&self.cache, id, None);
         }
-
-        audit_res?;
 
         let record = query_key_by_id(&self.conn, id)?
             .ok_or_else(|| StoreError::NotFound(format!("virtual key disappeared: {id}")))?;
@@ -682,22 +670,19 @@ impl AdminWriterState {
              WHERE id = ?1",
             params![id, now],
         )?;
-        tx.commit()?;
 
-        let audit_res = self.audit.append(&AuditEvent {
+        self.audit.append(&AuditEvent {
             ts_ms: now,
             action: "key.revoke".to_string(),
             target_id: Some(existing.id),
             detail: serde_json::json!({
                 "key_prefix": existing.key_prefix,
             }),
-        });
+        })?;
 
-        // SQLite is the committed source of truth: evict the revoked key unconditionally
-        // before propagating any audit-log write error.
+        tx.commit()?;
+
         swap_cache_entry(&self.cache, id, None);
-
-        audit_res?;
 
         query_key_by_id(&self.conn, id)?
             .ok_or_else(|| StoreError::NotFound(format!("virtual key disappeared: {id}")))
@@ -760,7 +745,6 @@ impl AdminWriterState {
                updated_at_ms = excluded.updated_at_ms",
             params![key, value_json, now],
         )?;
-        tx.commit()?;
 
         self.audit.append(&AuditEvent {
             ts_ms: now,
@@ -768,6 +752,8 @@ impl AdminWriterState {
             target_id: Some(key.to_string()),
             detail: serde_json::json!({ "key": key }),
         })?;
+
+        tx.commit()?;
 
         Ok(GatewaySetting {
             key: key.to_string(),
@@ -1221,14 +1207,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_append_failure_keeps_auth_cache_consistent_with_sqlite() {
-        let dir = TempDir::new("audit-fail-cache");
+    async fn audit_append_failure_rolls_back_all_mutations_atomically() {
+        let dir = TempDir::new("audit-fail-atomic");
         let (admin, handle) = spawn_admin_writer(dir.path()).expect("spawn admin writer");
 
         let k_disable = admin
             .create_key(CreateKeyInput {
                 name: "k-disable".to_string(),
-                notes: None,
+                notes: Some("orig-notes".to_string()),
             })
             .await
             .unwrap();
@@ -1246,6 +1232,7 @@ mod tests {
             })
             .await
             .unwrap();
+        admin.set_setting("retention_days", "30").await.unwrap();
 
         assert!(admin.verify(&k_disable.secret).is_some());
         assert!(admin.verify(&k_rotate.secret).is_some());
@@ -1257,7 +1244,7 @@ mod tests {
         fs::remove_file(&audit_path).unwrap();
         fs::create_dir(&audit_path).unwrap();
 
-        // create_key rolls back the unissued DB row and does not publish into cache.
+        // 1. create_key rolls back transaction: row never persisted and never cached.
         assert!(
             admin
                 .create_key(CreateKeyInput {
@@ -1270,43 +1257,133 @@ mod tests {
         let keys_after_failed_create = admin.list_keys().await.unwrap();
         assert_eq!(keys_after_failed_create.len(), 3);
 
-        // update_key(enabled: false) evicts the disabled key even when audit fails.
+        // 2. update_key rolls back transaction: SQLite and cache retain exact previous state.
         assert!(
             admin
                 .update_key(
                     &k_disable.key.id,
                     UpdateKeyInput {
+                        name: Some("mutated-name".to_string()),
+                        notes: Some("mutated-notes".to_string()),
                         enabled: Some(false),
-                        ..Default::default()
                     },
                 )
                 .await
                 .is_err()
         );
+        let disable_row = admin.get_key(&k_disable.key.id).await.unwrap().unwrap();
+        assert!(disable_row.enabled);
+        assert_eq!(disable_row.name, "k-disable");
+        assert_eq!(disable_row.notes, "orig-notes");
         assert!(
-            admin.verify(&k_disable.secret).is_none(),
-            "disabled key must be evicted from cache immediately even on audit error"
+            admin.verify(&k_disable.secret).is_some(),
+            "failed update_key must not evict key from auth cache"
         );
 
-        // rotate_key installs the new hash in cache so the previous secret fails immediately.
+        // 3. rotate_key rolls back transaction: old secret stays valid in SQLite and cache!
         assert!(admin.rotate_key(&k_rotate.key.id).await.is_err());
+        let rotate_row = admin.get_key(&k_rotate.key.id).await.unwrap().unwrap();
+        assert!(rotate_row.rotated_at_ms.is_none());
         assert!(
-            admin.verify(&k_rotate.secret).is_none(),
-            "pre-rotation secret must be rejected immediately even on audit error"
+            admin.verify(&k_rotate.secret).is_some(),
+            "failed rotate_key must keep old secret valid so credential is never silently lost"
         );
 
-        // revoke_key evicts the revoked key immediately even when audit fails.
+        // 4. revoke_key rolls back transaction: key remains active in SQLite and cache.
         assert!(admin.revoke_key(&k_revoke.key.id).await.is_err());
+        let revoke_row = admin.get_key(&k_revoke.key.id).await.unwrap().unwrap();
+        assert!(revoke_row.revoked_at_ms.is_none());
+        assert!(revoke_row.enabled);
         assert!(
-            admin.verify(&k_revoke.secret).is_none(),
-            "revoked key must be evicted from cache immediately even on audit error"
+            admin.verify(&k_revoke.secret).is_some(),
+            "failed revoke_key must keep key intact in auth cache"
         );
+
+        // 5. set_setting rolls back transaction: previous setting value stays intact.
+        assert!(admin.set_setting("retention_days", "7").await.is_err());
+        let setting_after = admin
+            .get_setting("retention_days")
+            .await
+            .unwrap()
+            .expect("original setting must survive failed update");
+        assert_eq!(setting_after.value_json, "30");
 
         drop(admin);
         handle
             .join()
             .expect("join thread")
             .expect("clean admin shutdown");
+
+        // Reopen fresh from disk after removing the obstructing directory to verify SQLite
+        // itself rolled back every mutation (zero drift between cache and disk).
+        fs::remove_dir(&audit_path).unwrap();
+        let (reopened, handle2) = spawn_admin_writer(dir.path()).expect("reopen admin writer");
+        assert_eq!(reopened.list_keys().await.unwrap().len(), 3);
+        assert!(reopened.verify(&k_disable.secret).is_some());
+        assert!(reopened.verify(&k_rotate.secret).is_some());
+        assert!(reopened.verify(&k_revoke.secret).is_some());
+        assert_eq!(
+            reopened
+                .get_setting("retention_days")
+                .await
+                .unwrap()
+                .unwrap()
+                .value_json,
+            "30"
+        );
+        drop(reopened);
+        handle2.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn corrupt_secret_hash_length_maps_to_internal_store_error() {
+        let dir = TempDir::new("corrupt-hash");
+        {
+            let conn = open_and_migrate_gateway_db(dir.path()).unwrap();
+            conn.execute(
+                "INSERT INTO virtual_keys (id, name, key_prefix, secret_hash, enabled, notes, created_at_ms, updated_at_ms)
+                 VALUES ('badhash00001', 'bad', 'sk-chaldea-vk_badhash00001', ?1, 1, '', 1000, 1000)",
+                rusqlite::params![&[1u8, 2, 3][..]],
+            )
+            .unwrap();
+        }
+        let err = match spawn_admin_writer(dir.path()) {
+            Ok(_) => panic!("corrupt secret_hash must fail startup"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, StoreError::Internal(_)),
+            "expected StoreError::Internal, got {err:?}"
+        );
+
+        // Also test update_key on a disabled row with a corrupt hash.
+        let dir2 = TempDir::new("corrupt-hash-update");
+        {
+            let conn = open_and_migrate_gateway_db(dir2.path()).unwrap();
+            conn.execute(
+                "INSERT INTO virtual_keys (id, name, key_prefix, secret_hash, enabled, notes, created_at_ms, updated_at_ms)
+                 VALUES ('badhash00002', 'bad-dis', 'sk-chaldea-vk_badhash00002', ?1, 0, '', 1000, 1000)",
+                rusqlite::params![&[1u8, 2, 3][..]],
+            )
+            .unwrap();
+        }
+        let (admin, handle) = spawn_admin_writer(dir2.path()).unwrap();
+        let upd_err = admin
+            .update_key(
+                "badhash00002",
+                UpdateKeyInput {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("corrupt hash on update must fail");
+        assert!(
+            matches!(upd_err, StoreError::Internal(_)),
+            "expected StoreError::Internal on corrupt update_key, got {upd_err:?}"
+        );
+        drop(admin);
+        handle.join().unwrap().unwrap();
     }
 
     #[tokio::test]

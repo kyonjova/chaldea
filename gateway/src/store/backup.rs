@@ -58,7 +58,9 @@ pub fn verify_sqlite_integrity(db_path: &Path) -> Result<(), StoreError> {
 
     let conn = Connection::open_with_flags(
         db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     let rows_result: Result<Vec<String>, rusqlite::Error> = (|| {
         let mut stmt = conn.prepare("PRAGMA integrity_check")?;
@@ -208,7 +210,9 @@ fn snapshot_sqlite_db(
 
     let src = Connection::open_with_flags(
         src_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     src.pragma_update(None, "busy_timeout", 5000)?;
 
@@ -218,7 +222,9 @@ fn snapshot_sqlite_db(
 
     let mut dst = match Connection::open_with_flags(
         dst_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     ) {
         Ok(conn) => conn,
         Err(err) => {
@@ -270,9 +276,37 @@ fn snapshot_sqlite_db(
     })
 }
 
+fn sanitize_and_validate_audit_jsonl(
+    filename: &str,
+    mut data: Vec<u8>,
+) -> Result<Vec<u8>, StoreError> {
+    // Trim any incomplete trailing line (not yet terminated by `\n`) that may have been
+    // observed mid-write from a concurrent AuditLog::append.
+    if !data.is_empty() && !data.ends_with(b"\n") {
+        match data.iter().rposition(|&b| b == b'\n') {
+            Some(last_nl) => data.truncate(last_nl + 1),
+            None => data.clear(),
+        }
+    }
+
+    for (idx, line) in data.split(|&b| b == b'\n').enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        serde_json::from_slice::<serde_json::Value>(line).map_err(|err| {
+            StoreError::IntegrityCheckFailed(vec![format!(
+                "{filename} line {} is not valid JSON: {err}",
+                idx + 1
+            )])
+        })?;
+    }
+
+    Ok(data)
+}
+
 fn copy_audit_if_present(
     data_dir: &Path,
-    out_dir: &Path,
+    staging_dir: &Path,
     filename: &str,
 ) -> Result<Option<BackupFileEntry>, StoreError> {
     let src_path = data_dir.join(filename);
@@ -300,10 +334,12 @@ fn copy_audit_if_present(
         )));
     }
 
-    // Read once from the validated fd so the exact bytes written and hashed match.
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)?;
-    let dst_path = out_dir.join(filename);
+    // Read once from the validated fd, trim any concurrent partial trailing line, validate
+    // every complete JSON line, and hash the exact sanitized bytes written.
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    let data = sanitize_and_validate_audit_jsonl(filename, raw)?;
+    let dst_path = staging_dir.join(filename);
     write_atomic_0600(&dst_path, &data)?;
     enforce_file_0600(&dst_path)?;
 
@@ -314,8 +350,143 @@ fn copy_audit_if_present(
     }))
 }
 
+struct StagingDirGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingDirGuard {
+    fn create_sibling(out_dir: &Path) -> Result<Self, StoreError> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let parent = out_dir.parent().ok_or_else(|| {
+            StoreError::InvalidInput(format!(
+                "backup output directory has no parent: {}",
+                out_dir.display()
+            ))
+        })?;
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if !parent_dir.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent_dir)?;
+        }
+        let base_name = out_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup");
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let staging_path =
+            parent_dir.join(format!(".{base_name}.staging.{}.{seq}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&staging_path)?;
+        ensure_private_dir_0700(&staging_path)?;
+        Ok(Self {
+            path: staging_path,
+            armed: true,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn publish_staged_backup(
+    staging: &mut StagingDirGuard,
+    out_dir: &Path,
+    staged_names: &[String],
+) -> Result<(), StoreError> {
+    let out_exists = match reject_symlink(out_dir)? {
+        Some(meta) => {
+            if !meta.is_dir() {
+                return Err(StoreError::InvalidInput(format!(
+                    "backup output path exists and is not a directory: {}",
+                    out_dir.display()
+                )));
+            }
+            true
+        }
+        None => false,
+    };
+
+    if !out_exists {
+        fs::rename(staging.path(), out_dir)?;
+        staging.disarm();
+        if let Some(parent) = out_dir.parent() {
+            let parent_dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(f) = fs::File::open(parent_dir) {
+                let _ = f.sync_all();
+            }
+        }
+        return Ok(());
+    }
+
+    // `out_dir` already exists: try atomic directory replace first (succeeds when empty).
+    if fs::rename(staging.path(), out_dir).is_ok() {
+        staging.disarm();
+        if let Some(parent) = out_dir.parent()
+            && let Ok(f) = fs::File::open(if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            })
+        {
+            let _ = f.sync_all();
+        }
+        return Ok(());
+    }
+
+    // `out_dir` exists and contains unrelated non-protected files: enforce 0700 and move
+    // staged artifacts into place with manifest.json last, rolling back on error.
+    ensure_private_dir_0700(out_dir)?;
+    let mut moved: Vec<PathBuf> = Vec::with_capacity(staged_names.len());
+    for name in staged_names {
+        let src = staging.path().join(name);
+        let dst = out_dir.join(name);
+        if let Err(err) = fs::rename(&src, &dst) {
+            for p in moved {
+                let _ = fs::remove_file(p);
+            }
+            return Err(StoreError::Io(err));
+        }
+        moved.push(dst);
+    }
+    if let Ok(f) = fs::File::open(out_dir) {
+        let _ = f.sync_all();
+    }
+    // Staging dir is now empty and cleaned up by `StagingDirGuard::drop`.
+    Ok(())
+}
+
 /// Runs an online, integrity-checked backup of `gateway.db`, optional `gateway-logs.db`,
 /// and present audit logs (`gateway-audit.jsonl` and `.1`), writing `manifest.json` (`0600`).
+///
+/// All artifacts are staged in a unique temporary sibling directory (`0700`) and published
+/// atomically into `out_dir` only after `manifest.json` succeeds, so any failed backup leaves
+/// `out_dir` clean for immediate retry into the same path.
 pub fn run_backup(
     data_dir: &Path,
     out_dir: &Path,
@@ -358,16 +529,6 @@ pub fn run_backup(
         )));
     }
 
-    ensure_private_dir_0700(out_dir)?;
-    let canon_out = fs::canonicalize(out_dir)?;
-    if canon_out == canon_data || canon_out.starts_with(&canon_data) {
-        return Err(StoreError::BackupConflict(format!(
-            "backup output directory {} must not equal or reside inside data directory {}",
-            out_dir.display(),
-            data_dir.display()
-        )));
-    }
-
     // Refuse overwriting any existing backup target or stray WAL sidecar in out_dir.
     const PROTECTED_TARGETS: &[&str] = &[
         GATEWAY_DB_FILENAME,
@@ -380,20 +541,39 @@ pub fn run_backup(
         AUDIT_LOG_ROTATED_FILENAME,
         BACKUP_MANIFEST_FILENAME,
     ];
-    for name in PROTECTED_TARGETS {
-        let candidate = out_dir.join(name);
-        if fs::symlink_metadata(&candidate).is_ok() {
-            return Err(StoreError::BackupConflict(format!(
-                "refusing to overwrite existing backup target: {}",
-                candidate.display()
+    if let Some(out_meta) = reject_symlink(out_dir)? {
+        if !out_meta.is_dir() {
+            return Err(StoreError::InvalidInput(format!(
+                "backup output path exists and is not a directory: {}",
+                out_dir.display()
             )));
         }
+        let canon_out = fs::canonicalize(out_dir)?;
+        if canon_out == canon_data || canon_out.starts_with(&canon_data) {
+            return Err(StoreError::BackupConflict(format!(
+                "backup output directory {} must not equal or reside inside data directory {}",
+                out_dir.display(),
+                data_dir.display()
+            )));
+        }
+        for name in PROTECTED_TARGETS {
+            let candidate = out_dir.join(name);
+            if fs::symlink_metadata(&candidate).is_ok() {
+                return Err(StoreError::BackupConflict(format!(
+                    "refusing to overwrite existing backup target: {}",
+                    candidate.display()
+                )));
+            }
+        }
     }
+
+    let mut staging = StagingDirGuard::create_sibling(out_dir)?;
+    let stage_path = staging.path().to_path_buf();
 
     let mut files = Vec::new();
     files.push(snapshot_sqlite_db(
         &gw_src,
-        &out_dir.join(GATEWAY_DB_FILENAME),
+        &stage_path.join(GATEWAY_DB_FILENAME),
         GATEWAY_DB_FILENAME,
     )?);
 
@@ -402,20 +582,20 @@ pub fn run_backup(
         if reject_symlink(&logs_src)?.is_some() {
             files.push(snapshot_sqlite_db(
                 &logs_src,
-                &out_dir.join(GATEWAY_LOGS_DB_FILENAME),
+                &stage_path.join(GATEWAY_LOGS_DB_FILENAME),
                 GATEWAY_LOGS_DB_FILENAME,
             )?);
         }
     }
 
-    if let Some(entry) = copy_audit_if_present(data_dir, out_dir, AUDIT_LOG_FILENAME)? {
+    if let Some(entry) = copy_audit_if_present(data_dir, &stage_path, AUDIT_LOG_FILENAME)? {
         files.push(entry);
     }
-    if let Some(entry) = copy_audit_if_present(data_dir, out_dir, AUDIT_LOG_ROTATED_FILENAME)? {
+    if let Some(entry) = copy_audit_if_present(data_dir, &stage_path, AUDIT_LOG_ROTATED_FILENAME)? {
         files.push(entry);
     }
 
-    assert_no_wal_sidecars_in_dir(out_dir)?;
+    assert_no_wal_sidecars_in_dir(&stage_path)?;
 
     let manifest = BackupManifest {
         version: BACKUP_MANIFEST_VERSION,
@@ -427,7 +607,11 @@ pub fn run_backup(
     let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| StoreError::InvalidInput(format!("failed to serialize manifest: {e}")))?;
     manifest_bytes.push(b'\n');
-    write_atomic_0600(&out_dir.join(BACKUP_MANIFEST_FILENAME), &manifest_bytes)?;
+    write_atomic_0600(&stage_path.join(BACKUP_MANIFEST_FILENAME), &manifest_bytes)?;
+
+    let mut staged_names: Vec<String> = manifest.files.iter().map(|f| f.name.clone()).collect();
+    staged_names.push(BACKUP_MANIFEST_FILENAME.to_string());
+    publish_staged_backup(&mut staging, out_dir, &staged_names)?;
 
     Ok(manifest)
 }
@@ -723,5 +907,106 @@ mod tests {
             err,
             StoreError::Io(ref io_err) if io_err.kind() == io::ErrorKind::InvalidInput
         ));
+        // Failed backup must clean up staging and leave `out_dir2` absent so retrying
+        // into the exact same directory after fixing the issue succeeds cleanly.
+        assert!(
+            !out_dir2.exists(),
+            "failed backup must not leave partial output directory"
+        );
+        fs::remove_file(&audit_path).unwrap();
+        let retried = run_backup(&data_dir, &out_dir2, false)
+            .expect("retry into same out_dir after failed backup must succeed");
+        assert!(out_dir2.join(BACKUP_MANIFEST_FILENAME).exists());
+        assert!(retried.files.iter().any(|f| f.name == GATEWAY_DB_FILENAME));
+    }
+
+    #[tokio::test]
+    async fn backup_trims_partial_audit_line_and_validates_concurrent_jsonl() {
+        let root = TempDir::new("audit-jsonl");
+        let data_dir = root.path().join("data");
+        let out_partial = root.path().join("out-partial");
+        let store = GatewayStore::open(&data_dir).unwrap();
+        let key = store
+            .admin()
+            .create_key(CreateKeyInput {
+                name: "jsonl-key".to_string(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        store.shutdown().await.unwrap();
+
+        // Append an incomplete non-newline-terminated trailing JSON fragment simulating a
+        // mid-write concurrent append.
+        let audit_path = data_dir.join(AUDIT_LOG_FILENAME);
+        {
+            let mut f = OpenOptions::new().append(true).open(&audit_path).unwrap();
+            f.write_all(br#"{"ts_ms":999,"action":"key.create","detail":{"part"#)
+                .unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let manifest = run_backup(&data_dir, &out_partial, false)
+            .expect("backup must trim partial trailing audit line cleanly");
+        let backed_up = fs::read_to_string(out_partial.join(AUDIT_LOG_FILENAME)).unwrap();
+        assert!(backed_up.ends_with('\n'));
+        assert!(!backed_up.contains("\"part"));
+        let lines: Vec<AuditEvent> = backed_up
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("every backed-up audit line must parse"))
+            .collect();
+        assert!(!lines.is_empty());
+        let entry = manifest
+            .files
+            .iter()
+            .find(|f| f.name == AUDIT_LOG_FILENAME)
+            .unwrap();
+        let (disk_len, disk_sha) = sha256_file_hex(&out_partial.join(AUDIT_LOG_FILENAME)).unwrap();
+        assert_eq!(disk_len, entry.bytes);
+        assert_eq!(disk_sha, entry.sha256);
+
+        // Concurrent multi-KiB appends + rotation while online backup runs: every line in
+        // both backed-up audit files must parse as valid AuditEvent JSON.
+        fs::write(&audit_path, b"").unwrap();
+        let data_dir_writer = data_dir.clone();
+        let key_id = key.key.id.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            let mut audit = AuditLog::open_with_max_bytes(&data_dir_writer, 4096).unwrap();
+            let pad = "p".repeat(1500);
+            for i in 0..40 {
+                audit
+                    .append(&AuditEvent {
+                        ts_ms: 1_700_000_000_000 + i,
+                        action: "key.update".to_string(),
+                        target_id: Some(key_id.clone()),
+                        detail: serde_json::json!({ "seq": i, "pad": pad }),
+                    })
+                    .unwrap();
+            }
+        });
+        let out_conc = root.path().join("out-concurrent");
+        let data_dir_bkp = data_dir.clone();
+        let out_conc_bkp = out_conc.clone();
+        let conc_manifest =
+            tokio::task::spawn_blocking(move || run_backup(&data_dir_bkp, &out_conc_bkp, false))
+                .await
+                .unwrap()
+                .expect("concurrent backup must succeed");
+        writer.await.unwrap();
+
+        for name in [AUDIT_LOG_FILENAME, AUDIT_LOG_ROTATED_FILENAME] {
+            let p = out_conc.join(name);
+            if p.exists() {
+                let text = fs::read_to_string(&p).unwrap();
+                for line in text.lines() {
+                    let _: AuditEvent = serde_json::from_str(line)
+                        .expect("concurrently backed-up audit line must be valid JSON");
+                }
+                let entry = conc_manifest.files.iter().find(|f| f.name == name).unwrap();
+                let (disk_len, disk_sha) = sha256_file_hex(&p).unwrap();
+                assert_eq!(disk_len, entry.bytes);
+                assert_eq!(disk_sha, entry.sha256);
+            }
+        }
     }
 }

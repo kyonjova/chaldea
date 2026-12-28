@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use chaldea_gateway::admin::{AdminApiState, bind_loopback_admin_tcp, build_admin_router};
-use chaldea_gateway::config::{GatewayConfig, UpstreamBaseUrl};
+use chaldea_gateway::config::{DEFAULT_MAX_BUFFERED_BODY_BYTES, GatewayConfig, UpstreamBaseUrl};
 use chaldea_gateway::metrics::GatewayMetrics;
 use chaldea_gateway::proxy::{ProxyState, build_proxy_router, serve_proxy_listener};
 use chaldea_gateway::store::{CreateKeyInput, GatewayStore, RequestLogFilter};
@@ -191,6 +191,7 @@ async fn start_mock_uplink() -> (String, tokio::task::JoinHandle<()>) {
         .route("/v1/videos", post(mock_multipart_echo))
         .route("/v1/videos/{id}/content", get(mock_video_content))
         .route("/v1/large-json", get(mock_large_json))
+        .route("/v1/echo-headers", post(mock_echo_headers))
         .route("/v1/stream-error-429", post(mock_stream_error_429))
         .route("/v1/stream-error-503", post(mock_stream_error_503))
         .route(
@@ -245,14 +246,75 @@ fn assert_uplink_auth(headers: &HeaderMap) -> Result<(), Box<Response>> {
     Ok(())
 }
 
-async fn mock_list_models(headers: HeaderMap) -> Response {
-    if let Err(r) = assert_uplink_auth(&headers) {
+async fn mock_list_models(req: Request) -> Response {
+    let query = req.uri().query().unwrap_or("").to_owned();
+    let headers = req.headers();
+    if let Err(r) = assert_uplink_auth(headers) {
         return *r;
     }
     assert!(
         headers.get(header::ACCEPT_ENCODING).is_none(),
         "accept-encoding must be stripped on catalog"
     );
+    if query == "mode=medium" {
+        // 3 MiB catalog (above 2 MiB inference cap, within 16 MiB catalog cap) -> must be prefixed!
+        let pad = "p".repeat(3 * 1024 * 1024);
+        let body = json!({
+            "object": "list",
+            "data": [
+                { "id": "Qwen/Qwen3-32B", "object": "model", "pad": pad }
+            ]
+        })
+        .to_string();
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response();
+    }
+    if query == "mode=oversized_cl" {
+        // Declared Content-Length > 16 MiB using an unbounded streaming body so Hyper
+        // accepts the explicit Content-Length header -> gateway must fail closed with 502!
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+        tokio::spawn(async move {
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(
+                    b"{\"object\":\"list\",\"data\":[{\"id\":\"bare-id\"}]}",
+                ))))
+                .await;
+        });
+        let declared = (17 * 1024 * 1024usize).to_string();
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, declared)
+            .body(Body::new(ChannelBody { rx }))
+            .unwrap();
+    }
+    if query == "mode=oversized_chunked" {
+        // Chunked catalog > 16 MiB without Content-Length -> spills and must fail closed with 502!
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
+        tokio::spawn(async move {
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(
+                    b"{\"object\":\"list\",\"data\":[{\"id\":\"bare-id\",\"pad\":\"",
+                ))))
+                .await;
+            let chunk = Bytes::from(vec![b'a'; 1024 * 1024]);
+            for _ in 0..17 {
+                if tx.send(Ok(Frame::data(chunk.clone()))).await.is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(Ok(Frame::data(Bytes::from_static(b"\"}]}")))).await;
+        });
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::new(ChannelBody { rx }))
+            .unwrap();
+    }
     let body = json!({
         "object": "list",
         "data": [
@@ -574,6 +636,30 @@ async fn mock_stream_error_503(headers: HeaderMap) -> Response {
         .into_response()
 }
 
+async fn mock_echo_headers(headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = assert_uplink_auth(&headers) {
+        return *r;
+    }
+    let mut seen = serde_json::Map::new();
+    for (k, v) in &headers {
+        seen.insert(
+            k.as_str().to_owned(),
+            Value::String(v.to_str().unwrap_or("<non-utf8>").to_owned()),
+        );
+    }
+    let resp = json!({
+        "headers": seen,
+        "raw_body": String::from_utf8_lossy(&body),
+    })
+    .to_string();
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        resp,
+    )
+        .into_response()
+}
+
 async fn mock_large_json(headers: HeaderMap) -> Response {
     if let Err(r) = assert_uplink_auth(&headers) {
         return *r;
@@ -757,6 +843,19 @@ struct GatewayHarness {
 
 impl GatewayHarness {
     async fn start(max_body_bytes: usize) -> Self {
+        Self::start_with_budget(
+            max_body_bytes,
+            DEFAULT_MAX_BUFFERED_BODY_BYTES.max(max_body_bytes),
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    async fn start_with_budget(
+        max_body_bytes: usize,
+        max_buffered_body_bytes: usize,
+        budget_timeout: Duration,
+    ) -> Self {
         let dir = TempDir::new("harness");
         let (uplink_url, uplink_task) = start_mock_uplink().await;
 
@@ -769,6 +868,7 @@ impl GatewayHarness {
             metrics_token: Some(METRICS_TOKEN.to_owned()),
             model_prefix: "spark/".to_owned(),
             max_body_bytes,
+            max_buffered_body_bytes,
             request_retention_days: 30,
             shutdown_grace_secs: 5,
             admin_token: ADMIN_TOKEN.to_owned(),
@@ -786,14 +886,17 @@ impl GatewayHarness {
 
         let (admin_listener, admin_base) = bind_loopback_admin_tcp().await.unwrap();
 
-        let proxy_state = Arc::new(ProxyState::new(
-            Arc::clone(&config),
-            store.verifier(),
-            store.logs().clone(),
-            upstream,
-            Arc::clone(&metrics),
-            started_at,
-        ));
+        let proxy_state = Arc::new(
+            ProxyState::new(
+                Arc::clone(&config),
+                store.verifier(),
+                store.logs().clone(),
+                upstream,
+                Arc::clone(&metrics),
+                started_at,
+            )
+            .with_body_budget_timeout(budget_timeout),
+        );
         let proxy_router = build_proxy_router(proxy_state);
 
         let admin_state = Arc::new(AdminApiState {
@@ -2682,6 +2785,306 @@ async fn dual_and_duplicate_credential_headers_fail_closed_on_http_and_grpc() {
         .await
         .unwrap();
     assert_eq!(page.items.len(), 2);
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn api_grpc_returns_404_and_404_405_attach_request_id() {
+    let gw = GatewayHarness::start(1024 * 1024).await;
+
+    // POST /api/anything with content-type: application/grpc MUST return HTTP 404 (not 200 gRPC!).
+    for path in ["/api", "/api/anything", "/api/inference/keys"] {
+        let resp = gw
+            .h2_client
+            .request(
+                hyper::Request::builder()
+                    .method(Method::POST)
+                    .version(Version::HTTP_2)
+                    .uri(format!("{}{path}", gw.proxy_base))
+                    .header(header::CONTENT_TYPE, "application/grpc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "expected HTTP 404 for gRPC-typed {path}"
+        );
+        assert!(resp.headers().get("grpc-status").is_none());
+        assert!(
+            resp.headers().get("x-chaldea-request-id").is_some(),
+            "404 response must carry x-chaldea-request-id"
+        );
+    }
+
+    // 405 Method Not Allowed also carries x-chaldea-request-id.
+    let mna = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("{}/v1/models", gw.proxy_base))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mna.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(
+        mna.headers().get("x-chaldea-request-id").is_some(),
+        "405 response must carry x-chaldea-request-id"
+    );
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn proxy_strips_forwarding_internal_chaldea_and_connection_nominated_headers_and_skips_compressed_rewrite()
+ {
+    let gw = GatewayHarness::start(1024 * 1024).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "hygiene-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Strip x-forwarded-for, x-real-ip, forwarded, x-chaldea-group, x-chaldea-admin-token,
+    //    and Connection-nominated x-hop-secret; keep rewritten x-chaldea-model and minted request id.
+    let resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/echo-headers", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "198.51.100.99")
+                .header("x-real-ip", "198.51.100.88")
+                .header("forwarded", "for=198.51.100.77")
+                .header("x-chaldea-group", "forged-group")
+                .header("x-chaldea-admin-token", "forged-admin")
+                .header("x-chaldea-custom", "forged-custom")
+                .header("x-chaldea-model", "spark/qwen3-32b")
+                .header("x-chaldea-request-id", "client-spoofed-id")
+                .header(header::CONNECTION, "x-hop-secret, keep-alive")
+                .header("x-hop-secret", "must-not-reach-uplink")
+                .header("x-safe-pass", "keep-me")
+                .body(Body::from(r#"{"model":"spark/qwen3-32b"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let seen = body["headers"].as_object().unwrap();
+    for forbidden in [
+        "x-forwarded-for",
+        "x-real-ip",
+        "forwarded",
+        "x-chaldea-group",
+        "x-chaldea-admin-token",
+        "x-chaldea-custom",
+        "x-hop-secret",
+    ] {
+        assert!(
+            !seen.contains_key(forbidden),
+            "header '{forbidden}' must be stripped before reaching Uplink (saw {seen:?})"
+        );
+    }
+    assert_eq!(
+        seen.get("x-chaldea-model").and_then(Value::as_str),
+        Some("qwen3-32b")
+    );
+    assert_ne!(
+        seen.get("x-chaldea-request-id").and_then(Value::as_str),
+        Some("client-spoofed-id")
+    );
+    assert_eq!(
+        seen.get("x-safe-pass").and_then(Value::as_str),
+        Some("keep-me")
+    );
+
+    // 2. Non-identity Content-Encoding on JSON request skips body rewriting and passes raw bytes through.
+    let raw_payload = r#"{"model":"spark/qwen3-32b","stream":true}"#;
+    let gzip_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/echo-headers", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_ENCODING, "identity, gzip")
+                .body(Body::from(raw_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gzip_resp.status(), StatusCode::OK);
+    let gzip_body: Value =
+        serde_json::from_slice(&gzip_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        gzip_body["raw_body"].as_str(),
+        Some(raw_payload),
+        "non-identity Content-Encoding request body must not be rewritten"
+    );
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn large_catalog_rewrites_up_to_16mib_and_fails_closed_502_when_oversized_with_prefix() {
+    let gw = GatewayHarness::start(1024 * 1024).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "catalog-cap-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. 3 MiB catalog (between 2 MiB inference cap and 16 MiB catalog cap) IS rewritten with prefix.
+    let med = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/v1/models?mode=medium", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(med.status(), StatusCode::OK);
+    let med_json: Value =
+        serde_json::from_slice(&med.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(med_json["data"][0]["id"], "spark/Qwen/Qwen3-32B");
+
+    // 2. Oversized catalog (> 16 MiB) fails closed with 502 Bad Gateway (NEVER leaks bare IDs)
+    //    for both declared Content-Length and chunked/spilled responses.
+    for mode in ["oversized_cl", "oversized_chunked"] {
+        let resp = gw
+            .h1_client
+            .request(
+                hyper::Request::builder()
+                    .uri(format!("{}/v1/models?mode={mode}", gw.proxy_base))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "oversized catalog ({mode}) with prefix must fail closed with 502"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            !text.contains("bare-id"),
+            "failed catalog response must never leak bare model IDs"
+        );
+        let err_json: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(err_json["error"]["code"], "catalog_too_large");
+    }
+
+    // Confirm parse_fallbacks_total incremented for both oversized catalogs.
+    let prom = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/metrics", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {METRICS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prom_text = String::from_utf8(
+        prom.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prom_text.contains("chaldea_gateway_parse_fallbacks_total 2"));
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn global_body_budget_exhaustion_returns_503_http_and_resource_exhausted_grpc() {
+    // Configure tight 128 KiB global body buffer budget (2 permits of 64 KiB) and 50 ms wait timeout.
+    let gw =
+        GatewayHarness::start_with_budget(512 * 1024, 128 * 1024, Duration::from_millis(50)).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "budget-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. HTTP request needing 192 KiB (> 128 KiB global budget, within 512 KiB per-request max) -> 503.
+    let http_over = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/echo-headers", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .body(Body::from(vec![b'a'; 192 * 1024]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(http_over.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let j: Value =
+        serde_json::from_slice(&http_over.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(j["error"]["code"], "body_budget_exhausted");
+
+    // 2. Unary gRPC request exceeding global budget -> grpc-status: 8 (RESOURCE_EXHAUSTED).
+    let grpc_over = gw
+        .h2_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .version(Version::HTTP_2)
+                .uri(format!(
+                    "{}/flare.continuations.v1.ContinuationService/GetCapabilities",
+                    gw.proxy_base
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::from(grpc_frame(&vec![0u8; 192 * 1024])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grpc_over.status(), StatusCode::OK);
+    assert_eq!(
+        grpc_over
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("8")
+    );
 
     gw.shutdown().await;
 }

@@ -13,7 +13,7 @@ use super::StoreError;
 pub const GATEWAY_DB_FILENAME: &str = "gateway.db";
 pub const GATEWAY_LOGS_DB_FILENAME: &str = "gateway-logs.db";
 pub const LATEST_GATEWAY_DB_VERSION: i32 = 1;
-pub const LATEST_LOGS_DB_VERSION: i32 = 1;
+pub const LATEST_LOGS_DB_VERSION: i32 = 2;
 
 const GATEWAY_DB_V1_SQL: &str = r#"
 CREATE TABLE virtual_keys (
@@ -95,6 +95,25 @@ CREATE TABLE usage_hourly (
 CREATE INDEX idx_usage_hourly_bucket ON usage_hourly (hour_bucket_ms DESC);
 "#;
 
+const GATEWAY_LOGS_DB_V2_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_request_logs_canonical_model
+  ON request_logs (
+    COALESCE(NULLIF(served_model, ''), NULLIF(requested_model, ''), '_unknown'),
+    started_at_ms DESC,
+    id DESC
+  );
+CREATE INDEX IF NOT EXISTS idx_request_logs_is_error
+  ON request_logs (
+    (CASE WHEN status >= 400 OR error_code IS NOT NULL THEN 1 ELSE 0 END),
+    started_at_ms DESC,
+    id DESC
+  );
+CREATE INDEX IF NOT EXISTS idx_request_logs_protocol
+  ON request_logs (protocol, started_at_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_endpoint
+  ON request_logs (endpoint, started_at_ms DESC, id DESC);
+"#;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalCheckpointMode {
     Passive,
@@ -126,7 +145,8 @@ fn open_writable_db(path: &Path) -> Result<Connection, StoreError> {
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
 
     // Fresh DBs MUST set `auto_vacuum = INCREMENTAL` BEFORE `journal_mode = WAL`;
@@ -202,6 +222,13 @@ pub fn open_and_migrate_logs_db(dir: &Path) -> Result<Connection, StoreError> {
         tx.commit()?;
     }
 
+    if version < 2 {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(GATEWAY_LOGS_DB_V2_SQL)?;
+        tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+    }
+
     enforce_existing_sidecars_0600(&path)?;
     Ok(conn)
 }
@@ -222,7 +249,9 @@ pub fn open_readonly_logs_conn(path: &Path) -> Result<Connection, StoreError> {
 
     let conn = Connection::open_with_flags(
         path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     conn.pragma_update(None, "query_only", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
@@ -322,7 +351,10 @@ mod tests {
             }
         }
 
-        for conn in [&gw_conn, &logs_conn] {
+        for (conn, expected_version) in [
+            (&gw_conn, LATEST_GATEWAY_DB_VERSION),
+            (&logs_conn, LATEST_LOGS_DB_VERSION),
+        ] {
             let auto_vacuum: i64 = conn
                 .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
                 .unwrap();
@@ -344,7 +376,7 @@ mod tests {
             let user_version: i32 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(user_version, 1);
+            assert_eq!(user_version, expected_version);
         }
 
         incremental_vacuum(&logs_conn, 200).expect("incremental_vacuum should not fail");
@@ -382,11 +414,55 @@ mod tests {
         assert!(matches!(
             logs_err,
             StoreError::UnsupportedSchemaVersion {
-                found: 2,
-                latest: 1,
+                found: 3,
+                latest: 2,
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn logs_db_migrates_cleanly_from_v1_to_v2_with_all_filter_indexes() {
+        let dir = TempDir::new("v1-to-v2");
+        ensure_private_dir_0700(dir.path()).unwrap();
+        let path = dir.path().join(GATEWAY_LOGS_DB_FILENAME);
+        {
+            let mut conn = open_writable_db(&path).unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute_batch(GATEWAY_LOGS_DB_V1_SQL).unwrap();
+            tx.pragma_update(None, "user_version", 1).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let conn = open_and_migrate_logs_db(dir.path()).expect("migrate v1 -> v2");
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, LATEST_LOGS_DB_VERSION);
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'request_logs'",
+            )
+            .unwrap();
+        let indexes: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for expected in [
+            "idx_request_logs_canonical_model",
+            "idx_request_logs_is_error",
+            "idx_request_logs_protocol",
+            "idx_request_logs_endpoint",
+        ] {
+            assert!(
+                indexes.iter().any(|name| name == expected),
+                "missing v2 index {expected} (found {indexes:?})"
+            );
+        }
     }
 
     #[test]
