@@ -8,25 +8,28 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use chaldea_prism::grpc::{ContinuationRpc, GrpcFrameTap, TapFrameEvent};
+use chaldea_prism::grpc::ContinuationRpc;
 use chaldea_prism::proto::{
-    SessionServerEventKind, is_session_start_turn, parse_append_response,
-    parse_continuation_response, parse_session_server_event_kind,
+    SessionServerEventKind, parse_append_response, parse_continuation_response,
+    parse_session_server_event_kind,
 };
 use http::HeaderMap;
 use http_body::{Body as HttpBody, Frame};
 use http_body_util::BodyExt;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::metrics::GatewayMetrics;
+use crate::metrics::{AdmissionRejectionReason, GatewayMetrics, MalformedRequestReason};
 use crate::prefix::apply_model_prefix;
 use crate::store::logs::clamp_model_chars;
 use crate::store::{LogHandle, RequestLogEvent, now_unix_ms};
 
+/// Granularity of global buffered-body memory-budget semaphore permits (64 KiB per permit).
+pub const BODY_BUDGET_PERMIT_BYTES: usize = 64 * 1024;
 /// Maximum buffered size for non-streaming JSON responses before spilling zero-copy (2 MiB).
 pub const MAX_JSON_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum buffered size for catalog JSON responses requiring prefix rewriting (16 MiB).
@@ -35,8 +38,222 @@ pub const MAX_CATALOG_JSON_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
 /// Maximum per-frame payload bytes accepted on streaming gRPC `Append` / `Session` requests (64 MiB).
 pub const MAX_GRPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum valid protobuf field number (`2^29 - 1`).
+const MAX_PROTO_FIELD_NUMBER: u32 = (1u32 << 29) - 1;
 /// Maximum UTF-8 characters stored from a gRPC `SessionServerEvent::Error` detail.
 const MAX_SESSION_ERROR_DETAIL_CHARS: usize = 256;
+
+/// Compute the number of 64 KiB permits required to hold `bytes`.
+#[inline]
+pub fn permits_for_bytes(bytes: usize) -> u32 {
+    if bytes == 0 {
+        0
+    } else {
+        u32::try_from(bytes.div_ceil(BODY_BUDGET_PERMIT_BYTES)).unwrap_or(u32::MAX)
+    }
+}
+
+/// Error returned when [`BodyBudget`] cannot satisfy a permit request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BudgetExhausted;
+
+/// Unified process-wide memory budget for buffered HTTP/gRPC request bodies,
+/// buffered JSON/catalog responses, and gRPC response frame taps.
+///
+/// Tracks quantized 64 KiB semaphore permits alongside exact live reserved bytes in
+/// `GatewayMetrics` (`chaldea_gateway_body_budget_used_bytes` / `_limit_bytes`).
+#[derive(Clone)]
+pub struct BodyBudget {
+    semaphore: Arc<Semaphore>,
+    total_permits: u32,
+    limit_bytes: usize,
+    metrics: Arc<GatewayMetrics>,
+}
+
+impl BodyBudget {
+    pub fn new(limit_bytes: usize, metrics: Arc<GatewayMetrics>) -> Self {
+        let total_permits_usize = limit_bytes
+            .div_ceil(BODY_BUDGET_PERMIT_BYTES)
+            .clamp(1, Semaphore::MAX_PERMITS);
+        let total_permits = u32::try_from(total_permits_usize).unwrap_or(u32::MAX);
+        metrics.set_body_budget_limit_bytes(limit_bytes as u64);
+        Self {
+            semaphore: Arc::new(Semaphore::new(total_permits_usize)),
+            total_permits,
+            limit_bytes,
+            metrics,
+        }
+    }
+
+    pub fn limit_bytes(&self) -> usize {
+        self.limit_bytes
+    }
+
+    pub fn total_permits(&self) -> u32 {
+        self.total_permits
+    }
+
+    pub fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+
+    /// Non-blocking permit growth to cover `new_total_bytes`.
+    pub fn try_grow_permit(
+        &self,
+        slot: &mut Option<BodyBudgetPermit>,
+        new_total_bytes: usize,
+    ) -> Result<(), BudgetExhausted> {
+        if new_total_bytes == 0 {
+            return Ok(());
+        }
+        if new_total_bytes > self.limit_bytes {
+            return Err(BudgetExhausted);
+        }
+        let needed_permits = permits_for_bytes(new_total_bytes);
+        if needed_permits > self.total_permits {
+            return Err(BudgetExhausted);
+        }
+        let held_permits = slot.as_ref().map_or(0, BodyBudgetPermit::held_permits);
+        if needed_permits > held_permits {
+            let delta = needed_permits - held_permits;
+            let acquired = Arc::clone(&self.semaphore)
+                .try_acquire_many_owned(delta)
+                .map_err(|_| BudgetExhausted)?;
+            self.merge_acquired(slot, acquired, delta);
+        }
+        if let Some(permit) = slot.as_mut()
+            && new_total_bytes > permit.reserved_bytes()
+        {
+            permit.set_reserved_bytes(new_total_bytes);
+        }
+        Ok(())
+    }
+
+    /// Async permit growth waiting up to `wait_timeout` for semaphore capacity.
+    pub async fn acquire_grow_permit(
+        &self,
+        slot: &mut Option<BodyBudgetPermit>,
+        new_total_bytes: usize,
+        wait_timeout: Duration,
+    ) -> Result<(), BudgetExhausted> {
+        if new_total_bytes == 0 {
+            return Ok(());
+        }
+        if new_total_bytes > self.limit_bytes {
+            return Err(BudgetExhausted);
+        }
+        let needed_permits = permits_for_bytes(new_total_bytes);
+        if needed_permits > self.total_permits {
+            return Err(BudgetExhausted);
+        }
+        let held_permits = slot.as_ref().map_or(0, BodyBudgetPermit::held_permits);
+        if needed_permits > held_permits {
+            let delta = needed_permits - held_permits;
+            let acquired = tokio::time::timeout(
+                wait_timeout,
+                Arc::clone(&self.semaphore).acquire_many_owned(delta),
+            )
+            .await
+            .map_err(|_| BudgetExhausted)?
+            .map_err(|_| BudgetExhausted)?;
+            self.merge_acquired(slot, acquired, delta);
+        }
+        if let Some(permit) = slot.as_mut()
+            && new_total_bytes > permit.reserved_bytes()
+        {
+            permit.set_reserved_bytes(new_total_bytes);
+        }
+        Ok(())
+    }
+
+    /// Adjust a held permit's reservation after an in-memory body rewrite (for example,
+    /// catalog model-prefix rewriting or stream-usage injection).
+    ///
+    /// Attempts a non-blocking permit growth if the rewritten payload exceeds the currently
+    /// held quantum, then updates `reserved_bytes` clamped to the permit's granted capacity
+    /// (`held_permits * BODY_BUDGET_PERMIT_BYTES`, bounded by `limit_bytes`) so
+    /// `chaldea_gateway_body_budget_used_bytes` never exceeds `limit_bytes` while preserving
+    /// exact RAII `Drop` accounting.
+    pub fn update_reserved_bytes(&self, slot: &mut Option<BodyBudgetPermit>, new_bytes: usize) {
+        let _ = self.try_grow_permit(slot, new_bytes);
+        if let Some(permit) = slot.as_mut() {
+            permit.set_reserved_bytes(new_bytes);
+        }
+    }
+
+    fn merge_acquired(
+        &self,
+        slot: &mut Option<BodyBudgetPermit>,
+        acquired: OwnedSemaphorePermit,
+        delta_permits: u32,
+    ) {
+        match slot.as_mut() {
+            Some(existing) => {
+                existing.permit.merge(acquired);
+                existing.held_permits = existing.held_permits.saturating_add(delta_permits);
+            }
+            None => {
+                *slot = Some(BodyBudgetPermit {
+                    permit: acquired,
+                    held_permits: delta_permits,
+                    reserved_bytes: 0,
+                    limit_bytes: self.limit_bytes,
+                    metrics: Arc::clone(&self.metrics),
+                });
+            }
+        }
+    }
+}
+
+/// RAII lease on [`BodyBudget`] permits and exact live reserved bytes.
+pub struct BodyBudgetPermit {
+    permit: OwnedSemaphorePermit,
+    held_permits: u32,
+    reserved_bytes: usize,
+    limit_bytes: usize,
+    metrics: Arc<GatewayMetrics>,
+}
+
+impl BodyBudgetPermit {
+    pub fn held_permits(&self) -> u32 {
+        self.held_permits
+    }
+
+    pub fn capacity_bytes(&self) -> usize {
+        (self.held_permits as usize).saturating_mul(BODY_BUDGET_PERMIT_BYTES)
+    }
+
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved_bytes
+    }
+
+    /// Update the live reserved byte gauge while holding this permit.
+    ///
+    /// Clamped to the permit's granted capacity (`held_permits * BODY_BUDGET_PERMIT_BYTES`)
+    /// and the budget's configured `limit_bytes` so post-rewrite body growth cannot push
+    /// `chaldea_gateway_body_budget_used_bytes` past `chaldea_gateway_body_budget_limit_bytes`.
+    pub fn set_reserved_bytes(&mut self, new_bytes: usize) {
+        let clamped = new_bytes.min(self.capacity_bytes()).min(self.limit_bytes);
+        if clamped > self.reserved_bytes {
+            self.metrics
+                .add_body_budget_used_bytes((clamped - self.reserved_bytes) as u64);
+            self.reserved_bytes = clamped;
+        } else if clamped < self.reserved_bytes {
+            self.metrics
+                .sub_body_budget_used_bytes((self.reserved_bytes - clamped) as u64);
+            self.reserved_bytes = clamped;
+        }
+    }
+}
+
+impl Drop for BodyBudgetPermit {
+    fn drop(&mut self) {
+        if self.reserved_bytes > 0 {
+            self.metrics
+                .sub_body_budget_used_bytes(self.reserved_bytes as u64);
+        }
+    }
+}
 
 /// RAII guard tracking currently open streaming responses in `chaldea_gateway_active_streams`.
 pub struct ActiveStreamGuard {
@@ -245,22 +462,37 @@ fn emit_event_and_metrics(
     let _ = logs.record(ev);
 }
 
+/// Reason `read_bounded_or_spill` spilled to passthrough streaming instead of buffering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpillReason {
+    /// Body exceeded the per-response `max_bytes` buffer cap.
+    SizeLimit,
+    /// Global [`BodyBudget`] permits were unavailable for the next chunk.
+    BudgetExhausted,
+}
+
 /// Non-destructive bounded reader that buffers a response body up to `max_bytes`
-/// (preserving any trailing HTTP trailers) and spills into a zero-copy replay body if
-/// the stream exceeds `max_bytes`.
+/// (preserving any trailing HTTP trailers and holding [`BodyBudgetPermit`] until drop)
+/// and spills into a zero-copy replay body if the stream exceeds `max_bytes` or the
+/// global memory budget.
 pub enum BufferedOrSpilled<B> {
     Buffered {
         body: Bytes,
         trailers: Option<HeaderMap>,
+        permit: Option<BodyBudgetPermit>,
     },
-    Spilled(SpilledBody<B>),
+    Spilled {
+        body: SpilledBody<B>,
+        reason: SpillReason,
+    },
 }
 
 /// Replays already-read prefix frames verbatim (both data and trailers) before streaming
-/// the remainder of `rest`.
+/// the remainder of `rest`, releasing any prefix budget permit once `prefix` drains.
 pub struct SpilledBody<B> {
     prefix: VecDeque<Frame<Bytes>>,
     rest: B,
+    prefix_permit: Option<BodyBudgetPermit>,
 }
 
 impl<B> HttpBody for SpilledBody<B>
@@ -276,26 +508,36 @@ where
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
         if let Some(frame) = this.prefix.pop_front() {
+            if this.prefix.is_empty() {
+                this.prefix_permit.take();
+            }
             return Poll::Ready(Some(Ok(frame)));
         }
         Pin::new(&mut this.rest).poll_frame(cx)
     }
 }
 
-/// Read up to `max_bytes` from `body`. If the body ends within `max_bytes`, returns
-/// `Buffered { body, trailers }` preserving any HTTP trailers. If a frame would push
-/// the buffered total over `max_bytes`, returns `Spilled(SpilledBody)` without dropping
-/// or truncating a single byte or trailer frame.
+/// Read up to `max_bytes` from `body`, optionally charging buffered bytes against `budget`.
+///
+/// - When `budget` is `Some((b, Some(wait_timeout)))`, waits up to `wait_timeout` for permits
+///   before spilling with [`SpillReason::BudgetExhausted`].
+/// - When `budget` is `Some((b, None))`, acquires permits non-blockingly and spills immediately
+///   on contention with [`SpillReason::BudgetExhausted`].
+/// - When a frame would push the buffered total over `max_bytes`, spills with
+///   [`SpillReason::SizeLimit`] without dropping or truncating a single byte or trailer frame.
 pub async fn read_bounded_or_spill<B>(
     mut body: B,
     max_bytes: usize,
+    budget: Option<(&BodyBudget, Option<Duration>)>,
 ) -> Result<BufferedOrSpilled<B>, B::Error>
 where
     B: HttpBody<Data = Bytes> + Unpin,
 {
     let mut chunks: VecDeque<Bytes> = VecDeque::new();
     let mut trailers: Option<HeaderMap> = None;
+    let mut permit_slot: Option<BodyBudgetPermit> = None;
     let mut total: usize = 0;
+    let wait_deadline = budget.and_then(|(_, w)| w.map(|d| tokio::time::Instant::now() + d));
 
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res?;
@@ -304,19 +546,51 @@ where
                 if data.is_empty() {
                     continue;
                 }
-                if total.saturating_add(data.len()) > max_bytes {
+                let new_total = total.saturating_add(data.len());
+                if new_total > max_bytes {
                     let mut prefix: VecDeque<Frame<Bytes>> =
                         chunks.into_iter().map(Frame::data).collect();
                     if let Some(tr) = trailers.take() {
                         prefix.push_back(Frame::trailers(tr));
                     }
                     prefix.push_back(Frame::data(data));
-                    return Ok(BufferedOrSpilled::Spilled(SpilledBody {
-                        prefix,
-                        rest: body,
-                    }));
+                    return Ok(BufferedOrSpilled::Spilled {
+                        body: SpilledBody {
+                            prefix,
+                            rest: body,
+                            prefix_permit: permit_slot,
+                        },
+                        reason: SpillReason::SizeLimit,
+                    });
                 }
-                total += data.len();
+                if let Some((b, _)) = budget {
+                    let remaining_wait = wait_deadline
+                        .map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
+                    let acquired = match remaining_wait {
+                        Some(wait_timeout) => {
+                            b.acquire_grow_permit(&mut permit_slot, new_total, wait_timeout)
+                                .await
+                        }
+                        None => b.try_grow_permit(&mut permit_slot, new_total),
+                    };
+                    if acquired.is_err() {
+                        let mut prefix: VecDeque<Frame<Bytes>> =
+                            chunks.into_iter().map(Frame::data).collect();
+                        if let Some(tr) = trailers.take() {
+                            prefix.push_back(Frame::trailers(tr));
+                        }
+                        prefix.push_back(Frame::data(data));
+                        return Ok(BufferedOrSpilled::Spilled {
+                            body: SpilledBody {
+                                prefix,
+                                rest: body,
+                                prefix_permit: permit_slot,
+                            },
+                            reason: SpillReason::BudgetExhausted,
+                        });
+                    }
+                }
+                total = new_total;
                 chunks.push_back(data);
             }
             Err(frame) => {
@@ -348,6 +622,7 @@ where
     Ok(BufferedOrSpilled::Buffered {
         body: body_bytes,
         trailers,
+        permit: permit_slot,
     })
 }
 
@@ -1484,24 +1759,422 @@ impl GrpcStreamShared {
     }
 }
 
+/// Constant-memory gRPC request framing and streaming protobuf field-skipping state machine
+/// (~24 bytes, zero heap allocation).
+///
+/// Validates each 5-byte gRPC frame header (`compressed <= 1`, `len <= MAX_GRPC_FRAME_BYTES`)
+/// without buffering frame payloads. When `inspect_start_turn` is enabled (for `Session`),
+/// iterates top-level proto3 fields across arbitrary chunk boundaries to detect
+/// `SessionClientEvent::StartTurn` (field 1, wire type 2) even after unknown leading fields
+/// or wrong-wire-type fields, then skips the rest of the gRPC frame.
+#[derive(Debug)]
+enum RequestTapPhase {
+    Header {
+        buf: [u8; 5],
+        len: u8,
+    },
+    /// Reading a top-level protobuf field tag varint (at most 5 bytes, value <= u32::MAX).
+    ScanTag {
+        frame_len: u32,
+        remaining: u32,
+        val: u32,
+        count: u8,
+    },
+    /// Skipping a top-level wire-type 0 varint value (at most 10 bytes, 10th byte <= 1).
+    ScanSkipVarint {
+        frame_len: u32,
+        remaining: u32,
+        count: u8,
+    },
+    /// Reading a top-level wire-type 2 length varint (at most 10 bytes, value <= remaining).
+    ScanReadLen {
+        frame_len: u32,
+        remaining: u32,
+        val: u32,
+        count: u8,
+        is_start_turn: bool,
+    },
+    /// Skipping `left` payload bytes of a fixed32 (4), fixed64 (8), or length-delimited field.
+    ScanSkipBytes {
+        frame_len: u32,
+        remaining: u32,
+        left: u32,
+    },
+    Skip {
+        remaining: u32,
+    },
+}
+
+#[derive(Debug)]
+struct RequestHeaderTap {
+    phase: RequestTapPhase,
+    max_frame_bytes: u32,
+    inspect_start_turn: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RequestTapError {
+    Oversized { len: usize },
+    MalformedCompressionFlag(u8),
+}
+
+impl RequestHeaderTap {
+    fn new(max_frame_bytes: usize, inspect_start_turn: bool) -> Self {
+        Self {
+            phase: RequestTapPhase::Header {
+                buf: [0u8; 5],
+                len: 0,
+            },
+            max_frame_bytes: u32::try_from(max_frame_bytes).unwrap_or(u32::MAX),
+            inspect_start_turn,
+        }
+    }
+
+    #[inline]
+    fn finish_or_skip(remaining: u32) -> RequestTapPhase {
+        if remaining == 0 {
+            RequestTapPhase::Header {
+                buf: [0u8; 5],
+                len: 0,
+            }
+        } else {
+            RequestTapPhase::Skip { remaining }
+        }
+    }
+
+    fn feed<F, P>(
+        &mut self,
+        mut chunk: &[u8],
+        mut on_session_frame: F,
+        mut on_proto_invalid: P,
+    ) -> Result<(), RequestTapError>
+    where
+        F: FnMut(bool, u64),
+        P: FnMut(),
+    {
+        while !chunk.is_empty() {
+            match &mut self.phase {
+                RequestTapPhase::Header { buf, len } => {
+                    let take = (5 - usize::from(*len)).min(chunk.len());
+                    buf[usize::from(*len)..usize::from(*len) + take]
+                        .copy_from_slice(&chunk[..take]);
+                    *len += take as u8;
+                    chunk = &chunk[take..];
+                    if *len == 5 {
+                        let compressed = buf[0];
+                        let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
+                        if compressed > 1 {
+                            return Err(RequestTapError::MalformedCompressionFlag(compressed));
+                        }
+                        if msg_len > self.max_frame_bytes {
+                            return Err(RequestTapError::Oversized {
+                                len: msg_len as usize,
+                            });
+                        }
+                        let wire_bytes = 5u64.saturating_add(u64::from(msg_len));
+                        if compressed == 1 {
+                            if self.inspect_start_turn {
+                                on_session_frame(false, wire_bytes);
+                            }
+                            self.phase = Self::finish_or_skip(msg_len);
+                        } else if !self.inspect_start_turn {
+                            self.phase = Self::finish_or_skip(msg_len);
+                        } else if msg_len == 0 {
+                            on_session_frame(false, wire_bytes);
+                            self.phase = Self::finish_or_skip(0);
+                        } else {
+                            self.phase = RequestTapPhase::ScanTag {
+                                frame_len: msg_len,
+                                remaining: msg_len,
+                                val: 0,
+                                count: 0,
+                            };
+                        }
+                    }
+                }
+                RequestTapPhase::ScanTag {
+                    frame_len,
+                    remaining,
+                    val,
+                    count,
+                } => {
+                    let b = chunk[0];
+                    chunk = &chunk[1..];
+                    *remaining -= 1;
+                    let fl = *frame_len;
+                    let rem = *remaining;
+                    let wire_bytes = 5u64.saturating_add(u64::from(fl));
+
+                    if *count == 4 && b > 0x0f {
+                        // Tag varint exceeds 5 bytes or overflows u32::MAX.
+                        on_proto_invalid();
+                        on_session_frame(false, wire_bytes);
+                        self.phase = Self::finish_or_skip(rem);
+                        continue;
+                    }
+                    *val |= u32::from(b & 0x7f) << (u32::from(*count) * 7);
+                    *count += 1;
+
+                    if (b & 0x80) != 0 {
+                        if rem == 0 {
+                            on_proto_invalid();
+                            on_session_frame(false, wire_bytes);
+                            self.phase = Self::finish_or_skip(0);
+                        }
+                        continue;
+                    }
+
+                    let key = *val;
+                    let field_num = key >> 3;
+                    let wire_type = (key & 0x07) as u8;
+                    if !(1..=MAX_PROTO_FIELD_NUMBER).contains(&field_num) {
+                        on_proto_invalid();
+                        on_session_frame(false, wire_bytes);
+                        self.phase = Self::finish_or_skip(rem);
+                        continue;
+                    }
+
+                    match wire_type {
+                        0 => {
+                            if rem == 0 {
+                                on_proto_invalid();
+                                on_session_frame(false, wire_bytes);
+                                self.phase = Self::finish_or_skip(0);
+                            } else {
+                                self.phase = RequestTapPhase::ScanSkipVarint {
+                                    frame_len: fl,
+                                    remaining: rem,
+                                    count: 0,
+                                };
+                            }
+                        }
+                        1 => {
+                            if rem < 8 {
+                                on_proto_invalid();
+                                on_session_frame(false, wire_bytes);
+                                self.phase = Self::finish_or_skip(rem);
+                            } else {
+                                self.phase = RequestTapPhase::ScanSkipBytes {
+                                    frame_len: fl,
+                                    remaining: rem,
+                                    left: 8,
+                                };
+                            }
+                        }
+                        2 => {
+                            if rem == 0 {
+                                on_proto_invalid();
+                                on_session_frame(false, wire_bytes);
+                                self.phase = Self::finish_or_skip(0);
+                            } else {
+                                self.phase = RequestTapPhase::ScanReadLen {
+                                    frame_len: fl,
+                                    remaining: rem,
+                                    val: 0,
+                                    count: 0,
+                                    is_start_turn: field_num == 1,
+                                };
+                            }
+                        }
+                        5 => {
+                            if rem < 4 {
+                                on_proto_invalid();
+                                on_session_frame(false, wire_bytes);
+                                self.phase = Self::finish_or_skip(rem);
+                            } else {
+                                self.phase = RequestTapPhase::ScanSkipBytes {
+                                    frame_len: fl,
+                                    remaining: rem,
+                                    left: 4,
+                                };
+                            }
+                        }
+                        _ => {
+                            // Invalid/deprecated wire type (3, 4, 6, 7): stop scanning this frame.
+                            on_proto_invalid();
+                            on_session_frame(false, wire_bytes);
+                            self.phase = Self::finish_or_skip(rem);
+                        }
+                    }
+                }
+                RequestTapPhase::ScanSkipVarint {
+                    frame_len,
+                    remaining,
+                    count,
+                } => {
+                    let b = chunk[0];
+                    chunk = &chunk[1..];
+                    *remaining -= 1;
+                    let fl = *frame_len;
+                    let rem = *remaining;
+                    let wire_bytes = 5u64.saturating_add(u64::from(fl));
+
+                    if *count == 9 && b > 1 {
+                        on_proto_invalid();
+                        on_session_frame(false, wire_bytes);
+                        self.phase = Self::finish_or_skip(rem);
+                        continue;
+                    }
+                    *count += 1;
+
+                    if (b & 0x80) == 0 {
+                        if rem == 0 {
+                            on_session_frame(false, wire_bytes);
+                            self.phase = Self::finish_or_skip(0);
+                        } else {
+                            self.phase = RequestTapPhase::ScanTag {
+                                frame_len: fl,
+                                remaining: rem,
+                                val: 0,
+                                count: 0,
+                            };
+                        }
+                    } else if rem == 0 {
+                        on_proto_invalid();
+                        on_session_frame(false, wire_bytes);
+                        self.phase = Self::finish_or_skip(0);
+                    }
+                }
+                RequestTapPhase::ScanReadLen {
+                    frame_len,
+                    remaining,
+                    val,
+                    count,
+                    is_start_turn,
+                } => {
+                    let b = chunk[0];
+                    chunk = &chunk[1..];
+                    *remaining -= 1;
+                    let fl = *frame_len;
+                    let rem = *remaining;
+                    let start_turn = *is_start_turn;
+                    let wire_bytes = 5u64.saturating_add(u64::from(fl));
+
+                    let exceeds_u32 = match *count {
+                        0..=3 => {
+                            *val |= u32::from(b & 0x7f) << (u32::from(*count) * 7);
+                            false
+                        }
+                        4 => {
+                            if (b & 0x7f) > 0x0f {
+                                true
+                            } else {
+                                *val |= u32::from(b & 0x0f) << 28;
+                                false
+                            }
+                        }
+                        5..=8 => (b & 0x7f) != 0,
+                        _ => b != 0,
+                    };
+                    if exceeds_u32 {
+                        on_proto_invalid();
+                        on_session_frame(false, wire_bytes);
+                        self.phase = Self::finish_or_skip(rem);
+                        continue;
+                    }
+                    *count += 1;
+
+                    if (b & 0x80) != 0 {
+                        if rem == 0 {
+                            on_proto_invalid();
+                            on_session_frame(false, wire_bytes);
+                            self.phase = Self::finish_or_skip(0);
+                        }
+                        continue;
+                    }
+
+                    let field_len = *val;
+                    if field_len > rem {
+                        on_proto_invalid();
+                        on_session_frame(false, wire_bytes);
+                        self.phase = Self::finish_or_skip(rem);
+                    } else if start_turn {
+                        on_session_frame(true, wire_bytes);
+                        self.phase = Self::finish_or_skip(rem);
+                    } else if field_len == 0 {
+                        if rem == 0 {
+                            on_session_frame(false, wire_bytes);
+                            self.phase = Self::finish_or_skip(0);
+                        } else {
+                            self.phase = RequestTapPhase::ScanTag {
+                                frame_len: fl,
+                                remaining: rem,
+                                val: 0,
+                                count: 0,
+                            };
+                        }
+                    } else {
+                        self.phase = RequestTapPhase::ScanSkipBytes {
+                            frame_len: fl,
+                            remaining: rem,
+                            left: field_len,
+                        };
+                    }
+                }
+                RequestTapPhase::ScanSkipBytes {
+                    frame_len,
+                    remaining,
+                    left,
+                } => {
+                    let take = (*left as usize).min(chunk.len());
+                    *left -= take as u32;
+                    *remaining -= take as u32;
+                    chunk = &chunk[take..];
+                    if *left == 0 {
+                        let fl = *frame_len;
+                        let rem = *remaining;
+                        if rem == 0 {
+                            let wire_bytes = 5u64.saturating_add(u64::from(fl));
+                            on_session_frame(false, wire_bytes);
+                            self.phase = Self::finish_or_skip(0);
+                        } else {
+                            self.phase = RequestTapPhase::ScanTag {
+                                frame_len: fl,
+                                remaining: rem,
+                                val: 0,
+                                count: 0,
+                            };
+                        }
+                    }
+                }
+                RequestTapPhase::Skip { remaining } => {
+                    let take = (*remaining as usize).min(chunk.len());
+                    *remaining -= take as u32;
+                    chunk = &chunk[take..];
+                    if *remaining == 0 {
+                        self.phase = Self::finish_or_skip(0);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Request body tap for streaming gRPC `Append` and `Session` RPCs:
-/// counts `bytes_in`, enforces per-frame `MAX_GRPC_FRAME_BYTES` via `GrpcFrameTap`,
-/// and tracks `SessionClientEvent::StartTurn` (`#1`) so `GrpcTapBody` knows whether
-/// a drop occurred mid-turn vs cleanly between turns.
+/// counts `bytes_in` and validates 5-byte gRPC frame headers in constant memory
+/// (zero payload buffering). For `Session`, streams top-level protobuf fields across
+/// chunk boundaries in constant memory to detect `SessionClientEvent::StartTurn`
+/// (field 1, wire type 2).
 pub struct GrpcRequestTapBody<B> {
     inner: B,
-    rpc: ContinuationRpc,
     shared: Arc<GrpcStreamShared>,
-    tap: GrpcFrameTap,
+    metrics: Arc<GatewayMetrics>,
+    tap: RequestHeaderTap,
 }
 
 impl<B> GrpcRequestTapBody<B> {
-    pub fn new(inner: B, rpc: ContinuationRpc, shared: Arc<GrpcStreamShared>) -> Self {
+    pub fn new(
+        inner: B,
+        rpc: ContinuationRpc,
+        shared: Arc<GrpcStreamShared>,
+        metrics: Arc<GatewayMetrics>,
+    ) -> Self {
         Self {
             inner,
-            rpc,
             shared,
-            tap: GrpcFrameTap::with_max_frame_bytes(MAX_GRPC_FRAME_BYTES),
+            metrics,
+            tap: RequestHeaderTap::new(MAX_GRPC_FRAME_BYTES, rpc == ContinuationRpc::Session),
         }
     }
 }
@@ -1523,56 +2196,34 @@ where
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
-                    let mut frame_err: Option<std::io::Error> = None;
-                    let rpc = this.rpc;
                     let shared = &this.shared;
-                    this.tap.feed(data, |ev| {
-                        if frame_err.is_some() {
-                            return;
-                        }
-                        match ev {
-                            TapFrameEvent::Uncompressed(msg) => {
-                                if rpc == ContinuationRpc::Session {
-                                    let wire_bytes = 5u64.saturating_add(msg.len() as u64);
-                                    shared.record_session_request_frame(
-                                        is_session_start_turn(msg),
-                                        wire_bytes,
-                                    );
-                                }
-                            }
-                            TapFrameEvent::SkippedOversized { len } => {
-                                frame_err = Some(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    format!(
-                                        "gRPC request frame exceeds limit ({len} > {MAX_GRPC_FRAME_BYTES} bytes)"
-                                    ),
-                                ));
-                            }
-                            TapFrameEvent::SkippedCompressed { len } => {
-                                if len > MAX_GRPC_FRAME_BYTES {
-                                    frame_err = Some(std::io::Error::new(
-                                        std::io::ErrorKind::InvalidData,
-                                        format!(
-                                            "gRPC request frame exceeds limit ({len} > {MAX_GRPC_FRAME_BYTES} bytes)"
-                                        ),
-                                    ));
-                                } else if rpc == ContinuationRpc::Session {
-                                    shared.record_session_request_frame(
-                                        false,
-                                        5u64.saturating_add(len as u64),
-                                    );
-                                }
-                            }
-                            TapFrameEvent::MalformedCompressionFlag(flag) => {
-                                frame_err = Some(std::io::Error::new(
+                    let metrics = &this.metrics;
+                    if let Err(err) = this.tap.feed(
+                        data,
+                        |is_start_turn, wire_bytes| {
+                            shared.record_session_request_frame(is_start_turn, wire_bytes);
+                        },
+                        || {
+                            metrics.inc_malformed_requests(MalformedRequestReason::ProtoInvalid);
+                        },
+                    ) {
+                        let io_err = match err {
+                            RequestTapError::Oversized { len } => std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "gRPC request frame exceeds limit ({len} > {MAX_GRPC_FRAME_BYTES} bytes)"
+                                ),
+                            ),
+                            RequestTapError::MalformedCompressionFlag(flag) => {
+                                metrics
+                                    .inc_malformed_requests(MalformedRequestReason::ProtoInvalid);
+                                std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
                                     format!("malformed gRPC compression flag ({flag})"),
-                                ));
+                                )
                             }
-                        }
-                    });
-                    if let Some(err) = frame_err {
-                        return Poll::Ready(Some(Err(err)));
+                        };
+                        return Poll::Ready(Some(Err(io_err)));
                     }
                     this.shared
                         .bytes_in
@@ -1588,8 +2239,7 @@ where
     }
 }
 
-/// Extract `model_id` from a direct `ContinuationInfo` payload or a wrapped
-/// response carrying `ContinuationInfo` in field 1 using `chaldea-prism`.
+/// Extract `model_id` from a direct `ContinuationInfo` response using `chaldea-prism`.
 fn extract_continuation_model_id(msg: &[u8]) -> Option<String> {
     parse_continuation_response(msg).and_then(|meta| meta.model_id)
 }
@@ -1599,15 +2249,176 @@ enum SessionFrameItem {
     Unparsed(u64),
 }
 
+enum BudgetedTapFrameEvent<'a> {
+    Uncompressed(&'a [u8]),
+    SkippedCompressed { len: usize },
+    SkippedOversized { len: usize },
+    SkippedBudget { len: usize },
+    MalformedCompressionFlag,
+}
+
+enum BudgetedTapState {
+    Header {
+        buf: [u8; 5],
+        len: usize,
+    },
+    Payload {
+        buf: Vec<u8>,
+        permit: Option<BodyBudgetPermit>,
+        frame_len: usize,
+        remaining: usize,
+    },
+    Skip {
+        remaining: usize,
+    },
+    Poisoned,
+}
+
+/// Incremental gRPC 5-byte response frame tap budgeted against [`BodyBudget`].
+///
+/// Acquires permits non-blockingly as each uncompressed frame buffer grows and releases
+/// them immediately when the frame completes or the tap drops. When permits are exhausted,
+/// skips the frame cleanly without allocating further or interrupting the client stream.
+struct BudgetedGrpcFrameTap {
+    state: BudgetedTapState,
+    max_frame_bytes: usize,
+    budget: BodyBudget,
+}
+
+impl BudgetedGrpcFrameTap {
+    fn new(max_frame_bytes: usize, budget: BodyBudget) -> Self {
+        Self {
+            state: BudgetedTapState::Header {
+                buf: [0u8; 5],
+                len: 0,
+            },
+            max_frame_bytes,
+            budget,
+        }
+    }
+
+    fn feed<F>(&mut self, mut chunk: &[u8], mut on_event: F)
+    where
+        F: FnMut(BudgetedTapFrameEvent<'_>),
+    {
+        while !chunk.is_empty() {
+            match &mut self.state {
+                BudgetedTapState::Poisoned => return,
+                BudgetedTapState::Header { buf, len } => {
+                    let take = (5 - *len).min(chunk.len());
+                    buf[*len..*len + take].copy_from_slice(&chunk[..take]);
+                    *len += take;
+                    chunk = &chunk[take..];
+                    if *len == 5 {
+                        let compressed = buf[0];
+                        let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                        match compressed {
+                            0 => {
+                                if msg_len == 0 {
+                                    on_event(BudgetedTapFrameEvent::Uncompressed(&[]));
+                                    self.state = BudgetedTapState::Header {
+                                        buf: [0u8; 5],
+                                        len: 0,
+                                    };
+                                } else if msg_len > self.max_frame_bytes {
+                                    on_event(BudgetedTapFrameEvent::SkippedOversized {
+                                        len: msg_len,
+                                    });
+                                    self.state = BudgetedTapState::Skip { remaining: msg_len };
+                                } else if msg_len > self.budget.limit_bytes() {
+                                    on_event(BudgetedTapFrameEvent::SkippedBudget { len: msg_len });
+                                    self.state = BudgetedTapState::Skip { remaining: msg_len };
+                                } else {
+                                    self.state = BudgetedTapState::Payload {
+                                        buf: Vec::new(),
+                                        permit: None,
+                                        frame_len: msg_len,
+                                        remaining: msg_len,
+                                    };
+                                }
+                            }
+                            1 => {
+                                on_event(BudgetedTapFrameEvent::SkippedCompressed { len: msg_len });
+                                self.state = if msg_len == 0 {
+                                    BudgetedTapState::Header {
+                                        buf: [0u8; 5],
+                                        len: 0,
+                                    }
+                                } else {
+                                    BudgetedTapState::Skip { remaining: msg_len }
+                                };
+                            }
+                            _ => {
+                                self.state = BudgetedTapState::Poisoned;
+                                on_event(BudgetedTapFrameEvent::MalformedCompressionFlag);
+                                return;
+                            }
+                        }
+                    }
+                }
+                BudgetedTapState::Payload {
+                    buf,
+                    permit,
+                    frame_len,
+                    remaining,
+                } => {
+                    let take = (*remaining).min(chunk.len());
+                    let new_len = buf.len().saturating_add(take);
+                    if self.budget.try_grow_permit(permit, new_len).is_ok() {
+                        buf.extend_from_slice(&chunk[..take]);
+                        *remaining -= take;
+                        chunk = &chunk[take..];
+                        if *remaining == 0 {
+                            on_event(BudgetedTapFrameEvent::Uncompressed(buf));
+                            self.state = BudgetedTapState::Header {
+                                buf: [0u8; 5],
+                                len: 0,
+                            };
+                        }
+                    } else {
+                        let skipped_len = *frame_len;
+                        let rem_after = *remaining - take;
+                        chunk = &chunk[take..];
+                        // Transitioning state immediately drops `buf` and `permit`.
+                        self.state = if rem_after == 0 {
+                            BudgetedTapState::Header {
+                                buf: [0u8; 5],
+                                len: 0,
+                            }
+                        } else {
+                            BudgetedTapState::Skip {
+                                remaining: rem_after,
+                            }
+                        };
+                        on_event(BudgetedTapFrameEvent::SkippedBudget { len: skipped_len });
+                    }
+                }
+                BudgetedTapState::Skip { remaining } => {
+                    let take = (*remaining).min(chunk.len());
+                    *remaining -= take;
+                    chunk = &chunk[take..];
+                    if *remaining == 0 {
+                        self.state = BudgetedTapState::Header {
+                            buf: [0u8; 5],
+                            len: 0,
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Zero-copy gRPC response body tap for `flare.continuations.v1.ContinuationService`.
 ///
 /// Inspects `grpc-status` in both initial response headers (Trailers-Only) and `Frame::trailers`,
-/// extracts `AppendResponse` KV-reuse tokens, and emits live per-turn `{stream_id}:t{turn_idx}`
-/// rows on bidirectional `Session` streams without emitting spurious errors on clean between-turn closes.
+/// extracts `AppendResponse` KV-reuse tokens, budgets frame buffering against [`BodyBudget`],
+/// and emits live per-turn `{stream_id}:t{turn_idx}` rows on bidirectional `Session` streams
+/// without emitting spurious errors on clean between-turn closes.
 pub struct GrpcTapBody<B> {
     upstream: B,
     rpc: ContinuationRpc,
-    tap: GrpcFrameTap,
+    tap: BudgetedGrpcFrameTap,
     shared: Arc<GrpcStreamShared>,
     saw_grpc_status: Option<String>,
     turn_idx: u64,
@@ -1627,11 +2438,12 @@ impl<B> GrpcTapBody<B> {
         shared: Arc<GrpcStreamShared>,
         finalizer: RequestLogFinalizer,
         stream_guard: ActiveStreamGuard,
+        body_budget: BodyBudget,
     ) -> Self {
         Self {
             upstream,
             rpc,
-            tap: GrpcFrameTap::with_max_frame_bytes(MAX_GRPC_FRAME_BYTES),
+            tap: BudgetedGrpcFrameTap::new(MAX_GRPC_FRAME_BYTES, body_budget),
             shared,
             saw_grpc_status: initial_grpc_status,
             turn_idx: 0,
@@ -1739,12 +2551,13 @@ impl<B> GrpcTapBody<B> {
 
         let mut session_events: Vec<SessionFrameItem> = Vec::new();
         let mut parse_fallback = false;
+        let mut tap_budget_skipped = false;
         let mut append_update: Option<(Option<String>, ExtractedUsage)> = None;
         let mut cont_model: Option<String> = None;
 
         let rpc = self.rpc;
         self.tap.feed(data, |ev| match ev {
-            TapFrameEvent::Uncompressed(msg) => {
+            BudgetedTapFrameEvent::Uncompressed(msg) => {
                 let wire_bytes = 5u64.saturating_add(msg.len() as u64);
                 match rpc {
                     ContinuationRpc::Append => {
@@ -1786,13 +2599,32 @@ impl<B> GrpcTapBody<B> {
                     ContinuationRpc::GetCapabilities | ContinuationRpc::DeleteContinuation => {}
                 }
             }
-            TapFrameEvent::SkippedCompressed { .. }
-            | TapFrameEvent::SkippedOversized { .. }
-            | TapFrameEvent::MalformedCompressionFlag(_) => {
+            BudgetedTapFrameEvent::SkippedBudget { len } => {
+                tap_budget_skipped = true;
+                parse_fallback = true;
+                if rpc == ContinuationRpc::Session {
+                    session_events
+                        .push(SessionFrameItem::Unparsed(5u64.saturating_add(len as u64)));
+                }
+            }
+            BudgetedTapFrameEvent::SkippedCompressed { len }
+            | BudgetedTapFrameEvent::SkippedOversized { len } => {
+                parse_fallback = true;
+                if rpc == ContinuationRpc::Session {
+                    session_events
+                        .push(SessionFrameItem::Unparsed(5u64.saturating_add(len as u64)));
+                }
+            }
+            BudgetedTapFrameEvent::MalformedCompressionFlag => {
                 parse_fallback = true;
             }
         });
 
+        if tap_budget_skipped {
+            self.finalizer
+                .metrics
+                .inc_admission_rejected(AdmissionRejectionReason::TapBudget);
+        }
         if parse_fallback {
             self.finalizer.metrics.inc_parse_fallbacks();
         }
@@ -2300,6 +3132,7 @@ mod tests {
             Arc::clone(&shared),
             fin,
             ActiveStreamGuard::new(Arc::clone(&metrics)),
+            BodyBudget::new(MAX_GRPC_FRAME_BYTES, Arc::clone(&metrics)),
         );
 
         // Read the single coalesced chunk.
@@ -2398,15 +3231,14 @@ mod tests {
             shared,
             fin,
             ActiveStreamGuard::new(Arc::clone(&metrics)),
+            BodyBudget::new(MAX_GRPC_FRAME_BYTES, Arc::clone(&metrics)),
         );
         let _ = body.collect().await.unwrap();
 
-        // Wrapped GetContinuation response (field 1 -> ContinuationInfo -> field 6 model_id).
-        let mut inner_info = Vec::new();
-        encode_len_field(1, b"cont_42", &mut inner_info);
-        encode_len_field(6, b"qwen3-coder-next", &mut inner_info);
-        let mut wrapped_get = Vec::new();
-        encode_len_field(1, &inner_info, &mut wrapped_get);
+        // Direct GetContinuation response (`ContinuationInfo` with field 1 continuation_id and field 6 model_id).
+        let mut direct_info = Vec::new();
+        encode_len_field(1, b"cont_42", &mut direct_info);
+        encode_len_field(6, b"qwen3-coder-next", &mut direct_info);
 
         let mut get_fin = make_finalizer(
             &store,
@@ -2417,12 +3249,13 @@ mod tests {
         );
         get_fin.request_id = "req_get_1".to_owned();
         let get_body = GrpcTapBody::new(
-            http_body_util::Full::new(Bytes::from(grpc_frame_bytes(&wrapped_get))),
+            http_body_util::Full::new(Bytes::from(grpc_frame_bytes(&direct_info))),
             ContinuationRpc::GetContinuation,
             Some("0".to_owned()),
             Arc::new(GrpcStreamShared::new(0)),
             get_fin,
             ActiveStreamGuard::new(Arc::clone(&metrics)),
+            BodyBudget::new(MAX_GRPC_FRAME_BYTES, Arc::clone(&metrics)),
         );
         let _ = get_body.collect().await.unwrap();
 
@@ -2527,8 +3360,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grpc_request_tap_enforces_frame_limit_and_compression_flag_via_frame_tap() {
-        // 1. Oversized uncompressed frame (> 64 MiB) is rejected via SkippedOversized.
+    async fn grpc_request_tap_enforces_frame_limit_and_compression_flag_in_constant_memory() {
+        assert!(
+            std::mem::size_of::<RequestHeaderTap>() <= 32,
+            "RequestHeaderTap must stay tiny and constant-memory (got {} bytes)",
+            std::mem::size_of::<RequestHeaderTap>()
+        );
+
+        let metrics = Arc::new(GatewayMetrics::new());
+
+        // 1. Oversized uncompressed frame (> 64 MiB) is rejected on Append without buffering.
         let mut oversized_hdr = [0u8; 5];
         oversized_hdr[0] = 0;
         oversized_hdr[1..5].copy_from_slice(&((MAX_GRPC_FRAME_BYTES + 1) as u32).to_be_bytes());
@@ -2536,29 +3377,36 @@ mod tests {
             http_body_util::Full::new(Bytes::copy_from_slice(&oversized_hdr)),
             ContinuationRpc::Append,
             Arc::new(GrpcStreamShared::new(0)),
+            Arc::clone(&metrics),
         );
         assert!(tap_oversized.collect().await.is_err());
 
-        // 2. Oversized compressed frame (> 64 MiB) is rejected via SkippedCompressed.
+        // 2. Oversized compressed frame (> 64 MiB) is rejected on Session.
         oversized_hdr[0] = 1;
         let tap_comp = GrpcRequestTapBody::new(
             http_body_util::Full::new(Bytes::copy_from_slice(&oversized_hdr)),
             ContinuationRpc::Session,
             Arc::new(GrpcStreamShared::new(0)),
+            Arc::clone(&metrics),
         );
         assert!(tap_comp.collect().await.is_err());
 
-        // 3. Invalid compression flag (> 1) is rejected via MalformedCompressionFlag.
+        // 3. Invalid compression flag (> 1) is rejected and increments proto_invalid.
         let bad_flag = [2u8, 0, 0, 0, 0];
         let tap_bad = GrpcRequestTapBody::new(
             http_body_util::Full::new(Bytes::copy_from_slice(&bad_flag)),
             ContinuationRpc::Session,
             Arc::new(GrpcStreamShared::new(0)),
+            Arc::clone(&metrics),
         );
         assert!(tap_bad.collect().await.is_err());
+        assert_eq!(
+            metrics.malformed_requests(MalformedRequestReason::ProtoInvalid),
+            1
+        );
 
-        // 4. A 17 MiB uncompressed StartTurn frame (in (16 MiB, 64 MiB]) is inspected by the
-        //    64 MiB tap and marks the turn active instead of being skipped as oversized.
+        // 4. A 17 MiB uncompressed StartTurn frame is detected from its leading tag byte
+        //    without buffering the payload and marks the turn active.
         let mut big_start = Vec::with_capacity(17 * 1024 * 1024 + 64);
         let mut inner_start = Vec::new();
         encode_len_field(1, b"cont_parent_17m", &mut inner_start);
@@ -2570,6 +3418,7 @@ mod tests {
             http_body_util::Full::new(Bytes::from(framed_17m)),
             ContinuationRpc::Session,
             Arc::clone(&shared),
+            Arc::clone(&metrics),
         );
         let _ = tap_17m
             .collect()
@@ -2577,8 +3426,85 @@ mod tests {
             .expect("17 MiB frame within 64 MiB cap");
         assert!(
             shared.is_turn_active(),
-            "17 MiB StartTurn frame must be inspected and mark turn active"
+            "17 MiB StartTurn frame must be detected from leading protobuf tag"
         );
+    }
+
+    #[tokio::test]
+    async fn grpc_response_tap_skips_oversized_frame_on_budget_exhaustion_without_killing_stream() {
+        let dir = TempDir::new("grpc-tap-budget");
+        let store = GatewayStore::open(&dir.0).unwrap();
+        let key = store
+            .admin()
+            .create_key(CreateKeyInput {
+                name: "tap-budget".to_owned(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let metrics = Arc::new(GatewayMetrics::new());
+        // Tight 64 KiB budget; send a 128 KiB frame followed by a normal small frame.
+        let budget = BodyBudget::new(64 * 1024, Arc::clone(&metrics));
+
+        let big_payload = vec![0x0a; 128 * 1024];
+        let mut small_info = Vec::new();
+        encode_len_field(1, b"cont_after_big", &mut small_info);
+        encode_len_field(6, b"qwen3-small", &mut small_info);
+
+        let mut wire = grpc_frame_bytes(&big_payload);
+        let small_frame = grpc_frame_bytes(&small_info);
+        wire.extend_from_slice(&small_frame);
+        let expected_wire = wire.clone();
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(16);
+        for chunk in wire.chunks(32 * 1024) {
+            tx.send(Ok(Frame::data(Bytes::copy_from_slice(chunk))))
+                .await
+                .unwrap();
+        }
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+        tx.send(Ok(Frame::trailers(trailers))).await.unwrap();
+        drop(tx);
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        let fin = make_finalizer(
+            &store,
+            &key.key.id,
+            Arc::clone(&metrics),
+            ContinuationRpc::GetContinuation.full_path(),
+            "continuations",
+        );
+        let body = GrpcTapBody::new(
+            StreamBody::new(Box::pin(stream)),
+            ContinuationRpc::GetContinuation,
+            None,
+            Arc::new(GrpcStreamShared::new(0)),
+            fin,
+            ActiveStreamGuard::new(Arc::clone(&metrics)),
+            budget.clone(),
+        );
+
+        let collected = body.collect().await.expect("stream must stay intact");
+        assert_eq!(collected.to_bytes(), expected_wire);
+        assert_eq!(
+            metrics.admission_rejected(AdmissionRejectionReason::TapBudget),
+            1
+        );
+        assert_eq!(metrics.body_budget_used_bytes(), 0);
+        assert_eq!(budget.available_permits(), 1);
+
+        store.logs().flush().await.unwrap();
+        let page = store
+            .read_pool()
+            .query_requests(RequestLogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(page.items[0].served_model.as_deref(), Some("qwen3-small"));
+
+        store.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -2730,6 +3656,7 @@ mod tests {
             shared,
             fin,
             ActiveStreamGuard::new(Arc::clone(&metrics)),
+            BodyBudget::new(MAX_GRPC_FRAME_BYTES, Arc::clone(&metrics)),
         );
         let _ = body.collect().await.unwrap();
 
@@ -2896,11 +3823,16 @@ mod tests {
             rx.recv().await.map(|item| (item, rx))
         });
 
-        match read_bounded_or_spill(StreamBody::new(Box::pin(stream)), 1024)
+        match read_bounded_or_spill(StreamBody::new(Box::pin(stream)), 1024, None)
             .await
             .unwrap()
         {
-            BufferedOrSpilled::Buffered { body, trailers } => {
+            BufferedOrSpilled::Buffered {
+                body,
+                trailers,
+                permit,
+            } => {
+                assert!(permit.is_none());
                 assert_eq!(&body[..], b"{\"ok\":true}");
                 assert_eq!(
                     trailers
@@ -2910,7 +3842,275 @@ mod tests {
                     Some("sha256=abc")
                 );
             }
-            BufferedOrSpilled::Spilled(_) => panic!("expected Buffered"),
+            BufferedOrSpilled::Spilled { .. } => panic!("expected Buffered"),
         }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_or_spill_enforces_single_aggregate_budget_wait_deadline() {
+        let metrics = Arc::new(GatewayMetrics::new());
+        // 1 permit = 64 KiB budget; hold it so every chunk after the first 64 KiB must wait.
+        let budget = BodyBudget::new(BODY_BUDGET_PERMIT_BYTES, Arc::clone(&metrics));
+        let mut holder = None;
+        budget
+            .try_grow_permit(&mut holder, BODY_BUDGET_PERMIT_BYTES)
+            .unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
+        // Send 3 chunks of 1 KiB each; first chunk waits for the single 60ms deadline and
+        // spills without ever resetting the wait on subsequent chunks.
+        for _ in 0..3 {
+            tx.send(Ok(Frame::data(Bytes::from(vec![b'x'; 1024]))))
+                .await
+                .unwrap();
+        }
+        drop(tx);
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        let start = Instant::now();
+        let res = read_bounded_or_spill(
+            StreamBody::new(Box::pin(stream)),
+            MAX_JSON_BUFFER_BYTES,
+            Some((&budget, Some(Duration::from_millis(60)))),
+        )
+        .await
+        .unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(
+                res,
+                BufferedOrSpilled::Spilled {
+                    reason: SpillReason::BudgetExhausted,
+                    ..
+                }
+            ),
+            "contended body must spill with BudgetExhausted"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "aggregate deadline must not reset per chunk (elapsed={elapsed:?})"
+        );
+
+        // Now verify multi-chunk spill where chunk 1 acquires 1 free permit immediately,
+        // chunk 2 waits ~50ms until holder_temp releases, and chunk 3 hits the remaining
+        // ~30ms of the SAME 80ms aggregate deadline instead of getting a fresh 80ms.
+        let budget3 = BodyBudget::new(3 * BODY_BUDGET_PERMIT_BYTES, Arc::clone(&metrics));
+        let mut holder_temp = None;
+        let mut holder_perm = None;
+        budget3
+            .try_grow_permit(&mut holder_temp, BODY_BUDGET_PERMIT_BYTES)
+            .unwrap();
+        budget3
+            .try_grow_permit(&mut holder_perm, BODY_BUDGET_PERMIT_BYTES)
+            .unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(holder_temp);
+        });
+        let (tx3, rx3) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
+        // Chunk 1: 64 KiB (uses the 1 free permit).
+        tx3.send(Ok(Frame::data(Bytes::from(vec![
+            b'1';
+            BODY_BUDGET_PERMIT_BYTES
+        ]))))
+        .await
+        .unwrap();
+        // Chunk 2: 64 KiB (waits ~50ms for holder_temp to release).
+        tx3.send(Ok(Frame::data(Bytes::from(vec![
+            b'2';
+            BODY_BUDGET_PERMIT_BYTES
+        ]))))
+        .await
+        .unwrap();
+        // Chunk 3: 64 KiB (blocked on holder_perm; only ~30ms left of the 80ms aggregate wait).
+        tx3.send(Ok(Frame::data(Bytes::from(vec![
+            b'3';
+            BODY_BUDGET_PERMIT_BYTES
+        ]))))
+        .await
+        .unwrap();
+        drop(tx3);
+        let stream3 = futures_util::stream::unfold(rx3, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        let start3 = Instant::now();
+        let res3 = read_bounded_or_spill(
+            StreamBody::new(Box::pin(stream3)),
+            MAX_JSON_BUFFER_BYTES,
+            Some((&budget3, Some(Duration::from_millis(80)))),
+        )
+        .await
+        .unwrap();
+        let elapsed3 = start3.elapsed();
+        assert!(matches!(
+            res3,
+            BufferedOrSpilled::Spilled {
+                reason: SpillReason::BudgetExhausted,
+                ..
+            }
+        ));
+        // If chunk 3 reset the 80ms timer after chunk 2 waited 50ms, elapsed3 would be >= 130ms.
+        assert!(
+            elapsed3 < Duration::from_millis(125),
+            "chunk 3 must share aggregate 80ms deadline with chunk 2 (elapsed={elapsed3:?})"
+        );
+        drop(res3);
+        drop(holder_perm);
+        drop(holder);
+        assert_eq!(metrics.body_budget_used_bytes(), 0);
+    }
+
+    #[test]
+    fn request_header_tap_detects_start_turn_after_unknown_and_wrong_wire_type_fields() {
+        fn encode_fixed64_field(field_num: u32, val: u64, out: &mut Vec<u8>) {
+            encode_varint((u64::from(field_num) << 3) | 1, out);
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        fn encode_fixed32_field(field_num: u32, val: u32, out: &mut Vec<u8>) {
+            encode_varint((u64::from(field_num) << 3) | 5, out);
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+
+        // 1. StartTurn (field 1, wire type 2) appearing after unknown leading fields of all
+        //    supported wire types (varint, fixed64, length-delimited, fixed32), fed 1 byte
+        //    at a time to exercise every chunk boundary transition.
+        let mut msg1 = Vec::new();
+        encode_varint_field(99, 0x1_0000_0001, &mut msg1);
+        encode_fixed64_field(98, 0x0102_0304_0506_0708, &mut msg1);
+        encode_len_field(97, b"unknown-leading-bytes", &mut msg1);
+        encode_fixed32_field(96, 0xdead_beef, &mut msg1);
+        let mut start_turn = Vec::new();
+        encode_len_field(1, b"cont_parent", &mut start_turn);
+        encode_len_field(1, &start_turn, &mut msg1);
+        let wire1 = grpc_frame_bytes(&msg1);
+
+        let mut tap = RequestHeaderTap::new(MAX_GRPC_FRAME_BYTES, true);
+        let mut frames = Vec::new();
+        let mut invalid_count = 0usize;
+        for byte in &wire1 {
+            tap.feed(
+                std::slice::from_ref(byte),
+                |is_start, wire_bytes| frames.push((is_start, wire_bytes)),
+                || invalid_count += 1,
+            )
+            .unwrap();
+        }
+        assert_eq!(invalid_count, 0);
+        assert_eq!(frames, vec![(true, wire1.len() as u64)]);
+
+        // 2. StartTurn appearing after a wrong-wire-type field 1 (field 1 wire type 0 varint
+        //    and field 1 wire type 5 fixed32), also fed 1 byte at a time.
+        let mut msg2 = Vec::new();
+        encode_varint_field(1, 42, &mut msg2);
+        encode_fixed32_field(1, 7, &mut msg2);
+        encode_len_field(1, &start_turn, &mut msg2);
+        let wire2 = grpc_frame_bytes(&msg2);
+
+        frames.clear();
+        for byte in &wire2 {
+            tap.feed(
+                std::slice::from_ref(byte),
+                |is_start, wire_bytes| frames.push((is_start, wire_bytes)),
+                || invalid_count += 1,
+            )
+            .unwrap();
+        }
+        assert_eq!(invalid_count, 0);
+        assert_eq!(frames, vec![(true, wire2.len() as u64)]);
+
+        // 3. Message with only wrong-wire-type field 1 does NOT trigger StartTurn.
+        let mut msg3 = Vec::new();
+        encode_varint_field(1, 123, &mut msg3);
+        let wire3 = grpc_frame_bytes(&msg3);
+        frames.clear();
+        tap.feed(
+            &wire3,
+            |is_start, wire_bytes| frames.push((is_start, wire_bytes)),
+            || invalid_count += 1,
+        )
+        .unwrap();
+        assert_eq!(invalid_count, 0);
+        assert_eq!(frames, vec![(false, wire3.len() as u64)]);
+
+        // 4. Invalid wire type (wire type 3 = start group) aborts scanning without false-positive
+        //    StartTurn, increments proto_invalid, and still parses the next valid gRPC frame.
+        let mut bad_msg = Vec::new();
+        encode_varint((2u64 << 3) | 3, &mut bad_msg); // illegal wire type 3
+        encode_len_field(1, &start_turn, &mut bad_msg); // must NOT be scanned after illegal tag
+        let mut combined = grpc_frame_bytes(&bad_msg);
+        combined.extend_from_slice(&wire1);
+
+        frames.clear();
+        tap.feed(
+            &combined,
+            |is_start, wire_bytes| frames.push((is_start, wire_bytes)),
+            || invalid_count += 1,
+        )
+        .unwrap();
+        assert_eq!(invalid_count, 1);
+        assert_eq!(
+            frames,
+            vec![
+                (false, (5 + bad_msg.len()) as u64),
+                (true, wire1.len() as u64)
+            ]
+        );
+    }
+
+    #[test]
+    fn body_budget_permit_set_reserved_bytes_is_clamped_and_drop_exact() {
+        let metrics = Arc::new(GatewayMetrics::new());
+        let budget = BodyBudget::new(2 * BODY_BUDGET_PERMIT_BYTES, Arc::clone(&metrics));
+
+        let mut p1 = None;
+        budget.try_grow_permit(&mut p1, 60 * 1024).unwrap();
+        assert_eq!(metrics.body_budget_used_bytes(), 60 * 1024);
+
+        // Hold the second permit so p1 cannot grow beyond 1 permit (64 KiB).
+        let mut p2 = None;
+        budget
+            .try_grow_permit(&mut p2, BODY_BUDGET_PERMIT_BYTES)
+            .unwrap();
+        assert_eq!(
+            metrics.body_budget_used_bytes(),
+            (60 * 1024 + BODY_BUDGET_PERMIT_BYTES) as u64
+        );
+
+        // Post-rewrite growth of p1 to 90 KiB must clamp to p1's granted capacity (64 KiB)
+        // so total used bytes stays <= limit_bytes (128 KiB).
+        budget.update_reserved_bytes(&mut p1, 90 * 1024);
+        assert_eq!(
+            p1.as_ref().unwrap().reserved_bytes(),
+            BODY_BUDGET_PERMIT_BYTES
+        );
+        assert_eq!(
+            metrics.body_budget_used_bytes(),
+            (2 * BODY_BUDGET_PERMIT_BYTES) as u64
+        );
+        assert!(metrics.body_budget_used_bytes() <= metrics.body_budget_limit_bytes());
+
+        // Direct set_reserved_bytes above limit_bytes also clamps safely.
+        p1.as_mut().unwrap().set_reserved_bytes(usize::MAX);
+        assert_eq!(
+            p1.as_ref().unwrap().reserved_bytes(),
+            BODY_BUDGET_PERMIT_BYTES
+        );
+        assert!(metrics.body_budget_used_bytes() <= metrics.body_budget_limit_bytes());
+
+        // Dropping p2 frees 1 permit; updating p1 to 90 KiB can now grow p1 to 2 permits.
+        drop(p2);
+        budget.update_reserved_bytes(&mut p1, 90 * 1024);
+        assert_eq!(p1.as_ref().unwrap().held_permits(), 2);
+        assert_eq!(p1.as_ref().unwrap().reserved_bytes(), 90 * 1024);
+        assert_eq!(metrics.body_budget_used_bytes(), 90 * 1024);
+
+        // Dropping p1 returns the gauge to exact 0.
+        drop(p1);
+        assert_eq!(metrics.body_budget_used_bytes(), 0);
+        assert_eq!(budget.available_permits(), 2);
     }
 }

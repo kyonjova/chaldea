@@ -36,7 +36,7 @@ use hyper_util::service::TowerToHyperService;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::auth::{
@@ -44,17 +44,19 @@ use crate::auth::{
     verify_bearer_token,
 };
 use crate::config::GatewayConfig;
-use crate::metrics::GatewayMetrics;
+use crate::metrics::{AdmissionRejectionReason, GatewayMetrics, MalformedRequestReason};
 use crate::prefix::{
     CatalogRewriteKind, JsonRequestRewrite, echo_prefix_in_json_response, percent_decode_utf8,
     rewrite_catalog_json, rewrite_json_request, rewrite_model_path_id, rewrite_query_model_param,
 };
 use crate::store::{KeyVerifier, LogHandle, now_unix_ms};
+pub use crate::tap::BODY_BUDGET_PERMIT_BYTES;
 use crate::tap::{
-    ActiveStreamGuard, BufferedOrSpilled, GrpcRequestTapBody, GrpcStreamShared, GrpcTapBody,
-    MAX_CATALOG_JSON_BUFFER_BYTES, MAX_GRPC_FRAME_BYTES, MAX_JSON_BUFFER_BYTES, PassthroughTapBody,
-    RequestLogFinalizer, SseProtocol, SseTransformBody, extract_grpc_status,
-    extract_json_usage_and_model, extract_json_usage_and_model_bytes, read_bounded_or_spill,
+    ActiveStreamGuard, BodyBudget, BodyBudgetPermit, BufferedOrSpilled, GrpcRequestTapBody,
+    GrpcStreamShared, GrpcTapBody, MAX_CATALOG_JSON_BUFFER_BYTES, MAX_GRPC_FRAME_BYTES,
+    MAX_JSON_BUFFER_BYTES, PassthroughTapBody, RequestLogFinalizer, SpillReason, SseProtocol,
+    SseTransformBody, extract_grpc_status, extract_json_usage_and_model,
+    extract_json_usage_and_model_bytes, read_bounded_or_spill,
 };
 use crate::upstream::{UPSTREAM_HTTP1_HEADER_TIMEOUT, UpstreamClients};
 
@@ -67,12 +69,12 @@ const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Offload multipart/JSON body scans at or above 64 KiB to Tokio's blocking pool so
 /// multi-megabyte uploads never stall async worker threads.
 const BODY_REWRITE_OFFLOAD_THRESHOLD: usize = 64 * 1024;
-/// Granularity of global request-body memory-budget semaphore permits (64 KiB per permit).
-pub const BODY_BUDGET_PERMIT_BYTES: usize = 64 * 1024;
 /// Maximum time a request waits for global body-buffer or blocking-rewrite permits before failing closed.
 const BODY_BUDGET_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum concurrent `spawn_blocking` body-rewrite tasks so SQLite read-pool work is never starved.
 const MAX_CONCURRENT_BODY_REWRITES: usize = 16;
+/// Minimum interval between throttled connection-limit warning logs.
+const CONNECTION_LIMIT_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Error returned when the OS CSPRNG fails while minting a request correlation ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,8 +106,7 @@ pub struct ProxyState {
     pub upstream: Arc<UpstreamClients>,
     pub metrics: Arc<GatewayMetrics>,
     pub started_at: Instant,
-    body_budget: Arc<Semaphore>,
-    body_budget_total_permits: u32,
+    body_budget: BodyBudget,
     body_budget_timeout: Duration,
     rewrite_permits: Arc<Semaphore>,
     rng: Arc<dyn RandomFill>,
@@ -120,11 +121,7 @@ impl ProxyState {
         metrics: Arc<GatewayMetrics>,
         started_at: Instant,
     ) -> Self {
-        let total_permits_usize = config
-            .max_buffered_body_bytes
-            .div_ceil(BODY_BUDGET_PERMIT_BYTES)
-            .clamp(1, Semaphore::MAX_PERMITS);
-        let total_permits_u32 = u32::try_from(total_permits_usize).unwrap_or(u32::MAX);
+        let body_budget = BodyBudget::new(config.max_buffered_body_bytes, Arc::clone(&metrics));
         Self {
             config,
             verifier,
@@ -132,8 +129,7 @@ impl ProxyState {
             upstream,
             metrics,
             started_at,
-            body_budget: Arc::new(Semaphore::new(total_permits_usize)),
-            body_budget_total_permits: total_permits_u32,
+            body_budget,
             body_budget_timeout: BODY_BUDGET_ACQUIRE_TIMEOUT,
             rewrite_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_BODY_REWRITES)),
             rng: Arc::new(SystemRandom::new()),
@@ -466,7 +462,7 @@ enum ReadBodyError {
 
 struct BufferedBody {
     bytes: Bytes,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<BodyBudgetPermit>,
 }
 
 impl BufferedBody {
@@ -478,6 +474,7 @@ impl BufferedBody {
                 } else {
                     Some(self.bytes)
                 },
+                trailers: None,
                 _permit: self.permit,
             })
         } else {
@@ -486,44 +483,15 @@ impl BufferedBody {
     }
 }
 
-/// Request body wrapper holding global memory-budget permits until Hyper finishes
-/// transmitting the buffered payload to upstream and drops the body.
+/// HTTP body wrapper holding [`BodyBudgetPermit`] (and optional trailers) until Hyper
+/// finishes transmitting the buffered payload and drops the body.
 struct PermittedBytesBody {
     data: Option<Bytes>,
-    _permit: Option<OwnedSemaphorePermit>,
+    trailers: Option<HeaderMap>,
+    _permit: Option<BodyBudgetPermit>,
 }
 
 impl HttpBody for PermittedBytesBody {
-    type Data = Bytes;
-    type Error = std::convert::Infallible;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.data.take() {
-            Some(bytes) => std::task::Poll::Ready(Some(Ok(Frame::data(bytes)))),
-            None => std::task::Poll::Ready(None),
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.data.is_none()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        let len = self.data.as_ref().map_or(0, Bytes::len) as u64;
-        http_body::SizeHint::with_exact(len)
-    }
-}
-
-/// Response body wrapper for buffered JSON payloads that also carry trailing HTTP trailers.
-struct BufferedWithTrailersBody {
-    data: Option<Bytes>,
-    trailers: Option<HeaderMap>,
-}
-
-impl HttpBody for BufferedWithTrailersBody {
     type Data = Bytes;
     type Error = std::convert::Infallible;
 
@@ -543,49 +511,22 @@ impl HttpBody for BufferedWithTrailersBody {
     fn is_end_stream(&self) -> bool {
         self.data.is_none() && self.trailers.is_none()
     }
-}
 
-fn permits_for_bytes(bytes: usize) -> u32 {
-    if bytes == 0 {
-        0
-    } else {
-        u32::try_from(bytes.div_ceil(BODY_BUDGET_PERMIT_BYTES)).unwrap_or(u32::MAX)
+    fn size_hint(&self) -> http_body::SizeHint {
+        if self.trailers.is_some() {
+            http_body::SizeHint::default()
+        } else {
+            let len = self.data.as_ref().map_or(0, Bytes::len) as u64;
+            http_body::SizeHint::with_exact(len)
+        }
     }
-}
-
-async fn ensure_budget_permits(
-    needed_total: u32,
-    held_permits: &mut u32,
-    permit_slot: &mut Option<OwnedSemaphorePermit>,
-    budget: &Arc<Semaphore>,
-    total_budget_permits: u32,
-    wait_timeout: Duration,
-) -> Result<(), ReadBodyError> {
-    if needed_total <= *held_permits {
-        return Ok(());
-    }
-    if needed_total > total_budget_permits {
-        return Err(ReadBodyError::BudgetExhausted);
-    }
-    let delta = needed_total - *held_permits;
-    let acquired = tokio::time::timeout(wait_timeout, Arc::clone(budget).acquire_many_owned(delta))
-        .await
-        .map_err(|_| ReadBodyError::BudgetExhausted)?
-        .map_err(|_| ReadBodyError::BudgetExhausted)?;
-    match permit_slot.as_mut() {
-        Some(existing) => existing.merge(acquired),
-        None => *permit_slot = Some(acquired),
-    }
-    *held_permits = needed_total;
-    Ok(())
 }
 
 async fn read_body_limited(
     body: Body,
     max_bytes: usize,
     declared_len: Option<usize>,
-    budget: &Arc<Semaphore>,
-    total_budget_permits: u32,
+    budget: &BodyBudget,
     budget_timeout: Duration,
 ) -> Result<BufferedBody, ReadBodyError> {
     read_body_limited_with_timeouts(
@@ -593,7 +534,6 @@ async fn read_body_limited(
         max_bytes,
         declared_len,
         budget,
-        total_budget_permits,
         budget_timeout,
         REQUEST_BODY_FRAME_TIMEOUT,
         REQUEST_BODY_TOTAL_TIMEOUT,
@@ -601,35 +541,26 @@ async fn read_body_limited(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn read_body_limited_with_timeouts(
     mut body: Body,
     max_bytes: usize,
     declared_len: Option<usize>,
-    budget: &Arc<Semaphore>,
-    total_budget_permits: u32,
+    budget: &BodyBudget,
     budget_timeout: Duration,
     frame_timeout: Duration,
     total_timeout: Duration,
 ) -> Result<BufferedBody, ReadBodyError> {
     let deadline = tokio::time::Instant::now() + total_timeout;
-    let mut held_permits: u32 = 0;
-    let mut permit_slot: Option<OwnedSemaphorePermit> = None;
+    let mut permit_slot: Option<BodyBudgetPermit> = None;
 
     if let Some(decl) = declared_len
         && decl > 0
         && decl <= max_bytes
     {
-        let upfront = permits_for_bytes(decl);
-        ensure_budget_permits(
-            upfront,
-            &mut held_permits,
-            &mut permit_slot,
-            budget,
-            total_budget_permits,
-            budget_timeout.min(total_timeout),
-        )
-        .await?;
+        budget
+            .acquire_grow_permit(&mut permit_slot, decl, budget_timeout.min(total_timeout))
+            .await
+            .map_err(|_| ReadBodyError::BudgetExhausted)?;
     }
 
     let mut first: Option<Bytes> = None;
@@ -664,20 +595,15 @@ async fn read_body_limited_with_timeouts(
                 return Err(ReadBodyError::TooLarge);
             }
 
-            let needed = permits_for_bytes(new_total);
-            if needed > held_permits {
-                let remaining_after =
-                    deadline.saturating_duration_since(tokio::time::Instant::now());
-                ensure_budget_permits(
-                    needed,
-                    &mut held_permits,
+            let remaining_after = deadline.saturating_duration_since(tokio::time::Instant::now());
+            budget
+                .acquire_grow_permit(
                     &mut permit_slot,
-                    budget,
-                    total_budget_permits,
+                    new_total,
                     budget_timeout.min(remaining_after),
                 )
-                .await?;
-            }
+                .await
+                .map_err(|_| ReadBodyError::BudgetExhausted)?;
 
             if let Some(buf) = merged.as_mut() {
                 buf.extend_from_slice(&data);
@@ -697,6 +623,9 @@ async fn read_body_limited_with_timeouts(
     } else {
         first.unwrap_or_default()
     };
+    if let Some(permit) = permit_slot.as_mut() {
+        permit.set_reserved_bytes(bytes.len());
+    }
     Ok(BufferedBody {
         bytes,
         permit: permit_slot,
@@ -819,6 +748,40 @@ fn validate_proxy_request_path(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+struct RewriteInFlightGuard {
+    metrics: Arc<GatewayMetrics>,
+}
+
+impl RewriteInFlightGuard {
+    fn new(metrics: Arc<GatewayMetrics>) -> Self {
+        metrics.inc_rewrite_in_flight();
+        Self { metrics }
+    }
+}
+
+impl Drop for RewriteInFlightGuard {
+    fn drop(&mut self) {
+        self.metrics.dec_rewrite_in_flight();
+    }
+}
+
+struct ActiveConnectionGuard {
+    metrics: Arc<GatewayMetrics>,
+}
+
+impl ActiveConnectionGuard {
+    fn new(metrics: Arc<GatewayMetrics>) -> Self {
+        metrics.inc_active_connections();
+        Self { metrics }
+    }
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.metrics.dec_active_connections();
+    }
+}
+
 enum MultipartOffloadError {
     Invalid(&'static str),
     Busy,
@@ -829,6 +792,7 @@ async fn rewrite_multipart_offloaded(
     boundary: String,
     prefix: &str,
     rewrite_permits: &Arc<Semaphore>,
+    metrics: &Arc<GatewayMetrics>,
     acquire_timeout: Duration,
 ) -> Result<Option<MultipartPrefixRewrite>, MultipartOffloadError> {
     if body.len() >= BODY_REWRITE_OFFLOAD_THRESHOLD {
@@ -837,9 +801,11 @@ async fn rewrite_multipart_offloaded(
                 .await
                 .map_err(|_| MultipartOffloadError::Busy)?
                 .map_err(|_| MultipartOffloadError::Busy)?;
+        let guard = RewriteInFlightGuard::new(Arc::clone(metrics));
         let prefix_owned = prefix.to_owned();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _guard = guard;
             rewrite_multipart_model_prefix(&body, &boundary, &prefix_owned)
         })
         .await
@@ -851,30 +817,52 @@ async fn rewrite_multipart_offloaded(
     }
 }
 
+enum JsonOffloadOutcome {
+    Parsed(JsonRequestRewrite),
+    NotObject,
+    InvalidJson,
+}
+
+fn classify_json_request(
+    body: &[u8],
+    prefix: &str,
+    inject_chat_stream_usage: bool,
+) -> JsonOffloadOutcome {
+    if let Some(rw) = rewrite_json_request(body, prefix, inject_chat_stream_usage) {
+        JsonOffloadOutcome::Parsed(rw)
+    } else if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err() {
+        JsonOffloadOutcome::InvalidJson
+    } else {
+        JsonOffloadOutcome::NotObject
+    }
+}
+
 async fn rewrite_json_offloaded(
     body: Bytes,
     prefix: &str,
     inject_chat_stream_usage: bool,
     rewrite_permits: &Arc<Semaphore>,
+    metrics: &Arc<GatewayMetrics>,
     acquire_timeout: Duration,
-) -> Result<Option<JsonRequestRewrite>, ()> {
+) -> Result<JsonOffloadOutcome, ()> {
     if body.len() >= BODY_REWRITE_OFFLOAD_THRESHOLD {
         let permit =
             tokio::time::timeout(acquire_timeout, Arc::clone(rewrite_permits).acquire_owned())
                 .await
                 .map_err(|_| ())?
                 .map_err(|_| ())?;
+        let guard = RewriteInFlightGuard::new(Arc::clone(metrics));
         let prefix_owned = prefix.to_owned();
         let res = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            rewrite_json_request(&body, &prefix_owned, inject_chat_stream_usage)
+            let _guard = guard;
+            classify_json_request(&body, &prefix_owned, inject_chat_stream_usage)
         })
         .await
-        .ok()
-        .flatten();
+        .unwrap_or(JsonOffloadOutcome::InvalidJson);
         Ok(res)
     } else {
-        Ok(rewrite_json_request(
+        Ok(classify_json_request(
             &body,
             prefix,
             inject_chat_stream_usage,
@@ -986,7 +974,6 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         state.config.max_body_bytes,
         declared_len,
         &state.body_budget,
-        state.body_budget_total_permits,
         state.body_budget_timeout,
     )
     .await
@@ -1019,6 +1006,9 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
             );
         }
         Err(ReadBodyError::BudgetExhausted) => {
+            state
+                .metrics
+                .inc_admission_rejected(AdmissionRejectionReason::BodyBudget);
             finalizer.fail(
                 StatusCode::SERVICE_UNAVAILABLE.as_u16(),
                 "body_budget_exhausted",
@@ -1116,6 +1106,9 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
             .and_then(|v| v.to_str().ok())
             .and_then(extract_multipart_boundary)
         else {
+            state
+                .metrics
+                .inc_malformed_requests(MalformedRequestReason::MultipartFraming);
             finalizer.fail(StatusCode::BAD_REQUEST.as_u16(), "invalid_multipart");
             return error_response(
                 err_fmt,
@@ -1132,6 +1125,7 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
                 boundary,
                 prefix,
                 &state.rewrite_permits,
+                &state.metrics,
                 state.body_budget_timeout,
             )
             .await
@@ -1141,10 +1135,17 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
                     client_sent_prefix |= rw.stripped;
                     if let Some(new_bytes) = rw.rewritten_body {
                         buffered_body.bytes = Bytes::from(new_bytes);
+                        state.body_budget.update_reserved_bytes(
+                            &mut buffered_body.permit,
+                            buffered_body.bytes.len(),
+                        );
                     }
                 }
                 Ok(None) => {}
                 Err(MultipartOffloadError::Invalid(reason)) => {
+                    state
+                        .metrics
+                        .inc_malformed_requests(MalformedRequestReason::MultipartFraming);
                     finalizer.fail(StatusCode::BAD_REQUEST.as_u16(), "invalid_multipart");
                     return error_response(
                         err_fmt,
@@ -1156,6 +1157,9 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
                     );
                 }
                 Err(MultipartOffloadError::Busy) => {
+                    state
+                        .metrics
+                        .inc_admission_rejected(AdmissionRejectionReason::RewriteBusy);
                     finalizer.fail(
                         StatusCode::SERVICE_UNAVAILABLE.as_u16(),
                         "body_budget_exhausted",
@@ -1181,11 +1185,12 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
             prefix,
             route.inject_chat_stream_usage,
             &state.rewrite_permits,
+            &state.metrics,
             state.body_budget_timeout,
         )
         .await
         {
-            Ok(Some(rw)) => {
+            Ok(JsonOffloadOutcome::Parsed(rw)) => {
                 if let Some(m) = rw.stripped_model {
                     finalizer.requested_model = Some(m);
                 }
@@ -1195,10 +1200,22 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
                 client_requested_include_usage = rw.client_requested_include_usage;
                 if let Some(new_bytes) = rw.rewritten_body {
                     buffered_body.bytes = Bytes::from(new_bytes);
+                    state.body_budget.update_reserved_bytes(
+                        &mut buffered_body.permit,
+                        buffered_body.bytes.len(),
+                    );
                 }
             }
-            Ok(None) => {}
+            Ok(JsonOffloadOutcome::InvalidJson) => {
+                state
+                    .metrics
+                    .inc_malformed_requests(MalformedRequestReason::JsonInvalid);
+            }
+            Ok(JsonOffloadOutcome::NotObject) => {}
             Err(()) => {
+                state
+                    .metrics
+                    .inc_admission_rejected(AdmissionRejectionReason::RewriteBusy);
                 finalizer.fail(
                     StatusCode::SERVICE_UNAVAILABLE.as_u16(),
                     "body_budget_exhausted",
@@ -1235,7 +1252,15 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         }
     };
 
-    // Strip RFC 9110 hop-by-hop headers (including Connection-nominated headers) before forwarding.
+    // Preserve RFC 9110 trailer negotiation across the HTTP/1.1 proxy hop while still
+    // stripping arbitrary hop-by-hop headers (including Connection-nominated headers).
+    let client_accepts_trailers = parts.version == Version::HTTP_2
+        || parts.headers.get_all(header::TE).iter().any(|v| {
+            v.to_str().is_ok_and(|s| {
+                s.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("trailers"))
+            })
+        });
     strip_hop_by_hop_headers(&mut parts.headers);
 
     let mut upstream_req_builder = hyper::Request::builder()
@@ -1253,6 +1278,10 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
     upstream_req_builder = upstream_req_builder
         .header(header::AUTHORIZATION, state.upstream.auth_header())
         .header(HEADER_CHALDEA_REQUEST_ID, &request_id);
+
+    if client_accepts_trailers {
+        upstream_req_builder = upstream_req_builder.header(header::TE, "trailers");
+    }
 
     if let Some(ref model_hdr) = stripped_header_model
         && let Ok(hv) = HeaderValue::from_str(model_hdr)
@@ -1328,6 +1357,14 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         out_headers.insert(HEADER_CHALDEA_REQUEST_ID, hv);
     }
 
+    // HEAD responses carry no body; finalize immediately so Hyper dropping the unused
+    // response body never triggers the mid-stream disconnect (499) fallback.
+    if is_head {
+        drop(resp_body);
+        finalizer.emit();
+        return build_response(resp_parts.status, out_headers, Body::empty());
+    }
+
     let identity = is_identity_content_encoding(&resp_parts.headers);
 
     // Path A: 200 OK text/event-stream (identity encoding) -> SseTransformBody
@@ -1346,9 +1383,8 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         return build_response(resp_parts.status, out_headers, Body::new(sse_body));
     }
 
-    // Path B: 200 OK JSON (identity encoding, non-HEAD) on routes requiring usage/catalog/prefix inspection
-    if !is_head
-        && resp_parts.status == StatusCode::OK
+    // Path B: 200 OK JSON (identity encoding) on routes requiring usage/catalog/prefix inspection
+    if resp_parts.status == StatusCode::OK
         && route.inspect_json_response
         && is_json_content_type(&resp_parts.headers)
         && identity
@@ -1361,14 +1397,13 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         let fail_closed_catalog =
             route.catalog_kind.is_some() && !state.config.model_prefix.is_empty();
 
-        let content_len_exceeds = resp_parts
+        let declared_resp_len = resp_parts
             .headers
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .is_some_and(|n| n > json_buffer_limit);
+            .and_then(|s| s.trim().parse::<usize>().ok());
 
-        if content_len_exceeds {
+        if declared_resp_len.is_some_and(|n| n > json_buffer_limit) {
             state.metrics.inc_parse_fallbacks();
             if fail_closed_catalog {
                 finalizer.fail(StatusCode::BAD_GATEWAY.as_u16(), "catalog_too_large");
@@ -1390,10 +1425,49 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
             return build_response(resp_parts.status, out_headers, Body::new(tap));
         }
 
-        match read_bounded_or_spill(resp_body, json_buffer_limit).await {
+        if declared_resp_len.is_some_and(|n| n > state.body_budget.limit_bytes()) {
+            if fail_closed_catalog {
+                state
+                    .metrics
+                    .inc_admission_rejected(AdmissionRejectionReason::BodyBudget);
+                finalizer.fail(
+                    StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                    "body_budget_exhausted",
+                );
+                return error_response(
+                    err_fmt,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "body_budget_exhausted",
+                    "Gateway response body memory budget temporarily exhausted",
+                    Some(&request_id),
+                );
+            }
+            state.metrics.inc_parse_fallbacks();
+            state
+                .metrics
+                .inc_admission_rejected(AdmissionRejectionReason::TapBudget);
+            let tap = PassthroughTapBody::new(
+                resp_body,
+                finalizer,
+                false,
+                Some(ActiveStreamGuard::new(Arc::clone(&state.metrics))),
+            );
+            return build_response(resp_parts.status, out_headers, Body::new(tap));
+        }
+
+        let budget_wait = fail_closed_catalog.then_some(state.body_budget_timeout);
+        match read_bounded_or_spill(
+            resp_body,
+            json_buffer_limit,
+            Some((&state.body_budget, budget_wait)),
+        )
+        .await
+        {
             Ok(BufferedOrSpilled::Buffered {
                 body: mut bytes,
                 trailers,
+                mut permit,
             }) => {
                 let mut mutated = false;
                 let should_echo_prefix =
@@ -1435,36 +1509,84 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
                     state.metrics.inc_parse_fallbacks();
                 }
 
-                if mutated {
+                if let Some(ref tr) = trailers {
+                    out_headers.remove(header::CONTENT_LENGTH);
+                    out_headers.remove(header::TRANSFER_ENCODING);
+                    // Announce trailer field names so HTTP/1.1 chunked encoding emits them.
+                    let trailer_names: Vec<&str> =
+                        tr.keys().map(header::HeaderName::as_str).collect();
+                    if !trailer_names.is_empty()
+                        && let Ok(hv) = HeaderValue::from_str(&trailer_names.join(", "))
+                    {
+                        out_headers.insert(header::TRAILER, hv);
+                    }
+                } else if mutated {
                     out_headers.remove(header::TRANSFER_ENCODING);
                     if let Ok(hv) = HeaderValue::from_str(&bytes.len().to_string()) {
                         out_headers.insert(header::CONTENT_LENGTH, hv);
                     }
                 }
+                if mutated {
+                    state
+                        .body_budget
+                        .update_reserved_bytes(&mut permit, bytes.len());
+                }
                 finalizer.bytes_out = bytes.len() as u64;
                 finalizer.emit();
-                let resp_body = match trailers {
-                    Some(tr) => Body::new(BufferedWithTrailersBody {
-                        data: Some(bytes),
-                        trailers: Some(tr),
-                    }),
-                    None => Body::from(bytes),
+                let resp_body = if permit.is_some() || trailers.is_some() {
+                    Body::new(PermittedBytesBody {
+                        data: if bytes.is_empty() { None } else { Some(bytes) },
+                        trailers,
+                        _permit: permit,
+                    })
+                } else {
+                    Body::from(bytes)
                 };
                 return build_response(resp_parts.status, out_headers, resp_body);
             }
-            Ok(BufferedOrSpilled::Spilled(spilled)) => {
-                state.metrics.inc_parse_fallbacks();
+            Ok(BufferedOrSpilled::Spilled {
+                body: spilled,
+                reason,
+            }) => {
                 if fail_closed_catalog {
                     drop(spilled);
-                    finalizer.fail(StatusCode::BAD_GATEWAY.as_u16(), "catalog_too_large");
-                    return error_response(
-                        err_fmt,
-                        StatusCode::BAD_GATEWAY,
-                        "server_error",
-                        "catalog_too_large",
-                        "Upstream catalog response exceeds maximum buffer size for model prefix rewriting",
-                        Some(&request_id),
-                    );
+                    match reason {
+                        SpillReason::SizeLimit => {
+                            state.metrics.inc_parse_fallbacks();
+                            finalizer.fail(StatusCode::BAD_GATEWAY.as_u16(), "catalog_too_large");
+                            return error_response(
+                                err_fmt,
+                                StatusCode::BAD_GATEWAY,
+                                "server_error",
+                                "catalog_too_large",
+                                "Upstream catalog response exceeds maximum buffer size for model prefix rewriting",
+                                Some(&request_id),
+                            );
+                        }
+                        SpillReason::BudgetExhausted => {
+                            state
+                                .metrics
+                                .inc_admission_rejected(AdmissionRejectionReason::BodyBudget);
+                            finalizer.fail(
+                                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                                "body_budget_exhausted",
+                            );
+                            return error_response(
+                                err_fmt,
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "server_error",
+                                "body_budget_exhausted",
+                                "Gateway response body memory budget temporarily exhausted",
+                                Some(&request_id),
+                            );
+                        }
+                    }
+                }
+                state.metrics.inc_parse_fallbacks();
+                if reason == SpillReason::BudgetExhausted {
+                    state
+                        .metrics
+                        .inc_admission_rejected(AdmissionRejectionReason::TapBudget);
                 }
                 let tap = PassthroughTapBody::new(
                     spilled,
@@ -1653,7 +1775,12 @@ async fn handle_grpc_proxy(
 
     let shared = Arc::new(GrpcStreamShared::new(0));
     let forward_body = if rpc.is_streaming() {
-        Body::new(GrpcRequestTapBody::new(body, rpc, Arc::clone(&shared)))
+        Body::new(GrpcRequestTapBody::new(
+            body,
+            rpc,
+            Arc::clone(&shared),
+            Arc::clone(&state.metrics),
+        ))
     } else {
         let declared_len = parts
             .headers
@@ -1665,7 +1792,6 @@ async fn handle_grpc_proxy(
             MAX_GRPC_FRAME_BYTES,
             declared_len,
             &state.body_budget,
-            state.body_budget_total_permits,
             state.body_budget_timeout,
         )
         .await
@@ -1691,6 +1817,9 @@ async fn handle_grpc_proxy(
                 );
             }
             Err(ReadBodyError::BudgetExhausted) => {
+                state
+                    .metrics
+                    .inc_admission_rejected(AdmissionRejectionReason::BodyBudget);
                 finalizer.fail(
                     StatusCode::OK.as_u16(),
                     format!("grpc_{GRPC_STATUS_RESOURCE_EXHAUSTED}"),
@@ -1796,6 +1925,7 @@ async fn handle_grpc_proxy(
         shared,
         finalizer,
         ActiveStreamGuard::new(Arc::clone(&state.metrics)),
+        state.body_budget.clone(),
     );
     build_response(resp_parts.status, out_headers, Body::new(tap))
 }
@@ -1808,7 +1938,8 @@ fn build_response(status: StatusCode, headers: HeaderMap, body: Body) -> Respons
 }
 
 /// Serve the `:3001` inference proxy on `listener` with HTTP/1.1 + HTTP/2 (`h2c`)
-/// auto-detection and bounded graceful shutdown draining.
+/// auto-detection, a global connection cap (`max_connections`), and bounded graceful
+/// shutdown draining.
 ///
 /// On shutdown, waits up to `shutdown_grace` for active connections to finish, then
 /// aborts and awaits all remaining connection tasks so every `RequestLogFinalizer`
@@ -1816,6 +1947,8 @@ fn build_response(status: StatusCode, headers: HeaderMap, body: Body) -> Respons
 pub async fn serve_proxy_listener<F>(
     listener: TcpListener,
     router: Router,
+    max_connections: usize,
+    metrics: Arc<GatewayMetrics>,
     shutdown_grace: Duration,
     shutdown: F,
 ) -> std::io::Result<()>
@@ -1835,6 +1968,11 @@ where
         .max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
         .keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL);
 
+    let conn_limit = max_connections.max(1);
+    let conn_permits = Arc::new(Semaphore::new(conn_limit));
+    let mut last_limit_warn: Option<Instant> = None;
+    let mut suppressed_limit_warns: u64 = 0;
+
     let graceful = GracefulShutdown::new();
     let mut conn_tasks: JoinSet<()> = JoinSet::new();
     let mut shutdown = pin!(shutdown);
@@ -1851,12 +1989,34 @@ where
                         continue;
                     }
                 };
+                let Ok(conn_permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                    drop(stream);
+                    metrics.inc_admission_rejected(AdmissionRejectionReason::ConnectionLimit);
+                    let now = Instant::now();
+                    let should_warn = last_limit_warn
+                        .is_none_or(|prev| now.duration_since(prev) >= CONNECTION_LIMIT_WARN_INTERVAL);
+                    if should_warn {
+                        tracing::warn!(
+                            max_connections = conn_limit,
+                            suppressed_since_last = suppressed_limit_warns,
+                            "gateway proxy connection limit reached; dropping excess connection"
+                        );
+                        last_limit_warn = Some(now);
+                        suppressed_limit_warns = 0;
+                    } else {
+                        suppressed_limit_warns = suppressed_limit_warns.saturating_add(1);
+                    }
+                    continue;
+                };
                 let _ = stream.set_nodelay(true);
                 let io = TokioIo::new(stream);
                 let svc = TowerToHyperService::new(router.clone());
                 let conn = builder.serve_connection_with_upgrades(io, svc).into_owned();
                 let watched = graceful.watch(conn);
+                let conn_guard = ActiveConnectionGuard::new(Arc::clone(&metrics));
                 conn_tasks.spawn(async move {
+                    let _permit = conn_permit;
+                    let _guard = conn_guard;
                     let _ = watched.await;
                 });
             }
@@ -1930,7 +2090,8 @@ mod tests {
 
     #[tokio::test]
     async fn read_body_limited_preserves_single_frame_zero_copy_and_enforces_timeouts() {
-        let budget = Arc::new(Semaphore::new(64));
+        let metrics = Arc::new(GatewayMetrics::new());
+        let budget = BodyBudget::new(4 * 1024 * 1024, Arc::clone(&metrics));
 
         // 1. Single-frame body returns the exact backing buffer without copying.
         let payload = Bytes::from(vec![b'x'; 256]);
@@ -1940,7 +2101,6 @@ mod tests {
             1024,
             None,
             &budget,
-            64,
             Duration::from_secs(1),
             Duration::from_secs(5),
             Duration::from_secs(5),
@@ -1949,7 +2109,9 @@ mod tests {
         .expect("single-frame body");
         assert_eq!(out.bytes.len(), 256);
         assert_eq!(out.bytes.as_ptr(), ptr);
+        assert_eq!(metrics.body_budget_used_bytes(), 256);
         drop(out);
+        assert_eq!(metrics.body_budget_used_bytes(), 0);
 
         // 2. Multi-frame body concatenates cleanly and enforces max_bytes.
         let (tx, rx) = tokio::sync::mpsc::channel(4);
@@ -1968,7 +2130,6 @@ mod tests {
             11,
             None,
             &budget,
-            64,
             Duration::from_secs(1),
             Duration::from_secs(5),
             Duration::from_secs(5),
@@ -1994,7 +2155,6 @@ mod tests {
                 9,
                 None,
                 &budget,
-                64,
                 Duration::from_secs(1),
                 Duration::from_secs(5),
                 Duration::from_secs(5),
@@ -2015,7 +2175,6 @@ mod tests {
             1024,
             None,
             &budget,
-            64,
             Duration::from_secs(1),
             Duration::from_millis(30),
             Duration::from_secs(5),
@@ -2044,7 +2203,6 @@ mod tests {
             1024,
             None,
             &budget,
-            64,
             Duration::from_secs(1),
             Duration::from_millis(200),
             Duration::from_millis(60),
@@ -2053,19 +2211,21 @@ mod tests {
         .err();
         trickle_task.abort();
         assert_eq!(total_err, Some(ReadBodyError::Timeout));
+        assert_eq!(metrics.body_budget_used_bytes(), 0);
     }
 
     #[tokio::test]
     async fn body_budget_semaphore_rejects_when_exhausted_and_releases_on_drop() {
         // 2 permits = 128 KiB total budget.
-        let budget = Arc::new(Semaphore::new(2));
+        let metrics = Arc::new(GatewayMetrics::new());
+        let budget = BodyBudget::new(128 * 1024, Arc::clone(&metrics));
+        assert_eq!(metrics.body_budget_limit_bytes(), 128 * 1024);
 
         let held = read_body_limited_with_timeouts(
             Body::from(Bytes::from(vec![b'a'; 128 * 1024])),
             256 * 1024,
             Some(128 * 1024),
             &budget,
-            2,
             Duration::from_millis(50),
             Duration::from_secs(5),
             Duration::from_secs(5),
@@ -2073,6 +2233,7 @@ mod tests {
         .await
         .expect("first body within budget");
         assert_eq!(budget.available_permits(), 0);
+        assert_eq!(metrics.body_budget_used_bytes(), 128 * 1024);
 
         // Concurrent second body fails cleanly with BudgetExhausted after bounded wait.
         let err = read_body_limited_with_timeouts(
@@ -2080,7 +2241,6 @@ mod tests {
             256 * 1024,
             Some(1024),
             &budget,
-            2,
             Duration::from_millis(40),
             Duration::from_secs(5),
             Duration::from_secs(5),
@@ -2092,12 +2252,12 @@ mod tests {
         // Releasing the first body returns permits so subsequent requests succeed.
         drop(held);
         assert_eq!(budget.available_permits(), 2);
+        assert_eq!(metrics.body_budget_used_bytes(), 0);
         let ok2 = read_body_limited_with_timeouts(
             Body::from(Bytes::from(vec![b'c'; 64 * 1024])),
             256 * 1024,
             None,
             &budget,
-            2,
             Duration::from_millis(50),
             Duration::from_secs(5),
             Duration::from_secs(5),
@@ -2105,6 +2265,9 @@ mod tests {
         .await
         .expect("second body succeeds once permits released");
         assert_eq!(ok2.bytes.len(), 64 * 1024);
+        assert_eq!(metrics.body_budget_used_bytes(), 64 * 1024);
+        drop(ok2);
+        assert_eq!(metrics.body_budget_used_bytes(), 0);
     }
 
     #[test]

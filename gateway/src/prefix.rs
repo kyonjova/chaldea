@@ -579,4 +579,44 @@ mod tests {
         assert_eq!(rw_info["data"][0]["model_name"], "spark/Qwen/Qwen3-32B");
         assert_eq!(rw_info["data"][1]["model_name"], "spark/already");
     }
+
+    #[test]
+    fn slash_delimited_prefix_prevents_substring_collision_for_sparkle_models() {
+        assert_eq!(
+            apply_model_prefix("sparkle-7b", "spark/"),
+            "spark/sparkle-7b"
+        );
+
+        let prefixed_path = rewrite_model_path_id("spark%2Fsparkle-7b", "spark/").unwrap();
+        assert!(prefixed_path.client_sent_prefix);
+        assert_eq!(prefixed_path.stripped_model, "sparkle-7b");
+
+        let bare_path = rewrite_model_path_id("sparkle-7b", "spark/").unwrap();
+        assert!(!bare_path.client_sent_prefix);
+        assert_eq!(bare_path.stripped_model, "sparkle-7b");
+
+        let prefixed_req = serde_json::to_vec(&json!({ "model": "spark/sparkle-7b" })).unwrap();
+        let rw_prefixed = rewrite_json_request(&prefixed_req, "spark/", false).unwrap();
+        assert!(rw_prefixed.client_sent_prefix);
+        assert_eq!(rw_prefixed.stripped_model.as_deref(), Some("sparkle-7b"));
+        let parsed: Value = serde_json::from_slice(&rw_prefixed.rewritten_body.unwrap()).unwrap();
+        assert_eq!(parsed["model"], "sparkle-7b");
+
+        let bare_req = serde_json::to_vec(&json!({ "model": "sparkle-7b" })).unwrap();
+        let rw_bare = rewrite_json_request(&bare_req, "spark/", false).unwrap();
+        assert!(!rw_bare.client_sent_prefix);
+        assert_eq!(rw_bare.stripped_model.as_deref(), Some("sparkle-7b"));
+        assert!(rw_bare.rewritten_body.is_none());
+
+        let catalog = serde_json::to_vec(&json!({
+            "object": "list",
+            "data": [{ "id": "sparkle-7b", "object": "model" }]
+        }))
+        .unwrap();
+        let rw_cat: Value = serde_json::from_slice(
+            &rewrite_catalog_json(&catalog, "spark/", CatalogRewriteKind::ModelsList).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rw_cat["data"][0]["id"], "spark/sparkle-7b");
+    }
 }

@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::fs_sec::{
     AUDIT_LOG_FILENAME, AUDIT_LOG_ROTATED_FILENAME, create_new_file_0600, enforce_file_0600,
-    ensure_private_dir_0700, reject_symlink, sha256_file_hex, sha256_hex, write_atomic_0600,
+    ensure_private_dir_0700, lock_audit_shared, reject_symlink, sha256_file_hex, sha256_hex,
+    write_atomic_0600,
 };
 
 use super::migrations::{GATEWAY_DB_FILENAME, GATEWAY_LOGS_DB_FILENAME};
@@ -588,11 +589,16 @@ pub fn run_backup(
         }
     }
 
-    if let Some(entry) = copy_audit_if_present(data_dir, &stage_path, AUDIT_LOG_FILENAME)? {
-        files.push(entry);
-    }
-    if let Some(entry) = copy_audit_if_present(data_dir, &stage_path, AUDIT_LOG_ROTATED_FILENAME)? {
-        files.push(entry);
+    {
+        let _audit_lock = lock_audit_shared(data_dir)?;
+        if let Some(entry) = copy_audit_if_present(data_dir, &stage_path, AUDIT_LOG_FILENAME)? {
+            files.push(entry);
+        }
+        if let Some(entry) =
+            copy_audit_if_present(data_dir, &stage_path, AUDIT_LOG_ROTATED_FILENAME)?
+        {
+            files.push(entry);
+        }
     }
 
     assert_no_wal_sidecars_in_dir(&stage_path)?;
@@ -965,15 +971,19 @@ mod tests {
         assert_eq!(disk_len, entry.bytes);
         assert_eq!(disk_sha, entry.sha256);
 
-        // Concurrent multi-KiB appends + rotation while online backup runs: every line in
-        // both backed-up audit files must parse as valid AuditEvent JSON.
+        // Concurrent multi-KiB appends + frequent rotations while multiple online backups run:
+        // cross-process flock must guarantee every snapshot's rotated + active audit pair has
+        // valid JSON lines, zero duplicate event IDs, zero omissions, and contiguous ordering.
         fs::write(&audit_path, b"").unwrap();
+        let _ = fs::remove_file(data_dir.join(AUDIT_LOG_ROTATED_FILENAME));
         let data_dir_writer = data_dir.clone();
         let key_id = key.key.id.clone();
+        let (rotated_tx, rotated_rx) = tokio::sync::oneshot::channel();
         let writer = tokio::task::spawn_blocking(move || {
             let mut audit = AuditLog::open_with_max_bytes(&data_dir_writer, 4096).unwrap();
+            let mut rotated_tx = Some(rotated_tx);
             let pad = "p".repeat(1500);
-            for i in 0..40 {
+            for i in 0..80 {
                 audit
                     .append(&AuditEvent {
                         ts_ms: 1_700_000_000_000 + i,
@@ -982,31 +992,83 @@ mod tests {
                         detail: serde_json::json!({ "seq": i, "pad": pad }),
                     })
                     .unwrap();
+                if i == 2
+                    && let Some(tx) = rotated_tx.take()
+                {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
         });
-        let out_conc = root.path().join("out-concurrent");
-        let data_dir_bkp = data_dir.clone();
-        let out_conc_bkp = out_conc.clone();
-        let conc_manifest =
-            tokio::task::spawn_blocking(move || run_backup(&data_dir_bkp, &out_conc_bkp, false))
-                .await
-                .unwrap()
-                .expect("concurrent backup must succeed");
+
+        // Wait until the first rotation has produced both `.1` and active files, then run
+        // backups concurrently with the remaining ~77 appends and rotations.
+        rotated_rx.await.unwrap();
+
+        let mut snapshots = Vec::new();
+        for round in 0..8 {
+            let out_conc = root.path().join(format!("out-concurrent-{round}"));
+            let data_dir_bkp = data_dir.clone();
+            let out_conc_bkp = out_conc.clone();
+            let conc_manifest = tokio::task::spawn_blocking(move || {
+                run_backup(&data_dir_bkp, &out_conc_bkp, false)
+            })
+            .await
+            .unwrap()
+            .expect("concurrent backup must succeed");
+            snapshots.push((out_conc, conc_manifest));
+        }
         writer.await.unwrap();
 
-        for name in [AUDIT_LOG_FILENAME, AUDIT_LOG_ROTATED_FILENAME] {
-            let p = out_conc.join(name);
-            if p.exists() {
-                let text = fs::read_to_string(&p).unwrap();
-                for line in text.lines() {
-                    let _: AuditEvent = serde_json::from_str(line)
-                        .expect("concurrently backed-up audit line must be valid JSON");
+        let mut both_non_empty_snapshots = 0usize;
+        for (out_conc, conc_manifest) in snapshots {
+            let mut seen_seqs = std::collections::HashSet::new();
+            let mut prev_seq: Option<u64> = None;
+            let mut rotated_events = 0usize;
+            let mut active_events = 0usize;
+
+            // Read rotated (.1, older) before active (newer) to assert global contiguous order.
+            for name in [AUDIT_LOG_ROTATED_FILENAME, AUDIT_LOG_FILENAME] {
+                let p = out_conc.join(name);
+                if p.exists() {
+                    let text = fs::read_to_string(&p).unwrap();
+                    let mut file_events = 0usize;
+                    for line in text.lines() {
+                        let ev: AuditEvent = serde_json::from_str(line)
+                            .expect("concurrently backed-up audit line must be valid JSON");
+                        let seq = ev.detail["seq"].as_u64().expect("audit event seq");
+                        assert!(
+                            seen_seqs.insert(seq),
+                            "duplicate audit event seq {seq} across rotated + active backup files"
+                        );
+                        if let Some(prev) = prev_seq {
+                            assert_eq!(
+                                seq,
+                                prev + 1,
+                                "audit event sequence gap or regression across backup files: prev={prev}, curr={seq}"
+                            );
+                        }
+                        prev_seq = Some(seq);
+                        file_events += 1;
+                    }
+                    if name == AUDIT_LOG_ROTATED_FILENAME {
+                        rotated_events = file_events;
+                    } else {
+                        active_events = file_events;
+                    }
+                    let entry = conc_manifest.files.iter().find(|f| f.name == name).unwrap();
+                    let (disk_len, disk_sha) = sha256_file_hex(&p).unwrap();
+                    assert_eq!(disk_len, entry.bytes);
+                    assert_eq!(disk_sha, entry.sha256);
                 }
-                let entry = conc_manifest.files.iter().find(|f| f.name == name).unwrap();
-                let (disk_len, disk_sha) = sha256_file_hex(&p).unwrap();
-                assert_eq!(disk_len, entry.bytes);
-                assert_eq!(disk_sha, entry.sha256);
+            }
+            if rotated_events > 0 && active_events > 0 {
+                both_non_empty_snapshots += 1;
             }
         }
+        assert!(
+            both_non_empty_snapshots > 0,
+            "expected at least one concurrent snapshot to capture non-empty events from both rotated and active audit logs"
+        );
     }
 }

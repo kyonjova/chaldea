@@ -63,12 +63,61 @@ struct MetricMaps {
     media: BTreeMap<(&'static str, &'static str), u64>,
 }
 
+/// Bounded reason label for `chaldea_gateway_admission_rejected_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AdmissionRejectionReason {
+    BodyBudget,
+    ConnectionLimit,
+    RewriteBusy,
+    TapBudget,
+}
+
+impl AdmissionRejectionReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BodyBudget => "body_budget",
+            Self::ConnectionLimit => "connection_limit",
+            Self::RewriteBusy => "rewrite_busy",
+            Self::TapBudget => "tap_budget",
+        }
+    }
+}
+
+/// Bounded reason label for `chaldea_gateway_malformed_requests_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MalformedRequestReason {
+    MultipartFraming,
+    JsonInvalid,
+    ProtoInvalid,
+}
+
+impl MalformedRequestReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MultipartFraming => "multipart_framing",
+            Self::JsonInvalid => "json_invalid",
+            Self::ProtoInvalid => "proto_invalid",
+        }
+    }
+}
+
 /// Process-wide Prometheus metrics registry for `chaldea-gateway`.
 #[derive(Debug, Default)]
 pub struct GatewayMetrics {
     maps: Mutex<MetricMaps>,
     active_streams: AtomicI64,
+    active_connections: AtomicI64,
+    rewrite_in_flight: AtomicI64,
+    body_budget_used_bytes: AtomicU64,
+    body_budget_limit_bytes: AtomicU64,
     parse_fallbacks_total: AtomicU64,
+    admission_rejected_body_budget: AtomicU64,
+    admission_rejected_connection_limit: AtomicU64,
+    admission_rejected_rewrite_busy: AtomicU64,
+    admission_rejected_tap_budget: AtomicU64,
+    malformed_multipart_framing: AtomicU64,
+    malformed_json_invalid: AtomicU64,
+    malformed_proto_invalid: AtomicU64,
 }
 
 impl GatewayMetrics {
@@ -86,6 +135,90 @@ impl GatewayMetrics {
 
     pub fn active_streams(&self) -> i64 {
         self.active_streams.load(Ordering::Relaxed).max(0)
+    }
+
+    pub fn inc_active_connections(&self) {
+        self.active_connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dec_active_connections(&self) {
+        self.active_connections.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn active_connections(&self) -> i64 {
+        self.active_connections.load(Ordering::Relaxed).max(0)
+    }
+
+    pub fn inc_rewrite_in_flight(&self) {
+        self.rewrite_in_flight.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dec_rewrite_in_flight(&self) {
+        self.rewrite_in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn rewrite_in_flight(&self) -> i64 {
+        self.rewrite_in_flight.load(Ordering::Relaxed).max(0)
+    }
+
+    pub fn set_body_budget_limit_bytes(&self, bytes: u64) {
+        self.body_budget_limit_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn body_budget_limit_bytes(&self) -> u64 {
+        self.body_budget_limit_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn add_body_budget_used_bytes(&self, bytes: u64) {
+        self.body_budget_used_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn sub_body_budget_used_bytes(&self, bytes: u64) {
+        self.body_budget_used_bytes
+            .fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    pub fn body_budget_used_bytes(&self) -> u64 {
+        self.body_budget_used_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn inc_admission_rejected(&self, reason: AdmissionRejectionReason) {
+        match reason {
+            AdmissionRejectionReason::BodyBudget => &self.admission_rejected_body_budget,
+            AdmissionRejectionReason::ConnectionLimit => &self.admission_rejected_connection_limit,
+            AdmissionRejectionReason::RewriteBusy => &self.admission_rejected_rewrite_busy,
+            AdmissionRejectionReason::TapBudget => &self.admission_rejected_tap_budget,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn admission_rejected(&self, reason: AdmissionRejectionReason) -> u64 {
+        match reason {
+            AdmissionRejectionReason::BodyBudget => &self.admission_rejected_body_budget,
+            AdmissionRejectionReason::ConnectionLimit => &self.admission_rejected_connection_limit,
+            AdmissionRejectionReason::RewriteBusy => &self.admission_rejected_rewrite_busy,
+            AdmissionRejectionReason::TapBudget => &self.admission_rejected_tap_budget,
+        }
+        .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_malformed_requests(&self, reason: MalformedRequestReason) {
+        match reason {
+            MalformedRequestReason::MultipartFraming => &self.malformed_multipart_framing,
+            MalformedRequestReason::JsonInvalid => &self.malformed_json_invalid,
+            MalformedRequestReason::ProtoInvalid => &self.malformed_proto_invalid,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn malformed_requests(&self, reason: MalformedRequestReason) -> u64 {
+        match reason {
+            MalformedRequestReason::MultipartFraming => &self.malformed_multipart_framing,
+            MalformedRequestReason::JsonInvalid => &self.malformed_json_invalid,
+            MalformedRequestReason::ProtoInvalid => &self.malformed_proto_invalid,
+        }
+        .load(Ordering::Relaxed)
     }
 
     pub fn inc_parse_fallbacks(&self) {
@@ -282,6 +415,97 @@ impl GatewayMetrics {
 
         let _ = writeln!(
             out,
+            "# HELP chaldea_gateway_active_connections Currently active TCP connections on the inference proxy listener."
+        );
+        let _ = writeln!(out, "# TYPE chaldea_gateway_active_connections gauge");
+        let _ = writeln!(
+            out,
+            "chaldea_gateway_active_connections {}",
+            self.active_connections()
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP chaldea_gateway_rewrite_in_flight Currently executing offloaded body-rewrite tasks."
+        );
+        let _ = writeln!(out, "# TYPE chaldea_gateway_rewrite_in_flight gauge");
+        let _ = writeln!(
+            out,
+            "chaldea_gateway_rewrite_in_flight {}",
+            self.rewrite_in_flight()
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP chaldea_gateway_body_budget_used_bytes Currently reserved bytes in the global buffered-body memory budget."
+        );
+        let _ = writeln!(out, "# TYPE chaldea_gateway_body_budget_used_bytes gauge");
+        let _ = writeln!(
+            out,
+            "chaldea_gateway_body_budget_used_bytes {}",
+            self.body_budget_used_bytes()
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP chaldea_gateway_body_budget_limit_bytes Configured global buffered-body memory budget limit in bytes."
+        );
+        let _ = writeln!(out, "# TYPE chaldea_gateway_body_budget_limit_bytes gauge");
+        let _ = writeln!(
+            out,
+            "chaldea_gateway_body_budget_limit_bytes {}",
+            self.body_budget_limit_bytes()
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP chaldea_gateway_admission_rejected_total Total requests, connections, or taps rejected or skipped by admission controls."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE chaldea_gateway_admission_rejected_total counter"
+        );
+        for reason in [
+            AdmissionRejectionReason::BodyBudget,
+            AdmissionRejectionReason::ConnectionLimit,
+            AdmissionRejectionReason::RewriteBusy,
+            AdmissionRejectionReason::TapBudget,
+        ] {
+            let count = self.admission_rejected(reason);
+            if count > 0 {
+                let _ = writeln!(
+                    out,
+                    "chaldea_gateway_admission_rejected_total{{reason=\"{}\"}} {count}",
+                    reason.as_str()
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP chaldea_gateway_malformed_requests_total Total malformed client requests rejected or detected."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE chaldea_gateway_malformed_requests_total counter"
+        );
+        for reason in [
+            MalformedRequestReason::MultipartFraming,
+            MalformedRequestReason::JsonInvalid,
+            MalformedRequestReason::ProtoInvalid,
+        ] {
+            let count = self.malformed_requests(reason);
+            if count > 0 {
+                let _ = writeln!(
+                    out,
+                    "chaldea_gateway_malformed_requests_total{{reason=\"{}\"}} {count}",
+                    reason.as_str()
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
             "# HELP chaldea_gateway_log_dropped_total Request log events dropped due to bounded queue backpressure."
         );
         let _ = writeln!(out, "# TYPE chaldea_gateway_log_dropped_total counter");
@@ -376,6 +600,17 @@ mod tests {
     fn renders_all_expected_prometheus_families() {
         let m = GatewayMetrics::new();
         m.inc_active_streams();
+        m.inc_active_connections();
+        m.inc_rewrite_in_flight();
+        m.set_body_budget_limit_bytes(1_048_576);
+        m.add_body_budget_used_bytes(65_536);
+        m.inc_admission_rejected(AdmissionRejectionReason::BodyBudget);
+        m.inc_admission_rejected(AdmissionRejectionReason::ConnectionLimit);
+        m.inc_admission_rejected(AdmissionRejectionReason::RewriteBusy);
+        m.inc_admission_rejected(AdmissionRejectionReason::TapBudget);
+        m.inc_malformed_requests(MalformedRequestReason::MultipartFraming);
+        m.inc_malformed_requests(MalformedRequestReason::JsonInvalid);
+        m.inc_malformed_requests(MalformedRequestReason::ProtoInvalid);
         m.inc_parse_fallbacks();
         m.record_completed(
             "/v1/chat/completions",
@@ -412,6 +647,33 @@ mod tests {
             "chaldea_gateway_media_requests_total{media_kind=\"video\",status_class=\"2xx\"} 1"
         ));
         assert!(text.contains("chaldea_gateway_active_streams 1"));
+        assert!(text.contains("chaldea_gateway_active_connections 1"));
+        assert!(text.contains("chaldea_gateway_rewrite_in_flight 1"));
+        assert!(text.contains("chaldea_gateway_body_budget_used_bytes 65536"));
+        assert!(text.contains("chaldea_gateway_body_budget_limit_bytes 1048576"));
+        assert!(
+            text.contains("chaldea_gateway_admission_rejected_total{reason=\"body_budget\"} 1")
+        );
+        assert!(
+            text.contains(
+                "chaldea_gateway_admission_rejected_total{reason=\"connection_limit\"} 1"
+            )
+        );
+        assert!(
+            text.contains("chaldea_gateway_admission_rejected_total{reason=\"rewrite_busy\"} 1")
+        );
+        assert!(text.contains("chaldea_gateway_admission_rejected_total{reason=\"tap_budget\"} 1"));
+        assert!(
+            text.contains(
+                "chaldea_gateway_malformed_requests_total{reason=\"multipart_framing\"} 1"
+            )
+        );
+        assert!(
+            text.contains("chaldea_gateway_malformed_requests_total{reason=\"json_invalid\"} 1")
+        );
+        assert!(
+            text.contains("chaldea_gateway_malformed_requests_total{reason=\"proto_invalid\"} 1")
+        );
         assert!(text.contains("chaldea_gateway_log_dropped_total 3"));
         assert!(text.contains("chaldea_gateway_store_errors_total 1"));
         assert!(text.contains("chaldea_gateway_parse_fallbacks_total 1"));

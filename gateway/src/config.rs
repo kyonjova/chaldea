@@ -12,17 +12,22 @@ pub const DEFAULT_PORT: u16 = 3001;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 33_554_432; // 32 MiB
 pub const DEFAULT_MAX_BUFFERED_BODY_BYTES: usize = 268_435_456; // 256 MiB
 pub const MIN_MAX_BUFFERED_BODY_BYTES: usize = 1_048_576; // 1 MiB
+pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
+pub const MIN_MAX_CONNECTIONS: usize = 1;
+pub const MAX_MAX_CONNECTIONS: usize = 65_536;
 pub const DEFAULT_REQUEST_RETENTION_DAYS: u32 = 30;
 pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 25;
+pub const MIN_SHUTDOWN_GRACE_SECS: u64 = 1;
+pub const MAX_SHUTDOWN_GRACE_SECS: u64 = 300;
 
 /// Validate `CHALDEA_GATEWAY_MODEL_PREFIX` so every catalog-advertised model ID can
-/// safely round-trip through `rewrite_model_path_id`.
+/// safely round-trip through `rewrite_model_path_id` without substring collisions.
 ///
 /// Rules:
 /// - Empty string is allowed (disables model prefixing).
 /// - Must consist solely of printable ASCII (`0x20..=0x7E`) excluding backslash (`\`).
 /// - Must not start with `/`, contain empty internal segments (`//`), or contain `.`/`..` segments.
-/// - At most one trailing `/` is permitted.
+/// - Every non-empty prefix must end with a single `/` (for example `spark/`).
 pub fn validate_model_prefix(prefix: &str) -> Result<(), String> {
     if prefix.is_empty() {
         return Ok(());
@@ -39,7 +44,12 @@ pub fn validate_model_prefix(prefix: &str) -> Result<(), String> {
     if prefix.starts_with('/') {
         return Err("model prefix must not start with '/'".to_owned());
     }
-    let body = prefix.strip_suffix('/').unwrap_or(prefix);
+    let Some(body) = prefix.strip_suffix('/') else {
+        return Err(
+            "model prefix must end with '/' (for example 'spark/') to prevent substring collisions with bare model names"
+                .to_owned(),
+        );
+    };
     if body.is_empty() || body.ends_with('/') {
         return Err("model prefix must not be '/' or contain multiple trailing slashes".to_owned());
     }
@@ -202,6 +212,7 @@ pub struct GatewayConfig {
     pub model_prefix: String,
     pub max_body_bytes: usize,
     pub max_buffered_body_bytes: usize,
+    pub max_connections: usize,
     pub request_retention_days: u32,
     pub shutdown_grace_secs: u64,
     pub admin_token: String,
@@ -226,6 +237,7 @@ impl fmt::Debug for GatewayConfig {
             .field("model_prefix", &self.model_prefix)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_buffered_body_bytes", &self.max_buffered_body_bytes)
+            .field("max_connections", &self.max_connections)
             .field("request_retention_days", &self.request_retention_days)
             .field("shutdown_grace_secs", &self.shutdown_grace_secs)
             .field("admin_token", &"[REDACTED]")
@@ -389,6 +401,27 @@ impl GatewayConfig {
             None => DEFAULT_MAX_BUFFERED_BODY_BYTES.max(max_body_bytes),
         };
 
+        let max_connections = match lookup_trimmed(&get, "CHALDEA_GATEWAY_MAX_CONNECTIONS", None) {
+            Some((key, val)) => {
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|err| ConfigError::InvalidEnv {
+                        key,
+                        message: format!("invalid connection limit '{val}': {err}"),
+                    })?;
+                if !(MIN_MAX_CONNECTIONS..=MAX_MAX_CONNECTIONS).contains(&parsed) {
+                    return Err(ConfigError::InvalidEnv {
+                        key,
+                        message: format!(
+                            "max connections ({parsed}) must be in {MIN_MAX_CONNECTIONS}..={MAX_MAX_CONNECTIONS}"
+                        ),
+                    });
+                }
+                parsed
+            }
+            None => DEFAULT_MAX_CONNECTIONS,
+        };
+
         let request_retention_days = match lookup_trimmed(
             &get,
             "CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS",
@@ -401,23 +434,28 @@ impl GatewayConfig {
             None => DEFAULT_REQUEST_RETENTION_DAYS,
         };
 
-        let shutdown_grace_secs =
-            match lookup_trimmed(&get, "CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS", None) {
-                Some((key, val)) => {
-                    let parsed = val.parse::<u64>().map_err(|err| ConfigError::InvalidEnv {
+        let shutdown_grace_secs = match lookup_trimmed(
+            &get,
+            "CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS",
+            None,
+        ) {
+            Some((key, val)) => {
+                let parsed = val.parse::<u64>().map_err(|err| ConfigError::InvalidEnv {
+                    key,
+                    message: format!("invalid grace duration '{val}': {err}"),
+                })?;
+                if !(MIN_SHUTDOWN_GRACE_SECS..=MAX_SHUTDOWN_GRACE_SECS).contains(&parsed) {
+                    return Err(ConfigError::InvalidEnv {
                         key,
-                        message: format!("invalid grace duration '{val}': {err}"),
-                    })?;
-                    if parsed == 0 {
-                        return Err(ConfigError::InvalidEnv {
-                            key,
-                            message: "shutdown grace seconds must be greater than 0".to_owned(),
-                        });
-                    }
-                    parsed
+                        message: format!(
+                            "shutdown grace seconds ({parsed}) must be in {MIN_SHUTDOWN_GRACE_SECS}..={MAX_SHUTDOWN_GRACE_SECS}"
+                        ),
+                    });
                 }
-                None => DEFAULT_SHUTDOWN_GRACE_SECS,
-            };
+                parsed
+            }
+            None => DEFAULT_SHUTDOWN_GRACE_SECS,
+        };
 
         let ca_cert = if let Some((_, path)) = lookup_trimmed(&get, "CHALDEA_GATEWAY_CA_CERT", None)
         {
@@ -437,6 +475,7 @@ impl GatewayConfig {
             model_prefix,
             max_body_bytes,
             max_buffered_body_bytes,
+            max_connections,
             request_retention_days,
             shutdown_grace_secs,
             admin_token,
@@ -620,21 +659,25 @@ mod tests {
     fn validates_model_prefix_and_round_trips_catalog_to_retrieve_path() {
         use crate::prefix::{apply_model_prefix, percent_encode_unreserved, rewrite_model_path_id};
 
-        for valid in ["", "spark/", "spark", "org/spark/", "team-1.prod/v2/"] {
+        for valid in ["", "spark/", "org/spark/", "team-1.prod/v2/"] {
             let mut env = base_env();
             env.insert("CHALDEA_GATEWAY_MODEL_PREFIX", valid);
             let cfg = load(&env).expect("valid model prefix must load");
             assert_eq!(cfg.model_prefix, valid);
 
-            let published = apply_model_prefix("Qwen/Qwen3-32B", &cfg.model_prefix);
-            let encoded = percent_encode_unreserved(&published);
-            let rw = rewrite_model_path_id(&encoded, &cfg.model_prefix)
-                .expect("published catalog model ID must round-trip through model retrieve");
-            assert_eq!(rw.stripped_model, "Qwen/Qwen3-32B");
-            assert_eq!(rw.client_sent_prefix, !valid.is_empty());
+            for model_id in ["Qwen/Qwen3-32B", "sparkle-7b"] {
+                let published = apply_model_prefix(model_id, &cfg.model_prefix);
+                let encoded = percent_encode_unreserved(&published);
+                let rw = rewrite_model_path_id(&encoded, &cfg.model_prefix)
+                    .expect("published catalog model ID must round-trip through model retrieve");
+                assert_eq!(rw.stripped_model, model_id);
+                assert_eq!(rw.client_sent_prefix, !valid.is_empty());
+            }
         }
 
         for invalid in [
+            "spark",
+            "org/spark",
             "/",
             "/spark/",
             "spark//",
@@ -664,6 +707,54 @@ mod tests {
                 ),
                 "unexpected error for {invalid:?}: {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn validates_max_connections_and_shutdown_grace_bounds() {
+        let env = base_env();
+        let cfg = load(&env).unwrap();
+        assert_eq!(cfg.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(cfg.shutdown_grace_secs, DEFAULT_SHUTDOWN_GRACE_SECS);
+
+        for valid_conn in ["1", "512", "65536"] {
+            let mut e = base_env();
+            e.insert("CHALDEA_GATEWAY_MAX_CONNECTIONS", valid_conn);
+            assert_eq!(
+                load(&e).unwrap().max_connections,
+                valid_conn.parse::<usize>().unwrap()
+            );
+        }
+        for invalid_conn in ["0", "65537", "abc"] {
+            let mut e = base_env();
+            e.insert("CHALDEA_GATEWAY_MAX_CONNECTIONS", invalid_conn);
+            assert!(matches!(
+                load(&e),
+                Err(ConfigError::InvalidEnv {
+                    key: "CHALDEA_GATEWAY_MAX_CONNECTIONS",
+                    ..
+                })
+            ));
+        }
+
+        for valid_grace in ["1", "25", "300"] {
+            let mut e = base_env();
+            e.insert("CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS", valid_grace);
+            assert_eq!(
+                load(&e).unwrap().shutdown_grace_secs,
+                valid_grace.parse::<u64>().unwrap()
+            );
+        }
+        for invalid_grace in ["0", "301", "9999"] {
+            let mut e = base_env();
+            e.insert("CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS", invalid_grace);
+            assert!(matches!(
+                load(&e),
+                Err(ConfigError::InvalidEnv {
+                    key: "CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS",
+                    ..
+                })
+            ));
         }
     }
 

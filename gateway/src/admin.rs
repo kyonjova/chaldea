@@ -622,11 +622,11 @@ pub fn bind_admin_unix_socket(path: &Path) -> std::io::Result<(UnixListener, Str
             ),
         ));
     }
-    if (parent_meta.mode() & 0o002) != 0 {
+    if (parent_meta.mode() & 0o022) != 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "admin unix socket parent directory {} must not be world-writable (mode {:04o})",
+                "admin unix socket parent directory {} must not be group- or world-writable (mode {:04o})",
                 parent.display(),
                 parent_meta.mode() & 0o7777
             ),
@@ -780,14 +780,20 @@ mod tests {
             .expect_err("must reject missing parent");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 
-        // Reject world-writable parent directory (e.g. /tmp-style 0777).
-        let world_dir = dir.0.join("world_writable");
-        fs::create_dir(&world_dir).unwrap();
-        fs::set_permissions(&world_dir, fs::Permissions::from_mode(0o777)).unwrap();
-        let err = bind_admin_unix_socket(&world_dir.join("admin.sock"))
-            .expect_err("must reject world-writable parent");
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        assert!(!world_dir.join("admin.sock").exists());
+        // Reject group- and world-writable parent directories (0770, 0775, 0777).
+        for (name, mode) in [
+            ("group_writable_770", 0o770),
+            ("group_writable_775", 0o775),
+            ("world_writable", 0o777),
+        ] {
+            let bad_dir = dir.0.join(name);
+            fs::create_dir(&bad_dir).unwrap();
+            fs::set_permissions(&bad_dir, fs::Permissions::from_mode(mode)).unwrap();
+            let err = bind_admin_unix_socket(&bad_dir.join("admin.sock"))
+                .expect_err(&format!("must reject parent with mode {:04o}", mode));
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(!bad_dir.join("admin.sock").exists());
+        }
     }
 
     #[tokio::test]

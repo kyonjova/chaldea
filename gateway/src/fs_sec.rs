@@ -12,9 +12,96 @@ use serde::{Deserialize, Serialize};
 
 pub const AUDIT_LOG_FILENAME: &str = "gateway-audit.jsonl";
 pub const AUDIT_LOG_ROTATED_FILENAME: &str = "gateway-audit.jsonl.1";
+pub const AUDIT_LOCK_FILENAME: &str = ".gateway-audit.lock";
 pub const AUDIT_LOG_MAX_BYTES: u64 = 1_048_576;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Cross-process advisory lock guard (`flock`) synchronizing audit-log appends/rotations
+/// (`LOCK_EX`) with two-file online backup snapshots (`LOCK_SH`).
+pub struct AuditLockGuard {
+    #[cfg(unix)]
+    file: File,
+}
+
+#[cfg(unix)]
+impl Drop for AuditLockGuard {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+#[cfg(unix)]
+fn acquire_audit_lock(dir: &Path, exclusive: bool) -> io::Result<AuditLockGuard> {
+    use std::os::fd::AsRawFd;
+
+    let lock_path = dir.join(AUDIT_LOCK_FILENAME);
+    if let Some(meta) = reject_symlink(&lock_path)?
+        && !meta.is_file()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "audit lock path is not a regular file: {}",
+                lock_path.display()
+            ),
+        ));
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "audit lock path is not a regular file: {}",
+                lock_path.display()
+            ),
+        ));
+    }
+    file.set_permissions(Permissions::from_mode(0o600))?;
+
+    let op = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+
+    Ok(AuditLockGuard { file })
+}
+
+#[cfg(not(unix))]
+fn acquire_audit_lock(_dir: &Path, _exclusive: bool) -> io::Result<AuditLockGuard> {
+    Ok(AuditLockGuard {})
+}
+
+/// Acquire a shared cross-process lock on `<dir>/.gateway-audit.lock` (`LOCK_SH`).
+pub fn lock_audit_shared(dir: &Path) -> io::Result<AuditLockGuard> {
+    acquire_audit_lock(dir, false)
+}
+
+/// Acquire an exclusive cross-process lock on `<dir>/.gateway-audit.lock` (`LOCK_EX`).
+pub fn lock_audit_exclusive(dir: &Path) -> io::Result<AuditLockGuard> {
+    acquire_audit_lock(dir, true)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AuditEvent {
@@ -27,6 +114,7 @@ pub struct AuditEvent {
 
 #[derive(Debug)]
 pub struct AuditLog {
+    dir: PathBuf,
     active_path: PathBuf,
     rotated_path: PathBuf,
     max_bytes: u64,
@@ -259,11 +347,13 @@ impl AuditLog {
         ensure_private_dir_0700(dir)?;
         let active_path = dir.join(AUDIT_LOG_FILENAME);
         let rotated_path = dir.join(AUDIT_LOG_ROTATED_FILENAME);
+        precreate_file_0600(&dir.join(AUDIT_LOCK_FILENAME))?;
         precreate_file_0600(&active_path)?;
         if reject_symlink(&rotated_path)?.is_some() {
             enforce_file_0600(&rotated_path)?;
         }
         Ok(Self {
+            dir: dir.to_path_buf(),
             active_path,
             rotated_path,
             max_bytes,
@@ -303,6 +393,8 @@ impl AuditLog {
                 ));
             }
         }
+
+        let _lock = lock_audit_exclusive(&self.dir)?;
 
         let current_len = match reject_symlink(&self.active_path)? {
             Some(meta) => {
@@ -504,5 +596,23 @@ mod tests {
         let parsed: AuditEvent = serde_json::from_str(content.trim()).unwrap();
         assert_eq!(parsed.action, "key.update");
         assert_eq!(parsed.detail["truncated"], serde_json::json!(true));
+
+        let lock_mode = fs::symlink_metadata(root.path().join(AUDIT_LOCK_FILENAME))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(lock_mode, 0o600);
+    }
+
+    #[test]
+    fn audit_lock_refuses_symlink_lockfile() {
+        let root = TempDir::new("audit-lock-sym");
+        let target = root.path().join("decoy");
+        fs::write(&target, b"decoy").unwrap();
+        symlink(&target, root.path().join(AUDIT_LOCK_FILENAME)).unwrap();
+
+        assert!(lock_audit_shared(root.path()).is_err());
+        assert!(lock_audit_exclusive(root.path()).is_err());
     }
 }

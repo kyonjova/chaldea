@@ -320,10 +320,17 @@ async fn run_serve(
 
     // Drain proxy connections (and abort/drop any lingering connection tasks so every
     // RequestLogFinalizer enqueues its final event) strictly BEFORE `store.shutdown()`.
-    let proxy_res =
-        serve_proxy_listener(proxy_listener, proxy_router, shutdown_grace, proxy_shutdown).await;
+    let proxy_res = serve_proxy_listener(
+        proxy_listener,
+        proxy_router,
+        config.max_connections,
+        Arc::clone(&metrics),
+        shutdown_grace,
+        proxy_shutdown,
+    )
+    .await;
 
-    if tokio::time::timeout(Duration::from_secs(5), &mut admin_task)
+    if tokio::time::timeout(Duration::from_secs(2), &mut admin_task)
         .await
         .is_err()
     {
