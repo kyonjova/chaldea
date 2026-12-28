@@ -106,9 +106,11 @@ See [`.env.example`](.env.example) for a complete, ready-to-copy template.
 | `CHALDEA_GATEWAY_MODEL_PREFIX` | *(empty)* | Optional model ID prefix exposed by `:3001` (e.g. `spark/`); also accepts legacy `AURORA_GATEWAY_MODEL_PREFIX` |
 | `CHALDEA_GATEWAY_METRICS_TOKEN` | *(empty — disabled)* | Optional Bearer token enabling Prometheus scraping at internal `GET :3001/metrics` |
 | `CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS` | `30` | Request log retention window in days (`0` disables pruning); also accepts legacy `AURORA_GATEWAY_REQUEST_RETENTION_DAYS` |
-| `CHALDEA_GATEWAY_MAX_BODY_BYTES` | `33554432` | Max buffered HTTP request body size in bytes (`32 MiB`) on `:3001` |
+| `CHALDEA_GATEWAY_MAX_BODY_BYTES` | `33554432` | Max HTTP request body size in bytes (`32 MiB`) on `:3001` |
+| `CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES` | *(empty — `max(256 MiB, max_body_bytes)`)* | Optional upper bound in bytes for in-flight buffered bodies (HTTP requests/responses and gRPC frames) on `:3001` (must be `>= max(1 MiB, CHALDEA_GATEWAY_MAX_BODY_BYTES)` when set; leave empty in Compose so raising `CHALDEA_GATEWAY_MAX_BODY_BYTES` works without conflict) |
+| `CHALDEA_GATEWAY_MAX_CONNECTIONS` | *(empty — `512`)* | Optional global concurrent connection limit on `:3001` |
 | `CHALDEA_GATEWAY_CA_CERT` | `NODE_EXTRA_CA_CERTS` | Custom PEM CA bundle path for HTTPS `UPLINK_INFERENCE_URL` |
-| `CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS` | `25` | Graceful drain window in seconds for in-flight gateway HTTP/gRPC streams on `SIGTERM` |
+| `CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS` | `25` | Graceful drain window in seconds (`1..=300`) for in-flight gateway HTTP/gRPC streams on `SIGTERM` (Aurora sends `SIGKILL` after `grace + 6s`) |
 | `SHUTDOWN_TIMEOUT` | `30` | Graceful drain timeout in seconds for Aurora `:3000` HTTP/SSE connections on `SIGTERM` (keep Docker `stop_grace_period` higher than both drain windows) |
 | `AURORA_NUT_HOST` | *(empty — disabled)* | Optional NUT `upsd` host IP (e.g. Raspberry Pi) for offline UPS status, **Wake Fleet**, and **Graceful Power-Cycle** |
 | `AURORA_NUT_PORT` | `3493` | NUT `upsd` TCP port |

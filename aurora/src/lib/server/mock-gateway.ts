@@ -483,7 +483,9 @@ class MockGateway {
 			store_errors_total: 0,
 			parse_fallbacks_total: 0,
 			retention_days: configuredRetentionDays(),
-			uptime_secs: Math.max(1, Math.floor((Date.now() - this.startedAt) / 1000))
+			uptime_secs: Math.max(1, Math.floor((Date.now() - this.startedAt) / 1000)),
+			restart_count: 0,
+			next_retry_at: null
 		};
 	}
 

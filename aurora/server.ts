@@ -19,6 +19,7 @@ export interface GatewayBridgeState {
 	listenAddr: string | null;
 	lastError: string | null;
 	restartCount: number;
+	nextRetryAt: number | null;
 }
 
 export interface GatewayBridge {
@@ -68,7 +69,7 @@ const MAX_READY_LINE_BYTES = 64 * 1024;
 const DEFAULT_GATEWAY_SHUTDOWN_GRACE_SECS = 25;
 const MIN_GATEWAY_SHUTDOWN_GRACE_SECS = 1;
 const MAX_GATEWAY_SHUTDOWN_GRACE_SECS = 300;
-const GATEWAY_SHUTDOWN_KILL_BUFFER_SECS = 3;
+const GATEWAY_SHUTDOWN_KILL_BUFFER_SECS = 6;
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const GATEWAY_ALLOWED_ENV_KEYS = new Set([
@@ -145,7 +146,7 @@ export function resolveGatewayDataDir(env: NodeJS.ProcessEnv): string {
 	);
 }
 
-export function resolveGatewayShutdownTimeoutMs(
+export function resolveGatewayShutdownGraceSecs(
 	env: NodeJS.ProcessEnv,
 	logger?: Pick<Console, 'warn'>
 ): number {
@@ -164,12 +165,21 @@ export function resolveGatewayShutdownTimeoutMs(
 			);
 		}
 	}
+	return graceSecs;
+}
+
+export function resolveGatewayShutdownTimeoutMs(
+	env: NodeJS.ProcessEnv,
+	logger?: Pick<Console, 'warn'>
+): number {
+	const graceSecs = resolveGatewayShutdownGraceSecs(env, logger);
 	return (graceSecs + GATEWAY_SHUTDOWN_KILL_BUFFER_SECS) * 1000;
 }
 
 export function buildGatewayChildEnv(
 	env: NodeJS.ProcessEnv,
-	adminToken: string
+	adminToken: string,
+	graceSecs?: number
 ): NodeJS.ProcessEnv {
 	const childEnv: NodeJS.ProcessEnv = {};
 	for (const [key, value] of Object.entries(env)) {
@@ -178,8 +188,11 @@ export function buildGatewayChildEnv(
 			childEnv[key] = value;
 		}
 	}
+	const normalizedGraceSecs =
+		graceSecs !== undefined ? graceSecs : resolveGatewayShutdownGraceSecs(env);
 	childEnv.CHALDEA_GATEWAY_DATA_DIR = resolveGatewayDataDir(env);
 	childEnv.CHALDEA_GATEWAY_ADMIN_TOKEN = adminToken;
+	childEnv.CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS = String(normalizedGraceSecs);
 	return childEnv;
 }
 
@@ -312,11 +325,12 @@ function spawnGatewayOnce(
 	bin: string,
 	env: NodeJS.ProcessEnv,
 	readyTimeoutMs: number,
+	graceSecs: number,
 	onSpawn?: (child: ChildProcess) => void
 ): Promise<{ child: ChildProcess; ready: ReadyPayload; adminToken: string }> {
 	return new Promise((resolve, reject) => {
 		const adminToken = crypto.randomBytes(32).toString('base64url');
-		const childEnv = buildGatewayChildEnv(env, adminToken);
+		const childEnv = buildGatewayChildEnv(env, adminToken, graceSecs);
 
 		const child = spawn(bin, ['serve', '--ready-fd', '3', '--lifecycle-stdin'], {
 			shell: false,
@@ -491,8 +505,10 @@ export async function startAuroraServer(
 	);
 	const shutdownTimeoutMs =
 		options.shutdownTimeoutMs ?? (envShutdownSecs !== undefined ? envShutdownSecs * 1000 : 30_000);
+	const gatewayShutdownGraceSecs = resolveGatewayShutdownGraceSecs(env, logger);
 	const gatewayShutdownTimeoutMs =
-		options.gatewayShutdownTimeoutMs ?? resolveGatewayShutdownTimeoutMs(env, logger);
+		options.gatewayShutdownTimeoutMs ??
+		(gatewayShutdownGraceSecs + GATEWAY_SHUTDOWN_KILL_BUFFER_SECS) * 1000;
 
 	if (env.LISTEN_FDS?.trim()) {
 		logger.warn(
@@ -519,7 +535,8 @@ export async function startAuroraServer(
 		adminToken: null,
 		listenAddr: null,
 		lastError: null,
-		restartCount: 0
+		restartCount: 0,
+		nextRetryAt: null
 	};
 
 	const bridge: GatewayBridge = {
@@ -545,6 +562,9 @@ export async function startAuroraServer(
 		bridgeState.adminToken = null;
 		bridgeState.listenAddr = null;
 		bridgeState.lastError = lastError;
+		if (mode === 'standby') {
+			bridgeState.nextRetryAt = null;
+		}
 	};
 
 	const clearSupervisionTimers = () => {
@@ -552,6 +572,7 @@ export async function startAuroraServer(
 			clearTimeout(respawnTimer);
 			respawnTimer = null;
 		}
+		bridgeState.nextRetryAt = null;
 		if (healthyResetTimer) {
 			clearTimeout(healthyResetTimer);
 			healthyResetTimer = null;
@@ -612,14 +633,16 @@ export async function startAuroraServer(
 		const exponent = Math.min(consecutiveFailures, 10);
 		const delayMs = Math.min(backoffMaxMs, backoffBaseMs * 2 ** exponent);
 		consecutiveFailures += 1;
+		bridgeState.nextRetryAt = Date.now() + delayMs;
 
 		respawnTimer = setTimeout(() => {
 			respawnTimer = null;
+			bridgeState.nextRetryAt = null;
 			if (shuttingDown) return;
 
 			const generation = ++childGeneration;
 			let spawnedChild: ChildProcess | null = null;
-			void spawnGatewayOnce(gatewayBin, env, readyTimeoutMs, (child) => {
+			void spawnGatewayOnce(gatewayBin, env, readyTimeoutMs, gatewayShutdownGraceSecs, (child) => {
 				spawnedChild = child;
 				inFlightChild = child;
 				if (shuttingDown) {
@@ -641,6 +664,7 @@ export async function startAuroraServer(
 					bridgeState.listenAddr = ready.listen_addr;
 					bridgeState.lastError = null;
 					bridgeState.restartCount += 1;
+					bridgeState.nextRetryAt = null;
 					logger.log(
 						`[aurora] chaldea-gateway respawned (#${bridgeState.restartCount}) on ${ready.listen_addr}`
 					);
@@ -677,13 +701,19 @@ export async function startAuroraServer(
 		bridgeState.mode = 'standby';
 	} else {
 		const generation = ++childGeneration;
-		const { child, ready, adminToken } = await spawnGatewayOnce(gatewayBin, env, readyTimeoutMs);
+		const { child, ready, adminToken } = await spawnGatewayOnce(
+			gatewayBin,
+			env,
+			readyTimeoutMs,
+			gatewayShutdownGraceSecs
+		);
 		activeChild = child;
 		bridgeState.mode = 'running';
 		bridgeState.adminUrl = ready.admin_url;
 		bridgeState.adminToken = adminToken;
 		bridgeState.listenAddr = ready.listen_addr;
 		bridgeState.lastError = null;
+		bridgeState.nextRetryAt = null;
 		attachPostBootWatcher(child, generation);
 		logger.log(`[aurora] chaldea-gateway ready on ${ready.listen_addr}`);
 	}

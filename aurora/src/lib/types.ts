@@ -2028,6 +2028,7 @@ export interface GatewayStatus {
 	uptime_secs: number;
 	last_error?: string | null;
 	restart_count?: number;
+	next_retry_at?: number | null;
 }
 
 export interface VirtualKeyRecord {

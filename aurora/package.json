@@ -12,7 +12,7 @@
     "dev:mock": "AURORA_MOCK=1 vite dev --host 0.0.0.0",
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0",
-    "start": "node server.ts",
+    "start": "node --env-file-if-exists=.env server.ts",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && tsc -p ./tsconfig.server.json",
     "test": "node --test src/lib/*.test.ts src/lib/server/*.test.ts server.test.ts",
     "test:e2e": "node e2e/smoke.mjs",

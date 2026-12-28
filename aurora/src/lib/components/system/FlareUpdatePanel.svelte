@@ -10,12 +10,15 @@
 	import {
 		buildParityTargetIdentity,
 		deriveParityIdentityFromSnapshot,
+		didFlareJobTransition,
 		diffParityTargetIdentity,
 		effectiveSubsetNodes,
+		isActiveFlareJob,
 		isNodeSelected,
 		pruneExcludedNodes,
 		selectedNodes,
 		shouldAcceptJobSnapshot,
+		shouldAcceptSnapshotParity,
 		toggleNodeSelection,
 		type FlareParityTargetIdentity
 	} from '$lib/flareUpdateSelection';
@@ -266,12 +269,7 @@
 		};
 	}
 
-	let flareUpdateActive = $derived(
-		Boolean(
-			flareUpdateJob &&
-			['resolving', 'building', 'installing', 'verifying'].includes(flareUpdateJob.state)
-		)
-	);
+	let flareUpdateActive = $derived(isActiveFlareJob(flareUpdateJob));
 	let currentLogsKey = $derived(
 		flareUpdateJob ? `${flareUpdateJob.id}:${flareUpdateJob.state}` : ''
 	);
@@ -298,6 +296,12 @@
 		return flareUpdateJob.order[0] ?? '';
 	});
 
+	function invalidateParity() {
+		parityEpoch += 1;
+		flareParity = null;
+		flareParityIdentity = null;
+	}
+
 	async function loadFlareUpdate(syncDraft = true, options: { allowJobUpdate?: boolean } = {}) {
 		const seq = ++loadSeq;
 		const startSseEpoch = sseJobEpoch;
@@ -322,7 +326,10 @@
 				flareUpdateDraft = { ...normalized };
 			}
 		}
+		const prevJob = flareUpdateJob;
+		const prevParity = flareParity;
 		const incomingJob = data.job ?? null;
+		let transitionedJob = false;
 		if (
 			shouldAcceptJobSnapshot(flareUpdateJob, incomingJob, {
 				startSseEpoch,
@@ -331,24 +338,25 @@
 				allowJobUpdate: options.allowJobUpdate
 			})
 		) {
+			transitionedJob = didFlareJobTransition(prevJob, incomingJob);
 			flareUpdateJob = incomingJob;
 		}
-		if (startParityEpoch === parityEpoch) {
-			const incomingParity = data.parity ?? null;
-			if (!incomingParity) {
-				if (!flareParity) {
-					flareParity = null;
-					flareParityIdentity = null;
-				}
-			} else if (!flareParity || incomingParity.checked_at >= flareParity.checked_at) {
-				flareParity = incomingParity;
-				flareParityIdentity = deriveParityIdentityFromSnapshot(
-					incomingParity,
-					activeSettings,
-					flareUpdateJob ?? incomingJob,
-					allClusterNodeNames
-				);
-			}
+		const parityUntouched = startParityEpoch === parityEpoch;
+		if (transitionedJob) {
+			invalidateParity();
+		}
+		const incomingParity = data.parity ?? null;
+		if (
+			incomingParity &&
+			shouldAcceptSnapshotParity(prevParity, incomingParity, flareUpdateJob, parityUntouched)
+		) {
+			flareParity = incomingParity;
+			flareParityIdentity = deriveParityIdentityFromSnapshot(
+				incomingParity,
+				activeSettings,
+				flareUpdateJob ?? incomingJob,
+				allClusterNodeNames
+			);
 		}
 	}
 
@@ -358,9 +366,13 @@
 			'/api/flare-update/stream',
 			() => flareUpdateJob,
 			(next) => {
+				const transitioned = didFlareJobTransition(flareUpdateJob, next);
 				sseJobEpoch += 1;
 				lastSseJobId = next.id;
 				flareUpdateJob = next;
+				if (transitioned) {
+					invalidateParity();
+				}
 			},
 			(job) => {
 				if (job.state === 'succeeded' || job.state === 'failed') {
@@ -466,7 +478,9 @@
 	}
 
 	async function runFleetFlareVerify() {
+		if (flareUpdateVerifying || flareUpdateActive || flareUpdateBusy || flareUpdateDirty) return;
 		flareUpdateVerifying = true;
+		const epoch = ++parityEpoch;
 		const verifyingRelease = isReleaseChannel;
 		// Release-channel verify validates against saved settings.target_version, never a one-run override.
 		const verifiedIdentity = verifyingRelease
@@ -488,13 +502,15 @@
 				verifyBody,
 				{ fallbackError: 'Parity check failed' }
 			);
+			if (epoch !== parityEpoch || flareUpdateActive || flareUpdateBusy) {
+				return;
+			}
 			if (!res.ok) {
 				cluster.pushToast('err', res.error);
 				return;
 			}
 			const parity = res.data.parity;
 			if (parity) {
-				parityEpoch += 1;
 				flareParity = parity;
 				flareParityIdentity = verifiedIdentity;
 			}
@@ -515,7 +531,17 @@
 	}
 
 	async function startFleetFlareUpdate() {
+		if (
+			flareUpdateBusy ||
+			flareUpdateVerifying ||
+			maintActive ||
+			!flareUpdateActiveSettings.enabled ||
+			flareUpdateDirty
+		) {
+			return;
+		}
 		flareUpdateBusy = true;
+		invalidateParity();
 		try {
 			const startBody: Record<string, unknown> = isReleaseChannel
 				? {
@@ -809,7 +835,7 @@
 				type="button"
 				class="inline-flex min-h-8 items-center gap-1.5 font-semibold transition hover:underline disabled:opacity-45"
 				style="color: var(--c-cyan)"
-				disabled={flareUpdateVerifying || flareUpdateActive || flareUpdateDirty}
+				disabled={flareUpdateVerifying || flareUpdateActive || flareUpdateBusy || flareUpdateDirty}
 				onclick={runFleetFlareVerify}
 			>
 				<ShieldCheck class="h-3.5 w-3.5" />
@@ -830,6 +856,7 @@
 					class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] disabled:opacity-45"
 					style="border-color: var(--c-cyan); color: var(--c-cyan)"
 					disabled={flareUpdateBusy ||
+						flareUpdateVerifying ||
 						maintActive ||
 						!flareUpdateActiveSettings.enabled ||
 						flareUpdateDirty}

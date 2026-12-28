@@ -102,7 +102,8 @@ export function formatDurationMs(ms: number | null | undefined): string {
 }
 
 /**
- * Zero-fill every hourly bucket from `floor(from_ms / 1h) * 1h` to `floor(to_ms / 1h) * 1h`
+ * Zero-fill every hourly bucket across the hour-aligned window (`effective_from_ms`..`effective_to_ms`
+ * half-open when present, otherwise `floor(from_ms / 1h) * 1h`..`floor(to_ms / 1h) * 1h`)
  * so sparse or single-hour traffic renders crisp hourly steps instead of diagonal interpolation
  * across idle hours. Returns empty arrays when `totals.requests === 0` so UPlotChart displays
  * its empty state cleanly.
@@ -119,8 +120,22 @@ export function buildDenseHourlySeries(usage: GatewayUsageSummary | null): Dense
 	}
 
 	const bucketByTs = new Map(usage.buckets.map((b) => [b.hour_bucket_ms, b]));
-	let startBucket = Math.floor(usage.from_ms / HOUR_MS) * HOUR_MS;
-	let endBucket = Math.floor(usage.to_ms / HOUR_MS) * HOUR_MS;
+	const hasEffectiveWindow =
+		typeof usage.effective_from_ms === 'number' &&
+		typeof usage.effective_to_ms === 'number' &&
+		Number.isFinite(usage.effective_from_ms) &&
+		Number.isFinite(usage.effective_to_ms) &&
+		usage.effective_to_ms > usage.effective_from_ms;
+
+	let startBucket: number;
+	let endBucket: number;
+	if (hasEffectiveWindow) {
+		startBucket = Math.floor(usage.effective_from_ms! / HOUR_MS) * HOUR_MS;
+		endBucket = Math.max(startBucket, Math.floor((usage.effective_to_ms! - 1) / HOUR_MS) * HOUR_MS);
+	} else {
+		startBucket = Math.floor(usage.from_ms / HOUR_MS) * HOUR_MS;
+		endBucket = Math.floor(usage.to_ms / HOUR_MS) * HOUR_MS;
+	}
 
 	for (const b of usage.buckets) {
 		if (b.hour_bucket_ms < startBucket) startBucket = b.hour_bucket_ms;

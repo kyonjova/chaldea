@@ -14,7 +14,7 @@
 		type GatewayRequestFilters,
 		type UsageWindowKey
 	} from '$lib/components/gateway/gateway-helpers';
-	import { fmtUptime } from '$lib/format';
+	import { fmtTs, fmtUptime } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		GatewayRequestLog,
@@ -353,7 +353,7 @@
 			title="Inference gateway is degraded"
 			message={`${status.last_error ?? 'The local chaldea-gateway sidecar is currently unavailable or restarting.'}${
 				status.restart_count ? ` (restarts: ${status.restart_count})` : ''
-			}`}
+			}${status.next_retry_at ? ` · next retry ${fmtTs(status.next_retry_at)}` : ''}`}
 			autoHideMs={0}
 			ondismiss={() => {
 				dismissedDegradedSig = degradedSig;

@@ -179,6 +179,72 @@ test('buildDenseHourlySeries zero-fills idle hours and guarantees at least two p
 	assert.deepEqual(singleDense.requests, [0, 5]);
 });
 
+test('buildDenseHourlySeries honors half-open effective_from_ms/effective_to_ms without phantom trailing buckets', () => {
+	const h0 = 200 * HOUR_MS;
+	const bucket0 = {
+		hour_bucket_ms: h0,
+		requests: 4,
+		errors: 0,
+		prompt_tokens: 100,
+		completion_tokens: 50,
+		cached_tokens: 20,
+		reasoning_tokens: 0,
+		total_tokens: 150,
+		bytes_in: 10,
+		bytes_out: 20,
+		ttft_sum_ms: 400,
+		ttft_count: 4,
+		duration_sum_ms: 800
+	};
+
+	// Exact multi-hour [h0, h0 + 3h]: effective_to_ms is exclusive, so last plotted bucket is h0 + 2h.
+	const multiHourExact: GatewayUsageSummary = {
+		from_ms: h0,
+		to_ms: h0 + 3 * HOUR_MS,
+		effective_from_ms: h0,
+		effective_to_ms: h0 + 3 * HOUR_MS,
+		totals: makeTotals({ requests: 4 }),
+		buckets: [bucket0],
+		top_models: [],
+		top_keys: []
+	};
+	const multiDense = buildDenseHourlySeries(multiHourExact);
+	assert.deepEqual(multiDense.timestamps, [h0, h0 + HOUR_MS, h0 + 2 * HOUR_MS]);
+	assert.deepEqual(multiDense.requests, [4, 0, 0]);
+
+	// Exact single-hour [h1, h2]: plots bucket h1 (with uPlot 2-point leading pad) and never appends h2.
+	const h1 = 210 * HOUR_MS;
+	const h2 = h1 + HOUR_MS;
+	const exactOneHour: GatewayUsageSummary = {
+		from_ms: h1,
+		to_ms: h2,
+		effective_from_ms: h1,
+		effective_to_ms: h2,
+		totals: makeTotals({ requests: 4 }),
+		buckets: [{ ...bucket0, hour_bucket_ms: h1 }],
+		top_models: [],
+		top_keys: []
+	};
+	const exactOneDense = buildDenseHourlySeries(exactOneHour);
+	assert.deepEqual(exactOneDense.timestamps, [h1 - HOUR_MS, h1]);
+	assert.deepEqual(exactOneDense.requests, [0, 4]);
+
+	// Same-hour window [h1 + 10s, h1 + 20s] with effective [h1, h2]: identical single bucket h1.
+	const sameHour: GatewayUsageSummary = {
+		from_ms: h1 + 10_000,
+		to_ms: h1 + 20_000,
+		effective_from_ms: h1,
+		effective_to_ms: h2,
+		totals: makeTotals({ requests: 4 }),
+		buckets: [{ ...bucket0, hour_bucket_ms: h1 }],
+		top_models: [],
+		top_keys: []
+	};
+	const sameHourDense = buildDenseHourlySeries(sameHour);
+	assert.deepEqual(sameHourDense.timestamps, [h1 - HOUR_MS, h1]);
+	assert.deepEqual(sameHourDense.requests, [0, 4]);
+});
+
 test('parseStatusFilter validates HTTP 100..=599 codes and buildRequestsQueryParams wires status cleanly', () => {
 	assert.deepEqual(parseStatusFilter(''), { value: null, error: null });
 	assert.deepEqual(parseStatusFilter('  200 '), { value: 200, error: null });

@@ -4,6 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
 	buildGatewayChildEnv,
 	GATEWAY_BRIDGE_SYMBOL,
@@ -11,6 +12,7 @@ import {
 	parsePort,
 	parsePositiveSeconds,
 	resolveGatewayDataDir,
+	resolveGatewayShutdownGraceSecs,
 	resolveGatewayShutdownTimeoutMs,
 	startAuroraServer,
 	type GatewayBridge,
@@ -382,6 +384,10 @@ process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
 		assert.equal(degraded.mode, 'degraded');
 		assert.equal(degraded.adminUrl, null);
 		assert.ok(degraded.lastError);
+		assert.ok(
+			typeof degraded.nextRetryAt === 'number' && degraded.nextRetryAt >= Date.now() - 1_000,
+			`expected numeric nextRetryAt while degraded, got ${String(degraded.nextRetryAt)}`
+		);
 
 		// :3000 MUST remain alive while gateway is degraded.
 		const midHealth = await fetch(`http://127.0.0.1:${instance.port}/api/aurora/health`);
@@ -403,6 +409,7 @@ process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
 		);
 		assert.notEqual(recovered.adminToken, initial.adminToken, 'respawn must mint fresh token');
 		assert.equal(recovered.restartCount, 1);
+		assert.equal(recovered.nextRetryAt, null, 'nextRetryAt must clear on respawn adopt');
 
 		const checkRespawn = await fetch(`${recovered.adminUrl}/admin/status`);
 		assert.deepEqual(await checkRespawn.json(), { attempt: 2 });
@@ -777,18 +784,49 @@ process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
 });
 
 test('CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS governs parent SIGKILL timeout and defaults/clamps safely', async () => {
-	assert.equal(resolveGatewayShutdownTimeoutMs({}), 28_000);
+	assert.equal(resolveGatewayShutdownGraceSecs({}), 25);
+	assert.equal(resolveGatewayShutdownGraceSecs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '0' }), 25);
+	assert.equal(resolveGatewayShutdownGraceSecs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: 'abc' }), 25);
+	assert.equal(
+		resolveGatewayShutdownGraceSecs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '999' }),
+		300
+	);
+
+	assert.equal(resolveGatewayShutdownTimeoutMs({}), 31_000);
 	assert.equal(
 		resolveGatewayShutdownTimeoutMs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '1' }),
-		4_000
+		7_000
 	);
 	assert.equal(
 		resolveGatewayShutdownTimeoutMs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '10' }),
-		13_000
+		16_000
 	);
 	assert.equal(
 		resolveGatewayShutdownTimeoutMs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '999' }),
-		303_000
+		306_000
+	);
+
+	// buildGatewayChildEnv always writes normalized clamped grace seconds so child and parent agree.
+	assert.equal(buildGatewayChildEnv({}, 'tok').CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS, '25');
+	assert.equal(
+		buildGatewayChildEnv({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '0' }, 'tok')
+			.CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS,
+		'25'
+	);
+	assert.equal(
+		buildGatewayChildEnv({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: 'abc' }, 'tok')
+			.CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS,
+		'25'
+	);
+	assert.equal(
+		buildGatewayChildEnv({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '999' }, 'tok')
+			.CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS,
+		'300'
+	);
+	assert.equal(
+		buildGatewayChildEnv({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '45' }, 'tok')
+			.CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS,
+		'45'
 	);
 
 	const warnings: string[] = [];
@@ -799,15 +837,15 @@ test('CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS governs parent SIGKILL timeout and def
 	};
 	assert.equal(
 		resolveGatewayShutdownTimeoutMs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '0' }, logger),
-		28_000
+		31_000
 	);
 	assert.equal(
 		resolveGatewayShutdownTimeoutMs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '15s' }, logger),
-		28_000
+		31_000
 	);
 	assert.equal(warnings.length, 2);
 
-	// End-to-end: gateway ignores SIGTERM & stdin EOF; parent SIGKILLs after (1 + 3)s = 4s.
+	// End-to-end: gateway ignores SIGTERM & stdin EOF; parent SIGKILLs after (1 + 6)s = 7s.
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-grace-'));
 	const pidFile = path.join(tmpDir, 'pid.txt');
 	const bin = writeFakeGatewayScript(
@@ -861,8 +899,8 @@ setInterval(() => {}, 10_000);
 		const elapsedMs = Date.now() - startedAt;
 
 		assert.ok(
-			elapsedMs >= 3_500 && elapsedMs < 8_000,
-			`expected SIGKILL around 4000ms (1s grace + 3s buffer), took ${elapsedMs}ms`
+			elapsedMs >= 6_500 && elapsedMs < 11_000,
+			`expected SIGKILL around 7000ms (1s grace + 6s buffer), took ${elapsedMs}ms`
 		);
 		assert.throws(() => process.kill(childPid, 0), 'stubborn child must be SIGKILLed');
 	} finally {
@@ -1133,6 +1171,7 @@ process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
 		assert.equal(duringShutdown.adminUrl, null);
 		assert.equal(duringShutdown.adminToken, null);
 		assert.equal(duringShutdown.listenAddr, null);
+		assert.equal(duringShutdown.nextRetryAt, null);
 
 		await shutdownPromise;
 		assert.equal(readGlobalBridge()?.getState().mode, 'standby');
@@ -1423,4 +1462,39 @@ test('SOCKET_PATH does not unlink symlinks or zero-byte regular files', async ()
 	} finally {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
+});
+
+test('every CHALDEA_GATEWAY_* variable in .env.example is wired into docker-compose.yml', () => {
+	const auroraDir = path.dirname(fileURLToPath(import.meta.url));
+	const envExample = fs.readFileSync(path.join(auroraDir, '.env.example'), 'utf8');
+	const composeYml = fs.readFileSync(path.join(auroraDir, 'docker-compose.yml'), 'utf8');
+
+	const devEscapeHatches = new Set([
+		'CHALDEA_GATEWAY_BIN',
+		'CHALDEA_GATEWAY_ADMIN_URL',
+		'CHALDEA_GATEWAY_ADMIN_TOKEN'
+	]);
+	const documentedVars = [...envExample.matchAll(/^(CHALDEA_GATEWAY_[A-Z0-9_]+)=/gm)]
+		.map((m) => m[1])
+		.filter((name) => !devEscapeHatches.has(name));
+
+	assert.ok(documentedVars.length >= 6, 'expected CHALDEA_GATEWAY_* variables in .env.example');
+	for (const varName of documentedVars) {
+		assert.match(
+			composeYml,
+			new RegExp(`^\\s+${varName}:\\s+"\\$\\{${varName}:-[^}]*\\}"`, 'm'),
+			`${varName} from .env.example must be mapped in docker-compose.yml`
+		);
+	}
+
+	// Ensure buffered body cap and connection cap keep empty defaults in Compose so
+	// raising CHALDEA_GATEWAY_MAX_BODY_BYTES never conflicts with a hardcoded 256 MiB ceiling.
+	assert.match(
+		composeYml,
+		/CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES:\s*"\$\{CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES:-\}"/
+	);
+	assert.match(
+		composeYml,
+		/CHALDEA_GATEWAY_MAX_CONNECTIONS:\s*"\$\{CHALDEA_GATEWAY_MAX_CONNECTIONS:-\}"/
+	);
 });

@@ -108,6 +108,56 @@ export function isTerminalFlareJob(job: FlareUpdateJob | null | undefined): bool
 	return job.finished_at != null || flareJobStateRank(job.state) >= 5;
 }
 
+export function isActiveFlareJob(job: FlareUpdateJob | null | undefined): boolean {
+	if (!job) return false;
+	return ['resolving', 'building', 'installing', 'verifying'].includes(job.state);
+}
+
+/**
+ * Return true when an update snapshot starts an active job or advances/changes an
+ * existing job's ID or state, meaning any previously cached parity badge or in-flight
+ * verify is stale. Hydrating a pre-existing terminal job from `prev == null` is not a
+ * live transition.
+ */
+export function didFlareJobTransition(
+	prev: FlareUpdateJob | null | undefined,
+	next: FlareUpdateJob | null | undefined
+): boolean {
+	if (!next) return false;
+	if (prev == null) return isActiveFlareJob(next);
+	return next.id !== prev.id || next.state !== prev.state;
+}
+
+/**
+ * Decide whether a `GET /api/flare-update` snapshot's parity report may be installed
+ * without overwriting a newer/in-flight manual verify or resurrecting pre-update parity
+ * next to a failed or cancelled job.
+ */
+export function shouldAcceptSnapshotParity(
+	prevParity: FlareParityReport | null | undefined,
+	incomingParity: FlareParityReport | null | undefined,
+	currentJob: FlareUpdateJob | null | undefined,
+	parityUntouched: boolean
+): boolean {
+	if (!incomingParity || isActiveFlareJob(currentJob)) {
+		return false;
+	}
+	if (!parityUntouched) {
+		return false;
+	}
+	if (
+		currentJob &&
+		typeof currentJob.started_at === 'number' &&
+		incomingParity.checked_at < currentJob.started_at
+	) {
+		return false;
+	}
+	if (prevParity && incomingParity.checked_at < prevParity.checked_at) {
+		return false;
+	}
+	return true;
+}
+
 export interface JobSnapshotDecisionContext {
 	startSseEpoch: number;
 	currentSseEpoch: number;

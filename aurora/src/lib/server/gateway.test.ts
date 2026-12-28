@@ -22,6 +22,8 @@ import {
 	dispatchInferenceRoute,
 	GATEWAY_BRIDGE_SYMBOL,
 	isLoopbackAdminUrl,
+	MAX_ADMIN_REQUEST_BODY_BYTES,
+	MAX_ADMIN_RESPONSE_BODY_BYTES,
 	proxyGatewayAdmin,
 	validateGatewayKeyId,
 	type GatewayBridgeState
@@ -93,13 +95,15 @@ test('gateway bridge returns clean standby and degraded responses without leakin
 		const standbyKeys = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/keys'), 'keys');
 		assert.equal(standbyKeys.status, 503);
 
+		const expectedRetryAt = Date.now() + 8_000;
 		setBridge({
 			mode: 'degraded',
 			adminUrl: null,
 			adminToken: null,
 			listenAddr: null,
 			lastError: 'chaldea-gateway exited unexpectedly (exit code 1)',
-			restartCount: 2
+			restartCount: 2,
+			nextRetryAt: expectedRetryAt
 		});
 
 		const degradedStatus = await proxyGatewayAdmin(
@@ -111,6 +115,7 @@ test('gateway bridge returns clean standby and degraded responses without leakin
 		const degradedBody = (await degradedStatus.json()) as GatewayStatus;
 		assert.equal(degradedBody.state, 'degraded');
 		assert.equal(degradedBody.restart_count, 2);
+		assert.equal(degradedBody.next_retry_at, expectedRetryAt);
 		assert.match(degradedBody.last_error ?? '', /exited unexpectedly/);
 
 		const degradedKeys = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/keys'), 'keys');
@@ -246,6 +251,8 @@ test('AURORA_MOCK=1 gateway simulator supports full key CRUD, rotate, revoke, re
 		assert.ok(status.total_keys >= 2);
 		assert.ok(status.active_keys >= 1);
 		assert.equal(status.retention_days, 30);
+		assert.equal(status.restart_count, 0);
+		assert.equal(status.next_retry_at, null);
 
 		// List keys (never leaks secret or secret_hash)
 		const keysRes = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/keys'), 'keys');
@@ -735,6 +742,210 @@ test('proxyGatewayAdmin handles mid-body socket reset and timeout cleanly as deg
 			timeoutMs: 25
 		});
 		assert.equal(timedOutRes.status, 503);
+	} finally {
+		setBridge(undefined);
+		globalThis.fetch = origFetch;
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+	}
+});
+
+test('proxyGatewayAdmin enforces 64 KiB request cap, 4 MiB response cap, and request body read timeout', async () => {
+	const origFetch = globalThis.fetch;
+	const origMock = process.env.AURORA_MOCK;
+	let fetchCalls = 0;
+	try {
+		delete process.env.AURORA_MOCK;
+		setBridge({
+			mode: 'running',
+			adminUrl: 'http://127.0.0.1:41998',
+			adminToken: 'tok-cap-secret',
+			listenAddr: '0.0.0.0:3001',
+			lastError: null,
+			restartCount: 0,
+			nextRetryAt: null
+		});
+
+		globalThis.fetch = (async () => {
+			fetchCalls += 1;
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}) as unknown as typeof fetch;
+
+		// 1. Oversized Content-Length rejects immediately with 413 without calling fetch.
+		const clUrl = new URL('http://127.0.0.1:3000/api/inference/keys');
+		const clReq = new Request(clUrl, {
+			method: 'POST',
+			headers: {
+				'Content-Type': 'application/json',
+				'Content-Length': String(MAX_ADMIN_REQUEST_BODY_BYTES + 1)
+			},
+			body: JSON.stringify({ name: 'small-actual-body' })
+		});
+		const clRes = await proxyGatewayAdmin(
+			{ request: clReq, url: clUrl } as unknown as RequestEvent,
+			'keys'
+		);
+		assert.equal(clRes.status, 413);
+		assert.equal(fetchCalls, 0);
+
+		// 2. Oversized streamed body (without Content-Length) aborts with 413 without calling fetch.
+		const oversizedStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new Uint8Array(MAX_ADMIN_REQUEST_BODY_BYTES / 2));
+				controller.enqueue(new Uint8Array(MAX_ADMIN_REQUEST_BODY_BYTES / 2 + 16));
+				controller.close();
+			}
+		});
+		const streamUrl = new URL('http://127.0.0.1:3000/api/inference/keys');
+		const streamReq = new Request(streamUrl, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: oversizedStream,
+			// @ts-expect-error Node 24 undici RequestInit requires duplex for streaming bodies
+			duplex: 'half'
+		});
+		const streamRes = await proxyGatewayAdmin(
+			{ request: streamReq, url: streamUrl } as unknown as RequestEvent,
+			'keys'
+		);
+		assert.equal(streamRes.status, 413);
+		assert.equal(fetchCalls, 0);
+
+		// 3. Stalled request body upload times out before calling fetch.
+		const stalledStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode('{"name":"slow'));
+			}
+		});
+		const slowUrl = new URL('http://127.0.0.1:3000/api/inference/keys');
+		const slowReq = new Request(slowUrl, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: stalledStream,
+			// @ts-expect-error Node 24 undici RequestInit requires duplex for streaming bodies
+			duplex: 'half'
+		});
+		const slowRes = await proxyGatewayAdmin(
+			{ request: slowReq, url: slowUrl } as unknown as RequestEvent,
+			'keys',
+			{ timeoutMs: 30 }
+		);
+		assert.equal(slowRes.status, 408);
+		assert.equal(fetchCalls, 0);
+
+		// 4. Oversized upstream response Content-Length rejects with 502.
+		globalThis.fetch = (async () =>
+			new Response('ok', {
+				status: 200,
+				headers: {
+					'Content-Type': 'application/json',
+					'Content-Length': String(MAX_ADMIN_RESPONSE_BODY_BYTES + 1)
+				}
+			})) as unknown as typeof fetch;
+		const hugeClRes = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/keys'), 'keys');
+		assert.equal(hugeClRes.status, 502);
+
+		// 5. Oversized streamed upstream response (no Content-Length) rejects with 502.
+		globalThis.fetch = (async () =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						const chunk = new Uint8Array(1024 * 1024);
+						for (let i = 0; i < 5; i += 1) {
+							controller.enqueue(chunk);
+						}
+						controller.close();
+					}
+				}),
+				{ status: 200, headers: { 'Content-Type': 'application/json' } }
+			)) as unknown as typeof fetch;
+		const hugeStreamRes = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/keys'), 'keys');
+		assert.equal(hugeStreamRes.status, 502);
+	} finally {
+		setBridge(undefined);
+		globalThis.fetch = origFetch;
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+	}
+});
+
+test('proxyGatewayAdmin handles pre-aborted request signals cleanly and cancels request body streams', async () => {
+	const origFetch = globalThis.fetch;
+	const origMock = process.env.AURORA_MOCK;
+	let fetchCalls = 0;
+	let observedSignalAborted: boolean | null = null;
+	try {
+		delete process.env.AURORA_MOCK;
+		setBridge({
+			mode: 'running',
+			adminUrl: 'http://127.0.0.1:41997',
+			adminToken: 'tok-abort-secret',
+			listenAddr: '0.0.0.0:3001',
+			lastError: null,
+			restartCount: 0,
+			nextRetryAt: null
+		});
+
+		globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+			fetchCalls += 1;
+			observedSignalAborted = init?.signal?.aborted ?? false;
+			if (init?.signal?.aborted) {
+				throw new DOMException('The operation was aborted.', 'AbortError');
+			}
+			return new Response(JSON.stringify({ keys: [] }), {
+				status: 200,
+				headers: { 'Content-Type': 'application/json' }
+			});
+		}) as unknown as typeof fetch;
+
+		// 1. Pre-aborted POST with streaming body cancels the stream and returns 400 without calling fetch.
+		let streamCancelled = false;
+		const bodyStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(new TextEncoder().encode('{"name":"aborted"}'));
+			},
+			cancel() {
+				streamCancelled = true;
+			}
+		});
+		const preAbortedPost = new AbortController();
+		preAbortedPost.abort();
+		const postUrl = new URL('http://127.0.0.1:3000/api/inference/keys');
+		const postReq = new Request(postUrl, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: bodyStream,
+			signal: preAbortedPost.signal,
+			// @ts-expect-error Node 24 undici RequestInit requires duplex for streaming bodies
+			duplex: 'half'
+		});
+		const postRes = await proxyGatewayAdmin(
+			{ request: postReq, url: postUrl } as unknown as RequestEvent,
+			'keys'
+		);
+		assert.equal(postRes.status, 400);
+		assert.equal(fetchCalls, 0);
+		assert.equal(streamCancelled, true);
+
+		// 2. Pre-aborted GET propagates an already-aborted signal to upstream fetch immediately.
+		const preAbortedGet = new AbortController();
+		preAbortedGet.abort();
+		const getUrl = new URL('http://127.0.0.1:3000/api/inference/keys');
+		const getReq = new Request(getUrl, {
+			method: 'GET',
+			signal: preAbortedGet.signal
+		});
+		const getRes = await proxyGatewayAdmin(
+			{ request: getReq, url: getUrl } as unknown as RequestEvent,
+			'keys',
+			{ timeoutMs: 5_000 }
+		);
+		assert.equal(getRes.status, 503);
+		assert.equal(fetchCalls, 1);
+		assert.equal(observedSignalAborted, true);
 	} finally {
 		setBridge(undefined);
 		globalThis.fetch = origFetch;

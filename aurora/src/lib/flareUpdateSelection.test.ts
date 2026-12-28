@@ -3,12 +3,15 @@ import test from 'node:test';
 import {
 	buildParityTargetIdentity,
 	deriveParityIdentityFromSnapshot,
+	didFlareJobTransition,
 	diffParityTargetIdentity,
 	effectiveSubsetNodes,
+	isActiveFlareJob,
 	isNodeSelected,
 	pruneExcludedNodes,
 	selectedNodes,
 	shouldAcceptJobSnapshot,
+	shouldAcceptSnapshotParity,
 	toggleNodeSelection
 } from './flareUpdateSelection.ts';
 import type { FlareParityReport, FlareUpdateJob, FlareUpdateSettings } from './types.ts';
@@ -325,4 +328,100 @@ test('deriveParityIdentityFromSnapshot reconstructs verified source subset and r
 	);
 	assert.equal(derivedRelease.channel, 'release');
 	assert.equal(derivedRelease.targetVersion, 'v0.8.2');
+});
+
+test('isActiveFlareJob and didFlareJobTransition detect running/terminal transitions without firing on log-only updates', () => {
+	assert.equal(isActiveFlareJob(null), false);
+	assert.equal(isActiveFlareJob(makeJob({ state: 'resolving' })), true);
+	assert.equal(isActiveFlareJob(makeJob({ state: 'building' })), true);
+	assert.equal(isActiveFlareJob(makeJob({ state: 'installing' })), true);
+	assert.equal(isActiveFlareJob(makeJob({ state: 'verifying' })), true);
+	assert.equal(isActiveFlareJob(makeJob({ state: 'succeeded', finished_at: 10 })), false);
+	assert.equal(isActiveFlareJob(makeJob({ state: 'failed', finished_at: 10 })), false);
+	assert.equal(isActiveFlareJob(makeJob({ state: 'cancelled', finished_at: 10 })), false);
+
+	const building7 = makeJob({ id: 7, state: 'building' });
+	const succeeded7 = makeJob({ id: 7, state: 'succeeded', finished_at: 10 });
+	const failed7 = makeJob({ id: 7, state: 'failed', finished_at: 10 });
+	const cancelled7 = makeJob({ id: 7, state: 'cancelled', finished_at: 10 });
+	const resolving8 = makeJob({ id: 8, state: 'resolving' });
+
+	assert.equal(didFlareJobTransition(null, null), false);
+	assert.equal(didFlareJobTransition(building7, null), false);
+	assert.equal(didFlareJobTransition(null, building7), true);
+	// Hydrating a pre-existing historical terminal job on mount/reconnect is NOT an active transition.
+	assert.equal(didFlareJobTransition(null, succeeded7), false);
+	assert.equal(didFlareJobTransition(null, failed7), false);
+	assert.equal(didFlareJobTransition(null, cancelled7), false);
+	assert.equal(didFlareJobTransition(building7, { ...building7 }), false);
+	assert.equal(didFlareJobTransition(building7, succeeded7), true);
+	assert.equal(didFlareJobTransition(succeeded7, resolving8), true);
+});
+
+test('shouldAcceptSnapshotParity rejects pre-job, active-job, older, and touched parity while accepting valid post-update parity', () => {
+	const makeParity = (checked_at: number, parity_ok = true): FlareParityReport => ({
+		checked_at,
+		channel: 'source',
+		parity_ok,
+		mismatches: [],
+		order: CLUSTER,
+		nodes: {},
+		remote: null
+	});
+
+	const failedJob = makeJob({
+		id: 9,
+		state: 'failed',
+		started_at: 20_000,
+		finished_at: 25_000
+	});
+	const cancelledJob = makeJob({
+		id: 10,
+		state: 'cancelled',
+		started_at: 20_000,
+		finished_at: 22_000
+	});
+	const succeededJob = makeJob({
+		id: 11,
+		state: 'succeeded',
+		started_at: 20_000,
+		finished_at: 30_000
+	});
+	const activeJob = makeJob({
+		id: 12,
+		state: 'installing',
+		started_at: 40_000,
+		finished_at: null
+	});
+
+	const preJobParity = makeParity(15_000);
+	const postJobParity = makeParity(30_000);
+	const newerManualParity = makeParity(35_000);
+
+	// Rejects missing incoming parity or active job.
+	assert.equal(shouldAcceptSnapshotParity(null, null, succeededJob, true), false);
+	assert.equal(shouldAcceptSnapshotParity(null, makeParity(45_000), activeJob, true), false);
+
+	// Rejects pre-update parity next to failed/cancelled post-T1 job.
+	assert.equal(shouldAcceptSnapshotParity(null, preJobParity, failedJob, true), false);
+	assert.equal(shouldAcceptSnapshotParity(null, preJobParity, cancelledJob, true), false);
+
+	// Rejects background snapshot when manual verify started/completed while GET was in flight.
+	assert.equal(shouldAcceptSnapshotParity(null, postJobParity, succeededJob, false), false);
+	assert.equal(shouldAcceptSnapshotParity(null, postJobParity, null, false), false);
+
+	// Rejects incoming parity older than previously installed parity.
+	assert.equal(
+		shouldAcceptSnapshotParity(newerManualParity, postJobParity, succeededJob, true),
+		false
+	);
+
+	// Accepts valid post-update parity (checked_at >= started_at and >= prevParity.checked_at).
+	assert.equal(shouldAcceptSnapshotParity(null, postJobParity, succeededJob, true), true);
+	assert.equal(shouldAcceptSnapshotParity(preJobParity, postJobParity, succeededJob, true), true);
+	assert.equal(
+		shouldAcceptSnapshotParity(postJobParity, makeParity(30_000), succeededJob, true),
+		true
+	);
+	assert.equal(shouldAcceptSnapshotParity(null, preJobParity, null, true), true);
 });

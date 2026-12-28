@@ -41,3 +41,23 @@ export function coreLocalStatusLabel(status: string): string {
 			return status.replaceAll('_', ' ');
 	}
 }
+
+export interface DirectStageReport {
+	fits_disk?: boolean | null;
+	publisher_warning?: string | null;
+	recommended_revision?: string | null;
+	suggested_tp?: number | null;
+	suggested_nodes?: string[] | null;
+}
+
+/**
+ * Return true only when an inspect report has a safe, non-warning revision, disk fit,
+ * and a full suggested node set covering the required tensor-parallel size.
+ */
+export function canStageDirectly(report: DirectStageReport): boolean {
+	if (report.fits_disk === false) return false;
+	if (report.publisher_warning) return false;
+	if (!report.recommended_revision) return false;
+	if (!Array.isArray(report.suggested_nodes) || report.suggested_nodes.length === 0) return false;
+	return report.suggested_nodes.length >= (report.suggested_tp ?? 1);
+}

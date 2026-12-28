@@ -15,6 +15,7 @@
 	import IgniteCoreModal from '$lib/components/catalog/IgniteCoreModal.svelte';
 	import IgnitionValidatorCard from '$lib/components/catalog/IgnitionValidatorCard.svelte';
 	import RecipesTab from '$lib/components/catalog/RecipesTab.svelte';
+	import { canStageDirectly } from '$lib/coreStatus';
 	import { fmtBytes } from '$lib/format';
 	import { subscribeMultiJobStream, type SseHandle } from '$lib/sse';
 	import { cluster } from '$lib/stores/cluster.svelte';
@@ -495,11 +496,7 @@
 			return;
 		}
 		const report = res.data.report;
-		if (
-			report.fits_disk === false ||
-			Boolean(report.publisher_warning) ||
-			!report.recommended_revision
-		) {
+		if (!canStageDirectly(report) || !report.recommended_revision) {
 			handleHubInspect(repoId);
 			return;
 		}

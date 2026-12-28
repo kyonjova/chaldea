@@ -13,6 +13,7 @@ export interface GatewayBridgeState {
 	listenAddr: string | null;
 	lastError: string | null;
 	restartCount: number;
+	nextRetryAt?: number | null;
 }
 
 interface GatewayBridge {
@@ -20,7 +21,93 @@ interface GatewayBridge {
 }
 
 const DEFAULT_ADMIN_TIMEOUT_MS = 10_000;
+export const MAX_ADMIN_REQUEST_BODY_BYTES = 64 * 1024;
+export const MAX_ADMIN_RESPONSE_BODY_BYTES = 4 * 1024 * 1024;
 const KEY_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+class BodyTooLargeError extends Error {
+	constructor() {
+		super('Body exceeded size limit');
+		this.name = 'BodyTooLargeError';
+	}
+}
+
+class BodyAbortedError extends Error {
+	constructor() {
+		super('Body read aborted');
+		this.name = 'BodyAbortedError';
+	}
+}
+
+function parseContentLength(headers: Headers): number | null {
+	const raw = headers.get('content-length')?.trim();
+	if (!raw || !/^\d+$/.test(raw)) return null;
+	const parsed = Number(raw);
+	return Number.isSafeInteger(parsed) ? parsed : Number.MAX_SAFE_INTEGER;
+}
+
+async function readBoundedBytes(
+	stream: ReadableStream<Uint8Array> | null,
+	maxBytes: number,
+	signal: AbortSignal
+): Promise<Uint8Array<ArrayBuffer>> {
+	if (signal.aborted) {
+		void stream?.cancel().catch(() => {});
+		throw new BodyAbortedError();
+	}
+	if (!stream) {
+		return new Uint8Array(0);
+	}
+
+	const reader = stream.getReader();
+	let onAbort: (() => void) | null = null;
+	const abortPromise = new Promise<never>((_resolve, reject) => {
+		onAbort = () => {
+			reject(new BodyAbortedError());
+			void reader.cancel().catch(() => {});
+		};
+		signal.addEventListener('abort', onAbort, { once: true });
+	});
+	// Prevent unhandled rejection if signal aborts right as reader settles.
+	abortPromise.catch(() => {});
+
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	try {
+		for (;;) {
+			const { done, value } = await Promise.race([reader.read(), abortPromise]);
+			if (signal.aborted) {
+				throw new BodyAbortedError();
+			}
+			if (done) break;
+			if (value && value.byteLength > 0) {
+				total += value.byteLength;
+				if (total > maxBytes) {
+					void reader.cancel().catch(() => {});
+					throw new BodyTooLargeError();
+				}
+				chunks.push(value);
+			}
+		}
+	} finally {
+		if (onAbort) {
+			signal.removeEventListener('abort', onAbort);
+		}
+		try {
+			reader.releaseLock();
+		} catch {
+			// Reader may already be cancelled/released.
+		}
+	}
+
+	const out = new Uint8Array(total);
+	let offset = 0;
+	for (const chunk of chunks) {
+		out.set(chunk, offset);
+		offset += chunk.byteLength;
+	}
+	return out;
+}
 
 export function validateGatewayKeyId(id: string): boolean {
 	return KEY_ID_PATTERN.test(id);
@@ -58,7 +145,8 @@ function readBridgeStatePerRequest(): GatewayBridgeState {
 			lastError: envAdminToken
 				? null
 				: 'CHALDEA_GATEWAY_ADMIN_TOKEN is not configured for CHALDEA_GATEWAY_ADMIN_URL',
-			restartCount: 0
+			restartCount: 0,
+			nextRetryAt: null
 		};
 	}
 
@@ -68,7 +156,8 @@ function readBridgeStatePerRequest(): GatewayBridgeState {
 		adminToken: null,
 		listenAddr: null,
 		lastError: null,
-		restartCount: 0
+		restartCount: 0,
+		nextRetryAt: null
 	};
 }
 
@@ -98,7 +187,8 @@ export function configuredRetentionDays(): number {
 function buildOfflineStatus(
 	state: 'standby' | 'degraded',
 	lastError: string | null = null,
-	restartCount = 0
+	restartCount = 0,
+	nextRetryAt: number | null = null
 ): GatewayStatus {
 	return {
 		state,
@@ -113,7 +203,8 @@ function buildOfflineStatus(
 		retention_days: configuredRetentionDays(),
 		uptime_secs: 0,
 		...(lastError !== null ? { last_error: lastError } : {}),
-		...(restartCount > 0 ? { restart_count: restartCount } : {})
+		...(restartCount > 0 ? { restart_count: restartCount } : {}),
+		...(nextRetryAt !== null ? { next_retry_at: nextRetryAt } : {})
 	};
 }
 
@@ -222,7 +313,10 @@ export async function proxyGatewayAdmin(
 				? 'CHALDEA_GATEWAY_ADMIN_TOKEN is not configured for CHALDEA_GATEWAY_ADMIN_URL'
 				: 'Inference gateway admin endpoint is unavailable');
 		if (options.isStatus) {
-			return jsonResponse(buildOfflineStatus('degraded', reason, bridge.restartCount), 200);
+			return jsonResponse(
+				buildOfflineStatus('degraded', reason, bridge.restartCount, bridge.nextRetryAt ?? null),
+				200
+			);
 		}
 		return jsonResponse({ error: 'Inference gateway is temporarily unavailable' }, 503);
 	}
@@ -243,30 +337,86 @@ export async function proxyGatewayAdmin(
 
 	const method = event.request.method;
 	const hasBody = method !== 'GET' && method !== 'HEAD';
-	const body = hasBody ? await event.request.arrayBuffer() : undefined;
+
+	if (hasBody) {
+		const declaredLen = parseContentLength(event.request.headers);
+		if (declaredLen !== null && declaredLen > MAX_ADMIN_REQUEST_BODY_BYTES) {
+			return jsonResponse({ error: 'Request body exceeds 64 KiB limit' }, 413);
+		}
+	}
 
 	const timeoutMs = options.timeoutMs ?? DEFAULT_ADMIN_TIMEOUT_MS;
 	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	let timedOut = false;
+	const timer = setTimeout(() => {
+		timedOut = true;
+		controller.abort();
+	}, timeoutMs);
 	timer.unref?.();
 	const onRequestAbort = () => controller.abort();
-	event.request.signal.addEventListener('abort', onRequestAbort, { once: true });
+	if (event.request.signal.aborted) {
+		controller.abort();
+	} else {
+		event.request.signal.addEventListener('abort', onRequestAbort, { once: true });
+	}
 
 	let upstream: Response;
-	let responseText: string;
+	let responseBytes: Uint8Array<ArrayBuffer>;
 	try {
+		let body: Uint8Array<ArrayBuffer> | undefined;
+		if (hasBody && event.request.body !== null) {
+			try {
+				body = await readBoundedBytes(
+					event.request.body,
+					MAX_ADMIN_REQUEST_BODY_BYTES,
+					controller.signal
+				);
+			} catch (err) {
+				if (err instanceof BodyTooLargeError) {
+					return jsonResponse({ error: 'Request body exceeds 64 KiB limit' }, 413);
+				}
+				if (timedOut) {
+					return jsonResponse({ error: 'Request body read timed out' }, 408);
+				}
+				return jsonResponse({ error: 'Failed to read request body' }, 400);
+			}
+		}
+
 		upstream = await fetch(target.toString(), {
 			method,
 			headers,
 			body,
 			signal: controller.signal
 		});
-		responseText = await upstream.text();
+
+		const upstreamDeclaredLen = parseContentLength(upstream.headers);
+		if (upstreamDeclaredLen !== null && upstreamDeclaredLen > MAX_ADMIN_RESPONSE_BODY_BYTES) {
+			void upstream.body?.cancel().catch(() => {});
+			return jsonResponse({ error: 'Gateway admin response exceeded size limit' }, 502);
+		}
+
+		try {
+			responseBytes = await readBoundedBytes(
+				upstream.body,
+				MAX_ADMIN_RESPONSE_BODY_BYTES,
+				controller.signal
+			);
+		} catch (err) {
+			if (err instanceof BodyTooLargeError) {
+				return jsonResponse({ error: 'Gateway admin response exceeded size limit' }, 502);
+			}
+			throw err;
+		}
 	} catch {
 		console.warn(`[aurora] Gateway admin request failed (${method} /admin/${cleanPath})`);
 		if (options.isStatus) {
 			return jsonResponse(
-				buildOfflineStatus('degraded', 'Gateway admin endpoint unreachable', bridge.restartCount),
+				buildOfflineStatus(
+					'degraded',
+					'Gateway admin endpoint unreachable',
+					bridge.restartCount,
+					bridge.nextRetryAt ?? null
+				),
 				200
 			);
 		}
@@ -277,7 +427,7 @@ export async function proxyGatewayAdmin(
 	}
 
 	const upstreamCt = upstream.headers.get('content-type') || 'application/json';
-	return new Response(responseText, {
+	return new Response(responseBytes.byteLength > 0 ? responseBytes : null, {
 		status: upstream.status,
 		headers: {
 			'Content-Type': upstreamCt,
