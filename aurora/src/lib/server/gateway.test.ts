@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { RequestEvent } from '@sveltejs/kit';
+import {
+	GATEWAY_BRIDGE_SYMBOL as SERVER_GATEWAY_BRIDGE_SYMBOL,
+	isLoopbackAdminUrl as serverIsLoopbackAdminUrl
+} from '../../../server.ts';
+import { handle } from '../../hooks.server.ts';
 import type {
 	GatewayRequestsPage,
 	GatewayStatus,
@@ -11,6 +17,7 @@ import type {
 	VirtualKeyRecord,
 	VirtualKeySecretResponse
 } from '../types.ts';
+import { registerFirstAdmin, resetAuthStateForTests, setSessionCookie } from './auth.ts';
 import {
 	dispatchInferenceRoute,
 	GATEWAY_BRIDGE_SYMBOL,
@@ -429,18 +436,245 @@ test('AURORA_MOCK=1 gateway simulator supports full key CRUD, rotate, revoke, re
 	}
 });
 
-test('hooks.server.ts protects all /api/inference/* routes behind session authentication', () => {
-	const hooksPath = path.resolve(
-		path.dirname(fileURLToPath(import.meta.url)),
-		'../../hooks.server.ts'
-	);
-	const hooksSrc = fs.readFileSync(hooksPath, 'utf8');
-	assert.equal(
-		hooksSrc.includes('/api/inference'),
-		false,
-		'/api/inference/* must never be allowlisted as a public API route'
-	);
-	assert.match(hooksSrc, /if \(pathname\.startsWith\('\/api\/'\)\)/);
+test('hooks.server.ts enforces session auth (401) and same-origin CSRF (403) on /api/inference/* behaviorally', async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-inference-hook-'));
+	const prevDataDir = process.env.AURORA_DATA_DIR;
+	const prevDisable = process.env.AURORA_DISABLE_AUTH;
+	const prevOrigin = process.env.ORIGIN;
+	const prevEmail = process.env.AURORA_ADMIN_EMAIL;
+	const prevPass = process.env.AURORA_ADMIN_PASSWORD;
+
+	const cookieJar = new Map<string, string>();
+	const makeHookEvent = (
+		method: string,
+		urlPath: string,
+		opts: { headers?: Record<string, string>; body?: unknown; withSession?: boolean } = {}
+	): RequestEvent => {
+		const url = new URL(`http://aurora.local${urlPath}`);
+		const headers = new Headers(opts.headers);
+		if (opts.body !== undefined && !headers.has('Content-Type')) {
+			headers.set('Content-Type', 'application/json');
+		}
+		const req = new Request(url, {
+			method,
+			headers,
+			body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined
+		});
+		const jar = opts.withSession ? cookieJar : new Map<string, string>();
+		return {
+			url,
+			request: req,
+			locals: {} as App.Locals,
+			cookies: {
+				get: (name: string) => jar.get(name),
+				getAll: () => [...jar.entries()].map(([name, value]) => ({ name, value })),
+				set: (name: string, value: string) => {
+					jar.set(name, value);
+				},
+				delete: (name: string) => {
+					jar.delete(name);
+				},
+				serialize: () => ''
+			}
+		} as unknown as RequestEvent;
+	};
+
+	try {
+		process.env.AURORA_DATA_DIR = dir;
+		delete process.env.AURORA_DISABLE_AUTH;
+		process.env.ORIGIN = 'http://aurora.local';
+		delete process.env.AURORA_ADMIN_EMAIL;
+		delete process.env.AURORA_ADMIN_PASSWORD;
+		resetAuthStateForTests();
+
+		const reg = await registerFirstAdmin('ops@chaldea.local', 'correct-horse-battery');
+		assert.equal(reg.ok, true);
+		await setSessionCookie(
+			makeHookEvent('POST', '/api/auth/login', { withSession: true }),
+			'ops@chaldea.local'
+		);
+
+		// 1. Unauthenticated GET /api/inference/* MUST return 401 without calling resolve.
+		for (const route of [
+			'/api/inference/status',
+			'/api/inference/keys',
+			'/api/inference/usage',
+			'/api/inference/requests'
+		]) {
+			let resolved = false;
+			const res = await handle({
+				event: makeHookEvent('GET', route),
+				resolve: async () => {
+					resolved = true;
+					return new Response('ok', { status: 200 });
+				}
+			});
+			assert.equal(res.status, 401, `expected 401 for unauthenticated GET ${route}`);
+			assert.equal(resolved, false, `resolve must not run for unauthenticated GET ${route}`);
+		}
+
+		// 2. Unauthenticated same-origin POST /api/inference/keys MUST return 401.
+		{
+			let resolved = false;
+			const res = await handle({
+				event: makeHookEvent('POST', '/api/inference/keys', {
+					headers: { Origin: 'http://aurora.local', 'Sec-Fetch-Site': 'same-origin' },
+					body: { name: 'unauth-key' }
+				}),
+				resolve: async () => {
+					resolved = true;
+					return new Response('ok', { status: 201 });
+				}
+			});
+			assert.equal(res.status, 401);
+			assert.equal(resolved, false);
+		}
+
+		// 3. Cross-origin POST /api/inference/keys (mismatched Origin) MUST return 403 even with a valid session.
+		{
+			let resolved = false;
+			const res = await handle({
+				event: makeHookEvent('POST', '/api/inference/keys', {
+					withSession: true,
+					headers: { Origin: 'http://evil.example' },
+					body: { name: 'csrf-key' }
+				}),
+				resolve: async () => {
+					resolved = true;
+					return new Response('ok', { status: 201 });
+				}
+			});
+			assert.equal(res.status, 403);
+			assert.equal(resolved, false);
+		}
+
+		// 4. Cross-site Sec-Fetch-Site DELETE /api/inference/keys/:id MUST return 403 even with a valid session.
+		{
+			let resolved = false;
+			const res = await handle({
+				event: makeHookEvent('DELETE', '/api/inference/keys/opencode01AB', {
+					withSession: true,
+					headers: { 'Sec-Fetch-Site': 'cross-site' }
+				}),
+				resolve: async () => {
+					resolved = true;
+					return new Response('ok', { status: 200 });
+				}
+			});
+			assert.equal(res.status, 403);
+			assert.equal(resolved, false);
+		}
+
+		// 5. Authenticated same-origin GET and POST /api/inference/keys pass the hook cleanly.
+		{
+			let resolved = false;
+			const event = makeHookEvent('GET', '/api/inference/keys', { withSession: true });
+			const res = await handle({
+				event,
+				resolve: async () => {
+					resolved = true;
+					return new Response(JSON.stringify({ keys: [] }), {
+						status: 200,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}
+			});
+			assert.equal(res.status, 200);
+			assert.equal(resolved, true);
+			assert.equal(event.locals.user?.email, 'ops@chaldea.local');
+			assert.equal(res.headers.get('X-Frame-Options'), 'DENY');
+		}
+
+		{
+			let resolved = false;
+			const event = makeHookEvent('POST', '/api/inference/keys', {
+				withSession: true,
+				headers: { Origin: 'http://aurora.local', 'Sec-Fetch-Site': 'same-origin' },
+				body: { name: 'ok-key' }
+			});
+			const res = await handle({
+				event,
+				resolve: async () => {
+					resolved = true;
+					return new Response(JSON.stringify({ ok: true }), {
+						status: 201,
+						headers: { 'Content-Type': 'application/json' }
+					});
+				}
+			});
+			assert.equal(res.status, 201);
+			assert.equal(resolved, true);
+		}
+
+		// Extra defense-in-depth source guard: /api/inference must never appear in PUBLIC_API_PATHS.
+		const hooksPath = path.resolve(
+			path.dirname(fileURLToPath(import.meta.url)),
+			'../../hooks.server.ts'
+		);
+		const hooksSrc = fs.readFileSync(hooksPath, 'utf8');
+		assert.equal(
+			hooksSrc.includes('/api/inference'),
+			false,
+			'/api/inference/* must never be allowlisted as a public API route'
+		);
+	} finally {
+		resetAuthStateForTests();
+		if (prevDataDir === undefined) delete process.env.AURORA_DATA_DIR;
+		else process.env.AURORA_DATA_DIR = prevDataDir;
+		if (prevDisable === undefined) delete process.env.AURORA_DISABLE_AUTH;
+		else process.env.AURORA_DISABLE_AUTH = prevDisable;
+		if (prevOrigin === undefined) delete process.env.ORIGIN;
+		else process.env.ORIGIN = prevOrigin;
+		if (prevEmail === undefined) delete process.env.AURORA_ADMIN_EMAIL;
+		else process.env.AURORA_ADMIN_EMAIL = prevEmail;
+		if (prevPass === undefined) delete process.env.AURORA_ADMIN_PASSWORD;
+		else process.env.AURORA_ADMIN_PASSWORD = prevPass;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('server.ts and gateway.ts share identical GATEWAY_BRIDGE_SYMBOL and isLoopbackAdminUrl parity vectors', () => {
+	assert.equal(GATEWAY_BRIDGE_SYMBOL, SERVER_GATEWAY_BRIDGE_SYMBOL);
+
+	const vectors: Array<[string, boolean]> = [
+		['http://127.0.0.1:41000', true],
+		['http://127.0.0.1:41000/', true],
+		['http://[::1]:41000', true],
+		['http://[::1]:41000/', true],
+		['http://localhost:41000', true],
+		['http://LOCALHOST:41000/', true],
+		['https://127.0.0.1:41000', false],
+		['http://user:pass@127.0.0.1:41000', false],
+		['http://user@127.0.0.1:41000', false],
+		['http://127.0.0.1:41000/admin', false],
+		['http://127.0.0.1:41000?a=1', false],
+		['http://127.0.0.1:41000/?a=1', false],
+		['http://127.0.0.1:41000#frag', false],
+		['http://127.0.0.1:41000?', false],
+		['http://127.0.0.1:41000#', false],
+		['http://192.0.2.10:41000', false],
+		['http://0.0.0.0:41000', false],
+		['not-a-url', false],
+		['', false]
+	];
+
+	for (const [candidate, expected] of vectors) {
+		assert.equal(
+			isLoopbackAdminUrl(candidate),
+			expected,
+			`gateway.isLoopbackAdminUrl('${candidate}') mismatch`
+		);
+		assert.equal(
+			serverIsLoopbackAdminUrl(candidate),
+			expected,
+			`server.isLoopbackAdminUrl('${candidate}') mismatch`
+		);
+		assert.equal(
+			isLoopbackAdminUrl(candidate),
+			serverIsLoopbackAdminUrl(candidate),
+			`server.ts vs gateway.ts parity drift for '${candidate}'`
+		);
+	}
 });
 
 test('proxyGatewayAdmin handles mid-body socket reset and timeout cleanly as degraded/503', async () => {

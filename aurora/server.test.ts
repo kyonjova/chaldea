@@ -5,8 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+	buildGatewayChildEnv,
 	GATEWAY_BRIDGE_SYMBOL,
 	isLoopbackAdminUrl,
+	parsePort,
+	parsePositiveSeconds,
+	resolveGatewayDataDir,
+	resolveGatewayShutdownTimeoutMs,
 	startAuroraServer,
 	type GatewayBridge,
 	type HttpRequestHandler
@@ -100,7 +105,7 @@ test('standby mode boots HTTP server without spawning gateway when UPLINK_INFERE
 	}
 });
 
-test('external admin URL mode and AURORA_MOCK=1 skip spawning gateway', async () => {
+test('external admin URL mode skips spawning gateway and publishes external bridge state', async () => {
 	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-ext-'));
 	const marker = path.join(tmpDir, 'spawned');
 	const bin = writeFakeGatewayScript(
@@ -130,7 +135,18 @@ test('external admin URL mode and AURORA_MOCK=1 skip spawning gateway', async ()
 		assert.equal(state?.adminToken, 'ext-token-123');
 	} finally {
 		await extInstance.shutdown('SIGTERM');
+		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
+});
+
+test('AURORA_MOCK=1 skips spawning gateway and stays in standby mode', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-mock-'));
+	const marker = path.join(tmpDir, 'spawned');
+	const bin = writeFakeGatewayScript(
+		tmpDir,
+		'fake-gw.mjs',
+		`import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(marker)}, 'spawned');`
+	);
 
 	const mockInstance = await startAuroraServer({
 		env: {
@@ -538,13 +554,15 @@ process.stdin.resume();
 	}
 });
 
-test('immediate exit right after fd 3 ready line is detected and respawns cleanly', async () => {
-	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-imm-exit-'));
-	const countFile = path.join(tmpDir, 'starts.txt');
-	const bin = writeFakeGatewayScript(
-		tmpDir,
-		'immediate-exit-gw.mjs',
-		`
+test('immediate exit right after fd 3 ready payload (both with and without trailing newline) succeeds and respawns deterministically', async () => {
+	for (const trailingNewline of [true, false]) {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-imm-exit-'));
+		const countFile = path.join(tmpDir, 'starts.txt');
+		const suffix = trailingNewline ? '\\n' : '';
+		const bin = writeFakeGatewayScript(
+			tmpDir,
+			'immediate-exit-gw.mjs',
+			`
 import fs from 'node:fs';
 import http from 'node:http';
 
@@ -555,14 +573,15 @@ const attempt = prev + 1;
 fs.writeFileSync(${JSON.stringify(countFile)}, String(attempt));
 
 if (attempt === 1) {
-	// Write ready line synchronously and exit immediately to exercise the ready-to-watcher gap.
+	// Write ready payload synchronously and exit immediately; Node may emit child 'exit'
+	// before draining fd 3, and without a trailing newline parsing happens on fd 3 EOF.
 	fs.writeSync(
 		3,
 		JSON.stringify({
 			ready: true,
 			admin_url: 'http://127.0.0.1:49999',
 			listen_addr: '0.0.0.0:3001'
-		}) + '\\n'
+		}) + '${suffix}'
 	);
 	process.exit(19);
 }
@@ -570,6 +589,508 @@ if (attempt === 1) {
 const adminServer = http.createServer((_req, res) => {
 	res.statusCode = 200;
 	res.end(JSON.stringify({ attempt }));
+});
+adminServer.listen(0, '127.0.0.1', () => {
+	const addr = adminServer.address();
+	const fd3 = fs.createWriteStream(null, { fd: 3 });
+	fd3.end(
+		JSON.stringify({
+			ready: true,
+			admin_url: 'http://127.0.0.1:' + addr.port,
+			listen_addr: '0.0.0.0:3001'
+		}) + '\\n'
+	);
+});
+process.on('SIGTERM', () => adminServer.close(() => process.exit(0)));
+process.stdin.resume();
+process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
+`
+		);
+
+		const instance = await startAuroraServer({
+			env: {
+				HOST: '127.0.0.1',
+				PORT: '0',
+				UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+				UPLINK_INFERENCE_KEY: 'inf-key',
+				CHALDEA_GATEWAY_BIN: bin
+			},
+			handler: makeTestHandler(),
+			backoffBaseMs: 50,
+			backoffMaxMs: 200,
+			registerSignalHandlers: false
+		});
+
+		try {
+			const bridge = readGlobalBridge()!;
+			await waitForCondition(
+				() => bridge.getState().mode === 'running' && bridge.getState().restartCount >= 1,
+				4_000,
+				15
+			);
+			const recovered = bridge.getState();
+			assert.equal(recovered.mode, 'running');
+			assert.equal(recovered.restartCount, 1);
+			assert.ok(recovered.adminUrl && recovered.adminUrl !== 'http://127.0.0.1:49999');
+		} finally {
+			await instance.shutdown('SIGTERM');
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	}
+});
+
+test('startup rejects on ready timeout and terminates the stalled gateway child', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-ready-timeout-'));
+	const pidFile = path.join(tmpDir, 'pid.txt');
+	const bin = writeFakeGatewayScript(
+		tmpDir,
+		'stalled-gw.mjs',
+		`
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+process.on('SIGTERM', () => process.exit(0));
+process.stdin.resume();
+setInterval(() => {}, 10_000);
+`
+	);
+
+	try {
+		await assert.rejects(
+			() =>
+				startAuroraServer({
+					env: {
+						HOST: '127.0.0.1',
+						PORT: '0',
+						UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+						UPLINK_INFERENCE_KEY: 'inf-key',
+						CHALDEA_GATEWAY_BIN: bin
+					},
+					handler: makeTestHandler(),
+					readyTimeoutMs: 180,
+					registerSignalHandlers: false
+				}),
+			/did not signal readiness within 180ms/
+		);
+
+		assert.equal(fs.existsSync(pidFile), true, 'child should have started before timing out');
+		const childPid = Number(fs.readFileSync(pidFile, 'utf8'));
+		assert.throws(
+			() => process.kill(childPid, 0),
+			'stalled child must be terminated after readiness timeout'
+		);
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('bare-metal startup with UPLINK_INFERENCE_URL and no AURORA_DATA_DIR injects default CHALDEA_GATEWAY_DATA_DIR and strips unrelated secrets', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-env-allowlist-'));
+	const envDumpFile = path.join(tmpDir, 'child-env.json');
+	const bin = writeFakeGatewayScript(
+		tmpDir,
+		'env-check-gw.mjs',
+		`
+import fs from 'node:fs';
+import http from 'node:http';
+
+if (!process.env.CHALDEA_GATEWAY_DATA_DIR) {
+	process.stderr.write('Missing CHALDEA_GATEWAY_DATA_DIR\\n');
+	process.exit(2);
+}
+fs.writeFileSync(${JSON.stringify(envDumpFile)}, JSON.stringify(process.env));
+
+const adminServer = http.createServer((_req, res) => {
+	res.statusCode = 200;
+	res.end('{}');
+});
+adminServer.listen(0, '127.0.0.1', () => {
+	const addr = adminServer.address();
+	const fd3 = fs.createWriteStream(null, { fd: 3 });
+	fd3.end(
+		JSON.stringify({
+			ready: true,
+			admin_url: 'http://127.0.0.1:' + addr.port,
+			listen_addr: '0.0.0.0:3001'
+		}) + '\\n'
+	);
+});
+process.on('SIGTERM', () => adminServer.close(() => process.exit(0)));
+process.stdin.resume();
+process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
+`
+	);
+
+	const instance = await startAuroraServer({
+		env: {
+			HOST: '127.0.0.1',
+			PORT: '0',
+			UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+			UPLINK_INFERENCE_KEY: 'inf-key-only',
+			UPLINK_API_KEY: 'api-key-sep-check',
+			CHALDEA_GATEWAY_BIN: bin,
+			CHALDEA_GATEWAY_MODEL_PREFIX: 'spark/',
+			CHALDEA_GATEWAY_CA_CERT: '/certs/ca.pem',
+			NODE_EXTRA_CA_CERTS: '/certs/node-ca.pem',
+			RUST_LOG: 'info',
+			// Secrets that MUST NOT leak into chaldea-gateway child env:
+			AURORA_NUT_USER: 'nut-secret-user',
+			AURORA_NUT_PASSWORD: 'nut-secret-password',
+			AURORA_SESSION_SECRET: '0123456789abcdef0123456789abcdef',
+			AURORA_ADMIN_PASSWORD: 'operator-admin-password',
+			AURORA_ADMIN_EMAIL: 'ops@chaldea.local',
+			UNRELATED_THIRD_PARTY_TOKEN: 'must-not-leak'
+		},
+		handler: makeTestHandler(),
+		registerSignalHandlers: false
+	});
+
+	try {
+		const childEnv = JSON.parse(fs.readFileSync(envDumpFile, 'utf8')) as Record<string, string>;
+		assert.equal(childEnv.CHALDEA_GATEWAY_DATA_DIR, path.resolve(process.cwd(), '.data'));
+		assert.equal(childEnv.UPLINK_INFERENCE_URL, 'http://192.0.2.10:7979');
+		assert.equal(childEnv.UPLINK_INFERENCE_KEY, 'inf-key-only');
+		assert.equal(childEnv.UPLINK_API_KEY, 'api-key-sep-check');
+		assert.equal(childEnv.CHALDEA_GATEWAY_MODEL_PREFIX, 'spark/');
+		assert.equal(childEnv.CHALDEA_GATEWAY_CA_CERT, '/certs/ca.pem');
+		assert.equal(childEnv.NODE_EXTRA_CA_CERTS, '/certs/node-ca.pem');
+		assert.equal(childEnv.RUST_LOG, 'info');
+		assert.ok((childEnv.CHALDEA_GATEWAY_ADMIN_TOKEN ?? '').length >= 40);
+
+		for (const forbidden of [
+			'AURORA_NUT_USER',
+			'AURORA_NUT_PASSWORD',
+			'AURORA_SESSION_SECRET',
+			'AURORA_ADMIN_PASSWORD',
+			'AURORA_ADMIN_EMAIL',
+			'UNRELATED_THIRD_PARTY_TOKEN'
+		]) {
+			assert.equal(
+				forbidden in childEnv,
+				false,
+				`gateway child env must not inherit '${forbidden}'`
+			);
+		}
+	} finally {
+		await instance.shutdown('SIGTERM');
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS governs parent SIGKILL timeout and defaults/clamps safely', async () => {
+	assert.equal(resolveGatewayShutdownTimeoutMs({}), 28_000);
+	assert.equal(
+		resolveGatewayShutdownTimeoutMs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '1' }),
+		4_000
+	);
+	assert.equal(
+		resolveGatewayShutdownTimeoutMs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '10' }),
+		13_000
+	);
+	assert.equal(
+		resolveGatewayShutdownTimeoutMs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '999' }),
+		303_000
+	);
+
+	const warnings: string[] = [];
+	const logger = {
+		log: () => {},
+		warn: (msg: string) => warnings.push(msg),
+		error: () => {}
+	};
+	assert.equal(
+		resolveGatewayShutdownTimeoutMs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '0' }, logger),
+		28_000
+	);
+	assert.equal(
+		resolveGatewayShutdownTimeoutMs({ CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '15s' }, logger),
+		28_000
+	);
+	assert.equal(warnings.length, 2);
+
+	// End-to-end: gateway ignores SIGTERM & stdin EOF; parent SIGKILLs after (1 + 3)s = 4s.
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-grace-'));
+	const pidFile = path.join(tmpDir, 'pid.txt');
+	const bin = writeFakeGatewayScript(
+		tmpDir,
+		'stubborn-gw.mjs',
+		`
+import fs from 'node:fs';
+import http from 'node:http';
+
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+const adminServer = http.createServer((_req, res) => {
+	res.statusCode = 200;
+	res.end('{}');
+});
+adminServer.listen(0, '127.0.0.1', () => {
+	const addr = adminServer.address();
+	const fd3 = fs.createWriteStream(null, { fd: 3 });
+	fd3.end(
+		JSON.stringify({
+			ready: true,
+			admin_url: 'http://127.0.0.1:' + addr.port,
+			listen_addr: '0.0.0.0:3001'
+		}) + '\\n'
+	);
+});
+// Ignore SIGTERM and stdin EOF so only parent SIGKILL terminates the process.
+process.on('SIGTERM', () => {});
+process.stdin.resume();
+setInterval(() => {}, 10_000);
+`
+	);
+
+	const instance = await startAuroraServer({
+		env: {
+			HOST: '127.0.0.1',
+			PORT: '0',
+			UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+			UPLINK_INFERENCE_KEY: 'inf-key',
+			CHALDEA_GATEWAY_BIN: bin,
+			CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: '1'
+		},
+		handler: makeTestHandler(),
+		shutdownTimeoutMs: 500,
+		registerSignalHandlers: false
+	});
+
+	try {
+		const childPid = Number(fs.readFileSync(pidFile, 'utf8'));
+		const startedAt = Date.now();
+		await instance.shutdown('SIGTERM');
+		const elapsedMs = Date.now() - startedAt;
+
+		assert.ok(
+			elapsedMs >= 3_500 && elapsedMs < 8_000,
+			`expected SIGKILL around 4000ms (1s grace + 3s buffer), took ${elapsedMs}ms`
+		);
+		assert.throws(() => process.kill(childPid, 0), 'stubborn child must be SIGKILLed');
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('respawn backoff grows exponentially and resets after healthyResetMs', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-backoff-'));
+	const logFile = path.join(tmpDir, 'spawns.log');
+	const bin = writeFakeGatewayScript(
+		tmpDir,
+		'backoff-gw.mjs',
+		`
+import fs from 'node:fs';
+import http from 'node:http';
+
+const lines = fs.existsSync(${JSON.stringify(logFile)})
+	? fs.readFileSync(${JSON.stringify(logFile)}, 'utf8').trim().split('\\n').filter(Boolean)
+	: [];
+const attempt = lines.length + 1;
+fs.appendFileSync(${JSON.stringify(logFile)}, attempt + ':' + Date.now() + '\\n');
+
+if (attempt === 1) {
+	// Initial boot succeeds, then crashes immediately.
+	fs.writeSync(
+		3,
+		JSON.stringify({
+			ready: true,
+			admin_url: 'http://127.0.0.1:49991',
+			listen_addr: '0.0.0.0:3001'
+		}) + '\\n'
+	);
+	process.exit(11);
+}
+
+if (attempt === 2 || attempt === 3) {
+	// Respawn failures grow backoff: failure #1 -> 80ms, #2 -> 160ms, #3 -> 320ms.
+	process.exit(12);
+}
+
+const adminServer = http.createServer((_req, res) => {
+	res.statusCode = 200;
+	res.end('{}');
+});
+adminServer.listen(0, '127.0.0.1', () => {
+	const addr = adminServer.address();
+	const fd3 = fs.createWriteStream(null, { fd: 3 });
+	fd3.end(
+		JSON.stringify({
+			ready: true,
+			admin_url: 'http://127.0.0.1:' + addr.port,
+			listen_addr: '0.0.0.0:3001'
+		}) + '\\n'
+	);
+	if (attempt === 4) {
+		// Stay healthy past healthyResetMs (250ms), then crash so backoff resets to 80ms.
+		setTimeout(() => {
+			adminServer.close();
+			process.exit(13);
+		}, 360);
+	}
+});
+process.on('SIGTERM', () => adminServer.close(() => process.exit(0)));
+process.stdin.resume();
+process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
+`
+	);
+
+	const instance = await startAuroraServer({
+		env: {
+			HOST: '127.0.0.1',
+			PORT: '0',
+			UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+			UPLINK_INFERENCE_KEY: 'inf-key',
+			CHALDEA_GATEWAY_BIN: bin
+		},
+		handler: makeTestHandler(),
+		backoffBaseMs: 80,
+		backoffMaxMs: 400,
+		healthyResetMs: 250,
+		registerSignalHandlers: false
+	});
+
+	try {
+		const bridge = readGlobalBridge()!;
+		await waitForCondition(
+			() => bridge.getState().mode === 'running' && bridge.getState().restartCount >= 2,
+			5_000,
+			15
+		);
+
+		const timestamps = fs
+			.readFileSync(logFile, 'utf8')
+			.trim()
+			.split('\n')
+			.map((line) => Number(line.split(':')[1]));
+		assert.equal(timestamps.length, 5);
+
+		const gap2To3 = timestamps[2] - timestamps[1];
+		const gap3To4 = timestamps[3] - timestamps[2];
+		// Attempt 4 exited 360ms after spawn; attempt 5 should spawn ~80ms after that exit (~440ms after attempt 4 spawn).
+		const postResetDelay = timestamps[4] - (timestamps[3] + 360);
+
+		assert.ok(
+			gap3To4 >= 220,
+			`expected exponential backoff before attempt 4 (>=220ms), got ${gap3To4}ms (gap2To3=${gap2To3}ms)`
+		);
+		assert.ok(
+			gap3To4 > gap2To3,
+			`expected backoff growth (gap3To4=${gap3To4}ms > gap2To3=${gap2To3}ms)`
+		);
+		assert.ok(
+			postResetDelay < 220,
+			`expected backoff reset back toward 80ms after healthyResetMs, got ~${postResetDelay}ms`
+		);
+	} finally {
+		await instance.shutdown('SIGTERM');
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('startup rollback stops spawned gateway and clears bridgeState when handler import or HTTP listen fails', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-rollback-'));
+	const makeRunningGateway = (pidFile: string) =>
+		writeFakeGatewayScript(
+			tmpDir,
+			path.basename(pidFile) + '-gw.mjs',
+			`
+import fs from 'node:fs';
+import http from 'node:http';
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+const adminServer = http.createServer((_req, res) => {
+	res.statusCode = 200;
+	res.end('{}');
+});
+adminServer.listen(0, '127.0.0.1', () => {
+	const addr = adminServer.address();
+	const fd3 = fs.createWriteStream(null, { fd: 3 });
+	fd3.end(
+		JSON.stringify({
+			ready: true,
+			admin_url: 'http://127.0.0.1:' + addr.port,
+			listen_addr: '0.0.0.0:3001'
+		}) + '\\n'
+	);
+});
+process.on('SIGTERM', () => adminServer.close(() => process.exit(0)));
+process.stdin.resume();
+process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
+`
+		);
+
+	// Case 1: handler module import fails after gateway spawned.
+	const importPidFile = path.join(tmpDir, 'import-fail.pid');
+	const importBin = makeRunningGateway(importPidFile);
+	try {
+		await assert.rejects(() =>
+			startAuroraServer({
+				env: {
+					HOST: '127.0.0.1',
+					PORT: '0',
+					UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+					UPLINK_INFERENCE_KEY: 'inf-key',
+					CHALDEA_GATEWAY_BIN: importBin
+				},
+				handlerModulePath: path.join(tmpDir, 'does-not-exist-handler.mjs'),
+				registerSignalHandlers: false
+			})
+		);
+		const importPid = Number(fs.readFileSync(importPidFile, 'utf8'));
+		assert.throws(
+			() => process.kill(importPid, 0),
+			'gateway child must stop on handler load failure'
+		);
+		const afterImportFail = readGlobalBridge()?.getState();
+		assert.equal(afterImportFail?.mode, 'degraded');
+		assert.equal(afterImportFail?.adminUrl, null);
+		assert.equal(afterImportFail?.adminToken, null);
+
+		// Case 2: HTTP server listen fails (EADDRINUSE) after gateway spawned.
+		const blocker = http.createServer();
+		await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+		const busyPort = (blocker.address() as { port: number }).port;
+		const listenPidFile = path.join(tmpDir, 'listen-fail.pid');
+		const listenBin = makeRunningGateway(listenPidFile);
+
+		try {
+			await assert.rejects(
+				() =>
+					startAuroraServer({
+						env: {
+							HOST: '127.0.0.1',
+							PORT: String(busyPort),
+							UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+							UPLINK_INFERENCE_KEY: 'inf-key',
+							CHALDEA_GATEWAY_BIN: listenBin
+						},
+						handler: makeTestHandler(),
+						registerSignalHandlers: false
+					}),
+				/EADDRINUSE/
+			);
+			const listenPid = Number(fs.readFileSync(listenPidFile, 'utf8'));
+			assert.throws(() => process.kill(listenPid, 0), 'gateway child must stop on listen failure');
+			const afterListenFail = readGlobalBridge()?.getState();
+			assert.equal(afterListenFail?.mode, 'degraded');
+			assert.equal(afterListenFail?.adminUrl, null);
+			assert.equal(afterListenFail?.adminToken, null);
+		} finally {
+			await new Promise<void>((resolve) => blocker.close(() => resolve()));
+		}
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('shutdown synchronously clears bridgeState (mode, adminUrl, adminToken, listenAddr)', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-clear-bridge-'));
+	const bin = writeFakeGatewayScript(
+		tmpDir,
+		'clear-bridge-gw.mjs',
+		`
+import fs from 'node:fs';
+import http from 'node:http';
+const adminServer = http.createServer((_req, res) => {
+	res.statusCode = 200;
+	res.end('{}');
 });
 adminServer.listen(0, '127.0.0.1', () => {
 	const addr = adminServer.address();
@@ -597,25 +1118,109 @@ process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
 			CHALDEA_GATEWAY_BIN: bin
 		},
 		handler: makeTestHandler(),
-		backoffBaseMs: 50,
-		backoffMaxMs: 200,
 		registerSignalHandlers: false
 	});
 
 	try {
-		const bridge = readGlobalBridge()!;
-		await waitForCondition(
-			() => bridge.getState().mode === 'running' && bridge.getState().restartCount >= 1,
-			4_000,
-			15
-		);
-		const recovered = bridge.getState();
-		assert.equal(recovered.mode, 'running');
-		assert.equal(recovered.restartCount, 1);
-		assert.ok(recovered.adminUrl && recovered.adminUrl !== 'http://127.0.0.1:49999');
+		assert.equal(instance.bridge.getState().mode, 'running');
+		assert.ok(instance.bridge.getState().adminUrl);
+		assert.ok(instance.bridge.getState().adminToken);
+
+		const shutdownPromise = instance.shutdown('SIGTERM');
+		// Synchronously cleared before awaiting completion:
+		const duringShutdown = instance.bridge.getState();
+		assert.equal(duringShutdown.mode, 'standby');
+		assert.equal(duringShutdown.adminUrl, null);
+		assert.equal(duringShutdown.adminToken, null);
+		assert.equal(duringShutdown.listenAddr, null);
+
+		await shutdownPromise;
+		assert.equal(readGlobalBridge()?.getState().mode, 'standby');
+		assert.equal(readGlobalBridge()?.getState().adminToken, null);
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('parsePositiveSeconds, parsePort, LISTEN_FDS, IDLE_TIMEOUT, and buildGatewayChildEnv enforce strict validation', async () => {
+	assert.equal(parsePositiveSeconds('1'), 1);
+	assert.equal(parsePositiveSeconds('45'), 45);
+	for (const bad of [undefined, '', '   ', '0', '00', '05', '-1', '30s', '12.5', 'abc']) {
+		assert.equal(parsePositiveSeconds(bad), undefined, `expected undefined for '${bad}'`);
+	}
+
+	assert.equal(parsePort(undefined), 3000);
+	assert.equal(parsePort(''), 3000);
+	assert.equal(parsePort('0'), 0);
+	assert.equal(parsePort('3000'), 3000);
+	assert.equal(parsePort('65535'), 65535);
+	for (const bad of ['3000oops', '-1', '65536', '080', 'abc', '3000.0']) {
+		assert.throws(() => parsePort(bad), /Invalid PORT value/, `expected throw for PORT='${bad}'`);
+	}
+
+	// Data dir resolution priority: CHALDEA_GATEWAY_DATA_DIR > AURORA_DATA_DIR > cwd/.data
+	assert.equal(
+		resolveGatewayDataDir({
+			CHALDEA_GATEWAY_DATA_DIR: '/gw/data',
+			AURORA_DATA_DIR: '/aurora/data'
+		}),
+		'/gw/data'
+	);
+	assert.equal(resolveGatewayDataDir({ AURORA_DATA_DIR: '/aurora/data' }), '/aurora/data');
+	assert.equal(resolveGatewayDataDir({}), path.resolve(process.cwd(), '.data'));
+
+	// buildGatewayChildEnv allowlist check
+	const childEnv = buildGatewayChildEnv(
+		{
+			CHALDEA_GATEWAY_BIND: '127.0.0.1',
+			AURORA_SESSION_SECRET: 'secret',
+			AURORA_NUT_PASSWORD: 'secret'
+		},
+		'fresh-token'
+	);
+	assert.equal(childEnv.CHALDEA_GATEWAY_BIND, '127.0.0.1');
+	assert.equal(childEnv.CHALDEA_GATEWAY_ADMIN_TOKEN, 'fresh-token');
+	assert.equal(childEnv.AURORA_SESSION_SECRET, undefined);
+	assert.equal(childEnv.AURORA_NUT_PASSWORD, undefined);
+
+	// Malformed PORT rejects startup
+	await assert.rejects(
+		() =>
+			startAuroraServer({
+				env: { HOST: '127.0.0.1', PORT: '3000oops' },
+				handler: makeTestHandler(),
+				registerSignalHandlers: false
+			}),
+		/Invalid PORT value/
+	);
+
+	// LISTEN_FDS, IDLE_TIMEOUT, and invalid 0-second timeout knobs log warnings cleanly.
+	const warnings: string[] = [];
+	const instance = await startAuroraServer({
+		env: {
+			HOST: '127.0.0.1',
+			PORT: '0',
+			LISTEN_FDS: '1',
+			IDLE_TIMEOUT: '60',
+			SHUTDOWN_TIMEOUT: '0',
+			KEEP_ALIVE_TIMEOUT: '0'
+		},
+		handler: makeTestHandler(),
+		registerSignalHandlers: false,
+		logger: {
+			log: () => {},
+			warn: (msg: string) => warnings.push(msg),
+			error: () => {}
+		}
+	});
+	try {
+		assert.ok(warnings.some((w) => w.includes('LISTEN_FDS')));
+		assert.ok(warnings.some((w) => w.includes('IDLE_TIMEOUT')));
+		assert.ok(warnings.some((w) => w.includes('SHUTDOWN_TIMEOUT')));
+		assert.ok(warnings.some((w) => w.includes('KEEP_ALIVE_TIMEOUT')));
+		assert.ok(instance.server.keepAliveTimeout > 0, 'invalid KEEP_ALIVE_TIMEOUT=0 must be ignored');
 	} finally {
 		await instance.shutdown('SIGTERM');
-		fs.rmSync(tmpDir, { recursive: true, force: true });
 	}
 });
 

@@ -65,18 +65,122 @@ interface ReadyPayload {
 }
 
 const MAX_READY_LINE_BYTES = 64 * 1024;
+const DEFAULT_GATEWAY_SHUTDOWN_GRACE_SECS = 25;
+const MIN_GATEWAY_SHUTDOWN_GRACE_SECS = 1;
+const MAX_GATEWAY_SHUTDOWN_GRACE_SECS = 300;
+const GATEWAY_SHUTDOWN_KILL_BUFFER_SECS = 3;
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+const GATEWAY_ALLOWED_ENV_KEYS = new Set([
+	'AURORA_DATA_DIR',
+	'AURORA_INFERENCE_BIND',
+	'AURORA_INFERENCE_PORT',
+	'AURORA_GATEWAY_BIN',
+	'AURORA_METRICS_TOKEN',
+	'AURORA_GATEWAY_MODEL_PREFIX',
+	'AURORA_GATEWAY_MAX_BODY_BYTES',
+	'AURORA_GATEWAY_REQUEST_RETENTION_DAYS',
+	'UPLINK_INFERENCE_URL',
+	'UPLINK_INFERENCE_KEY',
+	'UPLINK_API_KEY',
+	'NODE_EXTRA_CA_CERTS',
+	'SSL_CERT_FILE',
+	'SSL_CERT_DIR',
+	'RUST_LOG',
+	'RUST_BACKTRACE',
+	'PATH',
+	'HOME',
+	'USER',
+	'TMPDIR',
+	'TZ',
+	'LANG',
+	'LC_ALL',
+	'XDG_RUNTIME_DIR'
+]);
 
 function isTruthyEnv(value: string | undefined): boolean {
 	const v = (value ?? '').trim().toLowerCase();
 	return v === '1' || v === 'true' || v === 'yes';
 }
 
-function parsePositiveSeconds(value: string | undefined): number | undefined {
+export function parsePositiveSeconds(value: string | undefined): number | undefined {
 	const trimmed = value?.trim();
-	if (!trimmed || !/^\d+$/.test(trimmed)) return undefined;
+	if (!trimmed || !/^[1-9]\d*$/.test(trimmed)) return undefined;
 	const parsed = Number.parseInt(trimmed, 10);
-	return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+	return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
+}
+
+function parseOptionalPositiveSeconds(
+	name: string,
+	value: string | undefined,
+	logger: Pick<Console, 'warn'>
+): number | undefined {
+	const trimmed = value?.trim();
+	if (!trimmed) return undefined;
+	const parsed = parsePositiveSeconds(trimmed);
+	if (parsed === undefined) {
+		logger.warn(`[aurora] ignoring invalid ${name}="${value}" (expected positive integer seconds)`);
+	}
+	return parsed;
+}
+
+export function parsePort(value: string | undefined, fallback = 3000): number {
+	const trimmed = value?.trim();
+	if (!trimmed) return fallback;
+	if (!/^(?:0|[1-9]\d*)$/.test(trimmed)) {
+		throw new Error(`Invalid PORT value "${value}" (expected integer 0..65535)`);
+	}
+	const parsed = Number.parseInt(trimmed, 10);
+	if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+		throw new Error(`Invalid PORT value "${value}" (expected integer 0..65535)`);
+	}
+	return parsed;
+}
+
+export function resolveGatewayDataDir(env: NodeJS.ProcessEnv): string {
+	return (
+		env.CHALDEA_GATEWAY_DATA_DIR?.trim() ||
+		env.AURORA_DATA_DIR?.trim() ||
+		path.resolve(process.cwd(), '.data')
+	);
+}
+
+export function resolveGatewayShutdownTimeoutMs(
+	env: NodeJS.ProcessEnv,
+	logger?: Pick<Console, 'warn'>
+): number {
+	const raw = env.CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS?.trim();
+	let graceSecs = DEFAULT_GATEWAY_SHUTDOWN_GRACE_SECS;
+	if (raw) {
+		const parsed = parsePositiveSeconds(raw);
+		if (parsed === undefined) {
+			logger?.warn(
+				`[aurora] ignoring invalid CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS="${env.CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS}" (expected positive integer seconds); using default ${DEFAULT_GATEWAY_SHUTDOWN_GRACE_SECS}s`
+			);
+		} else {
+			graceSecs = Math.min(
+				MAX_GATEWAY_SHUTDOWN_GRACE_SECS,
+				Math.max(MIN_GATEWAY_SHUTDOWN_GRACE_SECS, parsed)
+			);
+		}
+	}
+	return (graceSecs + GATEWAY_SHUTDOWN_KILL_BUFFER_SECS) * 1000;
+}
+
+export function buildGatewayChildEnv(
+	env: NodeJS.ProcessEnv,
+	adminToken: string
+): NodeJS.ProcessEnv {
+	const childEnv: NodeJS.ProcessEnv = {};
+	for (const [key, value] of Object.entries(env)) {
+		if (value === undefined) continue;
+		if (key.startsWith('CHALDEA_GATEWAY_') || GATEWAY_ALLOWED_ENV_KEYS.has(key)) {
+			childEnv[key] = value;
+		}
+	}
+	childEnv.CHALDEA_GATEWAY_DATA_DIR = resolveGatewayDataDir(env);
+	childEnv.CHALDEA_GATEWAY_ADMIN_TOKEN = adminToken;
+	return childEnv;
 }
 
 function isExecutableFile(filePath: string): boolean {
@@ -89,7 +193,8 @@ function isExecutableFile(filePath: string): boolean {
 }
 
 export function resolveGatewayBin(env: NodeJS.ProcessEnv, explicitBin?: string): string {
-	const direct = explicitBin?.trim() || env.CHALDEA_GATEWAY_BIN?.trim();
+	const direct =
+		explicitBin?.trim() || env.CHALDEA_GATEWAY_BIN?.trim() || env.AURORA_GATEWAY_BIN?.trim();
 	if (direct) return direct;
 
 	const pathEnv = env.PATH ?? '';
@@ -159,10 +264,12 @@ function terminateChild(child: ChildProcess, graceMs = 2_000): Promise<void> {
 		}
 		let settled = false;
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
+		let reapTimer: ReturnType<typeof setTimeout> | undefined;
 		const finish = () => {
 			if (settled) return;
 			settled = true;
 			if (killTimer) clearTimeout(killTimer);
+			if (reapTimer) clearTimeout(reapTimer);
 			child.off('exit', finish);
 			child.off('error', finish);
 			resolve();
@@ -188,8 +295,12 @@ function terminateChild(child: ChildProcess, graceMs = 2_000): Promise<void> {
 				try {
 					child.kill('SIGKILL');
 				} catch {
-					// Ignore already-exited child.
+					finish();
+					return;
 				}
+				reapTimer = setTimeout(finish, 500);
+				reapTimer.unref?.();
+				return;
 			}
 			finish();
 		}, graceMs);
@@ -205,10 +316,7 @@ function spawnGatewayOnce(
 ): Promise<{ child: ChildProcess; ready: ReadyPayload; adminToken: string }> {
 	return new Promise((resolve, reject) => {
 		const adminToken = crypto.randomBytes(32).toString('base64url');
-		const childEnv: NodeJS.ProcessEnv = {
-			...env,
-			CHALDEA_GATEWAY_ADMIN_TOKEN: adminToken
-		};
+		const childEnv = buildGatewayChildEnv(env, adminToken);
 
 		const child = spawn(bin, ['serve', '--ready-fd', '3', '--lifecycle-stdin'], {
 			shell: false,
@@ -230,13 +338,17 @@ function spawnGatewayOnce(
 		let settled = false;
 		let buffered = '';
 		let bufferedBytes = 0;
+		let exited = false;
+		let exitCode: number | null = null;
+		let exitSignal: NodeJS.Signals | null = null;
 
 		const cleanupListeners = () => {
 			clearTimeout(timer);
 			readyStream.off('data', onData);
 			readyStream.off('end', onEnd);
 			readyStream.off('error', onStreamError);
-			child.off('exit', onExitBeforeReady);
+			child.off('exit', onChildExit);
+			child.off('close', onChildClose);
 			child.off('error', onSpawnError);
 		};
 
@@ -276,7 +388,16 @@ function spawnGatewayOnce(
 			}
 		};
 
-		const onEnd = () => {
+		const formatExitDetail = (
+			code: number | null = exitCode ?? child.exitCode,
+			signal: NodeJS.Signals | null = exitSignal ?? child.signalCode
+		): string | null => {
+			if (signal !== null) return `signal ${signal}`;
+			if (code !== null) return `code ${code}`;
+			return exited ? 'code unknown' : null;
+		};
+
+		const finalizeEof = (code?: number | null, signal?: NodeJS.Signals | null) => {
 			const trimmed = buffered.trim();
 			if (trimmed.length > 0) {
 				try {
@@ -288,22 +409,41 @@ function spawnGatewayOnce(
 					return;
 				}
 			}
-			const exitDetail =
-				child.signalCode !== null
-					? ` (signal ${child.signalCode})`
-					: child.exitCode !== null
-						? ` (exit code ${child.exitCode})`
-						: '';
-			fail(new Error(`chaldea-gateway closed fd 3 before signaling ready${exitDetail}`));
+			const detail = formatExitDetail(
+				code !== undefined ? code : (exitCode ?? child.exitCode),
+				signal !== undefined ? signal : (exitSignal ?? child.signalCode)
+			);
+			if (detail !== null) {
+				fail(new Error(`chaldea-gateway exited before signaling ready (${detail})`));
+			} else {
+				fail(new Error('chaldea-gateway closed fd 3 before signaling ready'));
+			}
+		};
+
+		const onEnd = () => {
+			finalizeEof();
 		};
 
 		const onStreamError = (err: Error) => {
 			fail(new Error(`chaldea-gateway readiness pipe error: ${err.message}`));
 		};
 
-		const onExitBeforeReady = (code: number | null, signal: NodeJS.Signals | null) => {
-			const detail = signal ? `signal ${signal}` : `code ${code ?? 'unknown'}`;
-			fail(new Error(`chaldea-gateway exited before signaling ready (${detail})`));
+		// Node emits 'exit' before stdio pipes are guaranteed drained; record exit metadata
+		// only to enrich the error if fd 3 ends without a valid ready payload.
+		const onChildExit = (code: number | null, signal: NodeJS.Signals | null) => {
+			exited = true;
+			exitCode = code;
+			exitSignal = signal;
+		};
+
+		// Safety fallback: 'close' fires only after all child stdio pipes have closed.
+		const onChildClose = (code: number | null, signal: NodeJS.Signals | null) => {
+			if (!exited) {
+				exited = true;
+				exitCode = code;
+				exitSignal = signal;
+			}
+			finalizeEof(code, signal);
 		};
 
 		const onSpawnError = (err: Error) => {
@@ -318,7 +458,8 @@ function spawnGatewayOnce(
 		readyStream.on('data', onData);
 		readyStream.on('end', onEnd);
 		readyStream.on('error', onStreamError);
-		child.once('exit', onExitBeforeReady);
+		child.once('exit', onChildExit);
+		child.once('close', onChildClose);
 		child.once('error', onSpawnError);
 	});
 }
@@ -343,16 +484,30 @@ export async function startAuroraServer(
 	const backoffBaseMs = options.backoffBaseMs ?? 1_000;
 	const backoffMaxMs = options.backoffMaxMs ?? 30_000;
 	const healthyResetMs = options.healthyResetMs ?? 60_000;
-	const envShutdownSecs = parsePositiveSeconds(env.SHUTDOWN_TIMEOUT);
+	const envShutdownSecs = parseOptionalPositiveSeconds(
+		'SHUTDOWN_TIMEOUT',
+		env.SHUTDOWN_TIMEOUT,
+		logger
+	);
 	const shutdownTimeoutMs =
 		options.shutdownTimeoutMs ?? (envShutdownSecs !== undefined ? envShutdownSecs * 1000 : 30_000);
-	const gatewayShutdownTimeoutMs = options.gatewayShutdownTimeoutMs ?? 28_000;
+	const gatewayShutdownTimeoutMs =
+		options.gatewayShutdownTimeoutMs ?? resolveGatewayShutdownTimeoutMs(env, logger);
+
+	if (env.LISTEN_FDS?.trim()) {
+		logger.warn(
+			'[aurora] LISTEN_FDS is set, but Aurora server.ts does not support systemd socket activation; ignoring LISTEN_FDS'
+		);
+	}
+	if (env.IDLE_TIMEOUT?.trim()) {
+		logger.warn(
+			'[aurora] IDLE_TIMEOUT is set, but Aurora server.ts does not support idle shutdown timeout; ignoring IDLE_TIMEOUT'
+		);
+	}
 
 	const socketPath = options.socketPath ?? (env.SOCKET_PATH?.trim() || false);
 	const host = options.host ?? (env.HOST?.trim() || '0.0.0.0');
-	const parsedEnvPort = env.PORT !== undefined ? Number.parseInt(env.PORT, 10) : 3000;
-	const requestedPort =
-		options.port ?? (socketPath ? 0 : Number.isFinite(parsedEnvPort) ? parsedEnvPort : 3000);
+	const requestedPort = options.port ?? (socketPath ? 0 : parsePort(env.PORT, 3000));
 
 	const mockMode = isTruthyEnv(env.AURORA_MOCK);
 	const externalAdminUrl = env.CHALDEA_GATEWAY_ADMIN_URL?.trim() || '';
@@ -383,6 +538,14 @@ export async function startAuroraServer(
 	let childGeneration = 0;
 	let shuttingDown = false;
 	let shutdownPromise: Promise<void> | null = null;
+
+	const resetBridgeState = (mode: 'standby' | 'degraded', lastError: string | null) => {
+		bridgeState.mode = mode;
+		bridgeState.adminUrl = null;
+		bridgeState.adminToken = null;
+		bridgeState.listenAddr = null;
+		bridgeState.lastError = lastError;
+	};
 
 	const clearSupervisionTimers = () => {
 		if (respawnTimer) {
@@ -423,11 +586,7 @@ export async function startAuroraServer(
 
 			const detail = signal ? `signal ${signal}` : `exit code ${code ?? 'unknown'}`;
 			const errorMsg = `chaldea-gateway exited unexpectedly (${detail})`;
-			bridgeState.mode = 'degraded';
-			bridgeState.adminUrl = null;
-			bridgeState.adminToken = null;
-			bridgeState.listenAddr = null;
-			bridgeState.lastError = errorMsg;
+			resetBridgeState('degraded', errorMsg);
 			logger.warn(`[aurora] ${errorMsg}; scheduling respawn`);
 			scheduleRespawn();
 		};
@@ -493,11 +652,7 @@ export async function startAuroraServer(
 					}
 					if (shuttingDown) return;
 					const message = err instanceof Error ? err.message : String(err);
-					bridgeState.mode = 'degraded';
-					bridgeState.adminUrl = null;
-					bridgeState.adminToken = null;
-					bridgeState.listenAddr = null;
-					bridgeState.lastError = message;
+					resetBridgeState('degraded', message);
 					logger.warn(`[aurora] chaldea-gateway respawn failed: ${message}`);
 					scheduleRespawn();
 				});
@@ -541,16 +696,25 @@ export async function startAuroraServer(
 	} catch (err) {
 		shuttingDown = true;
 		clearSupervisionTimers();
+		resetBridgeState('degraded', err instanceof Error ? err.message : String(err));
 		await stopAllGatewayChildren(2_000);
 		throw err;
 	}
 
 	const httpServer = http.createServer();
-	const keepAliveSeconds = parsePositiveSeconds(env.KEEP_ALIVE_TIMEOUT);
+	const keepAliveSeconds = parseOptionalPositiveSeconds(
+		'KEEP_ALIVE_TIMEOUT',
+		env.KEEP_ALIVE_TIMEOUT,
+		logger
+	);
 	if (keepAliveSeconds !== undefined) {
 		httpServer.keepAliveTimeout = keepAliveSeconds * 1000;
 	}
-	const headersSeconds = parsePositiveSeconds(env.HEADERS_TIMEOUT);
+	const headersSeconds = parseOptionalPositiveSeconds(
+		'HEADERS_TIMEOUT',
+		env.HEADERS_TIMEOUT,
+		logger
+	);
 	if (headersSeconds !== undefined) {
 		httpServer.headersTimeout = headersSeconds * 1000;
 	} else {
@@ -604,6 +768,7 @@ export async function startAuroraServer(
 	} catch (err) {
 		shuttingDown = true;
 		clearSupervisionTimers();
+		resetBridgeState('degraded', err instanceof Error ? err.message : String(err));
 		await stopAllGatewayChildren(2_000);
 		throw err;
 	}
@@ -629,6 +794,7 @@ export async function startAuroraServer(
 		shuttingDown = true;
 		httpDraining = true;
 		clearSupervisionTimers();
+		resetBridgeState('standby', null);
 		if (options.registerSignalHandlers) {
 			process.off('SIGTERM', onSigTerm);
 			process.off('SIGINT', onSigInt);

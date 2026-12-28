@@ -6,6 +6,7 @@ services:
     image: chaldea-aurora:latest
     container_name: chaldea-aurora
     restart: unless-stopped
+    stop_grace_period: 40s
     ports:
       # Set AURORA_BIND=127.0.0.1 in .env when running behind a local reverse proxy
       # so clients cannot bypass the proxy and forge ADDRESS_HEADER.
@@ -42,6 +43,9 @@ services:
       CHALDEA_GATEWAY_METRICS_TOKEN: "${CHALDEA_GATEWAY_METRICS_TOKEN:-}"
       CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS: "${CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS:-30}"
       CHALDEA_GATEWAY_MAX_BODY_BYTES: "${CHALDEA_GATEWAY_MAX_BODY_BYTES:-33554432}"
+      CHALDEA_GATEWAY_CA_CERT: "${CHALDEA_GATEWAY_CA_CERT:-}"
+      CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: "${CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS:-25}"
+      SHUTDOWN_TIMEOUT: "${SHUTDOWN_TIMEOUT:-30}"
       # Optional: Aurora server-side NUT UPS connection for offline status, Wake Fleet, and Graceful Power-Cycle
       AURORA_NUT_HOST: "${AURORA_NUT_HOST:-}"
       AURORA_NUT_PORT: "${AURORA_NUT_PORT:-3493}"

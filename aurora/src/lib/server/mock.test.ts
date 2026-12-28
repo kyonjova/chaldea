@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { RequestEvent } from '@sveltejs/kit';
+import { dispatchInferenceRoute } from './gateway.ts';
 import { handleMockApi, resetMockForTests, setMockCrashForTests } from './mock.ts';
 import { applyGatewayHooksUpdate } from './mock-settings.ts';
 import auroraPackage from '../../../package.json' with { type: 'json' };
@@ -1460,65 +1461,80 @@ test('mock POST /api/catalog/cores/describe validates core and returns reasoning
 	assert.ok(nonReasoningBody.speech && typeof nonReasoningBody.speech === 'object');
 });
 
-test('mock /api/inference/* simulates virtual keys, filtered requests pagination, and usage rollups', async () => {
-	const statusRes = await handleMockApi(fakeEvent('GET', 'inference/status'), 'inference/status');
-	assert.equal(statusRes.status, 200);
-	const status = (await statusRes.json()) as {
-		state: string;
-		active_keys: number;
-		total_keys: number;
-	};
-	assert.equal(status.state, 'running');
-	assert.ok(status.total_keys >= 3);
+test('mock /api/inference/* via dispatchInferenceRoute simulates virtual keys, filtered requests pagination, and usage rollups', async () => {
+	const origMock = process.env.AURORA_MOCK;
+	try {
+		process.env.AURORA_MOCK = '1';
 
-	const createdRes = await handleMockApi(
-		fakeEvent('POST', 'inference/keys', { name: 'mock-suite-key', notes: 'integration test' }),
-		'inference/keys'
-	);
-	assert.equal(createdRes.status, 201);
-	const created = (await createdRes.json()) as {
-		key: { id: string; name: string; enabled: boolean; revoked_at_ms: number | null };
-		secret: string;
-	};
-	assert.equal(created.key.name, 'mock-suite-key');
-	assert.ok(created.secret.startsWith('sk-chaldea-vk_'));
+		// handleMockApi itself does not dispatch inference/* routes (proxyToUplink rejects them before mock).
+		const unreachableMockRes = await handleMockApi(
+			fakeEvent('GET', 'inference/status'),
+			'inference/status'
+		);
+		assert.equal(unreachableMockRes.status, 501);
 
-	const rotatedRes = await handleMockApi(
-		fakeEvent('POST', `inference/keys/${created.key.id}/rotate`, {}),
-		`inference/keys/${created.key.id}/rotate`
-	);
-	assert.equal(rotatedRes.status, 200);
-	const rotated = (await rotatedRes.json()) as { secret: string };
-	assert.notEqual(rotated.secret, created.secret);
+		const statusRes = await dispatchInferenceRoute(fakeEvent('GET', 'inference/status'), 'status');
+		assert.equal(statusRes.status, 200);
+		const status = (await statusRes.json()) as {
+			state: string;
+			active_keys: number;
+			total_keys: number;
+		};
+		assert.equal(status.state, 'running');
+		assert.ok(status.total_keys >= 3);
 
-	const revokedRes = await handleMockApi(
-		fakeEvent('DELETE', `inference/keys/${created.key.id}`),
-		`inference/keys/${created.key.id}`
-	);
-	assert.equal(revokedRes.status, 200);
+		const createdRes = await dispatchInferenceRoute(
+			fakeEvent('POST', 'inference/keys', { name: 'mock-suite-key', notes: 'integration test' }),
+			'keys'
+		);
+		assert.equal(createdRes.status, 201);
+		const created = (await createdRes.json()) as {
+			key: { id: string; name: string; enabled: boolean; revoked_at_ms: number | null };
+			secret: string;
+		};
+		assert.equal(created.key.name, 'mock-suite-key');
+		assert.ok(created.secret.startsWith('sk-chaldea-vk_'));
 
-	const reqsRes = await handleMockApi(
-		fakeEvent('GET', 'inference/requests?limit=2&protocol=continuations'),
-		'inference/requests'
-	);
-	assert.equal(reqsRes.status, 200);
-	const reqs = (await reqsRes.json()) as {
-		requests: Array<{ protocol: string; cached_tokens: number | null }>;
-		next_cursor: string | null;
-	};
-	assert.equal(reqs.requests.length, 2);
-	assert.ok(reqs.requests.every((r) => r.protocol === 'continuations'));
-	assert.ok(reqs.next_cursor !== null);
+		const rotatedRes = await dispatchInferenceRoute(
+			fakeEvent('POST', `inference/keys/${created.key.id}/rotate`, {}),
+			`keys/${created.key.id}/rotate`
+		);
+		assert.equal(rotatedRes.status, 200);
+		const rotated = (await rotatedRes.json()) as { secret: string };
+		assert.notEqual(rotated.secret, created.secret);
 
-	const usageRes = await handleMockApi(fakeEvent('GET', 'inference/usage'), 'inference/usage');
-	assert.equal(usageRes.status, 200);
-	const usage = (await usageRes.json()) as {
-		totals: { requests: number; cached_tokens: number };
-		top_keys: Array<{ key_id: string; key_name: string | null; key_prefix: string | null }>;
-	};
-	assert.ok(usage.totals.requests > 0);
-	assert.ok(usage.totals.cached_tokens > 0);
-	assert.ok(usage.top_keys.every((k) => k.key_name !== null && k.key_prefix !== null));
+		const revokedRes = await dispatchInferenceRoute(
+			fakeEvent('DELETE', `inference/keys/${created.key.id}`),
+			`keys/${created.key.id}`
+		);
+		assert.equal(revokedRes.status, 200);
+
+		const reqsRes = await dispatchInferenceRoute(
+			fakeEvent('GET', 'inference/requests?limit=2&protocol=continuations'),
+			'requests'
+		);
+		assert.equal(reqsRes.status, 200);
+		const reqs = (await reqsRes.json()) as {
+			requests: Array<{ protocol: string; cached_tokens: number | null }>;
+			next_cursor: string | null;
+		};
+		assert.equal(reqs.requests.length, 2);
+		assert.ok(reqs.requests.every((r) => r.protocol === 'continuations'));
+		assert.ok(reqs.next_cursor !== null);
+
+		const usageRes = await dispatchInferenceRoute(fakeEvent('GET', 'inference/usage'), 'usage');
+		assert.equal(usageRes.status, 200);
+		const usage = (await usageRes.json()) as {
+			totals: { requests: number; cached_tokens: number };
+			top_keys: Array<{ key_id: string; key_name: string | null; key_prefix: string | null }>;
+		};
+		assert.ok(usage.totals.requests > 0);
+		assert.ok(usage.totals.cached_tokens > 0);
+		assert.ok(usage.top_keys.every((k) => k.key_name !== null && k.key_prefix !== null));
+	} finally {
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+	}
 });
 
 test('mock /api/cluster and /api/metrics include Orbit NodeAgentInfo on reachable nodes', async () => {

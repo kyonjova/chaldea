@@ -2138,6 +2138,8 @@ export interface GatewayUsageByKey {
 export interface GatewayUsageSummary {
 	from_ms: number;
 	to_ms: number;
+	effective_from_ms?: number;
+	effective_to_ms?: number;
 	totals: GatewayUsageTotals;
 	buckets: GatewayUsageBucket[];
 	top_models: GatewayUsageByModel[];

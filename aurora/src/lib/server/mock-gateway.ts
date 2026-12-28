@@ -699,10 +699,14 @@ class MockGateway {
 		const keysMap = new Map<string, GatewayUsageByKey>();
 
 		const fromBucketMs = Math.floor(fromMs / HOUR_MS) * HOUR_MS;
+		const lastBucketMs =
+			toMs > fromMs && toMs % HOUR_MS === 0 ? toMs - HOUR_MS : Math.floor(toMs / HOUR_MS) * HOUR_MS;
+		const effectiveFromMs = fromBucketMs;
+		const effectiveToMs = Math.max(fromBucketMs, lastBucketMs) + HOUR_MS;
 
 		for (const row of this.logs) {
 			const hourBucketMs = Math.floor(row.started_at_ms / HOUR_MS) * HOUR_MS;
-			if (hourBucketMs < fromBucketMs || hourBucketMs > toMs) continue;
+			if (hourBucketMs < fromBucketMs || hourBucketMs > lastBucketMs) continue;
 			if (keyId && row.key_id !== keyId) continue;
 			const rowModel = effectiveModel(row);
 			if (model && rowModel !== model) continue;
@@ -743,6 +747,8 @@ class MockGateway {
 		const summary: GatewayUsageSummary = {
 			from_ms: fromMs,
 			to_ms: toMs,
+			effective_from_ms: effectiveFromMs,
+			effective_to_ms: effectiveToMs,
 			totals,
 			buckets: [...bucketsMap.values()].sort((a, b) => a.hour_bucket_ms - b.hour_bucket_ms),
 			top_models: [...modelsMap.values()]
@@ -786,34 +792,50 @@ class MockGateway {
 			}
 		}
 
-		if (cleanPath === 'status' && method === 'GET') {
-			return jsonRes(this.getStatus(), 200);
-		}
-		if (cleanPath === 'keys' && method === 'GET') {
-			return jsonRes({ keys: this.listKeys() }, 200);
-		}
-		if (cleanPath === 'keys' && method === 'POST') {
-			return this.createKey(parsedBody);
-		}
-
-		const rotateMatch = /^keys\/([^/]+)\/rotate$/.exec(cleanPath);
-		if (rotateMatch && method === 'POST') {
-			return this.rotateKey(decodeURIComponent(rotateMatch[1]));
-		}
-
-		const keyMatch = /^keys\/([^/]+)$/.exec(cleanPath);
-		if (keyMatch && method === 'PATCH') {
-			return this.updateKey(decodeURIComponent(keyMatch[1]), parsedBody);
-		}
-		if (keyMatch && method === 'DELETE') {
-			return this.revokeKey(decodeURIComponent(keyMatch[1]));
-		}
-
-		if (cleanPath === 'requests' && method === 'GET') {
-			return this.queryRequests(event.url.searchParams);
-		}
-		if (cleanPath === 'usage' && method === 'GET') {
-			return this.queryUsage(event.url.searchParams);
+		const segments = cleanPath ? cleanPath.split('/') : [];
+		if (segments.length === 1) {
+			const [head] = segments;
+			if (head === 'status' && method === 'GET') {
+				return jsonRes(this.getStatus(), 200);
+			}
+			if (head === 'keys' && method === 'GET') {
+				return jsonRes({ keys: this.listKeys() }, 200);
+			}
+			if (head === 'keys' && method === 'POST') {
+				return this.createKey(parsedBody);
+			}
+			if (head === 'requests' && method === 'GET') {
+				return this.queryRequests(event.url.searchParams);
+			}
+			if (head === 'usage' && method === 'GET') {
+				return this.queryUsage(event.url.searchParams);
+			}
+		} else if (segments.length === 2 && segments[0] === 'keys') {
+			let keyId: string;
+			try {
+				keyId = decodeURIComponent(segments[1]);
+			} catch {
+				return jsonRes({ error: 'Invalid virtual key ID' }, 400);
+			}
+			if (method === 'PATCH') {
+				return this.updateKey(keyId, parsedBody);
+			}
+			if (method === 'DELETE') {
+				return this.revokeKey(keyId);
+			}
+		} else if (
+			segments.length === 3 &&
+			segments[0] === 'keys' &&
+			segments[2] === 'rotate' &&
+			method === 'POST'
+		) {
+			let keyId: string;
+			try {
+				keyId = decodeURIComponent(segments[1]);
+			} catch {
+				return jsonRes({ error: 'Invalid virtual key ID' }, 400);
+			}
+			return this.rotateKey(keyId);
 		}
 
 		return jsonRes({ error: 'Unknown inference API route' }, 404);
