@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink usage:
-[uplink/README.md](uplink/README.md). Updated 2026-12-26.
+[uplink/README.md](uplink/README.md). Updated 2026-12-28.
 
 ## State
 
@@ -338,7 +338,8 @@ database or key store), paired with advisory placement previews and HyperFlare
 ### v1.6.0
 
 Harden the Aurora gateway with per-key governance, opt-in content capture,
-catalog overrides, and Prometheus observability while evaluating hardware-proven
+catalog overrides, and Prometheus observability while integrating the
+machine-readable Hyperflare Core Catalogue and evaluating hardware-proven
 multi-model Spark coexistence and prepared core rebuilds.
 
 - [ ] **Per-key governance, allowlists, and quotas** (`gateway/`,
@@ -368,9 +369,10 @@ multi-model Spark coexistence and prepared core rebuilds.
       `aurora/src/routes/models/`, `aurora/src/routes/api/inference/model-overrides/`):
       merge model metadata in strict precedence (`manual override` ->
       `observed/remembered` from Uplink `/v1/models` and `state/group-models.json`
-      with `core` persisted since `v1.4.0` -> `recipe-inferred` -> `unknown`,
-      never inventing context limits) and add override editing with provenance
-      indicators on the Models page.
+      with `core` persisted since `v1.4.0` -> `catalogue` from Hyperflare Core
+      Catalogue -> `recipe-inferred` -> `unknown`, never inventing context
+      limits) and add override editing with provenance indicators on the Models
+      page.
 - [ ] **Pi and DeepSeek Harness (`dsh`) client extensions** (`extensions/pi/`,
       `extensions/dsh/`, `gateway/`, `docs/guides/`): ship lightweight Chaldea
       provider/extension packages for **Pi** and **DeepSeek Harness (`dsh`)**
@@ -395,6 +397,32 @@ multi-model Spark coexistence and prepared core rebuilds.
       `/mcp` with per-key tool allowlists and audit logging, or a narrow
       admin-authorized Chaldea operations MCP server, to measure protocol,
       session, and SSRF scope before committing MCP to a release.
+- [ ] **Hyperflare Core Catalogue integration** (`uplink/src/catalog/`,
+      `uplink/src/config.rs`, `uplink/src/settings.rs`, `gateway/`,
+      `aurora/src/routes/catalog/`, `aurora/src/lib/components/catalog/`):
+      ingest the machine-readable `hyperflare-core-catalogue` `/catalogue.json`
+      index under `[catalog.catalogue]` (HTTPS with conditional `ETag` +
+      `0600` offline disk cache, `16 MiB` response cap, SSRF guards, and
+      config-file-only `local_path` for air-gapped clusters; non-HF hosts marked
+      `downloadable: false` and zero shell scraping from catalogue prose).
+      Expose `GET /api/catalog/catalogue` (`Read`) evaluating every core against
+      live cluster GPU die (`gb10`/`gb10b` equivalence), TP/CX-7 fabric
+      placement, advisory `staticVramBytes`/`packageBytes` memory and NVMe disk
+      fit (marking absent manifest footprints `unknown_memory`), `protected_groups`
+      conflicts, and Orbit local cache/saved-group state; `POST /api/catalog/catalogue/plan`
+      (`Read`) producing a validated `DownloadRequest` + `OrbitRunSpec` (plus
+      optional single-host `flare plan` preview); and `POST /api/catalog/catalogue/stage`
+      (`Control`) delegating to the existing single-flight download slot while
+      reusing `POST /api/groups/launch` (`Admin`) so inference traffic on
+      `:7979`/`:3001` never auto-provisions untrusted weights. Add a de-boxed
+      Aurora **Core Catalogue** view with specialist type tabs
+      (`All | LLM | OCR | Diffusion | TTS`), compatibility/quant/capability
+      filters, and a **Plan & Deploy** modal handing off to Downloads and Models
+      Command Builder; propagate matched catalogue metadata into Gateway's
+      model-metadata provenance chain so dormant specialists advertise task
+      type, capabilities, context window, and static footprint to agents, Pi/
+      `dsh` extensions, and future MCP clients; and optionally expose
+      `/recommendations.json` + a zero-auth Benchmarks metrics-export payload.
 - [ ] **Prepared core rebuild (`ignition rebuild`, Flare `v0.7.10` / `#1278`)**
       (`uplink/src/catalog/`, `aurora/src/lib/components/catalog/CoresTab.svelte`):
       expose a single-host **Rebuild Core** action for signed payload cores
