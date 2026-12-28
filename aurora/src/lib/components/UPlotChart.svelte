@@ -234,12 +234,14 @@
 </script>
 
 <div class="cockpit-card p-3.5 sm:p-4">
-	<div class="mb-2 flex items-baseline justify-between gap-2">
-		<h3 class="text-xs font-bold tracking-wider uppercase" style="color: var(--c-subtext)">
+	<div class="mb-2 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+		<h3 class="shrink-0 text-xs font-bold tracking-wider uppercase" style="color: var(--c-subtext)">
 			{title}
 		</h3>
 		{#if subtitle}
-			<span class="font-mono text-[11px]" style="color: var(--c-muted)">{subtitle}</span>
+			<span class="min-w-0 truncate font-mono text-[11px]" style="color: var(--c-muted)" title={subtitle}>
+				{subtitle}
+			</span>
 		{/if}
 	</div>
 	<div class="relative w-full">

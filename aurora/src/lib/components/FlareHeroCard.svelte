@@ -155,7 +155,7 @@
 
 <section class="cockpit-card p-4 sm:p-5">
 	<!-- Header -->
-	<div class="flex flex-wrap items-start justify-between gap-3">
+	<div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
 		<div class="min-w-0 flex-1 space-y-1">
 			<div class="flex flex-wrap items-center gap-2">
 				<span class="text-xs font-bold tracking-wider uppercase" style="color: var(--c-accent)">
@@ -183,7 +183,11 @@
 				{/if}
 			</div>
 
-			<h2 class="truncate text-base font-bold sm:text-lg" style="color: var(--c-text)">
+			<h2
+				class="break-words text-base font-bold sm:truncate sm:text-lg"
+				style="color: var(--c-text)"
+				title={group ? group.model || activeName || undefined : undefined}
+			>
 				{#if group}
 					{group.model || activeName}
 					{#if activeName && group.model && group.model !== activeName}
@@ -276,7 +280,7 @@
 		</div>
 
 		<!-- Multi-group selector + quick actions -->
-		<div class="flex flex-wrap items-center gap-1">
+		<div class="flex shrink-0 flex-wrap items-center gap-1">
 			{#if liveGroupNames.length > 1}
 				<div
 					class="mr-1.5 flex items-center gap-0.5 border-b"

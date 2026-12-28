@@ -214,9 +214,9 @@
 			>
 				<div class="flex min-h-14 items-center justify-between gap-2 px-3 sm:px-5">
 					<!-- Mobile Brand -->
-					<div class="flex min-w-0 items-center gap-2 md:hidden">
+					<div class="flex shrink-0 items-center gap-1.5 md:hidden">
 						<span class="text-base" style="color: var(--c-accent)">✦</span>
-						<span class="truncate text-sm font-bold tracking-wide uppercase">Chaldea</span>
+						<span class="text-sm font-bold tracking-wide uppercase">Chaldea</span>
 						{#if data.mockMode}
 							<span
 								class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
@@ -228,8 +228,8 @@
 					</div>
 
 					<!-- Live Telemetry Pill -->
-					<div class="flex min-w-0 items-center gap-2">
-						<div class="cockpit-pill flex min-w-0 items-center gap-2 px-3 py-1 text-xs">
+					<div class="flex min-w-0 flex-1 items-center gap-2 md:flex-none">
+						<div class="cockpit-pill flex min-w-0 max-w-full items-center gap-2 px-2.5 py-1 text-xs sm:px-3">
 							<span
 								class="h-2 w-2 shrink-0 rounded-full {cluster.reconnecting ? 'animate-pulse' : ''}"
 								style="background: {cluster.connected ? 'var(--c-ok)' : 'var(--c-crimson)'}"

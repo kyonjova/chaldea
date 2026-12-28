@@ -342,6 +342,15 @@ async function main() {
 			await mobilePage.goto(`${baseUrl}${route}`, { waitUntil: 'networkidle' });
 			await mobilePage.getByRole('navigation', { name: 'Primary navigation' }).waitFor();
 			await assertNoHorizontalOverflow(mobilePage, `mobile 390x844 ${route}`);
+			if (route === '/') {
+				const heroTitle = mobilePage.locator('section.cockpit-card h2').first();
+				await heroTitle.waitFor({ state: 'visible' });
+				const box = await heroTitle.boundingBox();
+				assert.ok(
+					box && box.width >= 250,
+					`mobile FlareHeroCard title should stack full-width instead of squeezing beside action buttons (got ${box?.width ?? 0}px)`
+				);
+			}
 		}
 
 		// Open mobile "More" drawer and verify /gateway + version/CHANGELOG footer links.
