@@ -68,6 +68,7 @@
 
 	onMount(() => {
 		cluster.initTheme();
+		cluster.initLogsPrefs();
 	});
 
 	$effect(() => {

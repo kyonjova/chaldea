@@ -227,6 +227,64 @@ async function main() {
 		0,
 		'cleared group logs must not reappear after reconnect replay'
 	);
+
+	// 3a. Logs drawer word-wrap toggle: enabled by default, toggles horizontal scroll, and persists.
+	const wrapCheckbox = drawer.getByLabel('Word wrap');
+	const logViewport = drawer.locator('[data-word-wrap]');
+	assert.equal(await wrapCheckbox.isChecked(), true, 'log word wrap must default to ON');
+	assert.equal(await logViewport.getAttribute('data-word-wrap'), 'on');
+	const wideLine = `[smoke-wide] ${'column-token-'.repeat(24)}END`;
+	const appendedWide = await page.evaluate(async (line) => {
+		const res = await fetch('/api/mock/logs/append', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ group: 'ds41f', line })
+		});
+		return { status: res.status, body: await res.text() };
+	}, wideLine);
+	assert.equal(appendedWide.status, 200, appendedWide.body);
+	await drawer.getByText('[smoke-wide]', { exact: false }).waitFor({ timeout: 5_000 });
+	const wrappedMetrics = await logViewport.evaluate((el) => ({
+		scrollWidth: el.scrollWidth,
+		clientWidth: el.clientWidth
+	}));
+	assert.ok(
+		wrappedMetrics.scrollWidth <= wrappedMetrics.clientWidth + 1,
+		`wrapped log viewport must not overflow horizontally (${wrappedMetrics.scrollWidth} > ${wrappedMetrics.clientWidth})`
+	);
+	await wrapCheckbox.uncheck();
+	assert.equal(await logViewport.getAttribute('data-word-wrap'), 'off');
+	const unwrappedMetrics = await logViewport.evaluate((el) => ({
+		scrollWidth: el.scrollWidth,
+		clientWidth: el.clientWidth
+	}));
+	assert.ok(
+		unwrappedMetrics.scrollWidth > unwrappedMetrics.clientWidth,
+		`unwrapped log viewport must allow horizontal scroll (${unwrappedMetrics.scrollWidth} <= ${unwrappedMetrics.clientWidth})`
+	);
+	await assertNoHorizontalOverflow(page, 'desktop /models with unwrapped logs drawer');
+	await page.evaluate(() => {
+		const el = document.querySelector('aside[aria-label="Live Logs"] [data-word-wrap]');
+		if (el) el.scrollLeft = 120;
+	});
+	await page.reload({ waitUntil: 'networkidle' });
+	const reloadedCard = page
+		.locator('article')
+		.filter({ has: page.getByRole('heading', { name: 'ds41f', exact: true }) })
+		.first();
+	await reloadedCard.getByRole('button', { name: 'Logs', exact: true }).click();
+	await drawer.waitFor();
+	assert.equal(
+		await drawer.getByLabel('Word wrap').isChecked(),
+		false,
+		'word wrap OFF preference must persist across reload'
+	);
+	await drawer.getByLabel('Word wrap').check();
+	assert.equal(await drawer.locator('[data-word-wrap]').getAttribute('data-word-wrap'), 'on');
+	const scrollLeftAfterWrap = await drawer
+		.locator('[data-word-wrap]')
+		.evaluate((el) => el.scrollLeft);
+	assert.equal(scrollLeftAfterWrap, 0, 'enabling word wrap must reset horizontal scrollLeft');
 	await drawer.getByRole('button', { name: 'Close logs' }).click();
 
 	// 3b. Desktop /gateway flow (MUST run BEFORE Step 4 installs fake timers):

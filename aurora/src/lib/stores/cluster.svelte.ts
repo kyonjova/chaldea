@@ -1,5 +1,6 @@
 import { browser } from '$app/env';
 import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
+import { LOGS_WORD_WRAP_STORAGE_KEY, parseStoredWordWrap, serializeWordWrap } from '$lib/logsPrefs';
 import { createManagedEventSource, jsonEvent, subscribeJobStream, type SseHandle } from '$lib/sse';
 import { DEFAULT_THEME, getTheme, THEMES, type ThemeDef } from '$lib/themes';
 import { mergeDownloadSnapshot } from '$lib/downloadProgress';
@@ -99,6 +100,7 @@ class ClusterStore {
 	logsGroup = $state<string | null>(null);
 	logsServiceId = $state<string | null>(null);
 	logsDesktopWidth = $state(480);
+	logsWordWrap = $state(true);
 	groupLogLines = $state<string[]>([]);
 	operationLogClear = $state<OperationLogClear | null>(null);
 	logsConnected = $state(false);
@@ -172,6 +174,25 @@ class ClusterStore {
 			// Ignore storage errors
 		}
 		this.applyDomTheme(this.themeName);
+	}
+
+	initLogsPrefs() {
+		if (!browser) return;
+		try {
+			this.logsWordWrap = parseStoredWordWrap(localStorage.getItem(LOGS_WORD_WRAP_STORAGE_KEY));
+		} catch {
+			this.logsWordWrap = true;
+		}
+	}
+
+	setLogsWordWrap(enabled: boolean) {
+		this.logsWordWrap = enabled;
+		if (!browser) return;
+		try {
+			localStorage.setItem(LOGS_WORD_WRAP_STORAGE_KEY, serializeWordWrap(enabled));
+		} catch {
+			// Ignore storage errors
+		}
 	}
 
 	applyDomTheme(name: string) {
