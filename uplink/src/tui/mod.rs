@@ -397,12 +397,14 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
     let mut ui_state = UiLoop {
         theme,
         caps,
+        logs_wrap: theme::resolve_logs_wrap(),
         state: ClusterState::default(),
         logs: None,
         modal: None,
         toast: None,
         paused: false,
         next_log_stream_id: 1,
+        last_cols: 120,
         last_rows: 32,
     };
 
@@ -421,6 +423,7 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
 
         let _ = take_resized();
         let (cols, rows) = terminal_size();
+        ui_state.last_cols = cols;
         ui_state.last_rows = rows;
         let toast_ref = ui_state.toast.as_ref().map(|(m, e, _)| (m.clone(), *e));
         let ctx = RenderCtx {
@@ -576,12 +579,14 @@ async fn post_control(client: &UplinkClient, path: &str, body: Option<&str>) -> 
 struct UiLoop {
     theme: &'static Theme,
     caps: CapStyle,
+    logs_wrap: bool,
     state: ClusterState,
     logs: Option<LogsPane>,
     modal: Option<Modal>,
     toast: Option<(String, bool, Instant)>,
     paused: bool,
     next_log_stream_id: u64,
+    last_cols: usize,
     last_rows: usize,
 }
 
@@ -680,6 +685,7 @@ impl UiLoop {
             lines: initial_lines,
             scroll: 0,
             follow: true,
+            wrap: self.logs_wrap,
             ended: false,
         });
         let _ = tx.try_send(ActionReq::OpenLogs {
@@ -699,6 +705,7 @@ impl UiLoop {
             lines: Vec::new(),
             scroll: 0,
             follow: true,
+            wrap: self.logs_wrap,
             ended: false,
         });
         let _ = tx.try_send(ActionReq::OpenServiceLogs {
@@ -725,12 +732,14 @@ mod tests {
         let mut ui = UiLoop {
             theme: resolve_theme(None),
             caps: CapStyle::Round,
+            logs_wrap: true,
             state: ClusterState::default(),
             logs: None,
             modal: None,
             toast: None,
             paused: false,
             next_log_stream_id: 1,
+            last_cols: 120,
             last_rows: 40,
         };
 
@@ -826,6 +835,7 @@ mod tests {
             lines: vec!["[rank 0 spark-0] [    OK    ] Start server.".into()],
             scroll: 0,
             follow: true,
+            wrap: true,
             ended: false,
         };
         for modal in &modals {
@@ -1696,5 +1706,121 @@ mod tests {
             !plain_rrk.contains("TOK/S") && !plain_rrk.contains("KV   "),
             "pure rerank core must suppress TOK/S and KV bar: {plain_rrk}"
         );
+    }
+
+    #[test]
+    fn wrap_plain_handles_word_boundaries_long_tokens_ansi_and_narrow_widths() {
+        assert_eq!(ui::wrap_plain("", 20), vec![""]);
+        assert_eq!(ui::wrap_plain("short line", 20), vec!["short line"]);
+
+        // Soft-wrap at word boundaries without leaving stray leading spaces on continuation lines.
+        let wrapped = ui::wrap_plain("alpha beta gamma delta", 11);
+        assert_eq!(wrapped, vec!["alpha beta", "gamma delta"]);
+
+        // Hard-break long unspaced tokens (hashes/URLs) cleanly without losing characters.
+        let hash = "abcdef0123456789abcdef0123456789";
+        let broken = ui::wrap_plain(hash, 10);
+        assert_eq!(broken, vec!["abcdef0123", "456789abcd", "ef01234567", "89"]);
+        assert_eq!(broken.concat(), hash);
+
+        // Strip ANSI escape sequences and tabs before wrapping.
+        let ansi = "\x1b[32mhello\x1b[0m\tworld\x1b]0;title\x07 again";
+        let clean = ui::wrap_plain(ansi, 11);
+        assert_eq!(clean, vec!["hello world", "again"]);
+
+        // Wide glyphs on narrow viewports never loop or exceed max_w.
+        for w in 1..=4 {
+            let rows = ui::wrap_plain("日本語テスト", w);
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert!(ui::visible_len(&row) <= w, "row {row:?} exceeded width {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn logs_pane_wraps_by_default_toggles_with_w_and_scrolls_wrapped_rows() {
+        let (tx, _rx) = mpsc::channel(8);
+        let long_line = format!(
+            "[rank 0 spark-0] START_MARKER {} END_MARKER",
+            "token ".repeat(24).trim()
+        );
+        let mut ui = UiLoop {
+            theme: resolve_theme(None),
+            caps: CapStyle::Round,
+            logs_wrap: true,
+            state: ClusterState::default(),
+            logs: Some(LogsPane {
+                stream_id: 1,
+                group: "glm53f".into(),
+                launch: None,
+                lines: vec![
+                    "line-0".into(),
+                    long_line.clone(),
+                    "line-2".into(),
+                    "line-3".into(),
+                    "line-4".into(),
+                    "line-5".into(),
+                    "line-6".into(),
+                    "line-7".into(),
+                ],
+                scroll: 0,
+                follow: true,
+                wrap: true,
+                ended: false,
+            }),
+            modal: None,
+            toast: None,
+            paused: false,
+            next_log_stream_id: 2,
+            last_cols: 120,
+            last_rows: 36,
+        };
+
+        let render_with = |ui: &UiLoop| -> String {
+            let ctx = RenderCtx {
+                theme: ui.theme,
+                caps: ui.caps,
+                state: &ui.state,
+                logs: ui.logs.as_ref(),
+                modal: None,
+                toast: None,
+                paused: false,
+                now_s: 1.0,
+            };
+            strip_ansi(&render_frame(&ctx, 120, 36))
+        };
+
+        // Default wrap ON: both START_MARKER and END_MARKER appear without ellipsis clipping.
+        let wrapped_frame = render_with(&ui);
+        assert!(
+            wrapped_frame.contains("wrap (on)") || wrapped_frame.contains("wrap:on"),
+            "footer must show wrap on: {wrapped_frame}"
+        );
+        assert!(
+            wrapped_frame.contains("START_MARKER") && wrapped_frame.contains("END_MARKER"),
+            "wrapped log line must show start and end markers: {wrapped_frame}"
+        );
+
+        // Toggle wrap OFF via [w]: long line clips with ellipsis and footer shows wrap off.
+        assert!(ui.handle_key(Key::Char('w'), &tx));
+        assert!(!ui.logs_wrap);
+        assert!(!ui.logs.as_ref().unwrap().wrap);
+        let clipped_frame = render_with(&ui);
+        assert!(
+            clipped_frame.contains("wrap (off)") || clipped_frame.contains("wrap:off"),
+            "footer must show wrap off: {clipped_frame}"
+        );
+        assert!(
+            clipped_frame.contains("START_MARKER") && !clipped_frame.contains("END_MARKER"),
+            "clipped log line must truncate trailing marker: {clipped_frame}"
+        );
+
+        // Toggle back ON via [w], scroll up, and confirm scroll moves smoothly across wrapped rows.
+        assert!(ui.handle_key(Key::Char('w'), &tx));
+        assert!(ui.logs_wrap);
+        assert!(ui.logs.as_ref().unwrap().wrap);
+        assert!(ui.handle_key(Key::Up, &tx));
+        assert!(!ui.logs.as_ref().unwrap().follow);
     }
 }

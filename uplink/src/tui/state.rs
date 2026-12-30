@@ -280,6 +280,7 @@ pub struct LogsPane {
     pub lines: Vec<String>,
     pub scroll: usize,
     pub follow: bool,
+    pub wrap: bool,
     pub ended: bool,
 }
 

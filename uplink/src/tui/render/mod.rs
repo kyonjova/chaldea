@@ -16,7 +16,7 @@ use super::ui::{
     draw_modal_card, fg, fmt_bytes_gib, fmt_compact_int, fmt_gib_pair, fmt_num, fmt_uptime,
     fmt_watts, gradient_text, hstack_cards, overlay_at_pos, overlay_at_row, overlay_centered,
     pad_ansi, render_arrow_stream, render_gauge, render_pill, render_stacked_kv_bar,
-    render_waveform, visible_len,
+    render_waveform, visible_len, wrap_plain,
 };
 
 mod flare;
@@ -51,6 +51,19 @@ fn fmt_bps(bps: f64) -> String {
     } else {
         format!("{bps:.0}B")
     }
+}
+
+/// Approximate log pane `(inner_width, visible_rows)` matching the docked vs overlay layout in
+/// [`render_frame`], used by keyboard scrolling when logs wrap across multiple visual rows.
+pub(super) fn estimate_logs_viewport(cols: usize, rows: usize) -> (usize, usize) {
+    let w = if cols >= 112 {
+        ((cols - 2) / 2).max(78).min(cols)
+    } else {
+        cols.max(56)
+    };
+    let inner = w.saturating_sub(4).max(1);
+    let visible_rows = rows.saturating_sub(24).max(6);
+    (inner, visible_rows)
 }
 
 pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
@@ -165,6 +178,7 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
                 &log.lines,
                 log.scroll,
                 log.follow,
+                log.wrap,
                 log.ended,
                 left_w,
                 dock_avail,
@@ -183,6 +197,7 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
                 &log.lines,
                 log.scroll,
                 log.follow,
+                log.wrap,
                 log.ended,
                 w,
                 h,
@@ -251,46 +266,6 @@ fn format_nodes_compact(nodes: &[String]) -> String {
         nodes[nodes.len() - 1],
         nodes.len()
     )
-}
-
-fn wrap_plain(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(4);
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut cur_w = 0usize;
-    for word in text.split_whitespace() {
-        let word_w = visible_len(word);
-        if !cur.is_empty() && cur_w + 1 + word_w > width {
-            out.push(std::mem::take(&mut cur));
-            cur_w = 0;
-        }
-        if word_w > width {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-                cur_w = 0;
-            }
-            for ch in word.chars() {
-                let cw = visible_len(&ch.to_string());
-                if cur_w + cw > width && !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                    cur_w = 0;
-                }
-                cur.push(ch);
-                cur_w += cw;
-            }
-            continue;
-        }
-        if !cur.is_empty() {
-            cur.push(' ');
-            cur_w += 1;
-        }
-        cur.push_str(word);
-        cur_w += word_w;
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
 }
 
 fn render_footer(ctx: &RenderCtx<'_>, cols: usize) -> String {
