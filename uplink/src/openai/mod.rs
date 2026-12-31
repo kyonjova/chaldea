@@ -583,6 +583,83 @@ impl OpenAiRouterState {
     }
 }
 
+fn has_forbidden_path_byte(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7F)
+}
+
+fn percent_decode_path_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            let hi = hex(bytes[i + 1])?;
+            let lo = hex(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Validate that neither raw path segments nor percent-decoded path segments contain
+/// `.`, `..`, `\`, or ASCII control bytes (`< 0x20` or `0x7F`).
+pub(crate) fn validate_inference_request_path(path: &str) -> Result<(), &'static str> {
+    if has_forbidden_path_byte(path) {
+        return Err("Request path contains forbidden backslash or control characters");
+    }
+    for raw_seg in path.split('/') {
+        if raw_seg == "." || raw_seg == ".." {
+            return Err("Request path contains dot-segment traversal");
+        }
+        let Some(decoded_seg) = percent_decode_path_segment(raw_seg) else {
+            return Err("Request path contains invalid percent-encoding");
+        };
+        if has_forbidden_path_byte(&decoded_seg) {
+            return Err("Request path contains forbidden encoded characters");
+        }
+        for sub_seg in decoded_seg.split('/') {
+            if sub_seg == "." || sub_seg == ".." {
+                return Err("Request path contains encoded dot-segment traversal");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn reject_blocked_inference_paths(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if chaldea_prism::headers::is_blocked_inference_path(path) {
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "not_found",
+            "No such route on Chaldea OpenAI router",
+        );
+    }
+    if let Err(reason) = validate_inference_request_path(path) {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_path",
+            reason,
+        );
+    }
+    next.run(request).await
+}
+
 /// Build the dedicated OpenAI-only Axum router (zero `/api/*` control routes).
 pub fn router(app: Arc<App>) -> Router {
     let max_body = app.config.openai.max_body_bytes.max(64 * 1024);
@@ -610,6 +687,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/images/generations", post(proxy_v1_post))
         .route("/v1/images/edits", post(proxy_v1_post))
         .route("/v1/audio/speech", post(proxy_v1_post))
+        .route("/v1/audio/transcriptions", post(proxy_v1_post))
+        .route("/v1/audio/translations", post(proxy_v1_post))
         .route(
             "/v1/audio/voices",
             get(list_audio_voices).post(create_audio_voice),
@@ -652,5 +731,6 @@ pub fn router(app: Arc<App>) -> Router {
             )
         })
         .layer(DefaultBodyLimit::max(max_body))
+        .layer(middleware::from_fn(reject_blocked_inference_paths))
         .with_state(app)
 }

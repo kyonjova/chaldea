@@ -59,6 +59,7 @@ pub(super) enum RouteKind {
     Image,
     VideoCreate,
     AudioSpeech,
+    AudioTranscription,
     Embeddings,
     Rerank,
     Tokenize,
@@ -73,6 +74,8 @@ impl RouteKind {
             Self::VideoCreate
         } else if clean == "/v1/audio/speech" {
             Self::AudioSpeech
+        } else if matches!(clean, "/v1/audio/transcriptions" | "/v1/audio/translations") {
+            Self::AudioTranscription
         } else if clean == "/v1/embeddings" {
             Self::Embeddings
         } else if matches!(clean, "/v1/rerank" | "/rerank") {
@@ -87,18 +90,24 @@ impl RouteKind {
     fn supports_capability_omitted_model(self) -> bool {
         matches!(
             self,
-            Self::Image | Self::VideoCreate | Self::AudioSpeech | Self::Embeddings | Self::Rerank
+            Self::Image
+                | Self::VideoCreate
+                | Self::AudioSpeech
+                | Self::AudioTranscription
+                | Self::Embeddings
+                | Self::Rerank
         )
     }
 
-    fn label(self) -> &'static str {
+    fn capability_phrase(self) -> &'static str {
         match self {
-            Self::Image => "image",
-            Self::VideoCreate => "video",
-            Self::AudioSpeech => "audio-speech",
-            Self::Embeddings => "embedding",
-            Self::Rerank => "rerank",
-            Self::Chat | Self::Tokenize => "text",
+            Self::Image => "image-producing",
+            Self::VideoCreate => "video-producing",
+            Self::AudioSpeech => "audio-speech-producing",
+            Self::AudioTranscription => "audio-transcription-capable",
+            Self::Embeddings => "embedding-capable",
+            Self::Rerank => "rerank-capable",
+            Self::Chat | Self::Tokenize => "text-capable",
         }
     }
 
@@ -107,18 +116,20 @@ impl RouteKind {
             Self::Image => meta.produces_image(),
             Self::VideoCreate => meta.produces_video(),
             Self::AudioSpeech => meta.produces_audio_speech(),
+            Self::AudioTranscription => meta.serves_audio_transcription(),
             Self::Embeddings => meta.serves_embeddings(),
             Self::Rerank => meta.serves_rerank(),
-            Self::Chat | Self::Tokenize => meta.produces_text(),
+            Self::Chat | Self::Tokenize => meta.serves_chat_text(),
         }
     }
 
     fn matches_active_alias(self, meta: Option<&ModelMetadata>) -> bool {
         match self {
-            Self::Chat | Self::Tokenize => meta.is_none_or(ModelMetadata::produces_text),
+            Self::Chat | Self::Tokenize => meta.is_none_or(ModelMetadata::serves_chat_text),
             Self::Image
             | Self::VideoCreate
             | Self::AudioSpeech
+            | Self::AudioTranscription
             | Self::Embeddings
             | Self::Rerank => meta.is_some_and(|meta| self.matches_meta(meta)),
         }
@@ -393,7 +404,7 @@ pub(super) async fn proxy_v1_post(
     let requested_model = match explicit_model {
         Some(m) => m,
         None if route_kind.supports_capability_omitted_model() => {
-            let kind_label = route_kind.label();
+            let capability = route_kind.capability_phrase();
             let matches_route = |target: &RouteTarget| {
                 target
                     .model_meta
@@ -431,7 +442,7 @@ pub(super) async fn proxy_v1_post(
                         "invalid_request_error",
                         "missing_model",
                         format!(
-                            "Request omitted 'model' and no unambiguous active or dormant {kind_label}-producing model is configured; specify 'model' explicitly"
+                            "Request omitted 'model' and no unambiguous active or dormant {capability} model is configured; specify 'model' explicitly"
                         ),
                     );
                 }
@@ -439,11 +450,11 @@ pub(super) async fn proxy_v1_post(
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                 let msg = if matched_models.is_empty() {
                     format!(
-                        "Request omitted 'model' and no active {kind_label}-producing model is currently served"
+                        "Request omitted 'model' and no active {capability} model is currently served"
                     )
                 } else {
                     format!(
-                        "Request omitted 'model' and multiple {kind_label}-producing models are active ({}); specify 'model' explicitly",
+                        "Request omitted 'model' and multiple {capability} models are active ({}); specify 'model' explicitly",
                         matched_models.join(", ")
                     )
                 };
@@ -462,7 +473,7 @@ pub(super) async fn proxy_v1_post(
                     target
                         .model_meta
                         .as_ref()
-                        .is_none_or(ModelMetadata::produces_text)
+                        .is_none_or(ModelMetadata::serves_chat_text)
                 })
                 .map(|target| target.model.clone())
                 .collect();
@@ -634,9 +645,10 @@ pub(super) async fn proxy_v1_post(
     app.store.touch_group_activity(&target.group);
 
     // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*`,
-    // `POST /v1/videos`, `POST /v1/audio/speech`, `POST /v1/embeddings`, `POST /v1/rerank`,
-    // `POST /rerank`, or `POST /tokenize` and auto-routed, so strict OpenAI/Helios upstreams
-    // always receive the exact served model ID.
+    // `POST /v1/videos`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`,
+    // `POST /v1/audio/translations`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /rerank`,
+    // or `POST /tokenize` and auto-routed, so strict OpenAI/Helios upstreams always receive the
+    // exact served model ID.
     let needs_model_write = !model_was_explicit || requested_model != target.model;
     let forward_body: Bytes = if needs_model_write {
         match parsed_body {

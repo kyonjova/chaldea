@@ -2675,3 +2675,1347 @@ async fn proxy_strips_connection_nominated_hop_by_hop_headers_on_request_and_res
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn blocks_helios_control_and_internal_endpoints_with_404_before_upstream_hotswap_or_wake() {
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = upstream_hits.clone();
+    let upstream = Router::new().fallback(move || {
+        let hits_bg = hits_bg.clone();
+        async move {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::OK, r#"{"unexpected":true}"#)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let (app, dir) = make_test_app(
+        "block-helios-control",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            active_model_alias: Some("active".into()),
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                wake_sleeping_groups: true,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+    );
+
+    // Seed a sleeping group AND a live model named "sleep" so we prove neither wake nor upstream
+    // routing is triggered by blocked paths while `/v1/models/sleep` remains allowed.
+    let mut sleeping_grp = make_sample_group("sleep-grp", "sleep-1", "sleep", 0, 0);
+    sleeping_grp.sleeping = true;
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_100_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![sleeping_grp],
+            agent: None,
+        }],
+    });
+    app.store.set_group_detail(
+        "sleep-grp",
+        "sleep-1",
+        FlareDetail {
+            url: format!("http://{addr}"),
+            sleeping: true,
+            model: ModelMetadata {
+                id: "sleep".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+    let blocked_cases = [
+        (
+            Method::POST,
+            "/v1/cache/capacity",
+            r#"{"model":"sleep","pages":64}"#,
+        ),
+        (Method::GET, "/v1/cache/capacity", ""),
+        (Method::PUT, "/v1/cache/capacity", r#"{"pages":64}"#),
+        (Method::DELETE, "/v1/cache/reset", ""),
+        (Method::POST, "/v1/cache/reset", r#"{"model":"sleep"}"#),
+        (Method::POST, "/v1/sleep", r#"{"model":"sleep"}"#),
+        (Method::GET, "/v1/sleep", ""),
+        (Method::POST, "/v1/wake_up", r#"{"model":"sleep"}"#),
+        (Method::GET, "/v1/is_sleeping", ""),
+        (Method::GET, "/v1/worker", ""),
+        (Method::POST, "/v1/cache%2fcapacity", r#"{"model":"sleep"}"#),
+        (Method::GET, "/v1/cache%2Fcapacity", ""),
+        (Method::POST, "/v1/%73leep", r#"{"model":"sleep"}"#),
+        (Method::POST, "//v1//cache//reset", r#"{"model":"sleep"}"#),
+        (Method::POST, "/V1/WAKE_UP/", r#"{"model":"active"}"#),
+        // Traversal and backslash obfuscations targeting blocked Helios paths.
+        (Method::POST, "/v1/x/../sleep", r#"{"model":"sleep"}"#),
+        (Method::PUT, "/v1/../v1/cache/reset", r#"{"model":"sleep"}"#),
+        (
+            Method::POST,
+            "/v1/x/%2e%2e/cache/capacity",
+            r#"{"model":"sleep"}"#,
+        ),
+        (Method::GET, "/v1/models/../sleep", ""),
+        (Method::DELETE, "/x/../v1/worker", ""),
+        (Method::POST, "/v1/cache/../foo", r#"{"model":"sleep"}"#),
+        (Method::POST, "/v1%5csleep", r#"{"model":"sleep"}"#),
+    ];
+
+    for (method, path, payload) in blocked_cases {
+        let mut builder = axum::http::Request::builder()
+            .method(method.clone())
+            .uri(path);
+        if !payload.is_empty() {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        let resp = r
+            .clone()
+            .oneshot(builder.body(Body::from(payload)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "expected 404 for {method} {path}"
+        );
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let err: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(
+            err["error"]["type"], "invalid_request_error",
+            "{method} {path}"
+        );
+        assert_eq!(err["error"]["code"], "not_found", "{method} {path}");
+    }
+
+    // Non-blocked traversal, backslash, and control-character paths return 400 invalid_path
+    // before routing/hotswap/wake/upstream.
+    let invalid_path_cases = [
+        (
+            Method::POST,
+            "/v1/chat/../completions",
+            r#"{"model":"sleep","messages":[]}"#,
+        ),
+        (
+            Method::POST,
+            "/v1/x/%00/y",
+            r#"{"model":"sleep","messages":[]}"#,
+        ),
+        (
+            Method::POST,
+            "/v1/chat%5ccompletions",
+            r#"{"model":"sleep","messages":[]}"#,
+        ),
+        (
+            Method::POST,
+            "/v1/x/%2e%2e/completions",
+            r#"{"model":"sleep","messages":[]}"#,
+        ),
+        (Method::GET, "/v1/models/%7f", ""),
+        (Method::POST, "/v1/x/%ZZ/y", r#"{"model":"sleep"}"#),
+    ];
+    for (method, path, payload) in invalid_path_cases {
+        let mut builder = axum::http::Request::builder()
+            .method(method.clone())
+            .uri(path);
+        if !payload.is_empty() {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        let resp = r
+            .clone()
+            .oneshot(builder.body(Body::from(payload)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {method} {path}"
+        );
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let err: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(
+            err["error"]["type"], "invalid_request_error",
+            "{method} {path}"
+        );
+        assert_eq!(err["error"]["code"], "invalid_path", "{method} {path}");
+    }
+
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        0,
+        "blocked and invalid paths must never contact upstream"
+    );
+    let hc = app.openai.hotswap_counters();
+    assert_eq!(hc.wakes_succeeded + hc.wakes_failed, 0);
+    assert_eq!(hc.succeeded + hc.failed + hc.rejected, 0);
+
+    // Non-blocked lookalike `/v1/models/sleep` still succeeds.
+    let model_resp = r
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/v1/models/sleep")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(model_resp.status(), StatusCode::OK);
+
+    // With `require_auth: true`, blocked paths (including traversals and PUT/DELETE) return 404
+    // BEFORE authentication (never 401) and trigger zero upstream/wake/hotswap activity.
+    let (auth_app, auth_dir) = make_test_app(
+        "block-helios-control-auth",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: true,
+            api_keys: vec!["sk-secret-key".into()],
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                wake_sleeping_groups: true,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    let mut auth_sleeping = make_sample_group("sleep-grp", "sleep-1", "sleep", 0, 0);
+    auth_sleeping.sleeping = true;
+    auth_app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_100_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![auth_sleeping],
+            agent: None,
+        }],
+    });
+    auth_app.store.set_group_detail(
+        "sleep-grp",
+        "sleep-1",
+        FlareDetail {
+            url: format!("http://{addr}"),
+            sleeping: true,
+            model: ModelMetadata {
+                id: "sleep".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    let auth_r = router(auth_app.clone());
+    for (method, path) in [
+        (Method::POST, "/v1/x/../sleep"),
+        (Method::PUT, "/v1/../v1/cache/reset"),
+        (Method::POST, "/v1/x/%2e%2e/cache/capacity"),
+        (Method::GET, "/v1/models/../sleep"),
+        (Method::DELETE, "/x/../v1/worker"),
+        (Method::POST, "/v1/cache/../foo"),
+        (Method::POST, "/v1%5csleep"),
+    ] {
+        let resp = auth_r
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(method.clone())
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "expected 404 (not 401) for unauthenticated {method} {path}"
+        );
+    }
+    assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+    let auth_hc = auth_app.openai.hotswap_counters();
+    assert_eq!(auth_hc.wakes_succeeded + auth_hc.wakes_failed, 0);
+    assert_eq!(auth_hc.succeeded + auth_hc.failed + auth_hc.rejected, 0);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&auth_dir);
+}
+
+#[tokio::test]
+async fn routes_audio_transcriptions_translations_distinguishes_asr_from_chat_and_propagates_preview_images()
+ {
+    let hits: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let spawn_backend = |tag: &'static str| {
+        let hits = hits.clone();
+        async move {
+            let h1 = hits.clone();
+            let h2 = hits.clone();
+            let h3 = hits.clone();
+            let h4 = hits.clone();
+            let app = Router::new()
+                .route(
+                    "/v1/chat/completions",
+                    post(move |body: String| {
+                        let h1 = h1.clone();
+                        async move {
+                            let parsed: Value = serde_json::from_str(&body).unwrap();
+                            let model = parsed["model"].as_str().unwrap_or("").to_owned();
+                            h1.lock().unwrap().push((
+                                tag.to_owned(),
+                                "/v1/chat/completions".to_owned(),
+                                model.clone(),
+                            ));
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                json!({"backend": tag, "model": model}).to_string(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/audio/transcriptions",
+                    post(move |headers: HeaderMap, body: Bytes| {
+                        let h2 = h2.clone();
+                        async move {
+                            let boundary = headers
+                                .get(header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(extract_multipart_boundary)
+                                .expect("multipart boundary");
+                            let scan = scan_multipart_model_fields(&body, &boundary).unwrap();
+                            let model = scan.model.unwrap_or_default();
+                            let raw_str = String::from_utf8_lossy(&body);
+                            h2.lock().unwrap().push((
+                                tag.to_owned(),
+                                "/v1/audio/transcriptions".to_owned(),
+                                model.clone(),
+                            ));
+                            if raw_str.contains("name=\"stream\"\r\n\r\ntrue") {
+                                let chunks = stream::iter(vec![
+                                    Ok::<_, std::io::Error>(Bytes::from(
+                                        "event: transcript.text.delta\ndata: {\"delta\":\"hello \"}\n\n",
+                                    )),
+                                    Ok(Bytes::from(format!(
+                                        "event: transcript.text.done\ndata: {{\"text\":\"hello world\",\"model\":\"{model}\"}}\n\n"
+                                    ))),
+                                ]);
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "text/event-stream")
+                                    .body(Body::from_stream(chunks))
+                                    .unwrap()
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "application/json")],
+                                    json!({"text": "hello", "backend": tag, "model": model})
+                                        .to_string(),
+                                )
+                                    .into_response()
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/audio/translations",
+                    post(move |headers: HeaderMap, body: Bytes| {
+                        let h3 = h3.clone();
+                        async move {
+                            let boundary = headers
+                                .get(header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(extract_multipart_boundary)
+                                .expect("multipart boundary");
+                            let scan = scan_multipart_model_fields(&body, &boundary).unwrap();
+                            let model = scan.model.unwrap_or_default();
+                            h3.lock().unwrap().push((
+                                tag.to_owned(),
+                                "/v1/audio/translations".to_owned(),
+                                model.clone(),
+                            ));
+                            let chunks = stream::iter(vec![
+                                Ok::<_, std::io::Error>(Bytes::from(
+                                    "event: transcript.text.delta\ndata: {\"delta\":\"translated\"}\n\n",
+                                )),
+                            ]);
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from_stream(chunks))
+                                .unwrap()
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/images/generations",
+                    post(move |body: String| {
+                        let h4 = h4.clone();
+                        async move {
+                            let parsed: Value = serde_json::from_str(&body).unwrap();
+                            let model = parsed["model"].as_str().unwrap_or("").to_owned();
+                            h4.lock().unwrap().push((
+                                tag.to_owned(),
+                                "/v1/images/generations".to_owned(),
+                                model.clone(),
+                            ));
+                            let chunks = stream::iter(vec![
+                                Ok::<_, std::io::Error>(Bytes::from(
+                                    "event: image_generation.partial_image\ndata: {\"partial_image_index\":0,\"b64_json\":\"AA==\"}\n\n",
+                                )),
+                                Ok(Bytes::from(
+                                    "event: image_generation.completed\ndata: {\"b64_json\":\"AQ==\"}\n\n",
+                                )),
+                            ]);
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from_stream(chunks))
+                                .unwrap()
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), srv)
+        }
+    };
+
+    let (asr_url, asr_srv) = spawn_backend("asr").await;
+    let (chat_url, chat_srv) = spawn_backend("chat").await;
+    let (img_url, img_srv) = spawn_backend("img").await;
+
+    let (app, dir) = make_test_app(
+        "asr-audio-routing",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            active_model_alias: Some("active".into()),
+            ..OpenAiRouterConfig::default()
+        },
+    );
+
+    // Seed dedicated ASR (load 0, lowest alphabetically so naive text routing would pick it!),
+    // chat LLM (load 1), and preview-capable image diffusion core.
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_200_000,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "aaa-asr",
+                    "asr-1",
+                    "Fun-ASR-Nano-2512",
+                    0,
+                    0,
+                )],
+                agent: None,
+            },
+            SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("zzz-chat", "chat-1", "Qwen3-32B", 1, 0)],
+                agent: None,
+            },
+            SampleNode {
+                name: "spark-2".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group("flux-img", "img-1", "FLUX.2-klein", 0, 0)],
+                agent: None,
+            },
+        ],
+    });
+    app.store.set_group_detail(
+        "aaa-asr",
+        "asr-1",
+        FlareDetail {
+            url: asr_url.clone(),
+            model: ModelMetadata {
+                id: "Fun-ASR-Nano-2512".into(),
+                max_model_len: Some(4096),
+                modality: Some("audio->text".into()),
+                input_modalities: vec!["audio".into()],
+                output_modalities: vec!["text".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "zzz-chat",
+        "chat-1",
+        FlareDetail {
+            url: chat_url.clone(),
+            model: ModelMetadata {
+                id: "Qwen3-32B".into(),
+                max_model_len: Some(131_072),
+                modality: Some("text->text".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["text".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "flux-img",
+        "img-1",
+        FlareDetail {
+            url: img_url.clone(),
+            model: ModelMetadata {
+                id: "FLUX.2-klein".into(),
+                modality: Some("text->image".into()),
+                input_modalities: vec!["text".into()],
+                output_modalities: vec!["image".into()],
+                resolutions: vec!["1024x1024".into()],
+                default_resolution: Some("1024x1024".into()),
+                preview_images: Some(true),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+
+    // 1. `/v1/models` propagates `flare.preview_images`, and `/v1/model/info` classifies ASR properly.
+    let models_resp = r
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let models_json: Value =
+        serde_json::from_slice(&models_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let flux_entry = models_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "FLUX.2-klein")
+        .unwrap();
+    assert_eq!(flux_entry["flare"]["preview_images"], true);
+    let active_entry = models_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "active")
+        .unwrap();
+    assert_eq!(active_entry["chaldea"]["active_target"], "Qwen3-32B");
+
+    let info_resp = r
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v1/model/info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let info_json: Value =
+        serde_json::from_slice(&info_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let asr_info = info_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model_name"] == "Fun-ASR-Nano-2512")
+        .unwrap();
+    assert_eq!(asr_info["model_info"]["mode"], "audio_transcription");
+    assert_eq!(asr_info["model_info"]["supports_audio_input"], true);
+    assert_eq!(
+        asr_info["model_info"]["supported_endpoints"],
+        json!(["/v1/audio/transcriptions", "/v1/audio/translations"])
+    );
+
+    // 2. `active` alias on `/v1/chat/completions` routes to Qwen3-32B, NEVER dedicated ASR.
+    hits.lock().unwrap().clear();
+    let chat_resp = r
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"active","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    assert_eq!(
+        hits.lock().unwrap().clone(),
+        vec![(
+            "chat".to_owned(),
+            "/v1/chat/completions".to_owned(),
+            "Qwen3-32B".to_owned()
+        )]
+    );
+
+    // 3. Omitted-model multipart `/v1/audio/transcriptions` with SSE streaming routes to ASR
+    //    and injects the served ASR model ID.
+    let boundary = "----chaldeaAsrBoundary";
+    let mp_omitted = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nRIFFDATA\r\n\
+         --{boundary}\r\n\
+         Content-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n\
+         --{boundary}--\r\n"
+    );
+    hits.lock().unwrap().clear();
+    let asr_resp = r
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/audio/transcriptions")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp_omitted))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asr_resp.status(), StatusCode::OK);
+    assert_eq!(
+        asr_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    let asr_sse =
+        String::from_utf8_lossy(&asr_resp.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(asr_sse.contains("transcript.text.delta"), "{asr_sse}");
+    assert!(asr_sse.contains("Fun-ASR-Nano-2512"), "{asr_sse}");
+    assert_eq!(
+        hits.lock().unwrap().clone(),
+        vec![(
+            "asr".to_owned(),
+            "/v1/audio/transcriptions".to_owned(),
+            "Fun-ASR-Nano-2512".to_owned()
+        )]
+    );
+
+    // 4. `active` alias multipart `/v1/audio/translations` routes to ASR with SSE passthrough.
+    let mp_active = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"model\"\r\n\r\nactive\r\n\
+         --{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nRIFFDATA\r\n\
+         --{boundary}--\r\n"
+    );
+    hits.lock().unwrap().clear();
+    let trans_resp = r
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/audio/translations")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp_active))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trans_resp.status(), StatusCode::OK);
+    assert_eq!(
+        trans_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    assert_eq!(
+        hits.lock().unwrap().clone(),
+        vec![(
+            "asr".to_owned(),
+            "/v1/audio/translations".to_owned(),
+            "Fun-ASR-Nano-2512".to_owned()
+        )]
+    );
+
+    // 5. `/v1/images/generations` with `partial_images` SSE passes through cleanly.
+    hits.lock().unwrap().clear();
+    let img_resp = r
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"FLUX.2-klein","prompt":"aurora","stream":true,"partial_images":1}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(img_resp.status(), StatusCode::OK);
+    let img_sse =
+        String::from_utf8_lossy(&img_resp.into_body().collect().await.unwrap().to_bytes())
+            .into_owned();
+    assert!(
+        img_sse.contains("image_generation.partial_image"),
+        "{img_sse}"
+    );
+    assert!(img_sse.contains("image_generation.completed"), "{img_sse}");
+
+    // 6. Hybrid multimodal (`text+image+audio->text`, e.g. Gemma 4 E2B) serves BOTH chat AND ASR.
+    let (hybrid_url, hybrid_srv) = spawn_backend("hybrid").await;
+    let (app2, dir2) = make_test_app(
+        "hybrid-audio-routing",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            active_model_alias: Some("active".into()),
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    app2.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_300_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group("gemma4", "gemma4-1", "Gemma-4-E2B", 0, 0)],
+            agent: None,
+        }],
+    });
+    app2.store.set_group_detail(
+        "gemma4",
+        "gemma4-1",
+        FlareDetail {
+            url: hybrid_url,
+            model: ModelMetadata {
+                id: "Gemma-4-E2B".into(),
+                max_model_len: Some(131_072),
+                modality: Some("text+image+audio->text".into()),
+                input_modalities: vec!["text".into(), "image".into(), "audio".into()],
+                output_modalities: vec!["text".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    let r2 = router(app2);
+    hits.lock().unwrap().clear();
+    let h_chat = r2
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"active","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h_chat.status(), StatusCode::OK);
+    let mp_hybrid = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nRIFFDATA\r\n\
+         --{boundary}--\r\n"
+    );
+    let h_asr = r2
+        .oneshot(
+            axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/v1/audio/transcriptions")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp_hybrid))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h_asr.status(), StatusCode::OK);
+    assert_eq!(
+        hits.lock().unwrap().clone(),
+        vec![
+            (
+                "hybrid".to_owned(),
+                "/v1/chat/completions".to_owned(),
+                "Gemma-4-E2B".to_owned()
+            ),
+            (
+                "hybrid".to_owned(),
+                "/v1/audio/transcriptions".to_owned(),
+                "Gemma-4-E2B".to_owned()
+            ),
+        ]
+    );
+
+    asr_srv.abort();
+    chat_srv.abort();
+    img_srv.abort();
+    hybrid_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[tokio::test]
+async fn dormant_asr_hotswap_on_omitted_model_audio_transcriptions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let seen_model: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let sm = seen_model.clone();
+    let upstream = Router::new().route(
+        "/v1/audio/transcriptions",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let sm = sm.clone();
+            async move {
+                let boundary = headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(extract_multipart_boundary)
+                    .expect("multipart boundary");
+                let scan = scan_multipart_model_fields(&body, &boundary).unwrap();
+                let model = scan.model.unwrap_or_default();
+                *sm.lock().unwrap() = Some(model.clone());
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    json!({"text": "hotswapped transcription", "model": model}).to_string(),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-openai-asr-hotswap-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let flare_script = dir.join("fake-flare.sh");
+    let ls_json = json!({
+        "cluster": "sparks",
+        "saved": [
+            {
+                "name": "asr-grp",
+                "core": "spark-0:/cores/asr/model.safetensors",
+                "state": "stopped",
+                "model": "Fun-ASR-Nano-2512",
+                "url": format!("http://{addr}"),
+                "nodes": ["spark-0"],
+                "gpus": []
+            }
+        ],
+        "nodes": [
+            { "name": "spark-0", "reachable": true, "groups": [] }
+        ]
+    })
+    .to_string();
+    std::fs::write(
+        &flare_script,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "orbit" && "${{2:-}}" == "ls" ]]; then
+  cat <<'JSON'
+{ls_json}
+JSON
+  exit 0
+fi
+if [[ "${{1:-}}" == "orbit" && "${{2:-}}" == "run" ]]; then
+  sleep 0.1
+  echo "group asr-run-1 started; once loaded, rank zero on spark-0 serves http://{addr}" >&2
+  exit 0
+fi
+exit 0
+"#
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&flare_script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&flare_script, perms).unwrap();
+
+    let mut config = Config {
+        flare: flare_script,
+        orbit_backend: crate::config::OrbitBackend::Cli,
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            hotswap: OpenAiHotswapConfig {
+                enabled: true,
+                allowed_groups: vec!["asr-grp".into()],
+                swap_timeout_seconds: 15,
+                ..OpenAiHotswapConfig::default()
+            },
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
+    config.ups.enabled = false;
+    let flare = Flare::cli(config.flare.clone(), None, Vec::new());
+    let keys = Keys::open(&dir).unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let app = Arc::new(App::new(
+        config,
+        flare,
+        Arc::new(Store::new()),
+        keys,
+        None,
+        state_dir,
+    ));
+
+    // Seed `asr-grp` once so `known_group_models` records its `audio->text` capability metadata,
+    // then clear running groups so `asr-grp` is dormant.
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_786_000_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group(
+                "asr-grp",
+                "asr-seed",
+                "Fun-ASR-Nano-2512",
+                0,
+                0,
+            )],
+            agent: None,
+        }],
+    });
+    app.store.set_group_detail(
+        "asr-grp",
+        "asr-seed",
+        FlareDetail {
+            url: format!("http://{addr}"),
+            model: ModelMetadata {
+                id: "Fun-ASR-Nano-2512".into(),
+                modality: Some("audio->text".into()),
+                input_modalities: vec!["audio".into()],
+                output_modalities: vec!["text".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_786_010_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![],
+            agent: None,
+        }],
+    });
+
+    // Bring `asr-run-1` live shortly after the hotswap starts.
+    let app_ingest = app.clone();
+    let ingest_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        app_ingest.store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 1_796_786_020_000,
+            nodes: vec![SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "asr-grp",
+                    "asr-run-1",
+                    "Fun-ASR-Nano-2512",
+                    0,
+                    0,
+                )],
+                agent: None,
+            }],
+        });
+    });
+
+    let boundary = "----chaldeaAsrHotswapBoundary";
+    let mp_omitted = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nRIFFDATA\r\n\
+         --{boundary}--\r\n"
+    );
+    let resp = router(app.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/audio/transcriptions")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp_omitted))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    ingest_task.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["text"], "hotswapped transcription");
+    assert_eq!(body["model"], "Fun-ASR-Nano-2512");
+    assert_eq!(
+        seen_model.lock().unwrap().as_deref(),
+        Some("Fun-ASR-Nano-2512")
+    );
+    assert_eq!(app.openai.hotswap_counters().succeeded, 1);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn responses_and_tokenize_exclude_dedicated_asr_and_route_to_legacy_empty_modality_cores() {
+    let hits: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let spawn_backend = |tag: &'static str| {
+        let hits = hits.clone();
+        async move {
+            let h1 = hits.clone();
+            let h2 = hits.clone();
+            let h3 = hits.clone();
+            let app = Router::new()
+                .route(
+                    "/v1/responses",
+                    post(move |body: String| {
+                        let h1 = h1.clone();
+                        async move {
+                            let parsed: Value = serde_json::from_str(&body).unwrap();
+                            let model = parsed["model"].as_str().unwrap_or("").to_owned();
+                            h1.lock()
+                                .unwrap()
+                                .push((tag.to_owned(), format!("POST /v1/responses:{model}")));
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                json!({"id": format!("resp_{tag}"), "model": model}).to_string(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/responses/{id}",
+                    get(move |AxumPath(id): AxumPath<String>| {
+                        let h2 = h2.clone();
+                        async move {
+                            h2.lock()
+                                .unwrap()
+                                .push((tag.to_owned(), format!("GET /v1/responses/{id}")));
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                json!({"id": id, "backend": tag}).to_string(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/tokenize",
+                    post(move |body: String| {
+                        let h3 = h3.clone();
+                        async move {
+                            let parsed: Value = serde_json::from_str(&body).unwrap();
+                            let model = parsed["model"].as_str().unwrap_or("").to_owned();
+                            h3.lock()
+                                .unwrap()
+                                .push((tag.to_owned(), format!("POST /tokenize:{model}")));
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                json!({"tokens": [1, 2, 3], "model": model}).to_string(),
+                            )
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), srv)
+        }
+    };
+
+    let (asr_url, asr_srv) = spawn_backend("asr").await;
+    let (legacy_url, legacy_srv) = spawn_backend("legacy").await;
+
+    let (app, dir) = make_test_app(
+        "asr-excludes-responses-tokenize",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            active_model_alias: Some("active".into()),
+            ..OpenAiRouterConfig::default()
+        },
+    );
+
+    // 1. Only dedicated ASR (`audio->text`) is active: omitted-model `/tokenize` rejects with 400
+    //    and unrecorded `GET /v1/responses/{id}` rejects with 404 (never falls back to ASR).
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_787_000_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![make_sample_group(
+                "aaa-asr",
+                "asr-1",
+                "Fun-ASR-Nano-2512",
+                0,
+                0,
+            )],
+            agent: None,
+        }],
+    });
+    app.store.set_group_detail(
+        "aaa-asr",
+        "asr-1",
+        FlareDetail {
+            url: asr_url.clone(),
+            model: ModelMetadata {
+                id: "Fun-ASR-Nano-2512".into(),
+                max_model_len: Some(4096),
+                modality: Some("audio->text".into()),
+                input_modalities: vec!["audio".into()],
+                output_modalities: vec!["text".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+    let tok_asr_only = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/tokenize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"hello"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok_asr_only.status(), StatusCode::BAD_REQUEST);
+
+    let get_resp_asr_only = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/responses/resp_orphan")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp_asr_only.status(), StatusCode::NOT_FOUND);
+    assert!(
+        hits.lock().unwrap().is_empty(),
+        "dedicated ASR must never receive /tokenize or /v1/responses fallback"
+    );
+
+    // 2. Add a legacy empty-modality LLM core (higher load + alphabetically later than ASR):
+    //    `/v1/responses` (POST `active` and GET fallback) and `/tokenize` (omitted & `active`)
+    //    must route exclusively to the legacy empty-modality core and NEVER to ASR.
+    app.store.ingest(&Sample {
+        cluster: "sparks".into(),
+        at: 1_796_787_100_000,
+        nodes: vec![
+            SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "aaa-asr",
+                    "asr-1",
+                    "Fun-ASR-Nano-2512",
+                    0,
+                    0,
+                )],
+                agent: None,
+            },
+            SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![make_sample_group(
+                    "zzz-legacy",
+                    "legacy-1",
+                    "Legacy-LLM-70B",
+                    2,
+                    0,
+                )],
+                agent: None,
+            },
+        ],
+    });
+    app.store.set_group_detail(
+        "aaa-asr",
+        "asr-1",
+        FlareDetail {
+            url: asr_url,
+            model: ModelMetadata {
+                id: "Fun-ASR-Nano-2512".into(),
+                max_model_len: Some(4096),
+                modality: Some("audio->text".into()),
+                input_modalities: vec!["audio".into()],
+                output_modalities: vec!["text".into()],
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "zzz-legacy",
+        "legacy-1",
+        FlareDetail {
+            url: legacy_url,
+            model: ModelMetadata {
+                id: "Legacy-LLM-70B".into(),
+                max_model_len: Some(131_072),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let post_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"active","input":"hi"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+
+    let get_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/responses/resp_unrecorded")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+
+    let tok_omitted = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/tokenize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"hello"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok_omitted.status(), StatusCode::OK);
+
+    let tok_active = r
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/tokenize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"active","prompt":"hello"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok_active.status(), StatusCode::OK);
+
+    assert_eq!(
+        hits.lock().unwrap().clone(),
+        vec![
+            (
+                "legacy".to_owned(),
+                "POST /v1/responses:Legacy-LLM-70B".to_owned()
+            ),
+            (
+                "legacy".to_owned(),
+                "GET /v1/responses/resp_unrecorded".to_owned()
+            ),
+            (
+                "legacy".to_owned(),
+                "POST /tokenize:Legacy-LLM-70B".to_owned()
+            ),
+            (
+                "legacy".to_owned(),
+                "POST /tokenize:Legacy-LLM-70B".to_owned()
+            ),
+        ]
+    );
+
+    asr_srv.abort();
+    legacy_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

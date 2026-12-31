@@ -1902,3 +1902,255 @@ async fn groups_plan_parses_upstream_v0_7_10_deployment_candidates_ranks_and_dev
 
     ta.cleanup();
 }
+
+#[tokio::test]
+async fn groups_plan_supports_opt_in_allow_remote_and_selects_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    assert_eq!(
+        crate::api::groups::flare_plan_timeout(false),
+        std::time::Duration::from_secs(15)
+    );
+    assert_eq!(
+        crate::api::groups::flare_plan_timeout(true),
+        std::time::Duration::from_secs(30)
+    );
+
+    let dir = temp_test_dir("groups-plan-remote");
+    let cores_dir = dir.join("cores");
+    let local_core_dir = cores_dir.join("local-core");
+    std::fs::create_dir_all(&local_core_dir).unwrap();
+    std::fs::write(local_core_dir.join("model.safetensors"), b"stub").unwrap();
+
+    let argv_file = dir.join("argv.txt");
+    let fake_flare = dir.join("fake-flare-plan-remote.sh");
+    let local_node = crate::sys::hostname_short();
+    std::fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"plan\" ]; then\n\
+               echo \"$@\" > \"{argv}\"\n\
+               echo '{{\"deployment\":\"gb10-tp1\",\"candidates\":[],\"estimates\":{{\"concurrency\":16}}}}'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            argv = argv_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta = TestApp::builder("groups-plan-remote")
+        .dir(dir.clone())
+        .flare(Flare::cli(fake_flare, Some("sparks".into()), Vec::new()))
+        .scoped_key("reader", KeyScope::Read)
+        .with_config(|cfg| {
+            cfg.catalog.cores_dir = Some(cores_dir.clone());
+            cfg.topology.nodes = vec![local_node.clone()];
+        })
+        .build();
+    let read_key = ta.key("reader").to_owned();
+
+    // 1. Default (`allow_remote` omitted) keeps `--offline` for HF refs.
+    let (st, body) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let argv_default = std::fs::read_to_string(&argv_file).unwrap();
+    assert!(argv_default.contains("--offline"), "{argv_default}");
+
+    // 2. `allow_remote: true` on HF ref omits `--offline`.
+    let (st, body) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local","allow_remote":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let argv_remote = std::fs::read_to_string(&argv_file).unwrap();
+    assert!(
+        !argv_remote.contains("--offline"),
+        "expected --offline omitted for allow_remote=true HF ref: {argv_remote}"
+    );
+    assert!(argv_remote.contains("--json"), "{argv_remote}");
+
+    // 3. `allow_remote: true` on local path STILL includes `--offline`.
+    let (st, body) = post_json(
+        &ta.router,
+        "/api/groups/plan",
+        &read_key,
+        &json!({
+            "core": local_core_dir.display().to_string(),
+            "allow_remote": true
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let argv_local = std::fs::read_to_string(&argv_file).unwrap();
+    assert!(
+        argv_local.contains("--offline"),
+        "local path must retain --offline even when allow_remote=true: {argv_local}"
+    );
+
+    // 4. Uncontained paths, relative/non-HF strings, URL schemes, and shell metacharacters are
+    //    rejected with 400 even when `allow_remote: true`.
+    for bad_core in [
+        "/etc/passwd",
+        "./local",
+        "a/b/c",
+        "local_dir",
+        "file:relative",
+        "file:///mnt/models/core",
+        "https://huggingface.co/org/repo",
+        "org/repo;id",
+        "org/repo$(whoami)",
+    ] {
+        let (st, err) = post_json(
+            &ta.router,
+            "/api/groups/plan",
+            &read_key,
+            &json!({"core": bad_core, "allow_remote": true}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for core={bad_core:?} with allow_remote=true, got {st} {err}"
+        );
+    }
+
+    // 5. Typed `download_bytes` and `download_files` parsed from `source.*` (including `0` when
+    //    already cached, and omitted when absent).
+    let fixture_file = dir.join("source-plan.json");
+    let fake_flare_src = dir.join("fake-flare-plan-source.sh");
+    std::fs::write(
+        &fake_flare_src,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"plan\" ]; then\n\
+               cat \"{fixture}\"\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            fixture = fixture_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_flare_src, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let src_dir = dir.join("src-app");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let ta_src = TestApp::builder("groups-plan-source-downloads")
+        .dir(src_dir.clone())
+        .state_dir(src_dir.join("state"))
+        .flare(Flare::cli(
+            fake_flare_src,
+            Some("sparks".into()),
+            Vec::new(),
+        ))
+        .scoped_key("reader", KeyScope::Read)
+        .with_config(|cfg| {
+            cfg.topology.nodes = vec![local_node.clone()];
+        })
+        .build();
+    let src_key = ta_src.key("reader").to_owned();
+
+    // 5a. Cached remote core with `source.download_bytes: 0` and `source.download_files: 0`
+    //     preserves `0` explicitly in JSON.
+    std::fs::write(
+        &fixture_file,
+        json!({
+            "deployment": "gb10-tp1",
+            "source": {
+                "download_bytes": 0,
+                "download_files": 0
+            },
+            "candidates": [],
+            "estimates": {"concurrency": 16}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (st, cached_body) = post_json(
+        &ta_src.router,
+        "/api/groups/plan",
+        &src_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local","allow_remote":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cached_body}");
+    assert_eq!(cached_body["download_bytes"], 0, "{cached_body}");
+    assert_eq!(cached_body["download_files"], 0, "{cached_body}");
+
+    // 5b. Uncached remote core with non-zero `source.download_bytes` / `source.download_files`.
+    std::fs::write(
+        &fixture_file,
+        json!({
+            "deployment": "gb10-tp1",
+            "source": {
+                "download_bytes": 42_949_672_960u64,
+                "download_files": 12
+            },
+            "candidates": [],
+            "estimates": {"concurrency": 16}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (st, uncached_body) = post_json(
+        &ta_src.router,
+        "/api/groups/plan",
+        &src_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local","allow_remote":true}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{uncached_body}");
+    assert_eq!(
+        uncached_body["download_bytes"], 42_949_672_960u64,
+        "{uncached_body}"
+    );
+    assert_eq!(uncached_body["download_files"], 12, "{uncached_body}");
+
+    // 5c. Older `flare plan` omitting `source.download_*` omits both keys from response JSON.
+    std::fs::write(
+        &fixture_file,
+        json!({
+            "deployment": "gb10-tp1",
+            "candidates": [],
+            "estimates": {"concurrency": 16}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (st, omitted_body) = post_json(
+        &ta_src.router,
+        "/api/groups/plan",
+        &src_key,
+        r#"{"core":"nvidia/Qwen3.8-Flash-Next-FP4-Local"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{omitted_body}");
+    assert!(
+        !omitted_body
+            .as_object()
+            .unwrap()
+            .contains_key("download_bytes"),
+        "{omitted_body}"
+    );
+    assert!(
+        !omitted_body
+            .as_object()
+            .unwrap()
+            .contains_key("download_files"),
+        "{omitted_body}"
+    );
+
+    ta.cleanup();
+}

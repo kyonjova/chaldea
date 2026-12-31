@@ -1530,6 +1530,127 @@ mod tests {
     }
 
     #[test]
+    fn flare_card_renders_asr_audio_in_audio_diff_and_host_cache_hit_rate() {
+        use crate::prom::{DiffusionSteps, FlareDetail, ModelMetadata, RequestMetricsDetail};
+        let render_plain = |st: &ClusterState| -> String {
+            let theme = find_theme("obsidian").unwrap();
+            let ctx = RenderCtx {
+                theme,
+                caps: CapStyle::Round,
+                state: st,
+                logs: None,
+                modal: None,
+                toast: None,
+                paused: false,
+                now_s: 10.0,
+            };
+            strip_ansi(
+                &render_frame(&ctx, 140, 36)
+                    .replace("\x1b[H", "")
+                    .replace("\x1b[J", ""),
+            )
+        };
+
+        // 1. Dedicated ASR core renders [ASR] badge and does not duplicate Audio-In.
+        let mut st = demo_state();
+        let grp = st.groups.values_mut().next().unwrap();
+        grp.model = Some("Fun-ASR-Nano-2512".into());
+        grp.detail = Some(FlareDetail {
+            url: "http://192.0.2.10:7777".into(),
+            model: ModelMetadata {
+                id: "Fun-ASR-Nano-2512".into(),
+                modality: Some("audio->text".into()),
+                input_modalities: vec!["audio".into()],
+                output_modalities: vec!["text".into()],
+                ..ModelMetadata::default()
+            },
+            request_metrics: Some(RequestMetricsDetail {
+                cache_lookup_tokens_total: 1000,
+                cache_reused_tokens_total: 800,
+                prefix_cache_token_hit_rate: Some(0.80),
+                host_cache_lookup_tokens_total: 500,
+                host_cache_reused_tokens_total: 250,
+                host_cache_token_hit_rate: Some(0.50),
+                host_cache_live_token_hit_rate: Some(0.625),
+                ..RequestMetricsDetail::default()
+            }),
+            ..FlareDetail::default()
+        });
+        let plain_asr = render_plain(&st);
+        assert!(plain_asr.contains("[ASR]"), "missing [ASR]: {plain_asr}");
+        assert!(
+            !plain_asr.contains("Audio-In"),
+            "dedicated ASR should show [ASR] without Audio-In: {plain_asr}"
+        );
+        assert!(
+            plain_asr.contains("host hit 62.5%"),
+            "missing host hit rate in LAT row: {plain_asr}"
+        );
+
+        // 2. Hybrid multimodal audio-input model renders Audio-In (and Vision), not [ASR].
+        let grp = st.groups.values_mut().next().unwrap();
+        grp.model = Some("Gemma-4-E2B".into());
+        let d = grp.detail.as_mut().unwrap();
+        d.model = ModelMetadata {
+            id: "Gemma-4-E2B".into(),
+            modality: Some("text+image+audio->text".into()),
+            input_modalities: vec!["text".into(), "image".into(), "audio".into()],
+            output_modalities: vec!["text".into()],
+            ..ModelMetadata::default()
+        };
+        let plain_hybrid = render_plain(&st);
+        assert!(
+            plain_hybrid.contains("Audio-In") && plain_hybrid.contains("Vision"),
+            "missing Audio-In/Vision for hybrid model: {plain_hybrid}"
+        );
+        assert!(
+            !plain_hybrid.contains("[ASR]"),
+            "hybrid model must not show dedicated [ASR] badge: {plain_hybrid}"
+        );
+
+        // 3. Standalone zero-KV audio diffusion renders [AUDIO DIFF], AUD pill, ADIF row,
+        //    and suppresses KV bar and TOK/S waveform.
+        let grp = st.groups.values_mut().next().unwrap();
+        grp.model = Some("ACE-Step-Audio".into());
+        grp.latest.as_mut().unwrap().completed = 5;
+        grp.latest.as_mut().unwrap().kv_total_tokens = 1_000_000;
+        let d = grp.detail.as_mut().unwrap();
+        d.model = ModelMetadata {
+            id: "ACE-Step-Audio".into(),
+            modality: Some("text->audio".into()),
+            input_modalities: vec!["text".into()],
+            output_modalities: vec!["audio".into()],
+            steps: Some(DiffusionSteps {
+                default: 20,
+                min: 4,
+                max: 50,
+            }),
+            ..ModelMetadata::default()
+        };
+        let plain_adiff = render_plain(&st);
+        assert!(
+            plain_adiff.contains("[AUDIO DIFF]"),
+            "missing [AUDIO DIFF]: {plain_adiff}"
+        );
+        assert!(
+            plain_adiff.contains("AUD") && plain_adiff.contains("5 clips"),
+            "missing AUD KPI pill: {plain_adiff}"
+        );
+        assert!(
+            plain_adiff.contains("ADIF"),
+            "missing ADIF row: {plain_adiff}"
+        );
+        assert!(
+            !plain_adiff.contains("KV   "),
+            "audio diffusion must suppress KV bar: {plain_adiff}"
+        );
+        assert!(
+            !plain_adiff.contains("TOK/S"),
+            "audio diffusion must suppress TOK/S waveform: {plain_adiff}"
+        );
+    }
+
+    #[test]
     fn flare_card_renders_video_in_badge_for_video_input_vlm() {
         let mut st = demo_state();
         let payload = json!({

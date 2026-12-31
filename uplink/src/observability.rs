@@ -1501,6 +1501,41 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                             v,
                         );
                     }
+                    let host_lookup = rm
+                        .get("host_cache_lookup_tokens_total")
+                        .and_then(json_f64)
+                        .filter(|v| *v >= 0.0);
+                    let host_reused = rm
+                        .get("host_cache_reused_tokens_total")
+                        .and_then(json_f64)
+                        .filter(|v| *v >= 0.0);
+                    let host_hit_rate = rm.get("host_cache_token_hit_rate").and_then(json_f64);
+                    let has_host_cache =
+                        host_lookup.is_some_and(|v| v > 0.0) || host_hit_rate.is_some();
+                    if has_host_cache {
+                        if let Some(v) = host_lookup {
+                            b.counter(
+                                "chaldea_flare_host_cache_lookup_tokens_total",
+                                "Total prompt tokens checked against the host-tier prefix KV cache.",
+                                &lifecycle_lbl,
+                                v,
+                            );
+                        }
+                        b.counter(
+                            "chaldea_flare_host_cache_reused_tokens_total",
+                            "Total prompt tokens reused from the host-tier prefix KV cache.",
+                            &lifecycle_lbl,
+                            host_reused.unwrap_or(0.0),
+                        );
+                        if let Some(v) = host_hit_rate {
+                            b.gauge(
+                                "chaldea_flare_host_cache_token_hit_rate",
+                                "Cumulative host-tier prefix KV cache token hit ratio (reused / lookup, 0..1).",
+                                &lifecycle_lbl,
+                                v,
+                            );
+                        }
+                    }
                     if let Some(v) = rm.get("parked_requests").and_then(json_f64) {
                         b.gauge(
                             "chaldea_flare_parked_requests",
@@ -2132,5 +2167,86 @@ mod tests {
         assert!(text.contains(
             "chaldea_flare_admission_rejections_total{group=\"qwen38\",reason=\"request_queue\"} 1\n"
         ));
+    }
+
+    #[test]
+    fn cluster_prometheus_emits_host_cache_reused_zero_baseline_and_omits_pre_v081() {
+        let live = json!({
+            "cluster": "sparks",
+            "at": 1_700_000_000_000u64,
+            "nodes": {},
+            "groups": {
+                // v0.8.1 with lookups > 0 and reused = 0 (omitted in serialized JSON via skip_serializing_if).
+                "v081-zero-hits": {
+                    "running": true,
+                    "serving": true,
+                    "model": "GLM-5.3",
+                    "detail": {
+                        "request_metrics": {
+                            "host_cache_lookup_tokens_total": 4096,
+                            "host_cache_token_hit_rate": 0.0
+                        }
+                    }
+                },
+                // v0.8.1 with non-zero reused tokens.
+                "v081-with-hits": {
+                    "running": true,
+                    "serving": true,
+                    "model": "GLM-5.3",
+                    "detail": {
+                        "request_metrics": {
+                            "host_cache_lookup_tokens_total": 8000,
+                            "host_cache_reused_tokens_total": 2000,
+                            "host_cache_token_hit_rate": 0.25
+                        }
+                    }
+                },
+                // Pre-v0.8.1 snapshot with zero lookup and no hit rate.
+                "pre-v081": {
+                    "running": true,
+                    "serving": true,
+                    "model": "Old-LLM",
+                    "detail": {
+                        "request_metrics": {
+                            "cache_lookup_tokens_total": 1000,
+                            "cache_reused_tokens_total": 500,
+                            "prefix_cache_token_hit_rate": 0.5,
+                            "host_cache_lookup_tokens_total": 0
+                        }
+                    }
+                }
+            }
+        });
+
+        let text = render_cluster_prometheus(&live, None, true);
+
+        // Zero-hit v0.8.1 emits all 3 series, including reused=0 for clean rate() baseline.
+        assert!(text.contains(
+            "chaldea_flare_host_cache_lookup_tokens_total{group=\"v081-zero-hits\"} 4096\n"
+        ));
+        assert!(text.contains(
+            "chaldea_flare_host_cache_reused_tokens_total{group=\"v081-zero-hits\"} 0\n"
+        ));
+        assert!(
+            text.contains("chaldea_flare_host_cache_token_hit_rate{group=\"v081-zero-hits\"} 0\n")
+        );
+
+        // Non-zero hits emits all 3 series with actual counts and hit rate.
+        assert!(text.contains(
+            "chaldea_flare_host_cache_lookup_tokens_total{group=\"v081-with-hits\"} 8000\n"
+        ));
+        assert!(text.contains(
+            "chaldea_flare_host_cache_reused_tokens_total{group=\"v081-with-hits\"} 2000\n"
+        ));
+        assert!(
+            text.contains(
+                "chaldea_flare_host_cache_token_hit_rate{group=\"v081-with-hits\"} 0.25\n"
+            )
+        );
+
+        // Pre-v0.8.1 snapshot omits all 3 host-cache series.
+        assert!(!text.contains("chaldea_flare_host_cache_lookup_tokens_total{group=\"pre-v081\"}"));
+        assert!(!text.contains("chaldea_flare_host_cache_reused_tokens_total{group=\"pre-v081\"}"));
+        assert!(!text.contains("chaldea_flare_host_cache_token_hit_rate{group=\"pre-v081\"}"));
     }
 }

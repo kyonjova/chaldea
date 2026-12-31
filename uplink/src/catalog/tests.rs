@@ -2543,3 +2543,189 @@ async fn warm_core_cache_refreshes_local_status_verified_and_commit() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn describe_local_core_parses_captured_draft_depths_and_handles_absent_speculation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-describe-mtp-depths-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let payload_file = dir.join("inspect-out.json");
+    let argv_log = dir.join("flare-argv.log");
+    let fake_flare = dir.join("fake-flare-mtp.sh");
+    fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             cat '{}'\n\
+             exit 0\n",
+            argv_log.display(),
+            payload_file.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_flare, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut keys = crate::keys::Keys::open(&dir).unwrap();
+    let _ = keys.create("ops").unwrap();
+    let mut cfg = crate::config::Config {
+        flare: fake_flare.clone(),
+        ..crate::config::Config::default()
+    };
+    cfg.topology.nodes = vec![crate::sys::hostname_short()];
+    let app = Arc::new(App::new(
+        cfg,
+        crate::flare::Flare::cli(fake_flare, None, Vec::new()),
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+
+    // 1. Populated `speculation.captured_draft_depths` (including malformed entries ignored cleanly).
+    let with_depths = json!({
+        "deployment": "gb10-tp1",
+        "frontend": {
+            "reasoning": null,
+            "speech": null
+        },
+        "speculation": {
+            "widths": [4, 8],
+            "fixed_width": false,
+            "token_capacity": 8,
+            "captured_draft_depths": [
+                { "draft_tokens": 7, "batch_capacities": [1, 2] },
+                { "draft_tokens": 3, "batch_capacities": [4, 8, 16, 8] },
+                { "draft_tokens": 0, "batch_capacities": [1] },
+                { "draft_tokens": "bad" },
+                { "draft_tokens": 1 }
+            ]
+        }
+    });
+    fs::write(&payload_file, serde_json::to_string(&with_depths).unwrap()).unwrap();
+
+    let resp = describe_local_core(
+        &app,
+        CoreDescribeRequest {
+            core: "acme/mtp-core@gb10".into(),
+            node: None,
+            deployment: None,
+        },
+    )
+    .await
+    .expect("describe_local_core should succeed");
+
+    assert_eq!(
+        resp.captured_draft_depths,
+        vec![
+            CapturedDraftDepthSpec {
+                draft_tokens: 1,
+                batch_capacities: vec![],
+            },
+            CapturedDraftDepthSpec {
+                draft_tokens: 3,
+                batch_capacities: vec![4, 8, 16],
+            },
+            CapturedDraftDepthSpec {
+                draft_tokens: 7,
+                batch_capacities: vec![1, 2],
+            },
+        ]
+    );
+    // Single `flare inspect` call (no extra subprocess invocations).
+    let logged = fs::read_to_string(&argv_log).unwrap();
+    assert_eq!(logged.lines().count(), 1, "expected 1 call: {logged}");
+
+    // JSON round-trip preserves `captured_draft_depths`.
+    let serialized = serde_json::to_string(&resp).unwrap();
+    let roundtrip: CoreDescribeResponse = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(roundtrip.captured_draft_depths, resp.captured_draft_depths);
+
+    // 2. Missing `speculation` omits `captured_draft_depths` on serialization.
+    let without_spec = json!({
+        "deployment": "gb10-tp1",
+        "frontend": { "reasoning": null, "speech": null }
+    });
+    fs::write(&payload_file, serde_json::to_string(&without_spec).unwrap()).unwrap();
+
+    let resp_empty = describe_local_core(
+        &app,
+        CoreDescribeRequest {
+            core: "acme/plain-core@gb10".into(),
+            node: None,
+            deployment: None,
+        },
+    )
+    .await
+    .expect("describe_local_core without speculation should succeed");
+    assert!(resp_empty.captured_draft_depths.is_empty());
+    let serialized_empty = serde_json::to_value(&resp_empty).unwrap();
+    assert!(
+        serialized_empty.get("captured_draft_depths").is_none(),
+        "empty captured_draft_depths must be skipped in JSON: {serialized_empty}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_captured_draft_depths_falls_back_on_top_level_null_and_merges_duplicates() {
+    let raw = json!({
+        "speculation": {
+            "captured_draft_depths": null
+        },
+        "frontend": {
+            "speculation": {
+                "captured_draft_depths": [
+                    { "draft_tokens": 5, "batch_capacities": [8, 2] },
+                    { "draft_tokens": 3, "batch_capacities": [16, 4] },
+                    { "draft_tokens": 5, "batch_capacities": [4, 2, 0] },
+                    { "draft_tokens": 3, "batch_capacities": [1, 4] }
+                ]
+            }
+        }
+    });
+    let frontend = raw.get("frontend").unwrap();
+    let parsed = parse_captured_draft_depths(&raw, frontend);
+    assert_eq!(
+        parsed,
+        vec![
+            CapturedDraftDepthSpec {
+                draft_tokens: 3,
+                batch_capacities: vec![1, 4, 16],
+            },
+            CapturedDraftDepthSpec {
+                draft_tokens: 5,
+                batch_capacities: vec![2, 4, 8],
+            },
+        ]
+    );
+
+    // Top-level `speculation: null` also falls back cleanly to `frontend.speculation`.
+    let raw_null_spec = json!({
+        "speculation": null,
+        "frontend": {
+            "speculation": {
+                "captured_draft_depths": [
+                    { "draft_tokens": 2, "batch_capacities": [4, 1] }
+                ]
+            }
+        }
+    });
+    let parsed2 =
+        parse_captured_draft_depths(&raw_null_spec, raw_null_spec.get("frontend").unwrap());
+    assert_eq!(
+        parsed2,
+        vec![CapturedDraftDepthSpec {
+            draft_tokens: 2,
+            batch_capacities: vec![1, 4],
+        }]
+    );
+}

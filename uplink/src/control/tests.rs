@@ -979,7 +979,8 @@ fn build_flare_plan_args_filters_launch_only_flags_and_rejects_multi_node() {
         ..OrbitRunSpec::default()
     };
 
-    let plan = build_flare_plan_args(&spec, None, Some("0")).unwrap();
+    let plan = build_flare_plan_args(&spec, None, Some("0"), false).unwrap();
+    assert!(!plan.remote);
     assert_eq!(plan.node.as_deref(), Some("spark-0"));
     assert_eq!(plan.args[0], "plan");
     assert_eq!(plan.args[1], "nvidia/Qwen3.8-Flash-Next-FP4-Local");
@@ -1042,15 +1043,15 @@ fn build_flare_plan_args_filters_launch_only_flags_and_rejects_multi_node() {
         nodes: vec!["spark-0".into(), "spark-1".into()],
         ..OrbitRunSpec::default()
     };
-    let err = build_flare_plan_args(&multi, None, None).unwrap_err();
+    let err = build_flare_plan_args(&multi, None, None, false).unwrap_err();
     assert!(
         err.contains("single-host") && err.contains("Dry Run"),
         "unexpected multi-node error: {err}"
     );
 
     // Invalid `--gpus` and conflicting node selectors are rejected.
-    assert!(build_flare_plan_args(&spec, None, Some("0;rm -rf /")).is_err());
-    assert!(build_flare_plan_args(&spec, Some("spark-1"), None).is_err());
+    assert!(build_flare_plan_args(&spec, None, Some("0;rm -rf /"), false).is_err());
+    assert!(build_flare_plan_args(&spec, Some("spark-1"), None, false).is_err());
 
     // `build_flare_plan_args` must remain pure (never probe controller FS for bare core dirs).
     let dir = std::env::temp_dir().join(format!(
@@ -1068,11 +1069,109 @@ fn build_flare_plan_args_filters_launch_only_flags_and_rejects_multi_node() {
         nodes: vec!["spark-1".into()],
         ..OrbitRunSpec::default()
     };
-    let pure_plan = build_flare_plan_args(&dir_spec, None, None).unwrap();
+    let pure_plan = build_flare_plan_args(&dir_spec, None, None, false).unwrap();
     assert_eq!(
         pure_plan.args[1],
         dir.display().to_string(),
         "build_flare_plan_args must not probe local controller FS"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_flare_plan_args_omits_offline_only_for_opt_in_remote_hf_refs() {
+    let hf_spec = OrbitRunSpec {
+        core: "nvidia/Qwen3.8-Flash-Next-FP4-Local@gb10".into(),
+        nodes: vec!["spark-0".into()],
+        memory_limit: Some("30G".into()),
+        ..OrbitRunSpec::default()
+    };
+    // 1. allow_remote = false on HF ref keeps --offline.
+    let offline_hf = build_flare_plan_args(&hf_spec, None, None, false).unwrap();
+    assert!(offline_hf.args.contains(&"--offline".to_owned()));
+    assert!(!offline_hf.remote);
+
+    // 2. allow_remote = true on HF ref omits --offline.
+    let remote_hf = build_flare_plan_args(&hf_spec, None, None, true).unwrap();
+    assert!(
+        !remote_hf.args.contains(&"--offline".to_owned()),
+        "expected --offline to be omitted for allow_remote=true HF ref: {:?}",
+        remote_hf.args
+    );
+    assert!(remote_hf.remote);
+    assert!(remote_hf.args.contains(&"--json".to_owned()));
+    assert!(remote_hf.args.contains(&"--memory-limit=30G".to_owned()));
+
+    // 3. allow_remote = true on local absolute path STILL enforces --offline.
+    let local_spec = OrbitRunSpec {
+        core: "/mnt/models/qwen-core".into(),
+        nodes: vec!["spark-0".into()],
+        ..OrbitRunSpec::default()
+    };
+    let local_plan = build_flare_plan_args(&local_spec, None, None, true).unwrap();
+    assert!(
+        local_plan.args.contains(&"--offline".to_owned()),
+        "local path must always keep --offline: {:?}",
+        local_plan.args
+    );
+    assert!(!local_plan.remote);
+
+    // 4. allow_remote = true on node-prefixed local path STILL enforces --offline.
+    let node_local_spec = OrbitRunSpec {
+        core: "spark-1:/mnt/models/qwen-core".into(),
+        nodes: vec!["spark-1".into()],
+        ..OrbitRunSpec::default()
+    };
+    let node_local_plan = build_flare_plan_args(&node_local_spec, None, None, true).unwrap();
+    assert!(node_local_plan.args.contains(&"--offline".to_owned()));
+    assert!(!node_local_plan.remote);
+    assert_eq!(node_local_plan.args[1], "/mnt/models/qwen-core");
+
+    // 5. Non-HF relative/arbitrary strings and URL schemes NEVER omit --offline even when
+    //    `allow_remote = true`, and URL schemes are NEVER stripped as `<node>:` prefixes.
+    for non_hf in [
+        "./local",
+        "./local/core",
+        "a/b/c",
+        "local_dir",
+        "file:relative",
+        "file:///mnt/models/core",
+        "https://huggingface.co/org/repo",
+    ] {
+        let non_hf_spec = OrbitRunSpec {
+            core: non_hf.into(),
+            nodes: vec!["spark-0".into()],
+            ..OrbitRunSpec::default()
+        };
+        let plan = build_flare_plan_args(&non_hf_spec, None, None, true).unwrap();
+        assert!(
+            plan.args.contains(&"--offline".to_owned()),
+            "non-HF ref {non_hf:?} must keep --offline: {:?}",
+            plan.args
+        );
+        assert!(!plan.remote, "non-HF ref {non_hf:?} must have remote=false");
+        assert_eq!(
+            plan.args[1], non_hf,
+            "URL scheme or non-HF ref {non_hf:?} must not be stripped"
+        );
+    }
+
+    // 6. Shell metacharacters are rejected even when `allow_remote = true`.
+    for bad_shell in [
+        "org/repo;id",
+        "org/repo$(whoami)",
+        "org/repo|cat",
+        "org/repo&echo",
+        "org/repo`id`",
+    ] {
+        let bad_spec = OrbitRunSpec {
+            core: bad_shell.into(),
+            nodes: vec!["spark-0".into()],
+            ..OrbitRunSpec::default()
+        };
+        assert!(
+            build_flare_plan_args(&bad_spec, None, None, true).is_err(),
+            "expected shell metacharacter ref {bad_shell:?} to be rejected"
+        );
+    }
 }

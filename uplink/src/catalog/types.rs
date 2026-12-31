@@ -306,7 +306,14 @@ pub struct ReasoningEffortSpec {
     pub default_value: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapturedDraftDepthSpec {
+    pub draft_tokens: u32,
+    #[serde(default)]
+    pub batch_capacities: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoreDescribeResponse {
     pub core: String,
     pub node: String,
@@ -315,6 +322,8 @@ pub struct CoreDescribeResponse {
     pub reasoning: Option<Value>,
     pub reasoning_effort: Option<ReasoningEffortSpec>,
     pub speech: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captured_draft_depths: Vec<CapturedDraftDepthSpec>,
     pub raw: Value,
 }
 

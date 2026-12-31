@@ -197,7 +197,7 @@ fn active_text_targets(targets: &[RouteTarget]) -> Vec<RouteTarget> {
         .filter(|t| {
             t.model_meta
                 .as_ref()
-                .is_none_or(ModelMetadata::produces_text)
+                .is_none_or(ModelMetadata::serves_chat_text)
         })
         .cloned()
         .collect()

@@ -29,6 +29,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiffusionSteps {
     pub default: u32,
@@ -69,6 +73,9 @@ pub struct ModelMetadata {
     pub default_resolution: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub image_editing: bool,
+    /// Whether the image diffusion core supports streaming preview images (`partial_images`, v0.8.1+ `#1227`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_images: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub video_variants: Vec<VideoVariant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,6 +217,40 @@ impl ModelMetadata {
         self.effective_inputs().iter().any(|m| m == "video")
     }
 
+    /// True when the core accepts audio inputs (dedicated ASR or hybrid multimodal chat).
+    pub fn accepts_audio(&self) -> bool {
+        self.effective_inputs().iter().any(|m| m == "audio")
+    }
+
+    /// True when the core is a dedicated audio-transcription (ASR) model (`audio->text` without
+    /// text input), matching upstream `CoreCapabilities::is_dedicated_audio_transcription()`.
+    pub fn is_dedicated_audio_transcription(&self) -> bool {
+        self.accepts_audio()
+            && !self.effective_inputs().iter().any(|m| m == "text")
+            && self.produces_text()
+            && !self.produces_media()
+            && !self.produces_audio()
+            && !self.serves_embeddings()
+            && !self.serves_rerank()
+    }
+
+    /// True when the core serves chat/completion text endpoints (excludes dedicated ASR cores,
+    /// while keeping hybrid multimodal `text+audio->text` models serving both chat and ASR).
+    pub fn serves_chat_text(&self) -> bool {
+        self.produces_text() && !self.is_dedicated_audio_transcription()
+    }
+
+    /// True when the core serves `/v1/audio/transcriptions` and `/v1/audio/translations`
+    /// (both dedicated ASR cores and hybrid audio-input multimodal models).
+    pub fn serves_audio_transcription(&self) -> bool {
+        self.accepts_audio() && self.produces_text()
+    }
+
+    /// Standalone zero-KV audio-diffusion core (`text->audio` with `steps` set, v0.8.1+ `#1225`).
+    pub fn is_audio_diffusion(&self) -> bool {
+        self.produces_audio_speech() && !self.produces_text() && self.steps.is_some()
+    }
+
     /// Pure-video diffusion core (zero-KV): produces video without text or still images.
     pub fn is_pure_video(&self) -> bool {
         self.produces_video() && !self.produces_text() && !self.produces_image()
@@ -259,7 +300,9 @@ impl ModelMetadata {
 
     /// LiteLLM-compatible `mode` string matching Helios `/v1/model/info`.
     pub fn litellm_mode(&self) -> &'static str {
-        if self.produces_text() {
+        if self.is_dedicated_audio_transcription() {
+            "audio_transcription"
+        } else if self.produces_text() {
             "chat"
         } else if self.produces_image() {
             "image_generation"
@@ -279,11 +322,15 @@ impl ModelMetadata {
     /// OpenAI endpoints advertised in `/v1/model/info` derived structurally from capabilities.
     pub fn supported_endpoints(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
-        if self.produces_text() {
+        if self.serves_chat_text() {
             out.push("/v1/chat/completions");
             out.push("/v1/responses");
             out.push("/v1/messages");
             out.push("/v1/completions");
+        }
+        if self.serves_audio_transcription() {
+            out.push("/v1/audio/transcriptions");
+            out.push("/v1/audio/translations");
         }
         if self.produces_image() {
             out.push("/v1/images/generations");
@@ -438,6 +485,14 @@ pub struct RequestMetricsDetail {
     pub prefix_cache_token_hit_rate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefix_cache_live_token_hit_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub host_cache_lookup_tokens_total: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub host_cache_reused_tokens_total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_cache_token_hit_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_cache_live_token_hit_rate: Option<f64>,
     pub parked_requests: u64,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub admission_rejections: BTreeMap<String, u64>,
@@ -743,6 +798,9 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
         .and_then(|f| f.get("image_editing"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let preview_images = flare
+        .and_then(|f| f.get("preview_images"))
+        .and_then(Value::as_bool);
     let video_variants = parse_video_variants(flare.and_then(|f| f.get("video_variants")));
     let default_video_size = flare
         .and_then(|f| f.get("default_video_size"))
@@ -813,6 +871,7 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
         resolutions,
         default_resolution,
         image_editing,
+        preview_images,
         video_variants,
         default_video_size,
         default_video_seconds,
@@ -1358,10 +1417,32 @@ fn summarize_histogram(
     })
 }
 
+fn metric_counter_value(sc: &HashMap<String, f64>, lb: &LabeledSeries, name: &str) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut found = false;
+    if let Some(&v) = sc.get(name)
+        && v.is_finite()
+        && v >= 0.0
+    {
+        sum += v;
+        found = true;
+    }
+    if let Some(series) = lb.get(name) {
+        for (_, v) in series {
+            if v.is_finite() && *v >= 0.0 {
+                sum += *v;
+                found = true;
+            }
+        }
+    }
+    found.then_some(sum).filter(|s| s.is_finite())
+}
+
 fn extract_request_metrics(
     sc: &HashMap<String, f64>,
     prev_sc: &HashMap<String, f64>,
     lb: &LabeledSeries,
+    prev_lb: &LabeledSeries,
     hist: &HistogramBuckets,
 ) -> Option<RequestMetricsDetail> {
     let has_histogram = !hist.is_empty()
@@ -1376,6 +1457,10 @@ fn extract_request_metrics(
     let has_counters = sc.contains_key("flare_requests_output_limited_total")
         || sc.contains_key("flare_cache_lookup_tokens_total")
         || sc.contains_key("flare_cache_reused_tokens_total")
+        || sc.contains_key("flare_host_cache_lookup_tokens_total")
+        || lb.contains_key("flare_host_cache_lookup_tokens_total")
+        || sc.contains_key("flare_host_cache_reused_tokens_total")
+        || lb.contains_key("flare_host_cache_reused_tokens_total")
         || sc.contains_key("flare_parked_requests")
         || lb.contains_key("flare_admission_rejections_total")
         || sc.contains_key("flare_admission_rejections_total");
@@ -1384,33 +1469,66 @@ fn extract_request_metrics(
     }
 
     let counter_u64 = |name: &str| {
-        sc.get(name)
-            .copied()
-            .filter(|v| v.is_finite() && *v >= 0.0)
+        metric_counter_value(sc, lb, name)
             .map(|v| v.round() as u64)
             .unwrap_or(0)
     };
     let output_limited_total = counter_u64("flare_requests_output_limited_total");
     let cache_lookup_tokens_total = counter_u64("flare_cache_lookup_tokens_total");
     let cache_reused_tokens_total = counter_u64("flare_cache_reused_tokens_total");
+    let host_cache_lookup_tokens_total = counter_u64("flare_host_cache_lookup_tokens_total");
+    let host_cache_reused_tokens_total = counter_u64("flare_host_cache_reused_tokens_total");
     let parked_requests = counter_u64("flare_parked_requests");
 
-    let prefix_cache_token_hit_rate = (cache_lookup_tokens_total > 0).then(|| {
-        (cache_reused_tokens_total as f64 / cache_lookup_tokens_total as f64).clamp(0.0, 1.0)
-    });
-    let prefix_cache_live_token_hit_rate = match (
-        sc.get("flare_cache_lookup_tokens_total").copied(),
-        prev_sc.get("flare_cache_lookup_tokens_total").copied(),
-        sc.get("flare_cache_reused_tokens_total").copied(),
-        prev_sc.get("flare_cache_reused_tokens_total").copied(),
-    ) {
-        (Some(cur_l), Some(prev_l), Some(cur_r), Some(prev_r)) => {
-            let d_l = cur_l - prev_l;
-            let d_r = cur_r - prev_r;
-            (d_l > 0.0 && d_r >= 0.0).then(|| (d_r / d_l).clamp(0.0, 1.0))
-        }
-        _ => None,
+    let cumulative_hit_rate = |reused: u64, lookup: u64| -> Option<f64> {
+        (lookup > 0)
+            .then_some(reused as f64 / lookup as f64)
+            .filter(|r| r.is_finite())
+            .map(|r| r.clamp(0.0, 1.0))
     };
+    let live_hit_rate = |lookup_metric: &str, reused_metric: &str| -> Option<f64> {
+        let cur_l = metric_counter_value(sc, lb, lookup_metric)?;
+        let prev_l = metric_counter_value(prev_sc, prev_lb, lookup_metric)?;
+        let d_l = cur_l - prev_l;
+        if !(d_l.is_finite() && d_l > 0.0) {
+            return None;
+        }
+        // Match cumulative's 0-default when `reused` is lazily emitted (absent on an earlier
+        // tick, then present once the first cache hit occurs), while still refusing to fabricate
+        // 0.0 if the `reused` key was present but invalid/overflowed.
+        let reused_val = |s: &HashMap<String, f64>, l: &LabeledSeries| -> Option<f64> {
+            if let Some(v) = metric_counter_value(s, l, reused_metric) {
+                Some(v)
+            } else if s.contains_key(reused_metric) || l.contains_key(reused_metric) {
+                None
+            } else {
+                Some(0.0)
+            }
+        };
+        let cur_r = reused_val(sc, lb)?;
+        let prev_r = reused_val(prev_sc, prev_lb)?;
+        let d_r = cur_r - prev_r;
+        (d_r.is_finite() && d_r >= 0.0)
+            .then_some(d_r / d_l)
+            .filter(|r| r.is_finite())
+            .map(|r| r.clamp(0.0, 1.0))
+    };
+
+    let prefix_cache_token_hit_rate =
+        cumulative_hit_rate(cache_reused_tokens_total, cache_lookup_tokens_total);
+    let prefix_cache_live_token_hit_rate = live_hit_rate(
+        "flare_cache_lookup_tokens_total",
+        "flare_cache_reused_tokens_total",
+    );
+
+    let host_cache_token_hit_rate = cumulative_hit_rate(
+        host_cache_reused_tokens_total,
+        host_cache_lookup_tokens_total,
+    );
+    let host_cache_live_token_hit_rate = live_hit_rate(
+        "flare_host_cache_lookup_tokens_total",
+        "flare_host_cache_reused_tokens_total",
+    );
 
     let mut admission_rejections = BTreeMap::new();
     let mut admission_rejections_total = 0u64;
@@ -1457,6 +1575,10 @@ fn extract_request_metrics(
         cache_reused_tokens_total,
         prefix_cache_token_hit_rate,
         prefix_cache_live_token_hit_rate,
+        host_cache_lookup_tokens_total,
+        host_cache_reused_tokens_total,
+        host_cache_token_hit_rate,
+        host_cache_live_token_hit_rate,
         parked_requests,
         admission_rejections,
         admission_rejections_total,
@@ -1610,7 +1732,8 @@ impl Scraper {
 
         let engram = extract_engram(&sc, &self.prev_scalars, dt_secs);
         let kv_codec = extract_kv_codec(&lb);
-        let request_metrics = extract_request_metrics(&sc, &self.prev_scalars, &lb, &hist);
+        let request_metrics =
+            extract_request_metrics(&sc, &self.prev_scalars, &lb, &self.prev_labeled, &hist);
         let images_generations_total = sum_labeled(
             &lb,
             "flare_http_requests_total",
@@ -3172,5 +3295,340 @@ flare_graph_launches_total{kind=\"encode\"} 49
             "HTTPS scrape must reject a certificate issued for a different hostname"
         );
         bad_srv.abort();
+    }
+
+    #[test]
+    fn classifies_asr_hybrid_audio_input_audio_diffusion_and_preview_images() {
+        // Dedicated ASR (`audio->text`, e.g. Fun-ASR-Nano-2512).
+        let asr = parse_models_json(
+            r#"{
+                "data": [{
+                    "id": "Fun-ASR-Nano-2512",
+                    "max_model_len": 4096,
+                    "architecture": {
+                        "modality": "audio->text",
+                        "input_modalities": ["audio"],
+                        "output_modalities": ["text"]
+                    }
+                }]
+            }"#,
+        );
+        assert!(asr.accepts_audio());
+        assert!(asr.is_dedicated_audio_transcription());
+        assert!(!asr.serves_chat_text());
+        assert!(asr.serves_audio_transcription());
+        assert!(!asr.is_audio_diffusion());
+        assert_eq!(asr.litellm_mode(), "audio_transcription");
+        assert_eq!(
+            asr.supported_endpoints(),
+            vec!["/v1/audio/transcriptions", "/v1/audio/translations"]
+        );
+
+        // Hybrid multimodal (`text+image+audio->text`, e.g. Gemma 4 E2B): serves BOTH chat and ASR.
+        let gemma = parse_models_json(
+            r#"{
+                "data": [{
+                    "id": "Gemma-4-E2B",
+                    "max_model_len": 131072,
+                    "architecture": {
+                        "modality": "text+image+audio->text",
+                        "input_modalities": ["text", "image", "audio"],
+                        "output_modalities": ["text"]
+                    }
+                }]
+            }"#,
+        );
+        assert!(gemma.accepts_audio());
+        assert!(gemma.accepts_image());
+        assert!(!gemma.is_dedicated_audio_transcription());
+        assert!(gemma.serves_chat_text());
+        assert!(gemma.serves_audio_transcription());
+        assert!(!gemma.is_audio_diffusion());
+        assert_eq!(gemma.litellm_mode(), "chat");
+        let gemma_eps = gemma.supported_endpoints();
+        assert!(gemma_eps.contains(&"/v1/chat/completions"));
+        assert!(gemma_eps.contains(&"/v1/audio/transcriptions"));
+        assert!(gemma_eps.contains(&"/v1/audio/translations"));
+
+        // Standalone zero-KV audio diffusion (`text->audio` with `steps`).
+        let audio_diff = parse_models_json(
+            r#"{
+                "data": [{
+                    "id": "ACE-Step-Audio",
+                    "architecture": {
+                        "modality": "text->audio",
+                        "input_modalities": ["text"],
+                        "output_modalities": ["audio"]
+                    },
+                    "flare": {
+                        "steps": {"default": 20, "min": 4, "max": 50}
+                    }
+                }]
+            }"#,
+        );
+        assert!(audio_diff.produces_audio_speech());
+        assert!(audio_diff.is_audio_diffusion());
+        assert!(!audio_diff.serves_chat_text());
+        assert!(!audio_diff.serves_audio_transcription());
+        assert_eq!(audio_diff.litellm_mode(), "audio_speech");
+
+        // Autoregressive TTS (`text->audio` without `steps`) is NOT zero-KV audio diffusion.
+        let tts = parse_models_json(
+            r#"{
+                "data": [{
+                    "id": "Qwen3-TTS",
+                    "architecture": {
+                        "modality": "text->audio",
+                        "input_modalities": ["text"],
+                        "output_modalities": ["audio"]
+                    }
+                }]
+            }"#,
+        );
+        assert!(tts.produces_audio_speech());
+        assert!(!tts.is_audio_diffusion());
+
+        // Image diffusion with `flare.preview_images`.
+        let preview_img = parse_models_json(
+            r#"{
+                "data": [{
+                    "id": "FLUX.2-klein",
+                    "architecture": {
+                        "modality": "text->image",
+                        "input_modalities": ["text"],
+                        "output_modalities": ["image"]
+                    },
+                    "flare": {
+                        "preview_images": true,
+                        "resolutions": ["1024x1024"]
+                    }
+                }]
+            }"#,
+        );
+        assert_eq!(preview_img.preview_images, Some(true));
+
+        // Legacy LLM without explicit modalities defaults to chat text.
+        let legacy = parse_models_json(r#"{"data":[{"id":"Legacy-LLM"}]}"#);
+        assert!(legacy.serves_chat_text());
+        assert!(!legacy.accepts_audio());
+        assert!(!legacy.is_dedicated_audio_transcription());
+        assert!(!legacy.serves_audio_transcription());
+        assert_eq!(legacy.preview_images, None);
+    }
+
+    #[test]
+    fn parses_host_cache_lookup_and_reused_tokens_cumulative_live_reset_and_labeled() {
+        let mut scraper = Scraper::default();
+        let meta = ModelMetadata {
+            id: "GLM-5.3-Flash".into(),
+            ..ModelMetadata::default()
+        };
+
+        // 1. Pre-v0.8.1 Flare omitting host-cache lookup counters leaves rates as None.
+        let old_prom = "\
+flare_active_requests 1
+flare_cache_lookup_tokens_total 1000
+flare_cache_reused_tokens_total 500
+";
+        let d_old = scraper
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta.clone(), old_prom, None)
+            .unwrap();
+        let rm_old = d_old.request_metrics.as_ref().unwrap();
+        assert_eq!(rm_old.host_cache_lookup_tokens_total, 0);
+        assert_eq!(rm_old.host_cache_reused_tokens_total, 0);
+        assert_eq!(rm_old.host_cache_token_hit_rate, None);
+        assert_eq!(rm_old.host_cache_live_token_hit_rate, None);
+        let serialized_old = serde_json::to_value(rm_old).unwrap();
+        assert!(
+            serialized_old
+                .get("host_cache_lookup_tokens_total")
+                .is_none()
+        );
+
+        // 2. First v0.8.1 tick: cumulative hit rate populated, live delta None.
+        let mut v081 = Scraper::default();
+        let tick1 = "\
+flare_active_requests 2
+flare_host_cache_lookup_tokens_total 4000
+flare_host_cache_reused_tokens_total 1000
+";
+        let d1 = v081
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta.clone(), tick1, None)
+            .unwrap();
+        let rm1 = d1.request_metrics.as_ref().unwrap();
+        assert_eq!(rm1.host_cache_lookup_tokens_total, 4000);
+        assert_eq!(rm1.host_cache_reused_tokens_total, 1000);
+        assert!((rm1.host_cache_token_hit_rate.unwrap() - 0.25).abs() < 1e-9);
+        assert_eq!(rm1.host_cache_live_token_hit_rate, None);
+
+        // 3. Second tick: delta lookup = 1000, delta reused = 750 -> 75% live hit rate.
+        let tick2 = "\
+flare_active_requests 2
+flare_host_cache_lookup_tokens_total 5000
+flare_host_cache_reused_tokens_total 1750
+";
+        let d2 = v081
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta.clone(), tick2, Some(1.0))
+            .unwrap();
+        let rm2 = d2.request_metrics.as_ref().unwrap();
+        assert!((rm2.host_cache_token_hit_rate.unwrap() - 0.35).abs() < 1e-9);
+        assert!((rm2.host_cache_live_token_hit_rate.unwrap() - 0.75).abs() < 1e-9);
+
+        // 4. Zero delta (idle tick) -> live delta is None while cumulative stays valid.
+        let d3 = v081
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta.clone(), tick2, Some(1.0))
+            .unwrap();
+        let rm3 = d3.request_metrics.as_ref().unwrap();
+        assert!((rm3.host_cache_token_hit_rate.unwrap() - 0.35).abs() < 1e-9);
+        assert_eq!(rm3.host_cache_live_token_hit_rate, None);
+
+        // 5. Counter reset -> live delta is None (never negative/bogus), clamped to 0..=1.
+        let tick4 = "\
+flare_active_requests 1
+flare_host_cache_lookup_tokens_total 200
+flare_host_cache_reused_tokens_total 250
+";
+        let d4 = v081
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta.clone(), tick4, Some(1.0))
+            .unwrap();
+        let rm4 = d4.request_metrics.as_ref().unwrap();
+        assert_eq!(rm4.host_cache_token_hit_rate, Some(1.0));
+        assert_eq!(rm4.host_cache_live_token_hit_rate, None);
+
+        // 6. Zero denominator -> both rates are None.
+        let mut zero_scraper = Scraper::default();
+        let zero_prom = "\
+flare_active_requests 0
+flare_host_cache_lookup_tokens_total 0
+flare_host_cache_reused_tokens_total 0
+";
+        let dz = zero_scraper
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta.clone(), zero_prom, None)
+            .unwrap();
+        let rmz = dz.request_metrics.as_ref().unwrap();
+        assert_eq!(rmz.host_cache_token_hit_rate, None);
+        assert_eq!(rmz.host_cache_live_token_hit_rate, None);
+
+        // 7. Labeled series sum cleanly across tiers for both cumulative and live delta.
+        let mut lbl_scraper = Scraper::default();
+        let lbl1 = "\
+flare_active_requests 1
+flare_host_cache_lookup_tokens_total{tier=\"memory\"} 600
+flare_host_cache_lookup_tokens_total{tier=\"disk\"} 400
+flare_host_cache_reused_tokens_total{tier=\"memory\"} 300
+flare_host_cache_reused_tokens_total{tier=\"disk\"} 100
+";
+        let dl1 = lbl_scraper
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta.clone(), lbl1, None)
+            .unwrap();
+        let rml1 = dl1.request_metrics.as_ref().unwrap();
+        assert_eq!(rml1.host_cache_lookup_tokens_total, 1000);
+        assert_eq!(rml1.host_cache_reused_tokens_total, 400);
+        assert!((rml1.host_cache_token_hit_rate.unwrap() - 0.40).abs() < 1e-9);
+
+        let lbl2 = "\
+flare_active_requests 1
+flare_host_cache_lookup_tokens_total{tier=\"memory\"} 1100
+flare_host_cache_lookup_tokens_total{tier=\"disk\"} 900
+flare_host_cache_reused_tokens_total{tier=\"memory\"} 700
+flare_host_cache_reused_tokens_total{tier=\"disk\"} 500
+";
+        let dl2 = lbl_scraper
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta, lbl2, Some(1.0))
+            .unwrap();
+        let rml2 = dl2.request_metrics.as_ref().unwrap();
+        assert_eq!(rml2.host_cache_lookup_tokens_total, 2000);
+        assert_eq!(rml2.host_cache_reused_tokens_total, 1200);
+        assert!((rml2.host_cache_token_hit_rate.unwrap() - 0.60).abs() < 1e-9);
+        assert!((rml2.host_cache_live_token_hit_rate.unwrap() - 0.80).abs() < 1e-9);
+    }
+
+    #[test]
+    fn metric_counter_value_guards_overflow_and_non_finite_and_live_delta_handles_lazy_reused() {
+        // 1. Negative, NaN, and Inf samples are ignored; all-invalid returns None.
+        let mut sc = HashMap::new();
+        sc.insert("neg".to_owned(), -5.0);
+        sc.insert("nan".to_owned(), f64::NAN);
+        sc.insert("inf".to_owned(), f64::INFINITY);
+        sc.insert("mixed".to_owned(), f64::NAN);
+        let mut lb: LabeledSeries = HashMap::new();
+        lb.insert(
+            "mixed".to_owned(),
+            vec![
+                (HashMap::from([("tier".into(), "a".into())]), -10.0),
+                (HashMap::from([("tier".into(), "b".into())]), f64::INFINITY),
+                (HashMap::from([("tier".into(), "c".into())]), 42.0),
+            ],
+        );
+        assert_eq!(metric_counter_value(&sc, &lb, "neg"), None);
+        assert_eq!(metric_counter_value(&sc, &lb, "nan"), None);
+        assert_eq!(metric_counter_value(&sc, &lb, "inf"), None);
+        assert_eq!(metric_counter_value(&sc, &lb, "mixed"), Some(42.0));
+
+        // 2. f64 sum overflow (`1e308 + 1e308`) returns None instead of Some(Inf).
+        lb.insert(
+            "overflow".to_owned(),
+            vec![
+                (HashMap::from([("tier".into(), "a".into())]), 1e308),
+                (HashMap::from([("tier".into(), "b".into())]), 1e308),
+            ],
+        );
+        assert_eq!(metric_counter_value(&sc, &lb, "overflow"), None);
+
+        // 3. Overflowing reused counter does NOT fabricate 0.0 for live delta.
+        let mut prev_sc = HashMap::new();
+        prev_sc.insert("flare_host_cache_lookup_tokens_total".to_owned(), 100.0);
+        prev_sc.insert("flare_host_cache_reused_tokens_total".to_owned(), 10.0);
+        let mut cur_sc = HashMap::new();
+        cur_sc.insert("flare_host_cache_lookup_tokens_total".to_owned(), 200.0);
+        let mut cur_lb: LabeledSeries = HashMap::new();
+        cur_lb.insert(
+            "flare_host_cache_reused_tokens_total".to_owned(),
+            vec![
+                (HashMap::from([("tier".into(), "a".into())]), 1e308),
+                (HashMap::from([("tier".into(), "b".into())]), 1e308),
+            ],
+        );
+        let rm_ov =
+            extract_request_metrics(&cur_sc, &prev_sc, &cur_lb, &HashMap::new(), &HashMap::new())
+                .expect("request metrics");
+        assert_eq!(rm_ov.host_cache_live_token_hit_rate, None);
+
+        // 4. Lazily-emitted `reused` counter (absent on tick 1, present on tick 2) computes the
+        //    exact live hit rate delta for both host cache and prefix cache.
+        let mut scraper = Scraper::default();
+        let meta = ModelMetadata {
+            id: "GLM-5.3-Flash".into(),
+            ..ModelMetadata::default()
+        };
+        let tick1 = "\
+flare_active_requests 1
+flare_cache_lookup_tokens_total 500
+flare_host_cache_lookup_tokens_total 1000
+";
+        let d1 = scraper
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta.clone(), tick1, None)
+            .unwrap();
+        let rm1 = d1.request_metrics.as_ref().unwrap();
+        assert_eq!(rm1.prefix_cache_token_hit_rate, Some(0.0));
+        assert_eq!(rm1.prefix_cache_live_token_hit_rate, None);
+        assert_eq!(rm1.host_cache_token_hit_rate, Some(0.0));
+        assert_eq!(rm1.host_cache_live_token_hit_rate, None);
+
+        let tick2 = "\
+flare_active_requests 1
+flare_cache_lookup_tokens_total 1500
+flare_cache_reused_tokens_total 600
+flare_host_cache_lookup_tokens_total 2000
+flare_host_cache_reused_tokens_total 400
+";
+        let d2 = scraper
+            .compute_detail_with_dt("http://192.0.2.10:7777", meta, tick2, Some(1.0))
+            .unwrap();
+        let rm2 = d2.request_metrics.as_ref().unwrap();
+        assert!((rm2.prefix_cache_token_hit_rate.unwrap() - 0.4).abs() < 1e-9);
+        assert!((rm2.prefix_cache_live_token_hit_rate.unwrap() - 0.6).abs() < 1e-9);
+        assert!((rm2.host_cache_token_hit_rate.unwrap() - 0.2).abs() < 1e-9);
+        assert!((rm2.host_cache_live_token_hit_rate.unwrap() - 0.4).abs() < 1e-9);
     }
 }

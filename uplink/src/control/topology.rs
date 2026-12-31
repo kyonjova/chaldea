@@ -78,6 +78,9 @@ pub struct BuiltFlarePlan {
     pub args: Vec<String>,
     pub command: String,
     pub node: Option<String>,
+    /// True when `--offline` was omitted to read remote HF core metadata over HTTP Range.
+    #[serde(skip_serializing)]
+    pub remote: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -712,12 +715,16 @@ fn validate_and_append_placement_policy_flags(
     Ok(())
 }
 
-/// Build allowlisted single-host `flare plan <CORE> --offline --json ...` arguments from an
+/// Build allowlisted single-host `flare plan <CORE> [--offline] --json ...` arguments from an
 /// [`OrbitRunSpec`], filtering out all launch-only, peer, and trust flags.
+///
+/// Omits `--offline` only when `allow_remote` is `true` and the normalized core reference is a
+/// non-local repository identifier (not a `/` filesystem path).
 pub fn build_flare_plan_args(
     spec: &OrbitRunSpec,
     node_override: Option<&str>,
     gpus: Option<&str>,
+    allow_remote: bool,
 ) -> Result<BuiltFlarePlan, String> {
     let raw_core = spec.core.trim();
     if !is_safe_token(raw_core, true) {
@@ -765,18 +772,24 @@ pub fn build_flare_plan_args(
     };
 
     // Strip any `<node>:` prefix if present (single-host `flare plan` expects a local path or repo).
-    // Local filesystem resolution (e.g. resolving a bare directory to `model.safetensors`) is
-    // performed asynchronously by the API handler only after containment validation and only when
-    // targeting the local controller.
+    // Reject `//` immediately after `:` so URL schemes like `file:///...` or `https://...` are
+    // never misread as `<node>:`. Local filesystem resolution (e.g. resolving a bare directory to
+    // `model.safetensors`) is performed asynchronously by the API handler only after containment
+    // validation and only when targeting the local controller.
     let mut core = raw_core.to_owned();
     if let Some((prefix, rest)) = raw_core.split_once(':')
         && rest.starts_with('/')
+        && !rest.starts_with("//")
         && is_safe_token(prefix, false)
     {
         core = rest.to_owned();
     }
 
-    let mut args = vec!["plan".to_owned(), core, "--offline".to_owned()];
+    let remote = allow_remote && crate::catalog::is_valid_hf_core_ref(&core);
+    let mut args = vec!["plan".to_owned(), core];
+    if !remote {
+        args.push("--offline".to_owned());
+    }
     if let Some(raw_gpus) = gpus.map(str::trim).filter(|s| !s.is_empty()) {
         let valid_gpus = validate_plan_gpus(raw_gpus)?;
         args.push("--gpus".to_owned());
@@ -790,6 +803,7 @@ pub fn build_flare_plan_args(
         args,
         command,
         node: target_node,
+        remote,
     })
 }
 
