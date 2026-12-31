@@ -3540,6 +3540,12 @@ class MockCluster {
 						formats: ['wav', 'mp3', 'opus']
 					}
 				: null;
+			const capturedDraftDepths = !isTts
+				? [
+						{ draft_tokens: 7, batch_capacities: [1, 2] },
+						{ draft_tokens: 3, batch_capacities: [4, 8, 16] }
+					]
+				: [];
 			const raw = {
 				core: rawCore,
 				deployment,
@@ -3548,6 +3554,9 @@ class MockCluster {
 					reasoning,
 					reasoning_effort: reasoningEffort,
 					speech
+				},
+				speculation: {
+					captured_draft_depths: capturedDraftDepths
 				}
 			};
 			return jsonRes({
@@ -3558,6 +3567,7 @@ class MockCluster {
 				reasoning,
 				reasoning_effort: reasoningEffort,
 				speech,
+				...(capturedDraftDepths.length > 0 ? { captured_draft_depths: capturedDraftDepths } : {}),
 				raw
 			});
 		}

@@ -204,6 +204,22 @@ test('contract: GET /api/metrics matches Uplink history, request_metrics, series
 	assert.equal(typeof rm.cache_lookup_tokens_total, 'number');
 	assert.equal(typeof rm.cache_reused_tokens_total, 'number');
 	assert.equal(typeof rm.prefix_cache_token_hit_rate, 'number');
+	assert.equal(typeof rm.host_cache_lookup_tokens_total, 'number');
+	assert.equal(typeof rm.host_cache_reused_tokens_total, 'number');
+	assert.equal(typeof rm.host_cache_token_hit_rate, 'number');
+	assert.ok(
+		typeof rm.host_cache_token_hit_rate === 'number' &&
+			rm.host_cache_token_hit_rate >= 0 &&
+			rm.host_cache_token_hit_rate <= 1,
+		`host_cache_token_hit_rate must be in [0, 1], got ${rm.host_cache_token_hit_rate}`
+	);
+	assert.ok(
+		rm.host_cache_live_token_hit_rate === null ||
+			(typeof rm.host_cache_live_token_hit_rate === 'number' &&
+				rm.host_cache_live_token_hit_rate >= 0 &&
+				rm.host_cache_live_token_hit_rate <= 1),
+		`host_cache_live_token_hit_rate must be null or in [0, 1], got ${rm.host_cache_live_token_hit_rate}`
+	);
 	assert.equal(typeof rm.parked_requests, 'number');
 	assert.equal(typeof rm.admission_rejections_total, 'number');
 	assert.ok(rm.admission_rejections && typeof rm.admission_rejections === 'object');
@@ -808,6 +824,7 @@ test('contract: POST /api/groups/plan, POST /api/catalog/cores/describe, allow_o
 	});
 	assert.equal(typeof plan.node, 'string');
 	assert.equal(typeof plan.command, 'string');
+	assert.ok(plan.command.includes('--offline'), 'local plan must pass --offline');
 	assert.equal(typeof plan.deployment, 'string');
 	assert.ok(Array.isArray(plan.candidates) && plan.candidates.length >= 2);
 	for (const cand of plan.candidates) {
@@ -824,6 +841,79 @@ test('contract: POST /api/groups/plan, POST /api/catalog/cores/describe, allow_o
 	}
 	assert.ok(plan.raw && typeof plan.raw === 'object');
 
+	// 2b. POST /api/groups/plan allow_remote opt-in semantics
+	const remoteDefaultPlan = await postJson<GroupPlanResponse>('groups/plan', {
+		core: 'local-inference-lab/Qwen3.8-235B-FLARE@gb10',
+		nodes: ['spark-0']
+	});
+	assert.ok(
+		remoteDefaultPlan.command.includes('--offline'),
+		'HF repo plan without allow_remote must stay offline'
+	);
+
+	const remoteOptInPlan = await postJson<GroupPlanResponse>('groups/plan', {
+		core: 'local-inference-lab/Qwen3.8-235B-FLARE@gb10',
+		nodes: ['spark-0'],
+		allow_remote: true
+	});
+	assert.equal(
+		remoteOptInPlan.command.includes('--offline'),
+		false,
+		'HF repo plan with allow_remote=true must omit --offline'
+	);
+	assert.equal(typeof remoteOptInPlan.download_bytes, 'number');
+	assert.equal(typeof remoteOptInPlan.download_files, 'number');
+	const rawSource = remoteOptInPlan.raw.source as Record<string, unknown> | undefined;
+	assert.ok(rawSource && typeof rawSource === 'object');
+	assert.equal(rawSource.remote, true);
+	assert.equal(rawSource.download_bytes, remoteOptInPlan.download_bytes);
+	assert.equal(rawSource.download_files, remoteOptInPlan.download_files);
+
+	const localWithRemoteFlagPlan = await postJson<GroupPlanResponse>('groups/plan', {
+		core: '/home/operator/hyperflare/flare-cores/Qwen3.8-235B-FLARE',
+		nodes: ['spark-0'],
+		allow_remote: true
+	});
+	assert.ok(
+		localWithRemoteFlagPlan.command.includes('--offline'),
+		'local path plan must always pass --offline even when allow_remote=true'
+	);
+	assert.equal(localWithRemoteFlagPlan.download_bytes, undefined);
+	assert.equal(localWithRemoteFlagPlan.download_files, undefined);
+
+	const nodePrefixedPlan = await postJson<GroupPlanResponse>('groups/plan', {
+		core: 'spark-0:/mnt/models/core',
+		nodes: ['spark-0'],
+		allow_remote: true
+	});
+	assert.ok(
+		nodePrefixedPlan.command.includes('--offline'),
+		'node-prefixed local path must stay --offline even when allow_remote=true'
+	);
+	assert.ok(nodePrefixedPlan.command.includes('plan /mnt/models/core --offline'));
+
+	for (const badCore of [
+		'./my-core',
+		'../foo',
+		'org/..',
+		'org/.hidden',
+		'-org/repo',
+		'org/repo@a..b',
+		'https://huggingface.co/org/repo',
+		'file:///mnt/models/core'
+	]) {
+		const rejected = await postJson<{ error: string }>(
+			'groups/plan',
+			{
+				core: badCore,
+				nodes: ['spark-0'],
+				allow_remote: true
+			},
+			400
+		);
+		assert.equal(typeof rejected.error, 'string', `bad core ${badCore} must return error string`);
+	}
+
 	// 3. POST /api/catalog/cores/describe contract shape
 	const described = await postJson<CoreDescribeResponse>('catalog/cores/describe', {
 		core: 'local-inference-lab/DeepSeek-V4.1-Flash-1017-FLARE@gb10'
@@ -839,6 +929,15 @@ test('contract: POST /api/groups/plan, POST /api/catalog/cores/describe, allow_o
 		described.reasoning_effort.default_value === null ||
 			typeof described.reasoning_effort.default_value === 'string'
 	);
+	assert.ok(
+		Array.isArray(described.captured_draft_depths) && described.captured_draft_depths.length > 0,
+		'describe must expose captured_draft_depths for speculative cores'
+	);
+	for (const depth of described.captured_draft_depths) {
+		assert.equal(typeof depth.draft_tokens, 'number');
+		assert.ok(depth.draft_tokens > 0);
+		assert.ok(Array.isArray(depth.batch_capacities) && depth.batch_capacities.length > 0);
+	}
 	assert.ok(described.raw && typeof described.raw === 'object');
 
 	// 4. Multimodal video input capability (text+image+video->text) exposed on serving group detail

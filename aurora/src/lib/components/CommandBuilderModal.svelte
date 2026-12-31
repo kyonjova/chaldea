@@ -19,7 +19,7 @@
 	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
 	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import ModalShell from '$lib/components/ModalShell.svelte';
-	import { fmtBytes, fmtTokens } from '$lib/format';
+	import { fmtBytes, fmtTokens, isClusterCorePath, isValidHfCoreRef } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		BuiltOrbitRun,
@@ -104,12 +104,23 @@
 	let placements = $state<PlacementsResponse | null>(null);
 	let preview = $state<BuiltOrbitRun | null>(null);
 	let planPreview = $state<GroupPlanResponse | null>(null);
+	let planPreviewFor = $state<string | null>(null);
 	let dryRunOutput = $state<string | null>(null);
 	let error = $state<string | null>(null);
 	let busy = $state(false);
 	let planning = $state(false);
+	let allowRemotePlanFor = $state<string | null>(null);
 	let portTouched = $state(false);
 	let isSingleHost = $derived(selectedNodes.length <= 1);
+	let isRemoteCore = $derived(isValidHfCoreRef(core));
+	let allowRemotePlan = $derived(
+		isRemoteCore && isSingleHost && allowRemotePlanFor === core.trim()
+	);
+	let activePlanPreview = $derived(
+		planPreview && planPreviewFor === core.trim() ? planPreview : null
+	);
+	let planDownloadBytes = $derived(extractPlanSourceCount(activePlanPreview, 'download_bytes'));
+	let planDownloadFiles = $derived(extractPlanSourceCount(activePlanPreview, 'download_files'));
 
 	let allNodes = $derived(cluster.sortedNodes.map(([n]) => n));
 	let nodeCount = $derived(cluster.sortedNodes.length);
@@ -117,8 +128,19 @@
 	let trustSeq = 0;
 	let placementSeq = 0;
 
-	function isClusterCorePath(s: string): boolean {
-		return s.startsWith('/') || /^[a-zA-Z0-9._-]+:\/(?!\/)/.test(s);
+	function extractPlanSourceCount(
+		plan: GroupPlanResponse | null,
+		key: 'download_bytes' | 'download_files'
+	): number | null {
+		if (!plan) return null;
+		const top = plan[key];
+		if (typeof top === 'number' && Number.isFinite(top) && top >= 0) return top;
+		const rawSource = plan.raw?.source;
+		if (rawSource && typeof rawSource === 'object') {
+			const val = (rawSource as Record<string, unknown>)[key];
+			if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return val;
+		}
+		return null;
 	}
 
 	// Initialize form strictly on closed -> open transitions so toggling Spark nodes never resets state.
@@ -174,6 +196,8 @@
 			dryRunOutput = null;
 			preview = null;
 			planPreview = null;
+			planPreviewFor = null;
+			allowRemotePlanFor = null;
 			port = 7777;
 			portTouched = false;
 			void loadDownloadedCores();
@@ -254,6 +278,9 @@
 
 	function selectDownloadedCore(opt: DownloadedCoreOption) {
 		core = opt.value;
+		allowRemotePlanFor = null;
+		planPreview = null;
+		planPreviewFor = null;
 		verifiedNote = `${opt.tier}${opt.size ? ` · ${opt.size}` : ''}`;
 		error = null;
 		void checkCoreTrust(opt.value);
@@ -261,6 +288,8 @@
 
 	async function verifyAndPullReadme() {
 		const raw = core.trim();
+		planPreview = null;
+		planPreviewFor = null;
 		if (!raw) {
 			error = 'Enter a Hugging Face URL or owner/repo first';
 			return;
@@ -286,6 +315,7 @@
 			const data = res.data;
 			const rev = data.report.recommended_revision;
 			core = rev ? `${data.repo.repository}@${rev}` : data.repo.repository;
+			allowRemotePlanFor = null;
 			if (data.report.suggested_nodes && data.report.suggested_nodes.length > 0) {
 				selectedNodes = [...data.report.suggested_nodes];
 			}
@@ -428,7 +458,9 @@
 	async function previewPlan() {
 		error = null;
 		planPreview = null;
-		if (!core.trim()) {
+		planPreviewFor = null;
+		const targetCore = core.trim();
+		if (!targetCore) {
 			error = 'Select a downloaded core or enter a valid path / HF repo';
 			return;
 		}
@@ -447,7 +479,8 @@
 			const spec = buildSpec(true, collected.params);
 			const req: GroupPlanRequest = {
 				...spec,
-				...(selectedNodes.length === 1 ? { node: selectedNodes[0] } : {})
+				...(selectedNodes.length === 1 ? { node: selectedNodes[0] } : {}),
+				...(isRemoteCore ? { allow_remote: allowRemotePlan } : {})
 			};
 			const res = await apiPost<GroupPlanResponse>('/api/groups/plan', req, {
 				fallbackError: 'Serving plan preview failed'
@@ -456,7 +489,10 @@
 				error = res.error;
 				return;
 			}
-			planPreview = res.data;
+			if (core.trim() === targetCore) {
+				planPreview = res.data;
+				planPreviewFor = targetCore;
+			}
 		} finally {
 			planning = false;
 		}
@@ -650,7 +686,11 @@
 					<input
 						id="cb-core"
 						bind:value={core}
-						oninput={() => (approveThirdParty = false)}
+						oninput={() => {
+							approveThirdParty = false;
+							planPreview = null;
+							planPreviewFor = null;
+						}}
 						placeholder="/path/to/core or owner/repo@gb10 (or paste HF URL)"
 						class="cb-field min-h-9 min-w-0 flex-1 px-3 font-mono text-xs"
 					/>
@@ -1166,7 +1206,7 @@
 		{/if}
 
 		<!-- Section 7: Preview Plan (single-host flare plan) -->
-		{#if planPreview}
+		{#if activePlanPreview}
 			<div
 				class="space-y-2.5 border-t pt-3.5"
 				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
@@ -1177,11 +1217,11 @@
 							class="text-[11px] font-semibold tracking-wider uppercase"
 							style="color: var(--c-accent)"
 						>
-							Preview Plan ({planPreview.node})
+							Preview Plan ({activePlanPreview.node})
 						</span>
-						{#if planPreview.deployment}
+						{#if activePlanPreview.deployment}
 							<span class="font-mono text-[11px] font-semibold" style="color: var(--c-ok)">
-								· {planPreview.deployment}
+								· {activePlanPreview.deployment}
 							</span>
 						{/if}
 					</div>
@@ -1190,7 +1230,8 @@
 						class="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 						style="color: var(--c-subtext)"
 						onclick={() =>
-							planPreview && cluster.copyText(planPreview.command, 'Copied flare plan command')}
+							activePlanPreview &&
+							cluster.copyText(activePlanPreview.command, 'Copied flare plan command')}
 					>
 						<Copy class="h-3 w-3" /> Copy
 					</button>
@@ -1203,58 +1244,70 @@
 					<div>
 						<dt class="text-[10px] uppercase" style="color: var(--c-muted)">Pool Bytes</dt>
 						<dd style="color: var(--c-text)">
-							{planPreview.estimates.pool_bytes != null
-								? fmtBytes(planPreview.estimates.pool_bytes, 1)
+							{activePlanPreview.estimates.pool_bytes != null
+								? fmtBytes(activePlanPreview.estimates.pool_bytes, 1)
 								: '—'}
 						</dd>
 					</div>
 					<div>
 						<dt class="text-[10px] uppercase" style="color: var(--c-muted)">Concurrency</dt>
 						<dd style="color: var(--c-text)">
-							{planPreview.estimates.concurrency ?? '—'}
+							{activePlanPreview.estimates.concurrency ?? '—'}
 						</dd>
 					</div>
 					<div>
 						<dt class="text-[10px] uppercase" style="color: var(--c-muted)">Device KV</dt>
 						<dd style="color: var(--c-text)">
-							{planPreview.estimates.device_kv_tokens != null
-								? `${fmtTokens(planPreview.estimates.device_kv_tokens)} tok`
+							{activePlanPreview.estimates.device_kv_tokens != null
+								? `${fmtTokens(activePlanPreview.estimates.device_kv_tokens)} tok`
 								: '—'}
 						</dd>
 					</div>
 					<div>
 						<dt class="text-[10px] uppercase" style="color: var(--c-muted)">Host KV</dt>
 						<dd style="color: var(--c-text)">
-							{planPreview.estimates.host_kv_tokens != null
-								? `${fmtTokens(planPreview.estimates.host_kv_tokens)} tok`
+							{activePlanPreview.estimates.host_kv_tokens != null
+								? `${fmtTokens(activePlanPreview.estimates.host_kv_tokens)} tok`
 								: '—'}
 						</dd>
 					</div>
-					{#if planPreview.memory_class}
+					{#if activePlanPreview.memory_class}
 						<div>
 							<dt class="text-[10px] uppercase" style="color: var(--c-muted)">Memory Class</dt>
-							<dd style="color: var(--c-text)">{planPreview.memory_class}</dd>
+							<dd style="color: var(--c-text)">{activePlanPreview.memory_class}</dd>
 						</div>
 					{/if}
-					{#if planPreview.concurrency_reason}
-						<div class={planPreview.memory_class ? 'col-span-2 sm:col-span-3' : 'col-span-2 sm:col-span-4'}>
+					{#if planDownloadBytes != null}
+						<div>
+							<dt class="text-[10px] uppercase" style="color: var(--c-muted)">Download Size</dt>
+							<dd style="color: var(--c-cyan)">
+								{planDownloadBytes === 0 ? '0 B (cached)' : fmtBytes(planDownloadBytes, 1)}{#if planDownloadFiles != null}
+									<span style="color: var(--c-muted)">
+										({planDownloadFiles} {planDownloadFiles === 1 ? 'file' : 'files'})
+									</span>
+								{/if}
+							</dd>
+						</div>
+					{/if}
+					{#if activePlanPreview.concurrency_reason}
+						<div class="col-span-2 sm:col-span-4">
 							<dt class="text-[10px] uppercase" style="color: var(--c-muted)">
 								Concurrency Reason
 							</dt>
 							<dd class="font-sans" style="color: var(--c-subtext)">
-								{planPreview.concurrency_reason}
+								{activePlanPreview.concurrency_reason}
 							</dd>
 						</div>
 					{/if}
 				</dl>
 
-				{#if planPreview.candidates.length > 0}
+				{#if activePlanPreview.candidates.length > 0}
 					<div class="space-y-1">
 						<div class="text-[10px] font-semibold uppercase" style="color: var(--c-muted)">
 							Candidate Deployments
 						</div>
 						<ul class="divide-y font-mono text-[11px]">
-							{#each planPreview.candidates as cand, idx (`${cand.id}-${idx}`)}
+							{#each activePlanPreview.candidates as cand, idx (`${cand.id}-${idx}`)}
 								<li
 									class="flex flex-wrap items-baseline justify-between gap-2 py-1"
 									style="border-color: color-mix(in srgb, var(--c-border) 30%, transparent)"
@@ -1279,7 +1332,7 @@
 
 				<pre
 					class="overflow-x-auto px-3 py-2 font-mono text-[11px] whitespace-pre-wrap break-all"
-					style="background: var(--c-bg); color: var(--c-muted)">{planPreview.command}</pre>
+					style="background: var(--c-bg); color: var(--c-muted)">{activePlanPreview.command}</pre>
 			</div>
 		{/if}
 
@@ -1297,6 +1350,43 @@
 		{/if}
 	</div>
 
+	{#if isRemoteCore}
+		<div
+			class="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-2 text-[11px]"
+			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent); color: var(--c-subtext)"
+		>
+			<label
+				class="flex items-center gap-2 select-none {isSingleHost
+					? 'cursor-pointer'
+					: 'cursor-not-allowed opacity-55'}"
+				title={isSingleHost
+					? 'Omit --offline during Preview Plan to read signed Hugging Face metadata via HTTP Range without downloading weights (HyperFlare v0.8.1+)'
+					: 'Single-host Preview Plan only — select 1 node'}
+			>
+				<input
+					type="checkbox"
+					checked={allowRemotePlan}
+					disabled={!isSingleHost}
+					onchange={(e) => {
+						allowRemotePlanFor = e.currentTarget.checked ? core.trim() : null;
+					}}
+					class="accent-[var(--c-cyan)]"
+				/>
+				<span>
+					Allow remote HF metadata for Preview Plan
+					<span style="color: var(--c-muted)">(Flare v0.8.1+)</span>
+				</span>
+			</label>
+			<span style="color: var(--c-muted)">
+				{#if isSingleHost}
+					Reads signed HF headers via HTTP Range (no weight download)
+				{:else}
+					Single-host Preview Plan only — select 1 node
+				{/if}
+			</span>
+		</div>
+	{/if}
+
 	<div
 		class="pb-safe flex flex-wrap items-center justify-end gap-1.5 border-t px-4 py-3"
 		style="border-color: color-mix(in srgb, var(--c-border) 45%, transparent)"
@@ -1307,7 +1397,9 @@
 			style="color: var(--c-subtext)"
 			disabled={busy || planning || !isSingleHost}
 			title={isSingleHost
-				? 'Run offline single-host flare plan to preview deployment choice, pool bytes, concurrency, and KV tokens'
+				? isRemoteCore && allowRemotePlan
+					? 'Run single-host flare plan using remote HF HTTP Range metadata to preview deployment choice, pool bytes, concurrency, and KV tokens'
+					: 'Run offline single-host flare plan to preview deployment choice, pool bytes, concurrency, and KV tokens'
 				: 'Single-host only — select 1 node to preview flare plan (use Dry Run for multi-host Orbit placement)'}
 			onclick={previewPlan}
 		>

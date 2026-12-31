@@ -930,8 +930,13 @@
 				{@const allowsSleepLevel1 = sleepAllowsLevel1(g)}
 				{@const groupSleepLevel = sleepLevelFor(g)}
 				{@const mod = classifyModelModalities(live?.detail?.model)}
+				{@const hasAsr = isRunning && mod.isDedicatedAsr}
+				{@const hasAudioIn = isRunning && mod.acceptsAudio && !mod.isDedicatedAsr}
+				{@const hasAudioDiff = isRunning && mod.isAudioDiffusion}
 				{@const hasVision = isRunning && !mod.isPureDiffusion && mod.acceptsImage}
 				{@const hasVideoIn = isRunning && mod.acceptsVideo}
+				{@const hasPreviews =
+					isRunning && live?.detail?.model?.preview_images === true && !mod.isPureVideo}
 				{@const isHotswapEligible =
 					!isRunning &&
 					gateway?.openai?.enabled &&
@@ -1083,6 +1088,24 @@
 										<span>·</span>
 										<span style="color: var(--c-subtext)">{g.nodes.join(', ')}</span>
 									{/if}
+									{#if hasAsr}
+										<span>·</span>
+										<span
+											style="color: var(--c-cyan)"
+											title="Dedicated audio transcription core (/v1/audio/transcriptions, /v1/audio/translations)"
+										>
+											ASR
+										</span>
+									{/if}
+									{#if hasAudioDiff}
+										<span>·</span>
+										<span
+											style="color: var(--c-violet)"
+											title="Standalone zero-KV audio diffusion core"
+										>
+											Audio Diff
+										</span>
+									{/if}
 									{#if hasVision}
 										<span>·</span>
 										<span title="Accepts image inputs (Vision)">Vision</span>
@@ -1094,6 +1117,24 @@
 											title="Accepts video_url inputs in multimodal chat requests"
 										>
 											Video-In
+										</span>
+									{/if}
+									{#if hasAudioIn}
+										<span>·</span>
+										<span
+											style="color: var(--c-cyan)"
+											title="Accepts audio inputs in multimodal chat and transcription requests"
+										>
+											Audio-In
+										</span>
+									{/if}
+									{#if hasPreviews}
+										<span>·</span>
+										<span
+											style="color: var(--c-cyan)"
+											title="Streams intermediate diffusion preview images during generation"
+										>
+											Previews
 										</span>
 									{/if}
 									{#if g.url}

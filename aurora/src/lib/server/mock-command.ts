@@ -1,5 +1,6 @@
 import net from 'node:net';
 import type { GroupPlanRequest, GroupPlanResponse, OrbitRunSpec } from '$lib/types';
+import { isClusterCorePath, isValidHfCoreRef } from '../format.ts';
 import { GIB, NODE_NAMES } from './mock-fixtures.ts';
 
 const CORE_PARAM_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
@@ -170,8 +171,8 @@ export function buildCommandPreview(spec: OrbitRunSpec) {
 				'Paste full Hugging Face URLs through "Verify & Pull README" first (flare orbit run expects owner/repo[@rev] or an absolute /path/to/core)'
 		};
 	}
-	const isAbsPath = rawCore.startsWith('/') || /^[a-zA-Z0-9._-]+:\/\S+/.test(rawCore);
-	const isHfRepo = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+(@[a-zA-Z0-9._/-]+)?$/.test(rawCore);
+	const isAbsPath = isClusterCorePath(rawCore);
+	const isHfRepo = isValidHfCoreRef(rawCore);
 	if (!isAbsPath && !isHfRepo) {
 		return {
 			error: `invalid core '${rawCore}' — pick a downloaded core, enter an absolute /path/to/core, or use owner/repo[@rev]`
@@ -339,8 +340,8 @@ export function buildPlanPreview(
 	if (!rawCore) {
 		return { error: 'core path or owner/repo[@rev] is required', status: 400 };
 	}
-	const isAbsPath = rawCore.startsWith('/') || /^[a-zA-Z0-9._-]+:\/\S+/.test(rawCore);
-	const isHfRepo = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+(@[a-zA-Z0-9._/-]+)?$/.test(rawCore);
+	const isAbsPath = isClusterCorePath(rawCore);
+	const isHfRepo = isValidHfCoreRef(rawCore);
 	if (!isAbsPath && !isHfRepo) {
 		return { error: `invalid core reference '${rawCore}'`, status: 400 };
 	}
@@ -376,8 +377,13 @@ export function buildPlanPreview(
 		return { error: `unknown cluster node '${targetNode}'`, status: 400 };
 	}
 
+	if (req.allow_remote !== undefined && typeof req.allow_remote !== 'boolean') {
+		return { error: 'allow_remote must be a boolean', status: 400 };
+	}
+
 	const strippedCore = rawCore.replace(/^[a-zA-Z0-9._-]+:(?=\/)/, '');
-	const args = ['plan', strippedCore, '--offline'];
+	const allowRemote = req.allow_remote === true && isHfRepo && !isAbsPath;
+	const args = allowRemote ? ['plan', strippedCore] : ['plan', strippedCore, '--offline'];
 	if (req.gpus?.trim()) {
 		const gpus = req.gpus.trim();
 		if (!/^\d+(?:[,-]\d+)*$/.test(gpus)) {
@@ -548,7 +554,18 @@ export function buildPlanPreview(
 	};
 	const occupiedLimitBytes = Math.round((limitGib ?? 117) * GIB);
 	const fixedDeviceBytes = Math.max(0, occupiedLimitBytes - poolBytes);
+	const downloadBytes = allowRemote ? Math.round(42.5 * GIB) : undefined;
+	const downloadFiles = allowRemote ? 18 : undefined;
 	const raw = {
+		...(allowRemote
+			? {
+					source: {
+						remote: true,
+						download_bytes: downloadBytes,
+						download_files: downloadFiles
+					}
+				}
+			: {}),
 		deployment_candidates: candidates.map((c) => ({
 			deployment: c.id,
 			tensor_parallel: 1,
@@ -583,6 +600,7 @@ export function buildPlanPreview(
 		estimates,
 		concurrency_reason: concurrencyReason,
 		memory_class: memoryClass,
+		...(allowRemote ? { download_bytes: downloadBytes, download_files: downloadFiles } : {}),
 		raw
 	};
 }

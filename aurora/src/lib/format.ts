@@ -95,6 +95,7 @@ export interface ModelModalityClassification {
 	outputModalities: string[];
 	acceptsImage: boolean;
 	acceptsVideo: boolean;
+	acceptsAudio: boolean;
 	producesImage: boolean;
 	producesVideo: boolean;
 	producesAudio: boolean;
@@ -103,6 +104,10 @@ export interface ModelModalityClassification {
 	servesEmbeddings: boolean;
 	servesRerank: boolean;
 	producesText: boolean;
+	isDedicatedAsr: boolean;
+	servesChatText: boolean;
+	servesAudioTranscription: boolean;
+	isAudioDiffusion: boolean;
 	isPureVideo: boolean;
 	isPureDiffusion: boolean;
 	isOmni: boolean;
@@ -136,6 +141,7 @@ export function classifyModelModalities(
 
 	const acceptsImage = inputModalities.includes('image');
 	const acceptsVideo = inputModalities.includes('video');
+	const acceptsAudio = inputModalities.includes('audio');
 	const producesImage = outputModalities.includes('image');
 	const producesVideo =
 		outputModalities.includes('video') || (model?.video_variants?.length ?? 0) > 0;
@@ -154,6 +160,17 @@ export function classifyModelModalities(
 	const producesText =
 		(outputModalities.length === 0 && !producesVideo && !servesEmbeddings && !servesRerank) ||
 		outputModalities.includes('text');
+	const isDedicatedAsr =
+		acceptsAudio &&
+		!inputModalities.includes('text') &&
+		producesText &&
+		!producesMedia &&
+		!producesAudio &&
+		!servesEmbeddings &&
+		!servesRerank;
+	const servesChatText = producesText && !isDedicatedAsr;
+	const servesAudioTranscription = acceptsAudio && producesText;
+	const isAudioDiffusion = producesAudioSpeech && !producesText && model?.steps != null;
 	const isPureVideo = producesVideo && !producesText && !producesImage;
 	const isPureDiffusion = producesMedia && !producesText;
 	const isOmni = producesMedia && producesText;
@@ -164,6 +181,7 @@ export function classifyModelModalities(
 		outputModalities,
 		acceptsImage,
 		acceptsVideo,
+		acceptsAudio,
 		producesImage,
 		producesVideo,
 		producesAudio,
@@ -172,6 +190,10 @@ export function classifyModelModalities(
 		servesEmbeddings,
 		servesRerank,
 		producesText,
+		isDedicatedAsr,
+		servesChatText,
+		servesAudioTranscription,
+		isAudioDiffusion,
 		isPureVideo,
 		isPureDiffusion,
 		isOmni,
@@ -190,4 +212,89 @@ export function stableJson(value: unknown): string {
 		.filter((k) => rec[k] !== undefined)
 		.sort();
 	return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(rec[k])}`).join(',')}}`;
+}
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+const CORE_PATH_CHARS_RE = /^[A-Za-z0-9._/@-]+$/;
+const HF_SEGMENT_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+const HF_REVISION_RE = /^[A-Za-z0-9._/-]+$/;
+const NODE_PREFIX_RE = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Validate a cluster-local or `<node>:/abs/path` FLARE core path matching Uplink's
+ * `validate_contained_core_ref` lexical rules. Rejects URI schemes (`file:///...`, `https://...`),
+ * relative paths (`./foo`, `../foo`), traversal (`..`), whitespace, and control characters.
+ */
+export function isClusterCorePath(raw: string): boolean {
+	if (CONTROL_CHAR_RE.test(raw)) return false;
+	const trimmed = raw.trim();
+	if (
+		!trimmed ||
+		trimmed.length > 256 ||
+		trimmed.includes('..') ||
+		trimmed.includes('\\') ||
+		/\s/.test(trimmed) ||
+		URI_SCHEME_RE.test(trimmed)
+	) {
+		return false;
+	}
+	if (trimmed.startsWith('/')) {
+		return !trimmed.startsWith('//') && CORE_PATH_CHARS_RE.test(trimmed);
+	}
+	const colonIdx = trimmed.indexOf(':');
+	if (colonIdx <= 0) return false;
+	const node = trimmed.slice(0, colonIdx);
+	const path = trimmed.slice(colonIdx + 1);
+	if (node.startsWith('-') || node === '.' || !NODE_PREFIX_RE.test(node)) {
+		return false;
+	}
+	return path.startsWith('/') && !path.startsWith('//') && CORE_PATH_CHARS_RE.test(path);
+}
+
+/**
+ * Validate a Hugging Face core repository reference (`owner/name[@revision]`) matching Uplink's
+ * `validate_contained_core_ref`, `is_valid_hf_repo`, and `is_valid_revision` rules.
+ */
+export function isValidHfCoreRef(raw: string): boolean {
+	if (CONTROL_CHAR_RE.test(raw)) return false;
+	const trimmed = raw.trim();
+	if (
+		!trimmed ||
+		trimmed.length > 256 ||
+		trimmed.startsWith('-') ||
+		trimmed.startsWith('/') ||
+		trimmed.includes('..') ||
+		trimmed.includes('\\') ||
+		/\s/.test(trimmed) ||
+		!CORE_PATH_CHARS_RE.test(trimmed)
+	) {
+		return false;
+	}
+	const atIdx = trimmed.indexOf('@');
+	if (atIdx >= 0 && trimmed.indexOf('@', atIdx + 1) >= 0) return false;
+	const repo = atIdx >= 0 ? trimmed.slice(0, atIdx) : trimmed;
+	const rev = atIdx >= 0 ? trimmed.slice(atIdx + 1) : null;
+
+	const slashIdx = repo.indexOf('/');
+	if (slashIdx <= 0 || repo.indexOf('/', slashIdx + 1) >= 0) return false;
+	const owner = repo.slice(0, slashIdx);
+	const name = repo.slice(slashIdx + 1);
+	if (!HF_SEGMENT_RE.test(owner) || !HF_SEGMENT_RE.test(name)) return false;
+
+	if (rev !== null) {
+		if (
+			rev.length === 0 ||
+			rev.length > 128 ||
+			rev.startsWith('-') ||
+			rev.startsWith('/') ||
+			rev.endsWith('/') ||
+			rev.includes('//') ||
+			rev.includes('..') ||
+			!HF_REVISION_RE.test(rev)
+		) {
+			return false;
+		}
+	}
+	return true;
 }

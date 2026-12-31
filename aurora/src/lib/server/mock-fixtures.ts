@@ -606,6 +606,8 @@ export function buildMockRequestMetrics(completed: number, active: boolean): Req
 	const count = Math.max(1, completed);
 	const lookupTokens = count * 3840;
 	const reusedTokens = Math.round(lookupTokens * 0.785);
+	const hostLookupTokens = count * 960;
+	const hostReusedTokens = Math.round(hostLookupTokens * 0.42);
 	return {
 		queue_seconds: {
 			count,
@@ -732,6 +734,10 @@ export function buildMockRequestMetrics(completed: number, active: boolean): Req
 		cache_reused_tokens_total: reusedTokens,
 		prefix_cache_token_hit_rate: Number((reusedTokens / lookupTokens).toFixed(4)),
 		prefix_cache_live_token_hit_rate: active ? 0.812 : null,
+		host_cache_lookup_tokens_total: hostLookupTokens,
+		host_cache_reused_tokens_total: hostReusedTokens,
+		host_cache_token_hit_rate: Number((hostReusedTokens / hostLookupTokens).toFixed(4)),
+		host_cache_live_token_hit_rate: active ? 0.465 : null,
 		parked_requests: 0,
 		admission_rejections: {},
 		admission_rejections_total: 0

@@ -188,6 +188,10 @@ export interface RequestMetricsDetail {
 	cache_reused_tokens_total: number;
 	prefix_cache_token_hit_rate?: number | null;
 	prefix_cache_live_token_hit_rate?: number | null;
+	host_cache_lookup_tokens_total?: number;
+	host_cache_reused_tokens_total?: number;
+	host_cache_token_hit_rate?: number | null;
+	host_cache_live_token_hit_rate?: number | null;
 	parked_requests: number;
 	admission_rejections?: Record<string, number>;
 	admission_rejections_total: number;
@@ -206,6 +210,7 @@ export interface FlareDetail {
 		resolutions?: string[];
 		default_resolution?: string | null;
 		image_editing?: boolean;
+		preview_images?: boolean | null;
 		video_variants?: VideoVariant[];
 		default_video_size?: string | null;
 		default_video_seconds?: string | null;
@@ -522,6 +527,10 @@ export interface OpenAiModelInfo {
 	supported_endpoints: string[];
 	supports_vision: boolean;
 	supports_video_input?: boolean;
+	supports_audio_input?: boolean;
+	preview_images?: boolean;
+	embedding_dim?: number;
+	score_dim?: number;
 	chaldea_status?: string;
 	max_input_tokens?: number;
 	supported_sizes?: string[];
@@ -1037,6 +1046,7 @@ export interface GroupPlanRequest extends Omit<
 	nodes?: string[];
 	node?: string | null;
 	gpus?: string | null;
+	allow_remote?: boolean;
 	persistent?: boolean;
 	dry_run?: boolean;
 	read_in_place?: boolean;
@@ -1063,6 +1073,8 @@ export interface GroupPlanResponse {
 	estimates: GroupPlanEstimates;
 	concurrency_reason?: string | null;
 	memory_class?: string | null;
+	download_bytes?: number | null;
+	download_files?: number | null;
 	raw: Record<string, unknown>;
 }
 
@@ -1077,6 +1089,11 @@ export interface ReasoningEffortSpec {
 	default_value: string | null;
 }
 
+export interface CapturedDraftDepthSpec {
+	draft_tokens: number;
+	batch_capacities: number[];
+}
+
 export interface CoreDescribeResponse {
 	core: string;
 	node: string;
@@ -1085,6 +1102,7 @@ export interface CoreDescribeResponse {
 	reasoning: Record<string, unknown> | null;
 	reasoning_effort: ReasoningEffortSpec | null;
 	speech: Record<string, unknown> | null;
+	captured_draft_depths?: CapturedDraftDepthSpec[];
 	raw: Record<string, unknown>;
 }
 
