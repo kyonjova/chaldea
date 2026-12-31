@@ -25,7 +25,7 @@ if [ "${1:-}" = "-n" ]; then
     exit 0
 fi
 
-sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches' || exit 1
+sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches || exit 1; if [ -e /proc/sys/vm/compact_memory ]; then echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true; fi' || exit 1
 
 for name in $names; do
     after=$(field "$name")

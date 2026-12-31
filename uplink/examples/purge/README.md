@@ -54,7 +54,18 @@ install -m 0755 purge ~/.local/bin/purge
 ## What to expect
 
 Flare sizes the KV cache from `MemAvailable`, and the kernel already counts
-most of the file cache as available. The drop therefore raises `MemAvailable`
-by much less than it raises `MemFree`; the script prints both so the effect on
-a launch can be read directly. Whether it is worth running is a measurement to
-make on the nodes, not a given.
+most of the file cache as available. Dropping caches therefore raises
+`MemAvailable` by much less than it raises `MemFree`; the script prints both
+so the effect on a launch can be read directly.
+
+After `drop_caches`, the helper writes `1` to `/proc/sys/vm/compact_memory`
+when the kernel exposes it (`CONFIG_COMPACTION`). Compaction does not free
+additional RAM, but migrates movable pages to coalesce fragmented free pages
+into contiguous high-order blocks (2 MiB / THP / DMA runs). On unified-memory
+Spark nodes after repeated model switches, downloads, or disk-cache churn, this
+reduces fragmentation stalls and TLB pressure during large CUDA VMM and
+ConnectX-7 RoCE RDMA memory registrations. Because `chaldea-purge-all` runs on
+the target nodes after the previous group stops and before `flare orbit run`,
+compaction does not pause unrelated serving nodes; when running an on-demand
+fleet purge while a model is actively serving, compaction can introduce a brief
+latency hiccup on that node.

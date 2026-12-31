@@ -1,13 +1,23 @@
 #!/bin/sh
-# Drop the Linux file cache on this node and report what it changed. Root only: installed as
-# /usr/local/sbin/chaldea-drop-caches, owned by root, and reached through the sudoers rule
-# beside this file. It takes no arguments, so that rule allows nothing else.
+# Drop the Linux file cache and compact fragmented free memory on this node, then report what
+# changed. Root only: installed as /usr/local/sbin/chaldea-drop-caches, owned by root, and
+# reached through the sudoers rule beside this file. It takes no arguments, so that rule allows
+# nothing else.
 #
 # Flare sizes its KV cache from MemAvailable, which already counts most of the file cache as
-# available; the MemAvailable figures below show what the drop is worth to a launch.
+# available; compact_memory does not raise MemAvailable further, but coalesces free pages into
+# contiguous high-order blocks before large CUDA VMM, hugepage, and RoCE RDMA allocations.
 field() { awk -v name="$1:" '$1 == name {print int($2 / 1024)}' /proc/meminfo; }
 available=$(field MemAvailable)
 free=$(field MemFree)
 sync
 echo 3 > /proc/sys/vm/drop_caches || exit 1
-echo "$(uname -n): MemAvailable $available -> $(field MemAvailable) MiB, MemFree $free -> $(field MemFree) MiB"
+compacted=""
+if [ -e /proc/sys/vm/compact_memory ]; then
+  if echo 1 > /proc/sys/vm/compact_memory 2>/dev/null; then
+    compacted=", compacted"
+  else
+    compacted=", compact skipped"
+  fi
+fi
+echo "$(uname -n): MemAvailable $available -> $(field MemAvailable) MiB, MemFree $free -> $(field MemFree) MiB$compacted"
