@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink usage:
-[uplink/README.md](uplink/README.md). Updated 2026-12-28.
+[uplink/README.md](uplink/README.md). Updated 2026-12-30.
 
 ## State
 
@@ -447,6 +447,14 @@ multi-model Spark coexistence and prepared core rebuilds.
       type, capabilities, context window, and static footprint to agents, Pi/
       `dsh` extensions, and future MCP clients; and optionally expose
       `/recommendations.json` + a zero-auth Benchmarks metrics-export payload.
+- [ ] **Per-node swap usage telemetry** (`uplink/src/sys.rs`,
+      `uplink/src/ssh.rs`, `uplink/src/tui/render/nodes.rs`,
+      `aurora/src/lib/components/NodeCard.svelte`, `aurora/src/lib/types.ts`,
+      `aurora/src/lib/server/mock.ts`, `docs/api.md`): parse `SwapTotal` and
+      `SwapFree` from `/proc/meminfo` on the local controller and SSH peers into
+      `host.swap_used_bytes` / `host.swap_total_bytes`, and surface swap usage
+      (highlighting active swapping/pressure) on Aurora node cards and in
+      `chaldea top` node cards when swap is configured.
 - [ ] **Prepared core rebuild (`ignition rebuild`, Flare `v0.7.10` / `#1278`)**
       (`uplink/src/catalog/`, `aurora/src/lib/components/catalog/CoresTab.svelte`):
       expose a single-host **Rebuild Core** action for signed payload cores
