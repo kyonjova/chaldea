@@ -455,16 +455,18 @@ multi-model Spark coexistence and prepared core rebuilds.
       `host.swap_used_bytes` / `host.swap_total_bytes`, and surface swap usage
       (highlighting active swapping/pressure) on Aurora node cards and in
       `chaldea top` node cards when swap is configured.
-- [ ] **Prepared core rebuild (`ignition rebuild`, Flare `v0.7.10` / `#1278`)**
+- [ ] **Prepared core rebuild (`ignition rebuild`, Flare `v0.7.10` / `#1278` + `v0.8.1` / `#1350`, `#833`, `#1561`)**
       (`uplink/src/catalog/`, `aurora/src/lib/components/catalog/CoresTab.svelte`):
-      expose a single-host **Rebuild Core** action for signed payload cores
-      carrying `PreparedWeightCatalog` so operators can re-target serving-profile
-      parameters (`--max-concurrency`, `--prefill-chunk-size`, etc.) directly
-      from the signed core without retaining the original HF source checkpoint,
-      gated on upstream `hyperflare-recipes` implementing `Recipe.rebuild`
-      callbacks.
-- [ ] **HyperFlare `v0.8.0` follow-ons** (`uplink/src/openai/responses.rs`,
-      `uplink/src/services.rs`, `uplink/src/prom.rs`, `uplink/src/catalog/`):
+      expose single-host and multi-host/multi-TP **Rebuild Core** actions for
+      signed payload cores carrying `PreparedWeightCatalog` (reusing verified
+      peer checkpoints and streaming tuned artifacts across hosts) so operators
+      can re-target serving-profile parameters (`--max-concurrency`,
+      `--prefill-chunk-size`, etc.) directly from the signed core without
+      retaining the original HF source checkpoint, gated on upstream
+      `hyperflare-recipes` implementing `Recipe.rebuild` callbacks.
+- [ ] **HyperFlare `v0.8.0` / `v0.8.1` follow-ons** (`uplink/src/openai/responses.rs`,
+      `uplink/src/services.rs`, `uplink/src/prom.rs`, `uplink/src/catalog/`,
+      `uplink/src/api/groups.rs`, `uplink/src/init/doctor.rs`, `aurora/`):
       - **Multi-replica Codex Remote Compaction V2 affinity (`#1518`):** pin
         `cmp_<hex>` compaction item IDs alongside `resp_*` IDs in Uplink's
         `/v1/responses` affinity map so stateless turns replaying
@@ -480,6 +482,21 @@ multi-model Spark coexistence and prepared core rebuilds.
       - **Ignition `--compile-gpus` (`#1390`):** expose optional local
         multi-GPU compile shard list in the Ignition advanced options panel
         (single-host multi-GPU only).
+      - **Live KV cache resizing (`#1130`, `#1610`):** expose Control/Admin
+        `GET`/`POST /api/groups/{name}/cache-capacity` on `:7575` (never on
+        `:7979`/`:3001`) plus an Aurora control to shrink or grow live VMM KV
+        cache capacity while keeping warm prefixes and active decoding across
+        single- and multi-host deployments (failing closed cleanly on
+        unsupported topologies).
+      - **Opt-in progressive Host-VMM wake (`#971`):** expose optional sleep
+        `backing` (`host_vmm`) and wake `mode` (`progressive`) controls for
+        single-host discrete GPUs supporting CUDA Host-VMM while preserving the
+        safe default `host_ram`/`blocking` path for Spark unified memory and
+        multi-host groups.
+      - **Orbit RDMA `FABRIC_CHECK` (`#1184`) and `flare doctor` THP preflight
+        (`#1433`):** surface one-shot RC queue-pair RDMA checks in
+        `chaldea doctor --fabric` and Transparent HugePages preflight checks
+        alongside `chaldea-drop-caches` compaction.
 - [ ] **Empirical 2-Spark TP2 coexistence hardware report** (`docs/`): measure
       an always-on TP2 background LLM across `spark-0`/`spark-1` alongside
       on-demand single-Spark specialists (e.g., OCR, TTS, diffusion) launched

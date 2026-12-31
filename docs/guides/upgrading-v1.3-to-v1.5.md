@@ -1,9 +1,9 @@
 # Upgrading from Chaldea v1.3 to v1.5
 
 Step-by-step migration guide for clusters running Chaldea `v1.3.x` (or `v1.4.0`)
-upgrading to `v1.5.0`. Covers every breaking path/runtime change, new
-environment variables, the new `:3001` inference gateway cutover, HyperFlare
-`v0.7.9`–`v0.8.0` capabilities, and verification checks.
+upgrading to `v1.5.0`. Covers every breaking path/runtime change,
+environment variables, the `:3001` inference gateway cutover, HyperFlare
+`v0.7.9`–`v0.8.1` capabilities, and verification checks.
 
 ---
 
@@ -53,18 +53,26 @@ environment variables, the new `:3001` inference gateway cutover, HyperFlare
   - **Graceful Standby upgrade:** Existing Aurora deployments without
     `UPLINK_INFERENCE_URL` boot `:3000` normally without binding `:3001` or
     opening SQLite until you opt in.
-- **HyperFlare `v0.8.0+` integrations:**
+- **HyperFlare `v0.8.0`–`v0.8.1` integrations:**
   - **Orbit `Hello` live telemetry:** Per-node `cli_version`, `roce_transport`,
     `os`/`arch`, `instance_id`, and `self_update` capability streamed over the
     Orbit wire with zero SSH.
   - **Fast binary upgrades (`Release Binary` channel):** Fleet HyperFlare
     Updates can switch from `Source Build` to `Release Binary`
-    (`flare orbit update`), supporting binary-only `install.sh` clusters with
-    Orbit-wire parity verification.
+    (`flare orbit update`), supporting binary-only `install.sh` or `.deb`
+    package clusters with Orbit-wire parity verification.
   - **Hardware/TP-aware Hub search (`GET /api/catalog/models/search`):**
     Catalog **Search Hub** drawer wrapping `flare models search --json` with
     automatic cluster platform/TP/topology defaults and one-click inspect or
     download handoff.
+  - **HyperFlare `v0.8.1` parity:** Blocked Helios control/cache routes
+    (`/v1/sleep`, `/v1/wake_up`, `/v1/is_sleeping`, `/v1/cache/*`, `/v1/worker`)
+    on `:7979` and `:3001`; dedicated `/v1/audio/transcriptions` and
+    `/v1/audio/translations` routing with `ASR`, `Audio-In`, and zero-KV
+    `Audio Diff` classification; offline `Specs` MTP `captured_draft_depths`;
+    opt-in remote HTTP Range `flare plan` (`allow_remote: true`) for uncached
+    Hugging Face cores; and host-tier prefix cache hit rate telemetry
+    (`Host Hit`).
 - **Mobile & PWA polish + tighter framing security:**
   - Fixed iOS PWA top/bottom safe-area insets (`.pt-safe` / `.pb-safe`),
     `ModalShell` scroll-lock and `92dvh` sizing, mobile toast bounds,
@@ -263,30 +271,53 @@ Full Nginx and Caddy templates are in [docs/gateways.md](../gateways.md).
 
 ---
 
-## 7. Step 5 — Optional HyperFlare `v0.8.0+` Feature Setup
+## 7. Step 5 — Optional HyperFlare `v0.8.0`–`v0.8.1` Feature Setup
 
 No extra configuration is required to stay on HyperFlare `v0.7.9`/`v0.7.10` —
-all `v0.8.0` features degrade gracefully. Once your Sparks run HyperFlare
-`v0.8.0+`:
+all `v0.8.x` features degrade gracefully. Once your Sparks run HyperFlare
+`v0.8.0+` (or `v0.8.1+`):
 
 1. **Live Orbit `Hello` telemetry:** Automatically populates per-node
    `cli_version`, `roce_transport`, and `instance_id` on Overview (`NodeCard`)
    and System -> Fleet Parity with zero SSH.
-2. **Switch Fleet HyperFlare Updates to `Release Binary` channel:**
-   - Perform one final upgrade to `v0.8.0+` (via `Source Build` or
+2. **Switch Fleet HyperFlare Updates to `Release Binary` channel (or install `.deb` packages):**
+   - For fresh Ubuntu/Debian installs on `v0.8.1+`, upstream HyperFlare also
+     publishes `.deb` release packages as an optional installation path
+     alongside `install.sh` and source builds.
+   - Perform one final upgrade to `v0.8.0+` (via `Source Build`, `.deb`, or
      `flare agent install`) so every Spark agent advertises `self_update = true`.
    - In Aurora **System -> Maintenance -> HyperFlare Updates**, switch Channel
-     to **Release Binary** (optionally pinning a target tag like `v0.8.0`).
+     to **Release Binary** (optionally pinning a target tag like `v0.8.1`).
      `flare selene` is built directly into the `flare` binary on `v0.8.0+`,
      while `hyperflare-recipes` / `heliopause` remain on `Source Build`.
-3. **Catalog Hub Search:** Open **Catalog -> Cores -> Search Hub** to query
-   Hugging Face models filtered to your cluster's detected GPU platform, TP
-   degree, and topology (`flare models search --json`), then inspect or
-   download in one click.
-4. **Stateless `ENCODE` cores (`/v1/embeddings`, `/v1/rerank`, `/rerank`):**
-   Embedding and rerank FLARE cores are automatically discovered on `/v1/models`
-   and `/v1/model/info` (`embedding_dim` / `score_dim`) and routed through both
-   Uplink `:7979` and Gateway `:3001`.
+3. **Catalog Hub Search & Offline MTP Specs:** Open **Catalog -> Cores -> Search Hub**
+   to query Hugging Face models filtered to your cluster's detected GPU
+   platform, TP degree, and topology (`flare models search --json`), then
+   inspect or download in one click. On `v0.8.1+`, expanding **Specs** on
+   speculative cores also lists captured MTP draft depths and batch capacities
+   (`speculation.captured_draft_depths`).
+4. **Opt-in Remote `flare plan` (`v0.8.1+`):** In Command Builder, selecting a
+   Hugging Face `owner/repo[@rev]` reference on a single-host plan exposes an
+   opt-in **Allow remote HF metadata for Preview Plan (Flare v0.8.1+)** checkbox
+   (unchecked by default so air-gapped clusters remain offline) that passes
+   `allow_remote: true` to `POST /api/groups/plan`, inspecting signed core
+   headers over HTTP Range without downloading weights and reporting download
+   size and file count.
+5. **Stateless `ENCODE`, Audio Transcription (`ASR` / `Audio-In`), Audio Diffusion, and Host-Cache Telemetry:**
+   - Embedding and rerank FLARE cores (`v0.8.0+`) are discovered on `/v1/models`
+     and `/v1/model/info` (`embedding_dim` / `score_dim`) and routed through
+     both Uplink `:7979` and Gateway `:3001`.
+   - Dedicated ASR cores (`audio->text`, `ASR`), hybrid audio-input cores
+     (`text+audio->text`, `Audio-In`), and standalone zero-KV audio-diffusion
+     cores (`text->audio` with `steps`, `Audio Diff`) route across
+     `/v1/audio/transcriptions`, `/v1/audio/translations`, and `/v1/audio/speech`
+     with matching badges in Aurora and `chaldea top`.
+   - Host-tier prefix cache hit rates (`flare_host_cache_lookup_tokens_total` /
+     `flare_host_cache_reused_tokens_total`, `v0.8.1+`) appear automatically as
+     **Host Hit** in Aurora's Flare Hero card whenever host-tier lookups occur.
+   - Operational Helios endpoints under `/v1/*` (`/v1/sleep`, `/v1/wake_up`,
+     `/v1/is_sleeping`, `/v1/cache/*`, and `/v1/worker`) are blocked with `404`
+     on both `:7979` and `:3001`.
 
 ---
 
