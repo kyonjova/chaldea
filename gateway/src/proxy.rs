@@ -20,8 +20,8 @@ use chaldea_prism::grpc::{
 };
 use chaldea_prism::headers::{
     HEADER_CHALDEA_GROUP, HEADER_CHALDEA_MODEL, HEADER_CHALDEA_REQUEST_ID,
-    is_browser_origin_header, is_hop_by_hop_header, is_request_framing_header,
-    strip_hop_by_hop_headers,
+    is_blocked_inference_path, is_browser_origin_header, is_hop_by_hop_header,
+    is_request_framing_header, strip_hop_by_hop_headers,
 };
 use chaldea_prism::multipart::{
     MultipartPrefixRewrite, extract_multipart_boundary, is_multipart_form_data,
@@ -157,10 +157,11 @@ impl ProxyState {
 
 /// Build the strict `:3001` inference listener Axum router.
 ///
-/// Serves ONLY `/health`, `/metrics` (when configured), `/v1/*`, `/models*`,
-/// `/model/info`, `/tokenize`, `/v1/tokenize`, `/rerank`, and
-/// `/flare.continuations.v1.ContinuationService/*`.
-/// Every `/api/*` or unknown path returns `404` and is never written to SQLite.
+/// Serves ONLY `/health`, `/metrics` (when configured), `/v1/*` (excluding blocked
+/// Helios server-control/internal endpoints), `/models*`, `/model/info`, `/tokenize`,
+/// `/v1/tokenize`, `/rerank`, and `/flare.continuations.v1.ContinuationService/*`.
+/// Every `/api/*`, blocked Helios control route, or unknown path returns `404` and is
+/// never written to SQLite.
 pub fn build_proxy_router(state: Arc<ProxyState>) -> Router {
     Router::new()
         .route("/health", get(handle_health))
@@ -272,7 +273,7 @@ async fn handle_not_found(
     let request_id = state.mint_request_id().ok();
     let path = uri.path();
     let is_api_path = path == "/api" || path.starts_with("/api/");
-    if !is_api_path && is_grpc_content_type(&headers) {
+    if !is_api_path && !is_blocked_inference_path(path) && is_grpc_content_type(&headers) {
         state
             .metrics
             .record_request("/not_found", "continuations", "grpc_err", "not_found");
@@ -413,10 +414,10 @@ fn classify_http_route(path: &str) -> HttpRouteMeta {
             .media("audio_speech")
             .binary_passthrough(),
         "/v1/audio/transcriptions" => {
-            HttpRouteMeta::json("/v1/audio/transcriptions", "media").media("audio_speech")
+            HttpRouteMeta::json("/v1/audio/transcriptions", "media").media("audio_transcription")
         }
         "/v1/audio/translations" => {
-            HttpRouteMeta::json("/v1/audio/translations", "media").media("audio_speech")
+            HttpRouteMeta::json("/v1/audio/translations", "media").media("audio_transcription")
         }
         "/v1/audio/voices" | "/v1/audio/voices/" => {
             HttpRouteMeta::json("/v1/audio/voices", "media")
@@ -871,6 +872,21 @@ async fn rewrite_json_offloaded(
 }
 
 async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -> Response {
+    if is_blocked_inference_path(req.uri().path()) {
+        let request_id = state.mint_request_id().ok();
+        state
+            .metrics
+            .record_request("/not_found", "other", "4xx", "not_found");
+        return error_response(
+            ErrorFormat::OpenAi,
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "not_found",
+            "Endpoint not found",
+            request_id.as_deref(),
+        );
+    }
+
     let started_at_ms = now_unix_ms();
     let started_instant = Instant::now();
     let (mut parts, body) = req.into_parts();
@@ -1367,10 +1383,33 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
 
     let identity = is_identity_content_encoding(&resp_parts.headers);
 
-    // Path A: 200 OK text/event-stream (identity encoding) -> SseTransformBody
+    // Path A: 200 OK text/event-stream (identity encoding)
     if resp_parts.status == StatusCode::OK && is_event_stream(&resp_parts.headers) && identity {
-        out_headers.remove(header::CONTENT_LENGTH);
         finalizer.streaming = true;
+        if route.sse_protocol == SseProtocol::Generic {
+            // Generic SSE routes (e.g. image partial_images, audio transcriptions) do not
+            // extract token usage or rewrite model prefixes and frequently carry >256 KiB
+            // base64 payloads; bypass SseTransformBody's line-length limit and stream
+            // verbatim through PassthroughTapBody with TTFT tracking.
+            preserve_response_trailers(
+                &mut out_headers,
+                &resp_parts.headers,
+                client_accepts_trailers,
+            );
+            let tap = PassthroughTapBody::new(
+                resp_body,
+                finalizer,
+                true,
+                Some(ActiveStreamGuard::new(Arc::clone(&state.metrics))),
+            );
+            return build_response(resp_parts.status, out_headers, Body::new(tap));
+        }
+        out_headers.remove(header::CONTENT_LENGTH);
+        preserve_response_trailers(
+            &mut out_headers,
+            &resp_parts.headers,
+            client_accepts_trailers,
+        );
         let sse_body = SseTransformBody::new(
             resp_body,
             route.sse_protocol,
@@ -1588,6 +1627,11 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
                         .metrics
                         .inc_admission_rejected(AdmissionRejectionReason::TapBudget);
                 }
+                preserve_response_trailers(
+                    &mut out_headers,
+                    &resp_parts.headers,
+                    client_accepts_trailers,
+                );
                 let tap = PassthroughTapBody::new(
                     spilled,
                     finalizer,
@@ -1612,6 +1656,11 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
 
     // Path C: Zero-copy passthrough (media binary, 206 Range, errors, compressed responses).
     // Never attribute 4xx/5xx error latency as TTFT.
+    preserve_response_trailers(
+        &mut out_headers,
+        &resp_parts.headers,
+        client_accepts_trailers,
+    );
     let track_ttft = is_streaming_req && resp_parts.status.is_success();
     let tap = PassthroughTapBody::new(
         resp_body,
@@ -1620,6 +1669,56 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         Some(ActiveStreamGuard::new(Arc::clone(&state.metrics))),
     );
     build_response(resp_parts.status, out_headers, Body::new(tap))
+}
+
+fn preserve_response_trailers(
+    out_headers: &mut HeaderMap,
+    upstream_headers: &HeaderMap,
+    client_accepts_trailers: bool,
+) {
+    if !client_accepts_trailers || out_headers.contains_key(header::CONTENT_LENGTH) {
+        return;
+    }
+    let mut connection_tokens: Vec<http::header::HeaderName> = Vec::new();
+    for val in upstream_headers.get_all(header::CONNECTION) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for tok in raw.split(',').map(str::trim) {
+            if let Ok(name) = http::header::HeaderName::from_bytes(tok.as_bytes()) {
+                connection_tokens.push(name);
+            }
+        }
+    }
+    let mut names: Vec<http::header::HeaderName> = Vec::new();
+    for val in upstream_headers.get_all(header::TRAILER) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for tok in raw.split(',').map(str::trim) {
+            let Ok(name) = http::header::HeaderName::from_bytes(tok.as_bytes()) else {
+                continue;
+            };
+            if is_hop_by_hop_header(name.as_str())
+                || is_request_framing_header(name.as_str())
+                || connection_tokens.contains(&name)
+                || names.contains(&name)
+            {
+                continue;
+            }
+            names.push(name);
+        }
+    }
+    if !names.is_empty() {
+        let joined = names
+            .iter()
+            .map(http::header::HeaderName::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Ok(hv) = HeaderValue::from_str(&joined) {
+            out_headers.insert(header::TRAILER, hv);
+        }
+    }
 }
 
 async fn handle_grpc_proxy(
@@ -2068,6 +2167,30 @@ mod tests {
         assert_eq!(
             classify_http_route("/v1/audio/voices/v_9").endpoint,
             "/v1/audio/voices/{id}"
+        );
+        assert_eq!(
+            classify_http_route("/v1/audio/speech").media_kind,
+            Some("audio_speech")
+        );
+        assert_eq!(
+            classify_http_route("/v1/audio/transcriptions").endpoint,
+            "/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            classify_http_route("/v1/audio/transcriptions").media_kind,
+            Some("audio_transcription")
+        );
+        assert_eq!(
+            classify_http_route("/v1/audio/translations").endpoint,
+            "/v1/audio/translations"
+        );
+        assert_eq!(
+            classify_http_route("/v1/audio/translations").media_kind,
+            Some("audio_transcription")
+        );
+        assert_eq!(
+            classify_http_route("/v1/images/generations").media_kind,
+            Some("image")
         );
         assert_eq!(classify_http_route("/v1/custom/foo").endpoint, "/v1/*");
     }

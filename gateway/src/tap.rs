@@ -515,6 +515,10 @@ where
         }
         Pin::new(&mut this.rest).poll_frame(cx)
     }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_empty() && self.rest.is_end_stream()
+    }
 }
 
 /// Read up to `max_bytes` from `body`, optionally charging buffered bytes against `budget`.
@@ -627,14 +631,29 @@ where
 }
 
 /// Zero-copy passthrough response body wrapper with byte accounting and RAII finalization.
-pub struct PassthroughTapBody<B> {
+///
+/// Hyper's HTTP/1.1 and HTTP/2 body encoders can complete and drop a response body without
+/// polling `poll_frame()` to `Poll::Ready(None)`:
+/// 1. After receiving the final data frame when `is_end_stream()` becomes `true` (for
+///    example, fixed `Content-Length: N` bodies and spilled fixed-length JSON bodies).
+/// 2. After receiving a `Frame::trailers` frame on a chunked HTTP/1.1 or HTTP/2 stream,
+///    which terminates the HTTP message.
+/// 3. Immediately, without ever calling `poll_frame()`, when `is_end_stream()` is already
+///    `true` (`Content-Length: 0`, `204 No Content`, `304 Not Modified`).
+///
+/// To record the true upstream status in all three cases instead of falling through to
+/// [`RequestLogFinalizer::drop`] (`499 client_disconnected`), `poll_frame()` finalizes on
+/// `frame.is_trailers() || upstream.is_end_stream()` and `Drop` finalizes whenever
+/// `upstream.is_end_stream()` is already `true`. Genuine mid-stream disconnects (dropped
+/// while `!upstream.is_end_stream()`) still fall through to `499 client_disconnected`.
+pub struct PassthroughTapBody<B: HttpBody> {
     upstream: B,
     finalizer: RequestLogFinalizer,
     track_ttft: bool,
     _stream_guard: Option<ActiveStreamGuard>,
 }
 
-impl<B> PassthroughTapBody<B> {
+impl<B: HttpBody> PassthroughTapBody<B> {
     pub fn new(
         upstream: B,
         finalizer: RequestLogFinalizer,
@@ -646,6 +665,15 @@ impl<B> PassthroughTapBody<B> {
             finalizer,
             track_ttft,
             _stream_guard: stream_guard,
+        }
+    }
+}
+
+impl<B: HttpBody> Drop for PassthroughTapBody<B> {
+    fn drop(&mut self) {
+        if !self.finalizer.emitted && self.upstream.is_end_stream() {
+            self.finalizer.emit();
+            self._stream_guard.take();
         }
     }
 }
@@ -673,6 +701,10 @@ where
                     }
                     this.finalizer.bytes_out =
                         this.finalizer.bytes_out.saturating_add(data.len() as u64);
+                }
+                if frame.is_trailers() || this.upstream.is_end_stream() {
+                    this.finalizer.emit();
+                    this._stream_guard.take();
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -1181,7 +1213,7 @@ pub struct SseTransformBody<B> {
     upstream_done: bool,
     anthropic_acc: AnthropicUsageAcc,
     finalizer: RequestLogFinalizer,
-    _stream_guard: ActiveStreamGuard,
+    _stream_guard: Option<ActiveStreamGuard>,
 }
 
 impl<B> SseTransformBody<B> {
@@ -1209,7 +1241,7 @@ impl<B> SseTransformBody<B> {
             upstream_done: false,
             anthropic_acc: AnthropicUsageAcc::default(),
             finalizer,
-            _stream_guard: stream_guard,
+            _stream_guard: Some(stream_guard),
         }
     }
 
@@ -1618,10 +1650,17 @@ where
                 return Poll::Ready(Some(Ok(Frame::data(bytes))));
             }
             if let Some(trailers) = this.pending_trailers.take() {
+                // Hyper treats `Frame::trailers` as terminal and drops the body without
+                // polling for `None`; finalize before yielding so completed streams are
+                // never misattributed as `499 client_disconnected`.
+                this.upstream_done = true;
+                this.finalizer.emit();
+                this._stream_guard.take();
                 return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
             }
             if this.upstream_done {
                 this.finalizer.emit();
+                this._stream_guard.take();
                 return Poll::Ready(None);
             }
 
@@ -1641,6 +1680,9 @@ where
                                 this.finalizer.bytes_out.saturating_add(bytes.len() as u64);
                             return Poll::Ready(Some(Ok(Frame::data(bytes))));
                         }
+                        this.upstream_done = true;
+                        this.finalizer.emit();
+                        this._stream_guard.take();
                         return Poll::Ready(Some(Ok(frame)));
                     }
                     continue;
@@ -1652,6 +1694,7 @@ where
                         .error_code
                         .get_or_insert_with(|| "upstream_stream_error".to_owned());
                     this.finalizer.emit();
+                    this._stream_guard.take();
                     return Poll::Ready(Some(Err(err)));
                 }
                 Poll::Ready(None) => {
@@ -1664,6 +1707,7 @@ where
                         return Poll::Ready(Some(Ok(Frame::data(bytes))));
                     }
                     this.finalizer.emit();
+                    this._stream_guard.take();
                     return Poll::Ready(None);
                 }
             }
@@ -4112,5 +4156,399 @@ mod tests {
         drop(p1);
         assert_eq!(metrics.body_budget_used_bytes(), 0);
         assert_eq!(budget.available_permits(), 2);
+    }
+
+    struct FixedLengthBody {
+        chunks: VecDeque<Bytes>,
+    }
+
+    impl FixedLengthBody {
+        fn new(chunks: impl IntoIterator<Item = Bytes>) -> Self {
+            Self {
+                chunks: chunks.into_iter().collect(),
+            }
+        }
+    }
+
+    impl HttpBody for FixedLengthBody {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            let this = self.get_mut();
+            match this.chunks.pop_front() {
+                Some(data) => Poll::Ready(Some(Ok(Frame::data(data)))),
+                None => Poll::Ready(None),
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.chunks.is_empty()
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            let remaining: u64 = self.chunks.iter().map(|c| c.len() as u64).sum();
+            http_body::SizeHint::with_exact(remaining)
+        }
+    }
+
+    #[tokio::test]
+    async fn passthrough_and_spilled_body_finalize_without_none_poll_and_preserve_499_on_disconnect()
+     {
+        let dir = TempDir::new("passthrough-eos");
+        let store = GatewayStore::open(&dir.0).unwrap();
+        let key = store
+            .admin()
+            .create_key(CreateKeyInput {
+                name: "eos".to_owned(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let metrics = Arc::new(GatewayMetrics::new());
+
+        // 1. Content-Length: N final frame EOS dropped without polling None.
+        let mut fin_cl = make_finalizer(
+            &store,
+            &key.key.id,
+            Arc::clone(&metrics),
+            "/v1/audio/translations",
+            "media",
+        );
+        fin_cl.request_id = "req_cl_n".to_owned();
+        let mut tap_cl = PassthroughTapBody::new(
+            FixedLengthBody::new([Bytes::from_static(b"hello "), Bytes::from_static(b"world")]),
+            fin_cl,
+            true,
+            Some(ActiveStreamGuard::new(Arc::clone(&metrics))),
+        );
+        assert!(!tap_cl.is_end_stream());
+        let f1 = tap_cl.frame().await.unwrap().unwrap();
+        assert_eq!(f1.into_data().unwrap(), Bytes::from_static(b"hello "));
+        assert!(!tap_cl.is_end_stream());
+        assert_eq!(metrics.active_streams(), 1);
+        let f2 = tap_cl.frame().await.unwrap().unwrap();
+        assert_eq!(f2.into_data().unwrap(), Bytes::from_static(b"world"));
+        assert!(tap_cl.is_end_stream());
+        assert_eq!(metrics.active_streams(), 0);
+        drop(tap_cl);
+
+        // 2. Content-Length: 0 (200 OK) and 204 No Content dropped without ever polling poll_frame().
+        for (req_id, status) in [("req_cl_0", 200u16), ("req_204", 204u16)] {
+            let mut fin_empty = make_finalizer(
+                &store,
+                &key.key.id,
+                Arc::clone(&metrics),
+                "/v1/audio/translations",
+                "media",
+            );
+            fin_empty.request_id = req_id.to_owned();
+            fin_empty.status = status;
+            let tap_empty = PassthroughTapBody::new(
+                FixedLengthBody::new([]),
+                fin_empty,
+                false,
+                Some(ActiveStreamGuard::new(Arc::clone(&metrics))),
+            );
+            assert!(tap_empty.is_end_stream());
+            assert_eq!(metrics.active_streams(), 1);
+            drop(tap_empty);
+            assert_eq!(metrics.active_streams(), 0);
+        }
+
+        // 3. Chunked trailers dropped right after Frame::trailers without polling None.
+        let (tr_tx, tr_rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+        tr_tx
+            .send(Ok(Frame::data(Bytes::from_static(b"chunked-body"))))
+            .await
+            .unwrap();
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-digest", http::HeaderValue::from_static("ok"));
+        tr_tx.send(Ok(Frame::trailers(trailers))).await.unwrap();
+        let tr_stream = futures_util::stream::unfold(tr_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let mut fin_tr =
+            make_finalizer(&store, &key.key.id, Arc::clone(&metrics), "/v1/*", "openai");
+        fin_tr.request_id = "req_trailers".to_owned();
+        let mut tap_tr = PassthroughTapBody::new(
+            StreamBody::new(Box::pin(tr_stream)),
+            fin_tr,
+            false,
+            Some(ActiveStreamGuard::new(Arc::clone(&metrics))),
+        );
+        let td = tap_tr.frame().await.unwrap().unwrap();
+        assert_eq!(td.into_data().unwrap(), Bytes::from_static(b"chunked-body"));
+        assert_eq!(metrics.active_streams(), 1);
+        let tf = tap_tr.frame().await.unwrap().unwrap();
+        assert!(tf.is_trailers());
+        assert_eq!(metrics.active_streams(), 0);
+        drop(tap_tr);
+        drop(tr_tx);
+
+        // 4a. Spilled Content-Length body with remaining frames in `rest`, dropped at EOS without None poll.
+        let spilled_multi = match read_bounded_or_spill(
+            FixedLengthBody::new([
+                Bytes::from_static(b"aaaa"),
+                Bytes::from_static(b"bbbb"),
+                Bytes::from_static(b"cccc"),
+            ]),
+            6,
+            None,
+        )
+        .await
+        .unwrap()
+        {
+            BufferedOrSpilled::Spilled { body, .. } => body,
+            BufferedOrSpilled::Buffered { .. } => panic!("expected spilled body"),
+        };
+        let mut fin_sp1 =
+            make_finalizer(&store, &key.key.id, Arc::clone(&metrics), "/v1/*", "openai");
+        fin_sp1.request_id = "req_spilled_multi".to_owned();
+        let mut tap_sp1 = PassthroughTapBody::new(
+            spilled_multi,
+            fin_sp1,
+            false,
+            Some(ActiveStreamGuard::new(Arc::clone(&metrics))),
+        );
+        assert!(!tap_sp1.is_end_stream());
+        assert_eq!(
+            tap_sp1.frame().await.unwrap().unwrap().into_data().unwrap(),
+            Bytes::from_static(b"aaaa")
+        );
+        assert!(!tap_sp1.is_end_stream());
+        assert_eq!(
+            tap_sp1.frame().await.unwrap().unwrap().into_data().unwrap(),
+            Bytes::from_static(b"bbbb")
+        );
+        assert!(!tap_sp1.is_end_stream());
+        assert_eq!(
+            tap_sp1.frame().await.unwrap().unwrap().into_data().unwrap(),
+            Bytes::from_static(b"cccc")
+        );
+        assert!(tap_sp1.is_end_stream());
+        assert_eq!(metrics.active_streams(), 0);
+        drop(tap_sp1);
+
+        // 4b. Spilled Content-Length body where the spill-triggering frame was the final chunk of `rest`.
+        let spilled_last = match read_bounded_or_spill(
+            FixedLengthBody::new([Bytes::from_static(b"1234"), Bytes::from_static(b"5678")]),
+            6,
+            None,
+        )
+        .await
+        .unwrap()
+        {
+            BufferedOrSpilled::Spilled { body, .. } => body,
+            BufferedOrSpilled::Buffered { .. } => panic!("expected spilled body"),
+        };
+        let mut fin_sp2 =
+            make_finalizer(&store, &key.key.id, Arc::clone(&metrics), "/v1/*", "openai");
+        fin_sp2.request_id = "req_spilled_last".to_owned();
+        let mut tap_sp2 = PassthroughTapBody::new(
+            spilled_last,
+            fin_sp2,
+            false,
+            Some(ActiveStreamGuard::new(Arc::clone(&metrics))),
+        );
+        assert!(!tap_sp2.is_end_stream());
+        assert_eq!(
+            tap_sp2.frame().await.unwrap().unwrap().into_data().unwrap(),
+            Bytes::from_static(b"1234")
+        );
+        assert!(!tap_sp2.is_end_stream());
+        assert_eq!(
+            tap_sp2.frame().await.unwrap().unwrap().into_data().unwrap(),
+            Bytes::from_static(b"5678")
+        );
+        assert!(tap_sp2.is_end_stream());
+        assert_eq!(metrics.active_streams(), 0);
+        drop(tap_sp2);
+
+        // 5. Genuine mid-stream disconnect (dropped while !upstream.is_end_stream()) logs 499.
+        let mut fin_disc =
+            make_finalizer(&store, &key.key.id, Arc::clone(&metrics), "/v1/*", "openai");
+        fin_disc.request_id = "req_mid_disc".to_owned();
+        let mut tap_disc = PassthroughTapBody::new(
+            FixedLengthBody::new([Bytes::from_static(b"part1"), Bytes::from_static(b"part2")]),
+            fin_disc,
+            false,
+            Some(ActiveStreamGuard::new(Arc::clone(&metrics))),
+        );
+        let _ = tap_disc.frame().await.unwrap().unwrap();
+        assert!(!tap_disc.is_end_stream());
+        drop(tap_disc);
+        assert_eq!(metrics.active_streams(), 0);
+
+        store.logs().flush().await.unwrap();
+        let page = store
+            .read_pool()
+            .query_requests(RequestLogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 7);
+
+        let by_id = |id: &str| {
+            page.items
+                .iter()
+                .find(|r| r.request_id == id)
+                .unwrap_or_else(|| panic!("missing request_log row {id}"))
+        };
+
+        let r_cl = by_id("req_cl_n");
+        assert_eq!(r_cl.status, 200);
+        assert_eq!(r_cl.error_code, None);
+        assert_eq!(r_cl.bytes_out, 11);
+        assert!(r_cl.ttft_ms.is_some());
+
+        let r_cl0 = by_id("req_cl_0");
+        assert_eq!(r_cl0.status, 200);
+        assert_eq!(r_cl0.error_code, None);
+        assert_eq!(r_cl0.bytes_out, 0);
+
+        let r_204 = by_id("req_204");
+        assert_eq!(r_204.status, 204);
+        assert_eq!(r_204.error_code, None);
+        assert_eq!(r_204.bytes_out, 0);
+
+        let r_tr = by_id("req_trailers");
+        assert_eq!(r_tr.status, 200);
+        assert_eq!(r_tr.error_code, None);
+        assert_eq!(r_tr.bytes_out, 12);
+
+        let r_sp1 = by_id("req_spilled_multi");
+        assert_eq!(r_sp1.status, 200);
+        assert_eq!(r_sp1.error_code, None);
+        assert_eq!(r_sp1.bytes_out, 12);
+
+        let r_sp2 = by_id("req_spilled_last");
+        assert_eq!(r_sp2.status, 200);
+        assert_eq!(r_sp2.error_code, None);
+        assert_eq!(r_sp2.bytes_out, 8);
+
+        let r_disc = by_id("req_mid_disc");
+        assert_eq!(r_disc.status, 499);
+        assert_eq!(r_disc.error_code.as_deref(), Some("client_disconnected"));
+        assert_eq!(r_disc.bytes_out, 5);
+
+        store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sse_transform_body_finalizes_on_trailers_without_none_poll() {
+        let dir = TempDir::new("sse-trailer-eos");
+        let store = GatewayStore::open(&dir.0).unwrap();
+        let key = store
+            .admin()
+            .create_key(CreateKeyInput {
+                name: "sse-trailer-key".to_owned(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let metrics = Arc::new(GatewayMetrics::new());
+
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-stream-trailer", http::HeaderValue::from_static("done"));
+
+        // 1. Direct trailer frame (previous SSE line already ended with `\n`, so `out_buf` is empty).
+        let (tx1, rx1) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+        tx1.send(Ok(Frame::data(Bytes::from_static(
+            b"data: {\"id\":\"1\",\"model\":\"m\",\"choices\":[]}\n\n",
+        ))))
+        .await
+        .unwrap();
+        tx1.send(Ok(Frame::trailers(trailers.clone())))
+            .await
+            .unwrap();
+        let stream1 = futures_util::stream::unfold(rx1, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let mut fin_direct = make_finalizer(
+            &store,
+            &key.key.id,
+            Arc::clone(&metrics),
+            "/v1/chat/completions",
+            "openai",
+        );
+        fin_direct.request_id = "req_sse_tr_direct".to_owned();
+        fin_direct.streaming = true;
+        let mut body_direct = SseTransformBody::new(
+            StreamBody::new(Box::pin(stream1)),
+            SseProtocol::OpenAiChat,
+            String::new(),
+            false,
+            false,
+            fin_direct,
+            ActiveStreamGuard::new(Arc::clone(&metrics)),
+        );
+        let f1 = body_direct.frame().await.unwrap().unwrap();
+        assert!(f1.is_data());
+        let f2 = body_direct.frame().await.unwrap().unwrap();
+        assert!(f2.is_trailers());
+        assert_eq!(metrics.active_streams(), 0);
+        // Drop immediately without polling `None`, matching Hyper's trailer termination.
+        drop(body_direct);
+        drop(tx1);
+
+        // 2. Buffered trailing line without trailing `\n` flushed before `pending_trailers`.
+        let (tx2, rx2) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+        tx2.send(Ok(Frame::data(Bytes::from_static(
+            b"data: {\"id\":\"2\",\"model\":\"m\",\"choices\":[]}",
+        ))))
+        .await
+        .unwrap();
+        tx2.send(Ok(Frame::trailers(trailers))).await.unwrap();
+        let stream2 = futures_util::stream::unfold(rx2, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let mut fin_pending = make_finalizer(
+            &store,
+            &key.key.id,
+            Arc::clone(&metrics),
+            "/v1/chat/completions",
+            "openai",
+        );
+        fin_pending.request_id = "req_sse_tr_pending".to_owned();
+        fin_pending.streaming = true;
+        let mut body_pending = SseTransformBody::new(
+            StreamBody::new(Box::pin(stream2)),
+            SseProtocol::OpenAiChat,
+            String::new(),
+            false,
+            false,
+            fin_pending,
+            ActiveStreamGuard::new(Arc::clone(&metrics)),
+        );
+        let p1 = body_pending.frame().await.unwrap().unwrap();
+        assert!(p1.is_data());
+        let p2 = body_pending.frame().await.unwrap().unwrap();
+        assert!(p2.is_trailers());
+        assert_eq!(metrics.active_streams(), 0);
+        drop(body_pending);
+        drop(tx2);
+
+        store.logs().flush().await.unwrap();
+        let page = store
+            .read_pool()
+            .query_requests(RequestLogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        for id in ["req_sse_tr_direct", "req_sse_tr_pending"] {
+            let row = page
+                .items
+                .iter()
+                .find(|r| r.request_id == id)
+                .unwrap_or_else(|| panic!("missing row {id}"));
+            assert_eq!(row.status, 200);
+            assert_eq!(row.error_code, None);
+            assert!(row.bytes_out > 0);
+        }
+
+        store.shutdown().await.unwrap();
     }
 }

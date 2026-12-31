@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path as AxumPath, Request};
+use axum::extract::{Extension, Path as AxumPath, Request};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use chaldea_gateway::admin::{AdminApiState, bind_loopback_admin_tcp, build_admin_router};
@@ -33,7 +34,7 @@ use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use hyper_util::service::TowerToHyperService;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 const UPLINK_INF_KEY: &str = "sk-uplink-inference-only";
 const ADMIN_TOKEN: &str = "test-loopback-admin-token";
@@ -177,7 +178,15 @@ impl HttpBody for ChannelBody {
 
 // ---- Mock Dual HTTP/1.1 + HTTP/2 h2c Uplink ----
 
-async fn start_mock_uplink() -> (String, tokio::task::JoinHandle<()>) {
+async fn start_mock_uplink() -> (
+    String,
+    Arc<AtomicU64>,
+    Arc<Notify>,
+    tokio::task::JoinHandle<()>,
+) {
+    let uplink_hits = Arc::new(AtomicU64::new(0));
+    let stream_gate = Arc::new(Notify::new());
+    let hits_for_mw = Arc::clone(&uplink_hits);
     let app = Router::new()
         .route("/v1/models", get(mock_list_models))
         .route("/v1/models/{*id}", get(mock_retrieve_model))
@@ -189,12 +198,18 @@ async fn start_mock_uplink() -> (String, tokio::task::JoinHandle<()>) {
         .route("/v1/messages", post(mock_anthropic_messages))
         .route("/v1/responses", post(mock_responses))
         .route("/v1/audio/voices", get(mock_audio_voices))
+        .route("/v1/audio/transcriptions", post(mock_audio_transcriptions))
+        .route("/v1/audio/translations", post(mock_audio_translations))
+        .route("/v1/images/generations", post(mock_images_generations))
         .route("/v1/images/edits", post(mock_multipart_echo))
         .route("/v1/videos", post(mock_multipart_echo))
         .route("/v1/videos/{id}/content", get(mock_video_content))
         .route("/v1/large-json", get(mock_large_json))
         .route("/v1/budget-json", get(mock_budget_json))
+        .route("/v1/spilled-cl-json", get(mock_spilled_cl_json))
         .route("/v1/chunked-trailer-json", get(mock_chunked_trailer_json))
+        .route("/v1/chunked-trailer-text", get(mock_chunked_trailer_text))
+        .route("/v1/no-content", post(mock_no_content))
         .route("/v1/echo-headers", post(mock_echo_headers))
         .route("/v1/stream-error-429", post(mock_stream_error_429))
         .route("/v1/stream-error-503", post(mock_stream_error_503))
@@ -202,7 +217,15 @@ async fn start_mock_uplink() -> (String, tokio::task::JoinHandle<()>) {
             "/flare.continuations.v1.ContinuationService/{method}",
             post(mock_grpc_continuations),
         )
-        .fallback(any(|| async { (StatusCode::NOT_FOUND, "mock uplink 404") }));
+        .fallback(any(|| async { (StatusCode::NOT_FOUND, "mock uplink 404") }))
+        .layer(Extension(Arc::clone(&stream_gate)))
+        .layer(middleware::from_fn(move |req: Request, next: Next| {
+            let hits = Arc::clone(&hits_for_mw);
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                next.run(req).await
+            }
+        }));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -223,7 +246,7 @@ async fn start_mock_uplink() -> (String, tokio::task::JoinHandle<()>) {
             });
         }
     });
-    (format!("http://{addr}/v1"), task)
+    (format!("http://{addr}/v1"), uplink_hits, stream_gate, task)
 }
 
 fn assert_uplink_auth(headers: &HeaderMap) -> Result<(), Box<Response>> {
@@ -924,6 +947,8 @@ struct GatewayHarness {
     proxy_task: tokio::task::JoinHandle<()>,
     admin_task: tokio::task::JoinHandle<()>,
     uplink_task: tokio::task::JoinHandle<()>,
+    uplink_hits: Arc<AtomicU64>,
+    stream_gate: Arc<Notify>,
     h1_client: Client<HttpConnector, Body>,
     h2_client: Client<HttpConnector, Body>,
 }
@@ -959,7 +984,7 @@ impl GatewayHarness {
         budget_timeout: Duration,
     ) -> Self {
         let dir = TempDir::new("harness");
-        let (uplink_url, uplink_task) = start_mock_uplink().await;
+        let (uplink_url, uplink_hits, stream_gate, uplink_task) = start_mock_uplink().await;
 
         let config = Arc::new(GatewayConfig {
             data_dir: dir.0.clone(),
@@ -1060,6 +1085,8 @@ impl GatewayHarness {
             proxy_task,
             admin_task,
             uplink_task,
+            uplink_hits,
+            stream_gate,
             h1_client,
             h2_client,
         }
@@ -1067,6 +1094,14 @@ impl GatewayHarness {
 
     fn store(&self) -> &GatewayStore {
         self.store.as_ref().unwrap()
+    }
+
+    fn uplink_hits(&self) -> u64 {
+        self.uplink_hits.load(Ordering::Relaxed)
+    }
+
+    fn release_stream_gate(&self) {
+        self.stream_gate.notify_one();
     }
 
     async fn shutdown(mut self) {
@@ -3762,6 +3797,1076 @@ async fn http1_chunked_json_response_preserves_trailers_through_proxy() {
     );
     let cat_json: Value = serde_json::from_slice(&cat_collected.to_bytes()).unwrap();
     assert_eq!(cat_json["data"][0]["id"], "spark/Qwen/Qwen3-32B");
+
+    gw.shutdown().await;
+}
+
+async fn mock_audio_transcriptions(
+    Extension(stream_gate): Extension<Arc<Notify>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = assert_uplink_auth(&headers) {
+        return *r;
+    }
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let boundary = chaldea_prism::multipart::extract_multipart_boundary(ct).unwrap();
+    let scan = chaldea_prism::multipart::scan_multipart_model_fields(&body, &boundary).unwrap();
+    let model = scan.model.unwrap_or_default();
+    assert!(
+        !model.starts_with("spark/"),
+        "gateway must strip model prefix on /v1/audio/transcriptions, got '{model}'"
+    );
+    assert!(
+        body.windows(4).any(|w| w == b"RIFF") && body.windows(8).any(|w| w == b"WAVEfmt "),
+        "binary audio part must remain intact after multipart model rewrite"
+    );
+
+    let wants_stream = body
+        .windows(b"name=\"stream\"".len())
+        .any(|w| w == b"name=\"stream\"")
+        && body.windows(4).any(|w| w == b"true");
+    if !wants_stream {
+        let resp = json!({
+            "model": model,
+            "text": "hello world"
+        })
+        .to_string();
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            resp,
+        )
+            .into_response();
+    }
+
+    let gated = headers.get("x-test-gated-stream").is_some();
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
+    tokio::spawn(async move {
+        let ev1 = format!(
+            "event: transcript.text.delta\ndata: {{\"type\":\"transcript.text.delta\",\"model\":\"{model}\",\"delta\":\"hello \"}}\n\n"
+        );
+        if tx.send(Ok(Frame::data(Bytes::from(ev1)))).await.is_err() {
+            return;
+        }
+        if gated {
+            stream_gate.notified().await;
+        }
+        let ev2 = "event: transcript.text.delta\ndata: {\"type\":\"transcript.text.delta\",\"delta\":\"world\"}\n\n";
+        if tx
+            .send(Ok(Frame::data(Bytes::from_static(ev2.as_bytes()))))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let ev3 = "event: transcript.text.done\ndata: {\"type\":\"transcript.text.done\",\"text\":\"hello world\"}\n\n";
+        let _ = tx
+            .send(Ok(Frame::data(Bytes::from_static(ev3.as_bytes()))))
+            .await;
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header("x-chaldea-group", "asr-group-0")
+        .body(Body::new(ChannelBody { rx }))
+        .unwrap()
+}
+
+async fn mock_audio_translations(headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(r) = assert_uplink_auth(&headers) {
+        return *r;
+    }
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let boundary = chaldea_prism::multipart::extract_multipart_boundary(ct).unwrap();
+    let scan = chaldea_prism::multipart::scan_multipart_model_fields(&body, &boundary).unwrap();
+    let model = scan.model.unwrap_or_default();
+    assert!(
+        !model.starts_with("spark/"),
+        "gateway must strip model prefix on /v1/audio/translations, got '{model}'"
+    );
+    if headers.get("x-test-empty-translation").is_some() {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(header::CONTENT_LENGTH, "0")
+            .body(Body::empty())
+            .unwrap();
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        format!("translated by {model}\n"),
+    )
+        .into_response()
+}
+
+async fn mock_no_content(headers: HeaderMap) -> Response {
+    if let Err(r) = assert_uplink_auth(&headers) {
+        return *r;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn mock_chunked_trailer_text(headers: HeaderMap) -> Response {
+    if let Err(r) = assert_uplink_auth(&headers) {
+        return *r;
+    }
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+    tokio::spawn(async move {
+        let _ = tx
+            .send(Ok(Frame::data(Bytes::from_static(
+                b"plain chunked payload",
+            ))))
+            .await;
+        let mut tr = HeaderMap::new();
+        tr.insert(
+            "x-stream-trailer",
+            HeaderValue::from_static("passthrough-ok"),
+        );
+        let _ = tx.send(Ok(Frame::trailers(tr))).await;
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::TRAILER, "x-stream-trailer")
+        .body(Body::new(ChannelBody { rx }))
+        .unwrap()
+}
+
+async fn mock_spilled_cl_json(headers: HeaderMap) -> Response {
+    if let Err(r) = assert_uplink_auth(&headers) {
+        return *r;
+    }
+    // Exact 128 KiB JSON payload delivered in two 64 KiB chunks with explicit Content-Length.
+    const TOTAL: usize = 128 * 1024;
+    let prefix = b"{\"blob\":\"";
+    let suffix = b"\"}";
+    let second_pad = TOTAL - 64 * 1024 - suffix.len();
+
+    let mut chunk1 = Vec::with_capacity(64 * 1024);
+    chunk1.extend_from_slice(prefix);
+    chunk1.resize(64 * 1024, b's');
+    let mut chunk2 = Vec::with_capacity(64 * 1024);
+    chunk2.resize(second_pad, b's');
+    chunk2.extend_from_slice(suffix);
+    assert_eq!(chunk1.len() + chunk2.len(), TOTAL);
+
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+    tokio::spawn(async move {
+        if tx.send(Ok(Frame::data(Bytes::from(chunk1)))).await.is_err() {
+            return;
+        }
+        let _ = tx.send(Ok(Frame::data(Bytes::from(chunk2)))).await;
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, TOTAL.to_string())
+        .body(Body::new(ChannelBody { rx }))
+        .unwrap()
+}
+
+async fn mock_images_generations(
+    Extension(stream_gate): Extension<Arc<Notify>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = assert_uplink_auth(&headers) {
+        return *r;
+    }
+    let val: Value = serde_json::from_slice(&body).unwrap();
+    let model = val["model"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        !model.starts_with("spark/"),
+        "gateway must strip model prefix on /v1/images/generations, got '{model}'"
+    );
+    assert_eq!(val["stream"], Value::Bool(true));
+    assert_eq!(val["partial_images"], json!(2));
+
+    let gated = headers.get("x-test-gated-stream").is_some();
+    let oversized_first = val
+        .get("test_oversized_first")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_oversized = val
+        .get("test_oversized_final")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
+    tokio::spawn(async move {
+        let first_b64 = if oversized_first {
+            "B".repeat(300 * 1024)
+        } else {
+            "iVBORw0KGgoAAAANSUhEUgAAAAE=".to_owned()
+        };
+        let ev1 = format!(
+            "event: image_generation.partial_image\ndata: {{\"type\":\"image_generation.partial_image\",\"model\":\"{model}\",\"partial_image_index\":0,\"b64_json\":\"{first_b64}\"}}\n\n"
+        );
+        if tx.send(Ok(Frame::data(Bytes::from(ev1)))).await.is_err() {
+            return;
+        }
+        if gated {
+            stream_gate.notified().await;
+        }
+        let ev2 = "event: image_generation.partial_image\ndata: {\"type\":\"image_generation.partial_image\",\"partial_image_index\":1,\"b64_json\":\"iVBORw0KGgoAAAANSUhEUgAAAAI=\"}\n\n";
+        if tx
+            .send(Ok(Frame::data(Bytes::from_static(ev2.as_bytes()))))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let final_b64 = if include_oversized {
+            "A".repeat(300 * 1024)
+        } else {
+            "iVBORw0KGgoAAAANSUhEUgAAAAM=".to_owned()
+        };
+        let ev3 = format!(
+            "event: image_generation.completed\ndata: {{\"type\":\"image_generation.completed\",\"b64_json\":\"{final_b64}\"}}\n\n"
+        );
+        let _ = tx.send(Ok(Frame::data(Bytes::from(ev3)))).await;
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header("x-chaldea-group", "img-group-0")
+        .body(Body::new(ChannelBody { rx }))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn blocked_helios_control_routes_return_404_without_upstream_or_db_rows() {
+    let gw = GatewayHarness::start(1024 * 1024).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "blocked-routes-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    let cases: &[(Method, &str, &str)] = &[
+        (Method::GET, "/v1/cache/capacity", ""),
+        (
+            Method::POST,
+            "/v1/cache/capacity",
+            r#"{"target_pages":128}"#,
+        ),
+        (Method::POST, "/v1/cache/reset", ""),
+        (Method::GET, "/v1/sleep", ""),
+        (Method::POST, "/v1/sleep", r#"{"level":2}"#),
+        (Method::POST, "/v1/wake_up", ""),
+        (Method::GET, "/v1/is_sleeping", ""),
+        (Method::GET, "/v1/worker", ""),
+        (Method::POST, "/v1/%73leep", r#"{"level":1}"#),
+        (
+            Method::POST,
+            "/v1/cache%2fcapacity",
+            r#"{"target_pages":64}"#,
+        ),
+        (Method::POST, "/v1/CACHE/RESET/", ""),
+        (Method::GET, "/v1/./worker", ""),
+        (Method::POST, "/v1/sleep?level=2", ""),
+        (Method::POST, "/v1/chat/../sleep", r#"{"level":1}"#),
+        (Method::GET, "/v1/models/../cache/capacity", ""),
+        (Method::POST, "/v1/chat/%2e%2e/sleep", r#"{"level":1}"#),
+        (Method::POST, "/v1/../v1/sleep", r#"{"level":1}"#),
+        (Method::POST, "/v1%5csleep", r#"{"level":1}"#),
+    ];
+
+    for authenticated in [false, true] {
+        for (method, path, payload) in cases {
+            let mut req_builder = hyper::Request::builder()
+                .method(method.clone())
+                .uri(format!("{}{path}", gw.proxy_base));
+            if authenticated {
+                req_builder =
+                    req_builder.header(header::AUTHORIZATION, format!("Bearer {}", key.secret));
+            }
+            if !payload.is_empty() {
+                req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
+            }
+            let resp = gw
+                .h1_client
+                .request(req_builder.body(Body::from(*payload)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "expected 404 for {method} {path} (authenticated={authenticated})"
+            );
+            assert!(
+                resp.headers().get("x-chaldea-request-id").is_some(),
+                "404 on blocked route {method} {path} must still include x-chaldea-request-id"
+            );
+            let body_json: Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body_json["error"]["type"], "not_found_error");
+            assert_eq!(body_json["error"]["code"], "not_found");
+        }
+    }
+
+    // Blocked paths with gRPC content-type (including fallback variants like //v1/sleep and
+    // /V1/sleep) must return HTTP 404 JSON consistently rather than HTTP 200 gRPC UNIMPLEMENTED.
+    let grpc_blocked_paths = ["//v1/sleep", "/V1/sleep", "/v1/sleep", "/v1%5csleep"];
+    for path in grpc_blocked_paths {
+        let resp = gw
+            .h2_client
+            .request(
+                hyper::Request::builder()
+                    .method(Method::POST)
+                    .version(Version::HTTP_2)
+                    .uri(format!("{}{path}", gw.proxy_base))
+                    .header(header::CONTENT_TYPE, "application/grpc")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "expected HTTP 404 for gRPC-typed blocked route {path}"
+        );
+        assert!(
+            resp.headers().get("grpc-status").is_none(),
+            "blocked route {path} must not emit gRPC status headers"
+        );
+        assert!(
+            resp.headers().get("x-chaldea-request-id").is_some(),
+            "404 on gRPC-typed blocked route {path} must carry x-chaldea-request-id"
+        );
+        let body_json: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body_json["error"]["type"], "not_found_error");
+        assert_eq!(body_json["error"]["code"], "not_found");
+    }
+
+    assert_eq!(
+        gw.uplink_hits(),
+        0,
+        "blocked Helios control/internal routes must never hit upstream"
+    );
+
+    gw.store().logs().flush().await.unwrap();
+    let page = gw
+        .store()
+        .read_pool()
+        .query_requests(RequestLogFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        page.items.len(),
+        0,
+        "blocked Helios control/internal routes must never insert SQLite request_logs rows"
+    );
+
+    let expected_not_found = cases.len() * 2 + grpc_blocked_paths.len();
+    let metrics_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/metrics", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {METRICS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let prom_text = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        prom_text.contains(&format!(
+            "chaldea_gateway_requests_total{{endpoint=\"/not_found\",protocol=\"other\",status_class=\"4xx\",outcome=\"not_found\"}} {expected_not_found}"
+        )),
+        "expected {expected_not_found} blocked requests recorded in Prometheus not_found counter:\n{prom_text}"
+    );
+
+    // Sanity check: an allowed authenticated inference route still reaches upstream.
+    let ok_models = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/v1/models", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_models.status(), StatusCode::OK);
+    let _ = ok_models.into_body().collect().await.unwrap();
+    assert_eq!(gw.uplink_hits(), 1);
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn audio_transcriptions_multipart_prefix_rewrite_and_streaming_sse_passthrough() {
+    let gw = GatewayHarness::start(4 * 1024 * 1024).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "asr-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Streaming SSE POST /v1/audio/transcriptions with multipart model prefix rewriting.
+    let mut mp = Vec::new();
+    mp.extend_from_slice(
+        b"--AudioB77\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+    );
+    mp.extend_from_slice(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00");
+    mp.extend_from_slice(
+        b"\r\n--AudioB77\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nspark/Fun-ASR-Nano-2512\r\n",
+    );
+    mp.extend_from_slice(
+        b"--AudioB77\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n--AudioB77--\r\n",
+    );
+
+    let resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/audio/transcriptions", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=AudioB77",
+                )
+                .header("x-test-gated-stream", "1")
+                .body(Body::from(mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+
+    // Read first SSE event BEFORE releasing the mock uplink gate to prove zero-delay streaming.
+    let mut body = resp.into_body();
+    let mut received = String::new();
+    while !received.contains("\"delta\":\"hello \"") {
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("first transcription SSE event must arrive before upstream closes")
+            .expect("stream must not end early")
+            .expect("frame ok");
+        if let Ok(data) = frame.into_data() {
+            received.push_str(std::str::from_utf8(&data).unwrap());
+        }
+    }
+    assert!(received.contains("event: transcript.text.delta\n"));
+    assert!(
+        received.contains("\"model\":\"Fun-ASR-Nano-2512\""),
+        "upstream must receive stripped model name, got:\n{received}"
+    );
+
+    // Release remaining SSE events and drain to EOF.
+    gw.release_stream_gate();
+    while let Some(frame_res) = tokio::time::timeout(Duration::from_secs(2), body.frame())
+        .await
+        .expect("remaining transcription SSE frames must finish promptly")
+    {
+        let frame = frame_res.unwrap();
+        if let Ok(data) = frame.into_data() {
+            received.push_str(std::str::from_utf8(&data).unwrap());
+        }
+    }
+    assert!(received.contains("\"delta\":\"world\""));
+    assert!(received.contains("event: transcript.text.done\n"));
+    assert!(received.contains("\"text\":\"hello world\""));
+
+    // 2. Non-streaming text/plain POST /v1/audio/translations with multipart prefix rewriting.
+    let mp_trans = concat!(
+        "--AudioB77\r\n",
+        "Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n",
+        "Content-Type: audio/wav\r\n\r\n",
+        "RIFF0000WAVEfmt ",
+        "\r\n--AudioB77\r\n",
+        "Content-Disposition: form-data; name=\"model\"\r\n\r\n",
+        "spark/Fun-ASR-Nano-2512\r\n",
+        "--AudioB77--\r\n",
+    );
+    let trans_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/audio/translations", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=AudioB77",
+                )
+                .body(Body::from(mp_trans))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trans_resp.status(), StatusCode::OK);
+    let trans_text = String::from_utf8(
+        trans_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(trans_text, "translated by Fun-ASR-Nano-2512\n");
+
+    // 3. Non-streaming JSON POST /v1/audio/transcriptions (stream=false) strips prefix upstream,
+    //    echoes prefix in the JSON response, and records media_kind="audio_transcription".
+    let mut mp_json = Vec::new();
+    mp_json.extend_from_slice(
+        b"--AudioB77\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+    );
+    mp_json.extend_from_slice(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00");
+    mp_json.extend_from_slice(
+        b"\r\n--AudioB77\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nspark/Fun-ASR-Nano-2512\r\n",
+    );
+    mp_json.extend_from_slice(
+        b"--AudioB77\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\nfalse\r\n--AudioB77--\r\n",
+    );
+    let json_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/audio/transcriptions", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=AudioB77",
+                )
+                .body(Body::from(mp_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json_resp.status(), StatusCode::OK);
+    let json_body: Value =
+        serde_json::from_slice(&json_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(json_body["model"], "spark/Fun-ASR-Nano-2512");
+    assert_eq!(json_body["text"], "hello world");
+
+    gw.store().logs().flush().await.unwrap();
+    let page = gw
+        .store()
+        .read_pool()
+        .query_requests(RequestLogFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 3);
+
+    let asr_row = page
+        .items
+        .iter()
+        .find(|r| r.endpoint == "/v1/audio/transcriptions" && r.streaming)
+        .expect("streaming transcription request must be logged");
+    assert_eq!(asr_row.protocol, "media");
+    assert_eq!(asr_row.media_kind.as_deref(), Some("audio_transcription"));
+    assert_eq!(
+        asr_row.requested_model.as_deref(),
+        Some("Fun-ASR-Nano-2512")
+    );
+    assert_eq!(asr_row.chaldea_group.as_deref(), Some("asr-group-0"));
+    assert!(asr_row.streaming);
+    assert_eq!(asr_row.status, 200);
+    assert!(asr_row.ttft_ms.is_some());
+
+    let asr_json_row = page
+        .items
+        .iter()
+        .find(|r| r.endpoint == "/v1/audio/transcriptions" && !r.streaming)
+        .expect("non-streaming JSON transcription request must be logged");
+    assert_eq!(asr_json_row.protocol, "media");
+    assert_eq!(
+        asr_json_row.media_kind.as_deref(),
+        Some("audio_transcription")
+    );
+    assert_eq!(
+        asr_json_row.requested_model.as_deref(),
+        Some("Fun-ASR-Nano-2512")
+    );
+    assert_eq!(
+        asr_json_row.served_model.as_deref(),
+        Some("Fun-ASR-Nano-2512")
+    );
+    assert_eq!(asr_json_row.status, 200);
+    assert_eq!(asr_json_row.error_code, None);
+
+    let trans_row = page
+        .items
+        .iter()
+        .find(|r| r.endpoint == "/v1/audio/translations")
+        .expect("translation request must be logged");
+    assert_eq!(trans_row.protocol, "media");
+    assert_eq!(trans_row.media_kind.as_deref(), Some("audio_transcription"));
+    assert_eq!(
+        trans_row.requested_model.as_deref(),
+        Some("Fun-ASR-Nano-2512")
+    );
+    assert_eq!(trans_row.status, 200);
+
+    let metrics_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/metrics", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {METRICS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prom_text = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        prom_text.contains(
+            "chaldea_gateway_media_requests_total{media_kind=\"audio_transcription\",status_class=\"2xx\"} 3"
+        ),
+        "expected audio_transcription media counter in /metrics:\n{prom_text}"
+    );
+    assert!(
+        prom_text.contains("chaldea_gateway_parse_fallbacks_total 0"),
+        "audio transcription SSE passthrough must not increment parse_fallbacks_total:\n{prom_text}"
+    );
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn images_generations_partial_images_streaming_sse_passthrough() {
+    let gw = GatewayHarness::start(4 * 1024 * 1024).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "image-stream-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    let resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/images/generations", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-test-gated-stream", "1")
+                .body(Body::from(
+                    json!({
+                        "model": "spark/FLUX.1-schnell",
+                        "prompt": "a red fox in snow",
+                        "stream": true,
+                        "partial_images": 2,
+                        "test_oversized_first": true,
+                        "test_oversized_final": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+
+    // Oversized (>256 KiB) first partial_image SSE event must arrive immediately before
+    // upstream sends subsequent events and without triggering SseTransformBody line spill.
+    let expected_first_b64 = "B".repeat(300 * 1024);
+    let mut body = resp.into_body();
+    let mut received = String::new();
+    while !received.contains(&expected_first_b64) {
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("first partial_image SSE event must arrive without waiting for EOF")
+            .expect("stream must not end early")
+            .expect("frame ok");
+        if let Ok(data) = frame.into_data() {
+            received.push_str(std::str::from_utf8(&data).unwrap());
+        }
+    }
+    assert!(received.contains("event: image_generation.partial_image\n"));
+    assert!(received.contains("\"model\":\"FLUX.1-schnell\""));
+    assert!(received.contains("\"partial_image_index\":0"));
+
+    // Release second (small) partial image + >256 KiB completed image event and confirm lossless delivery.
+    gw.release_stream_gate();
+    while let Some(frame_res) = tokio::time::timeout(Duration::from_secs(2), body.frame())
+        .await
+        .expect("remaining image SSE frames must complete promptly")
+    {
+        let frame = frame_res.unwrap();
+        if let Ok(data) = frame.into_data() {
+            received.push_str(std::str::from_utf8(&data).unwrap());
+        }
+    }
+    assert!(received.contains("\"partial_image_index\":1"));
+    assert!(received.contains("event: image_generation.completed\n"));
+    let expected_big_b64 = "A".repeat(300 * 1024);
+    assert!(
+        received.contains(&expected_big_b64),
+        "oversized (>256 KiB) completed image SSE event must pass through intact"
+    );
+
+    gw.store().logs().flush().await.unwrap();
+    let page = gw
+        .store()
+        .read_pool()
+        .query_requests(RequestLogFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    let img_row = &page.items[0];
+    assert_eq!(img_row.endpoint, "/v1/images/generations");
+    assert_eq!(img_row.protocol, "media");
+    assert_eq!(img_row.media_kind.as_deref(), Some("image"));
+    assert_eq!(img_row.requested_model.as_deref(), Some("FLUX.1-schnell"));
+    assert_eq!(img_row.chaldea_group.as_deref(), Some("img-group-0"));
+    assert!(img_row.streaming);
+    assert_eq!(img_row.status, 200);
+    assert_eq!(img_row.error_code, None);
+    assert!(img_row.ttft_ms.is_some());
+
+    let metrics_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/metrics", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {METRICS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prom_text = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        prom_text.contains("chaldea_gateway_parse_fallbacks_total 0"),
+        "SseProtocol::Generic bypass must not increment parse_fallbacks_total on >256 KiB SSE frames:\n{prom_text}"
+    );
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn passthrough_empty_204_trailers_and_spilled_cl_log_true_status_not_499() {
+    // 128 KiB global body budget (2 x 64 KiB permits) lets us deterministically trigger
+    // BufferedOrSpilled::Spilled on a 128 KiB Content-Length JSON response while one permit is held.
+    let gw =
+        GatewayHarness::start_with_budget(512 * 1024, 128 * 1024, Duration::from_secs(2)).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "passthrough-eos-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Silent POST /v1/audio/translations returning 200 OK with Content-Length: 0.
+    let mp_empty = concat!(
+        "--EmptyB1\r\n",
+        "Content-Disposition: form-data; name=\"file\"; filename=\"silence.wav\"\r\n",
+        "Content-Type: audio/wav\r\n\r\n",
+        "RIFF0000WAVEfmt ",
+        "\r\n--EmptyB1\r\n",
+        "Content-Disposition: form-data; name=\"model\"\r\n\r\n",
+        "spark/Fun-ASR-Nano-2512\r\n",
+        "--EmptyB1--\r\n",
+    );
+    let empty_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/audio/translations", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=EmptyB1",
+                )
+                .header("x-test-empty-translation", "1")
+                .body(Body::from(mp_empty))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), StatusCode::OK);
+    let empty_bytes = empty_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(empty_bytes.is_empty());
+
+    // 2. 204 No Content response dropped immediately by Hyper without polling body frames.
+    let no_content_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/no-content", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_content_resp.status(), StatusCode::NO_CONTENT);
+    let nc_bytes = no_content_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert!(nc_bytes.is_empty());
+
+    // 3. Chunked non-JSON response carrying HTTP/1.1 trailers through PassthroughTapBody.
+    let trailer_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/v1/chunked-trailer-text", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::TE, "trailers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trailer_resp.status(), StatusCode::OK);
+    let trailer_collected = trailer_resp.into_body().collect().await.unwrap();
+    assert_eq!(
+        trailer_collected
+            .trailers()
+            .and_then(|t| t.get("x-stream-trailer"))
+            .and_then(|v| v.to_str().ok()),
+        Some("passthrough-ok")
+    );
+    assert_eq!(&trailer_collected.to_bytes()[..], b"plain chunked payload");
+
+    // 4. Spilled Content-Length JSON response through PassthroughTapBody<SpilledBody<_>>.
+    //    Hold 1 of 2 budget permits (64 KiB) with an in-flight request body so a 128 KiB
+    //    Content-Length JSON response enters read_bounded_or_spill and spills on chunk 2.
+    let (slow_tx, slow_rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+    slow_tx
+        .send(Ok(Frame::data(Bytes::from_static(b"p"))))
+        .await
+        .unwrap();
+    let slow_client = gw.h1_client.clone();
+    let slow_uri = format!("{}/v1/echo-headers", gw.proxy_base);
+    let slow_auth = format!("Bearer {}", key.secret);
+    let slow_task = tokio::spawn(async move {
+        let resp = slow_client
+            .request(
+                hyper::Request::builder()
+                    .method(Method::POST)
+                    .uri(slow_uri)
+                    .header(header::AUTHORIZATION, slow_auth)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, "65536")
+                    .body(Body::new(ChannelBody { rx: slow_rx }))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.unwrap();
+    });
+
+    // Wait until the slow request holds its 64 KiB budget permit.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let prom = gw
+                .h1_client
+                .request(
+                    hyper::Request::builder()
+                        .uri(format!("{}/metrics", gw.proxy_base))
+                        .header(header::AUTHORIZATION, format!("Bearer {METRICS_TOKEN}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let text = String::from_utf8(
+                prom.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            if text.contains("chaldea_gateway_body_budget_used_bytes 65536") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("in-flight request must reserve 64 KiB budget permit");
+
+    let spilled_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/v1/spilled-cl-json", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spilled_resp.status(), StatusCode::OK);
+    assert_eq!(
+        spilled_resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("131072")
+    );
+    let spilled_bytes = spilled_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(spilled_bytes.len(), 128 * 1024);
+
+    // Finish the slow request and release its permit.
+    slow_tx
+        .send(Ok(Frame::data(Bytes::from(vec![b'p'; 65535]))))
+        .await
+        .unwrap();
+    drop(slow_tx);
+    slow_task.await.unwrap();
+
+    // Confirm SpilledBody ran (tap_budget incremented) and active_streams returned to 0.
+    let metrics_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/metrics", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {METRICS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prom_text = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        prom_text.contains("chaldea_gateway_admission_rejected_total{reason=\"tap_budget\"} 1"),
+        "expected spilled Content-Length JSON to exercise SpilledBody tap_budget path:\n{prom_text}"
+    );
+    assert!(
+        prom_text.contains("chaldea_gateway_active_streams 0"),
+        "active_streams must return to 0 after all responses finish:\n{prom_text}"
+    );
+
+    gw.store().logs().flush().await.unwrap();
+    let page = gw
+        .store()
+        .read_pool()
+        .query_requests(RequestLogFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 5);
+    assert!(
+        page.items
+            .iter()
+            .all(|r| r.status != 499 && r.error_code.is_none()),
+        "none of the clean passthrough responses may log 499 client_disconnected: {:?}",
+        page.items
+    );
+
+    let empty_row = page
+        .items
+        .iter()
+        .find(|r| r.endpoint == "/v1/audio/translations")
+        .expect("empty Content-Length: 0 translation row");
+    assert_eq!(empty_row.status, 200);
+    assert_eq!(empty_row.bytes_out, 0);
+
+    let nc_row = page
+        .items
+        .iter()
+        .find(|r| r.status == 204)
+        .expect("204 No Content row");
+    assert_eq!(nc_row.bytes_out, 0);
+
+    let trailer_row = page
+        .items
+        .iter()
+        .find(|r| r.bytes_out == b"plain chunked payload".len() as u64)
+        .expect("chunked trailer text row");
+    assert_eq!(trailer_row.status, 200);
+
+    let spilled_row = page
+        .items
+        .iter()
+        .find(|r| r.bytes_out == (128 * 1024) as u64)
+        .expect("spilled Content-Length JSON row");
+    assert_eq!(spilled_row.status, 200);
 
     gw.shutdown().await;
 }
