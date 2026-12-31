@@ -1,5 +1,5 @@
-//! Zero-allocation HTTP header name classifiers, Chaldea wire header constants,
-//! and fail-closed multi-header credential extraction helpers.
+//! Zero-allocation HTTP header and inference path classifiers, Chaldea wire
+//! header constants, and fail-closed multi-header credential extraction helpers.
 
 use http::{HeaderMap, header, header::HeaderName};
 
@@ -167,6 +167,219 @@ pub fn extract_consistent_api_key(headers: &HeaderMap) -> Option<&str> {
         (None, Some(x)) => Some(x),
         (None, None) => None,
     }
+}
+
+const BLOCKED_INFERENCE_V1_SEGMENTS: &[&[u8]] =
+    &[b"sleep", b"wake_up", b"is_sleeping", b"cache", b"worker"];
+
+const MAX_BLOCKED_SEGMENT_LEN: usize = {
+    let mut max = 0;
+    let mut i = 0;
+    while i < BLOCKED_INFERENCE_V1_SEGMENTS.len() {
+        let len = BLOCKED_INFERENCE_V1_SEGMENTS[i].len();
+        if len > max {
+            max = len;
+        }
+        i += 1;
+    }
+    max
+};
+
+struct PercentDecodedBytes<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PercentDecodedBytes<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let &b = self.bytes.get(self.pos)?;
+        if b == b'%'
+            && let (Some(&hi), Some(&lo)) =
+                (self.bytes.get(self.pos + 1), self.bytes.get(self.pos + 2))
+            && let (Some(h), Some(l)) = (decode_hex_nibble(hi), decode_hex_nibble(lo))
+        {
+            self.pos += 3;
+            return Some((h << 4) | l);
+        }
+        self.pos += 1;
+        Some(b)
+    }
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+const INLINE_SEG_STACK_CAP: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegClass {
+    V1,
+    Blocked,
+    Other,
+}
+
+enum SegToken {
+    Parent,
+    Segment(SegClass),
+}
+
+/// Compact normalized path-segment stack (1 byte/segment) that avoids heap
+/// allocation for paths up to [`INLINE_SEG_STACK_CAP`] segments deep.
+struct SegStack {
+    inline: [SegClass; INLINE_SEG_STACK_CAP],
+    inline_len: usize,
+    overflow: Vec<SegClass>,
+}
+
+impl SegStack {
+    fn new() -> Self {
+        Self {
+            inline: [SegClass::Other; INLINE_SEG_STACK_CAP],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, seg: SegClass) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = seg;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(seg);
+        }
+    }
+
+    fn pop(&mut self) {
+        if !self.overflow.is_empty() {
+            self.overflow.pop();
+        } else if self.inline_len > 0 {
+            self.inline_len -= 1;
+        }
+    }
+
+    fn starts_with_v1_blocked(&self) -> bool {
+        self.inline_len >= 2
+            && self.inline[0] == SegClass::V1
+            && self.inline[1] == SegClass::Blocked
+    }
+}
+
+fn is_path_sep(b: u8) -> bool {
+    matches!(b, b'/' | b'\\')
+}
+
+/// Read the next non-empty, non-`.` path segment and classify it.
+///
+/// Consumes all bytes up to the next `/` or `\` delimiter (or end of input),
+/// even when the segment exceeds [`MAX_BLOCKED_SEGMENT_LEN`].
+fn read_next_segment_token(iter: &mut PercentDecodedBytes<'_>) -> Option<SegToken> {
+    let mut buf = [0u8; MAX_BLOCKED_SEGMENT_LEN];
+    loop {
+        let mut first = iter.next_byte()?;
+        while is_path_sep(first) {
+            first = iter.next_byte()?;
+        }
+
+        let mut len = 0usize;
+        let mut overflowed = false;
+        let mut cur = Some(first);
+        while let Some(b) = cur {
+            if is_path_sep(b) {
+                break;
+            }
+            if len < buf.len() {
+                buf[len] = b;
+                len += 1;
+            } else {
+                overflowed = true;
+            }
+            cur = iter.next_byte();
+        }
+
+        if overflowed {
+            return Some(SegToken::Segment(SegClass::Other));
+        }
+        let seg = &buf[..len];
+        if seg == b"." {
+            continue;
+        }
+        if seg == b".." {
+            return Some(SegToken::Parent);
+        }
+        if seg.eq_ignore_ascii_case(b"v1") {
+            return Some(SegToken::Segment(SegClass::V1));
+        }
+        if BLOCKED_INFERENCE_V1_SEGMENTS
+            .iter()
+            .any(|blocked| seg.eq_ignore_ascii_case(blocked))
+        {
+            return Some(SegToken::Segment(SegClass::Blocked));
+        }
+        return Some(SegToken::Segment(SegClass::Other));
+    }
+}
+
+/// Return `true` when `path` targets a Helios server-control or internal operational
+/// endpoint under `/v1/*` that inference listeners must never proxy.
+///
+/// Strips any query or fragment defensively, performs a single-pass `%XX`
+/// percent-decode, treats both `/` and `\` as segment separators, collapses
+/// repeated separators and `.` segments, and resolves `..` dot-segments per
+/// RFC 3986 §5.2.4 (clamped at root). Matches ASCII case-insensitively on
+/// segment boundaries for `/v1/sleep`, `/v1/wake_up`, `/v1/is_sleeping`,
+/// `/v1/cache`, and `/v1/worker` (exact path or any subpath).
+///
+/// To fail closed against non-normalizing upstreams, returns `true` if either
+/// the normalized path or the unnormalized (`.`-collapsed) leading segments
+/// begin with `/v1/<blocked>`.
+pub fn is_blocked_inference_path(path: &str) -> bool {
+    let raw_path = path.split(['?', '#']).next().unwrap_or("");
+    let mut bytes = PercentDecodedBytes::new(raw_path);
+
+    let Some(first) = bytes.next_byte() else {
+        return false;
+    };
+    if !is_path_sep(first) {
+        return false;
+    }
+
+    let mut raw0: Option<SegClass> = None;
+    let mut raw1: Option<SegClass> = None;
+    let mut normalized = SegStack::new();
+
+    while let Some(token) = read_next_segment_token(&mut bytes) {
+        let raw_class = match token {
+            SegToken::Parent => {
+                normalized.pop();
+                SegClass::Other
+            }
+            SegToken::Segment(cls) => {
+                normalized.push(cls);
+                cls
+            }
+        };
+        if raw0.is_none() {
+            raw0 = Some(raw_class);
+        } else if raw1.is_none() {
+            raw1 = Some(raw_class);
+        }
+    }
+
+    normalized.starts_with_v1_blocked()
+        || (raw0 == Some(SegClass::V1) && raw1 == Some(SegClass::Blocked))
 }
 
 #[cfg(test)]
@@ -553,5 +766,189 @@ mod tests {
             h.get(header::RANGE).and_then(|v| v.to_str().ok()),
             Some("bytes=0-1023")
         );
+    }
+
+    #[test]
+    fn blocked_inference_path_matches_exact_subpaths_trailing_slashes_and_case() {
+        for path in [
+            "/v1/sleep",
+            "/v1/sleep/",
+            "/v1/sleep///",
+            "/v1/sleep/now",
+            "/v1/wake_up",
+            "/v1/wake_up/",
+            "/v1/wake_up/all",
+            "/v1/is_sleeping",
+            "/v1/is_sleeping/",
+            "/v1/is_sleeping/status",
+            "/v1/cache",
+            "/v1/cache/",
+            "/v1/cache/capacity",
+            "/v1/cache/capacity/",
+            "/v1/cache/reset",
+            "/v1/cache/reset/",
+            "/v1/cache/nested/subpath",
+            "/v1/worker",
+            "/v1/worker/",
+            "/v1/worker/stats",
+            "/V1/CACHE/CAPACITY",
+            "/V1/Cache/Reset/",
+            "/v1/SLEEP",
+            "/V1/Wake_Up",
+            "/v1/IS_SLEEPING",
+            "/V1/WORKER/",
+            "/v1/sleep?level=2",
+            "/v1/cache/capacity?pages=128#top",
+            "/v1/worker#metrics",
+        ] {
+            assert!(
+                is_blocked_inference_path(path),
+                "expected blocked inference path for {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_inference_path_handles_repeated_slashes_dot_segments_and_percent_encoding() {
+        for path in [
+            "//v1//sleep",
+            "///v1///cache///capacity",
+            "//v1//worker//",
+            "/v1/./sleep",
+            "/./v1/cache/reset",
+            "/v1/%2e/worker",
+            "/v1/%73leep",
+            "/v1/%53LEEP/",
+            "/v1/cache%2fcapacity",
+            "/v1/cache%2Fcapacity/",
+            "/v1/cache%2freset?force=1",
+            "/v1%2fsleep",
+            "/v1/sleep%2f",
+            "/%76%31/%77%61%6b%65%5f%75%70",
+            "%2fv1%2fworker",
+            "/v1/cache/%2",
+        ] {
+            assert!(
+                is_blocked_inference_path(path),
+                "expected blocked inference path for {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_inference_path_handles_dot_dot_normalization_and_backslashes() {
+        for path in [
+            // Dot-segment normalization into blocked endpoints.
+            "/v1/chat/../sleep",
+            "/v1/models/../cache/capacity",
+            "/v1/chat/%2e%2e/sleep",
+            "/v1/chat/%2E%2E/wake_up",
+            "/v1/chat/..%2fsleep",
+            "/v1/chat/..%2Fworker/stats",
+            "/v1/../v1/sleep",
+            "/../v1/sleep",
+            "/../../v1/cache/reset",
+            "/foo/../v1/sleep",
+            "/foo/bar/../../v1/is_sleeping",
+            "/v1/a/b/../../worker",
+            "/v1/a_segment_longer_than_max_blocked_len/../sleep",
+            "/a_very_long_leading_segment_exceeding_max/../v1/cache",
+            // Unnormalized leading /v1/<blocked> stays fail-closed even when followed by `..`.
+            "/v1/sleep/../chat/completions",
+            "/v1/cache/..",
+            "/v1/worker/%2e%2e/models",
+            // Backslash separators (literal and percent-encoded).
+            r"/v1\sleep",
+            r"/v1\cache\reset",
+            r"\v1\sleep",
+            "/v1%5csleep",
+            "/v1%5Csleep",
+            "/v1/cache%5creset",
+            "/v1/cache%5Ccapacity/",
+            "%5cv1%5cworker",
+            r"/v1/chat\..\sleep",
+            "/v1/chat/..%5csleep",
+        ] {
+            assert!(
+                is_blocked_inference_path(path),
+                "expected blocked inference path for {path:?}"
+            );
+        }
+
+        // Deep path (> INLINE_SEG_STACK_CAP) unwinding via `..` back into `/v1/sleep`.
+        let deep_blocked = format!("/{}{}/v1/sleep", "seg/".repeat(24), "../".repeat(24));
+        assert!(
+            is_blocked_inference_path(&deep_blocked),
+            "expected deep normalized path to be blocked"
+        );
+
+        let deep_v1_blocked = format!("/v1/{}{}worker", "seg/".repeat(20), "../".repeat(20));
+        assert!(
+            is_blocked_inference_path(&deep_v1_blocked),
+            "expected deep /v1 normalized path to be blocked"
+        );
+
+        let deep_allowed = format!("/v1/{}{}models", "seg/".repeat(20), "../".repeat(20));
+        assert!(
+            !is_blocked_inference_path(&deep_allowed),
+            "expected deep /v1 normalized models path to be allowed"
+        );
+    }
+
+    #[test]
+    fn blocked_inference_path_allows_inference_endpoints_and_lookalike_segments() {
+        for path in [
+            "",
+            "/",
+            "\\",
+            "/v1",
+            "/v1/",
+            "/v1///",
+            "/v1/.",
+            "/v1/..",
+            "/v1/./..",
+            "v1/sleep",
+            "v1\\sleep",
+            "/api/v1/sleep",
+            "/v2/sleep",
+            "/sleep",
+            "/v1/caches",
+            "/v1/caches/",
+            "/v1/caches/reset",
+            "/v1/caches_not_blocked",
+            "/v1/workers",
+            "/v1/worker_pool",
+            "/v1/sleeping",
+            "/v1/sleepy",
+            "/v1/wake_up_now",
+            "/v1/is_sleeping_now",
+            "/v1/chat/completions",
+            "/v1/chat/completions?redirect=/../sleep",
+            "/v1/chat/completions#../../sleep",
+            "/v1/completions",
+            "/v1/audio/transcriptions",
+            "/v1/audio/translations",
+            "/v1/audio/speech",
+            "/v1/images/generations",
+            "/v1/images/edits",
+            "/v1/videos",
+            "/v1/embeddings",
+            "/v1/rerank",
+            "/v1/models",
+            "/v1/models/sleep",
+            "/v1/models/cache",
+            "/v1/models/worker",
+            "/v1/foo/../models/sleep",
+            "/v1/foo/../chat/completions",
+            "/v1/%ZZleep",
+            "/v1/sleep%",
+            "/v1/sleep%2",
+            "/v1/🦀",
+        ] {
+            assert!(
+                !is_blocked_inference_path(path),
+                "expected allowed inference path for {path:?}"
+            );
+        }
     }
 }
