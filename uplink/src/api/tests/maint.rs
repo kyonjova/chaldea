@@ -2589,6 +2589,11 @@ async fn flare_update_release_skips_marker_on_parity_failure_and_surfaces_marker
             cfg.flare_update.skip_ls_remote = true;
         })
         .build();
+    ta_mismatch.app.flare_update.set_restart_retry_window(
+        Duration::from_millis(250),
+        Duration::from_millis(50),
+        Duration::from_millis(100),
+    );
     let (st_m, _) = post_json(
         &ta_mismatch.router,
         "/api/flare-update/start",
@@ -2931,6 +2936,11 @@ async fn flare_update_release_unpinned_drift_preserves_prior_source_markers() {
                 cfg.flare_update.skip_ls_remote = true;
             })
             .build();
+        ta.app.flare_update.set_restart_retry_window(
+            Duration::from_millis(250),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
 
         let (st, body) = post_json(
             &ta.router,
@@ -2968,6 +2978,436 @@ async fn flare_update_release_unpinned_drift_preserves_prior_source_markers() {
             "{label}: no marker write should be attempted during unpinned fleet drift: {done}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flare_update_release_verify_enforces_full_cluster_and_target_version_override() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let dir = temp_test_dir("flare-release-verify-full-cluster");
+    let controller_seed = [0xa1u8; 32];
+    let controller_kp = Ed25519KeyPair::from_seed_unchecked(&controller_seed).unwrap();
+    let controller_pk: [u8; 32] = controller_kp.public_key().as_ref().try_into().unwrap();
+    let key_path = dir.join("controller.key");
+    std::fs::write(&key_path, crate::orbit::tests::hex_bytes(&controller_seed)).unwrap();
+
+    let seed_0 = [0xa2u8; 32];
+    let kp_0 = Ed25519KeyPair::from_seed_unchecked(&seed_0).unwrap();
+    let pk_0 = crate::orbit::tests::hex_bytes(kp_0.public_key().as_ref());
+    let seed_1 = [0xa3u8; 32];
+    let kp_1 = Ed25519KeyPair::from_seed_unchecked(&seed_1).unwrap();
+    let pk_1 = crate::orbit::tests::hex_bytes(kp_1.public_key().as_ref());
+
+    let mk_agent = |ver: &str, inst: &str| {
+        Some(crate::flare::NodeAgentInfo {
+            cli_version: Some(ver.to_owned()),
+            os: Some("linux".into()),
+            arch: Some("aarch64".into()),
+            instance_id: Some(inst.to_owned()),
+            self_update: true,
+            roce_transport: true,
+        })
+    };
+    let addr_0 = crate::orbit::tests::spawn_mock_agent_with_hello(
+        7,
+        seed_0,
+        controller_pk,
+        "spark-0".into(),
+        mk_agent("0.8.0", "inst-0"),
+        8,
+    );
+    let addr_1 = crate::orbit::tests::spawn_mock_agent_with_hello(
+        7,
+        seed_1,
+        controller_pk,
+        "spark-1".into(),
+        mk_agent("0.8.0", "inst-1"),
+        8,
+    );
+
+    let orbit_cfg = dir.join("orbit.toml");
+    std::fs::write(
+        &orbit_cfg,
+        format!(
+            "[[node]]\nname = \"spark-0\"\npublic_key = \"{pk_0}\"\naddress = \"{addr_0}\"\n\
+             [[node]]\nname = \"spark-1\"\npublic_key = \"{pk_1}\"\naddress = \"{addr_1}\"\n\
+             [cluster.sparks]\nnodes = [\"spark-0\", \"spark-1\"]\n"
+        ),
+    )
+    .unwrap();
+
+    // `[maintenance].nodes` lists only `spark-0`, while Orbit has `spark-0` and `spark-1`.
+    let ta = TestApp::builder("flare-release-verify-subset-cfg")
+        .dir(dir.join("app"))
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![],
+            backend: crate::config::OrbitBackend::Wire,
+            wire: Some(crate::orbit::OrbitWire {
+                orbit_config: Some(orbit_cfg),
+                controller_key: Some(key_path),
+                cluster: Some("sparks".into()),
+                protocol_version: Some(7),
+            }),
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec!["spark-0".into()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.target_version = Some("v0.7.11".into());
+        })
+        .build();
+
+    // 1. Explicit `nodes` subset in release verify is rejected with 400.
+    let (st_sub, sub_err) = post_json(
+        &ta.router,
+        "/api/flare-update/verify",
+        &ta.key,
+        r#"{"channel":"release","nodes":["spark-0"]}"#,
+    )
+    .await;
+    assert_eq!(st_sub, StatusCode::BAD_REQUEST, "{sub_err}");
+
+    // 2. Full-cluster release verify inspects BOTH `spark-0` and `spark-1` even though
+    //    `[maintenance].nodes` only lists `spark-0`. Saved pin `v0.7.11` fails against `0.8.0`.
+    let (st_saved, ver_saved) = post_json(
+        &ta.router,
+        "/api/flare-update/verify",
+        &ta.key,
+        r#"{"channel":"release"}"#,
+    )
+    .await;
+    assert_eq!(st_saved, StatusCode::OK, "{ver_saved}");
+    assert_eq!(ver_saved["parity"]["parity_ok"], false, "{ver_saved}");
+    assert!(ver_saved["parity"]["nodes"]["spark-0"].is_object());
+    assert!(ver_saved["parity"]["nodes"]["spark-1"].is_object());
+
+    // 3. One-run `target_version: "v0.8.0"` overrides saved `v0.7.11` and succeeds.
+    let (st_ov, ver_ov) = post_json(
+        &ta.router,
+        "/api/flare-update/verify",
+        &ta.key,
+        r#"{"channel":"release","target_version":"v0.8.0"}"#,
+    )
+    .await;
+    assert_eq!(st_ov, StatusCode::OK, "{ver_ov}");
+    assert_eq!(ver_ov["parity"]["parity_ok"], true, "{ver_ov}");
+
+    // 4. Explicit `target_version: null` clears saved pin for this check and succeeds because
+    //    both nodes match each other on `0.8.0`.
+    let (st_null, ver_null) = post_json(
+        &ta.router,
+        "/api/flare-update/verify",
+        &ta.key,
+        r#"{"channel":"release","target_version":null}"#,
+    )
+    .await;
+    assert_eq!(st_null, StatusCode::OK, "{ver_null}");
+    assert_eq!(ver_null["parity"]["parity_ok"], true, "{ver_null}");
+
+    // 5. Invalid `target_version` on verify returns 400.
+    let (st_bad, bad_err) = post_json(
+        &ta.router,
+        "/api/flare-update/verify",
+        &ta.key,
+        r#"{"channel":"release","target_version":"not-semver"}"#,
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{bad_err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flare_update_config_merge_preserves_omitted_fields_and_start_clears_pin_on_null() {
+    let dir = temp_test_dir("flare-config-merge-and-null-pin");
+    let local = crate::sys::hostname_short();
+    let cluster_dir = dir.join("cluster");
+    std::fs::create_dir_all(&cluster_dir).unwrap();
+    std::fs::write(cluster_dir.join("version.txt"), "flare 0.7.10\n").unwrap();
+
+    let store = Arc::new(crate::metrics::Store::new());
+    store.sync_node_agents(&[(
+        local.clone(),
+        Some(crate::flare::NodeAgentInfo {
+            cli_version: Some("0.7.10".into()),
+            os: Some("linux".into()),
+            arch: Some("aarch64".into()),
+            instance_id: Some("inst-0".into()),
+            self_update: true,
+            roce_transport: true,
+        }),
+    )]);
+
+    let ta = TestApp::builder("flare-config-merge")
+        .dir(dir.join("app"))
+        .store(store)
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![
+                ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
+                ("FAKE_FLARE_NODES".into(), local.clone()),
+                ("HOME".into(), dir.join("fake-home").display().to_string()),
+            ],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.target_version = Some("v0.7.11".into());
+            cfg.flare_update.update_diffusion_recipes = true;
+            cfg.flare_update.skip_ls_remote = true;
+        })
+        .build();
+
+    // Legacy client omitting `channel`, `target_version`, and diffusion settings must NOT reset them.
+    let legacy_cfg = r#"{
+        "enabled": true,
+        "core_dir": "~/hyperflare/repos/hyperflare-inference",
+        "core_repo_url": "https://github.com/NVIDIA/hyperflare-inference.git",
+        "core_branch": "main",
+        "build_selene": true,
+        "install_agent": true,
+        "update_recipes": true,
+        "recipes_nodes": "all",
+        "recipes_dir": "~/hyperflare/repos/hyperflare-recipes",
+        "recipes_repo_url": "https://github.com/local-inference-lab/hyperflare-recipes.git",
+        "recipes_branch": "main",
+        "build_timeout_seconds": 1200
+    }"#;
+    let (st, saved) = post_json(&ta.router, "/api/flare-update/config", &ta.key, legacy_cfg).await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(saved["config"]["channel"], "release");
+    assert_eq!(saved["config"]["target_version"], "v0.7.11");
+    assert_eq!(saved["config"]["update_diffusion_recipes"], true);
+    assert_eq!(saved["config"]["build_timeout_seconds"], 1200);
+
+    // Explicit `target_version: null` on `/start` clears the saved `v0.7.11` pin for that run.
+    let (st_start, started) = post_json(
+        &ta.router,
+        "/api/flare-update/start",
+        &ta.key,
+        r#"{"channel":"release","target_version":null}"#,
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::ACCEPTED, "{started}");
+    assert!(
+        started["job"]["target"]["target_version"].is_null(),
+        "null target_version on start must clear saved pin: {started}"
+    );
+    let _ = wait_for_json(&ta.router, "/api/flare-update", Some(&ta.key), |cur| {
+        cur["job"]["state"] == "succeeded" || cur["job"]["state"] == "failed"
+    })
+    .await;
+
+    // Explicit `target_version: null` on `/config` clears the persisted pin while keeping `channel`.
+    let clear_cfg = r#"{
+        "enabled": true,
+        "target_version": null,
+        "core_dir": "~/hyperflare/repos/hyperflare-inference",
+        "core_repo_url": "https://github.com/NVIDIA/hyperflare-inference.git",
+        "core_branch": "main",
+        "build_selene": true,
+        "install_agent": true,
+        "update_recipes": true,
+        "recipes_nodes": "all",
+        "recipes_dir": "~/hyperflare/repos/hyperflare-recipes",
+        "recipes_repo_url": "https://github.com/local-inference-lab/hyperflare-recipes.git",
+        "recipes_branch": "main",
+        "build_timeout_seconds": 1200
+    }"#;
+    let (st_clr, cleared) =
+        post_json(&ta.router, "/api/flare-update/config", &ta.key, clear_cfg).await;
+    assert_eq!(st_clr, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["config"]["channel"], "release");
+    assert!(cleared["config"]["target_version"].is_null(), "{cleared}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flare_update_cancel_during_verify_and_non_wire_restart_retry_behave_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("flare-cancel-verify-and-nonwire-retry");
+    let local = crate::sys::hostname_short();
+    let fake_home = dir.join("home");
+    std::fs::create_dir_all(fake_home.join(".local/bin")).unwrap();
+
+    // 1. Source channel: cancel during Stage 3 `verify` aborts verification and ends `cancelled`
+    //    (never `succeeded` with a cancellation error string).
+    let slow_verify_helper = dir.join("slow-verify-helper.sh");
+    std::fs::write(
+        &slow_verify_helper,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"verify\" ]; then\n\
+           echo 'waiting in verify'\n\
+           sleep 30\n\
+           exit 0\n\
+         fi\n\
+         exit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow_verify_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta_src_cancel = TestApp::builder("flare-src-cancel-verify")
+        .dir(dir.join("src-cancel"))
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Source;
+            cfg.flare_update.helper_cmd = vec![slow_verify_helper.display().to_string()];
+            cfg.flare_update.skip_ls_remote = true;
+        })
+        .build();
+    let (st_sc, _) = post_json(
+        &ta_src_cancel.router,
+        "/api/flare-update/start",
+        &ta_src_cancel.key,
+        "{}",
+    )
+    .await;
+    assert_eq!(st_sc, StatusCode::ACCEPTED);
+    let _ = wait_for_json(
+        &ta_src_cancel.router,
+        "/api/flare-update",
+        Some(&ta_src_cancel.key),
+        |cur| cur["job"]["state"] == "verifying",
+    )
+    .await;
+    let (cst, _) = post_json(
+        &ta_src_cancel.router,
+        "/api/flare-update/cancel",
+        &ta_src_cancel.key,
+        "{}",
+    )
+    .await;
+    assert_eq!(cst, StatusCode::ACCEPTED);
+    let cancelled_src = wait_for_json(
+        &ta_src_cancel.router,
+        "/api/flare-update",
+        Some(&ta_src_cancel.key),
+        |cur| {
+            matches!(
+                cur["job"]["state"].as_str(),
+                Some("cancelled" | "succeeded" | "failed")
+            )
+        },
+    )
+    .await["job"]
+        .clone();
+    assert_eq!(cancelled_src["state"], "cancelled", "{cancelled_src}");
+
+    // 2. Non-wire release restart backoff: first two `verify` probes report old version `0.7.10`,
+    //    third probe reports upgraded `0.7.11` -> retry loop waits and succeeds with `error: null`.
+    let counter_file = dir.join("verify-attempts.txt");
+    let retrying_helper = dir.join("retrying-helper.sh");
+    std::fs::write(
+        &retrying_helper,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"verify\" ]; then\n\
+               count=0\n\
+               if [ -f \"{cf}\" ]; then count=\"$(cat \"{cf}\")\"; fi\n\
+               count=$((count + 1))\n\
+               echo \"$count\" > \"{cf}\"\n\
+               if [ \"$count\" -lt 3 ]; then\n\
+                 echo 'CHALDEA_VERIFY_FLARE_VERSION=flare 0.7.10'\n\
+                 echo 'CHALDEA_VERIFY_AGENT_STATE=activating'\n\
+               else\n\
+                 echo 'CHALDEA_VERIFY_FLARE_VERSION=flare 0.7.11'\n\
+                 echo 'CHALDEA_VERIFY_AGENT_STATE=active'\n\
+               fi\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            cf = counter_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&retrying_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cluster_dir = dir.join("cluster");
+    std::fs::create_dir_all(&cluster_dir).unwrap();
+    std::fs::write(cluster_dir.join("version.txt"), "flare 0.7.10\n").unwrap();
+    let store_retry = Arc::new(crate::metrics::Store::new());
+    store_retry.sync_node_agents(&[(
+        local.clone(),
+        Some(crate::flare::NodeAgentInfo {
+            cli_version: Some("0.7.10".into()),
+            os: Some("linux".into()),
+            arch: Some("aarch64".into()),
+            instance_id: Some("inst-retry".into()),
+            self_update: true,
+            roce_transport: true,
+        }),
+    )]);
+    let ta_retry = TestApp::builder("flare-nonwire-restart-retry")
+        .dir(dir.join("nonwire-retry"))
+        .store(store_retry)
+        .flare(Flare {
+            program: fake_flare_path(),
+            cluster: Some("sparks".into()),
+            environment: vec![
+                ("FAKE_FLARE_STATE".into(), cluster_dir.display().to_string()),
+                ("FAKE_FLARE_NODES".into(), local.clone()),
+                ("HOME".into(), fake_home.display().to_string()),
+            ],
+            backend: crate::config::OrbitBackend::Cli,
+            wire: None,
+        })
+        .with_config(|cfg| {
+            cfg.maintenance.nodes = vec![local.clone()];
+            cfg.flare_update.enabled = true;
+            cfg.flare_update.channel = crate::flare_update::FlareUpdateChannel::Release;
+            cfg.flare_update.helper_cmd = vec![retrying_helper.display().to_string()];
+            cfg.flare_update.skip_ls_remote = true;
+        })
+        .build();
+    ta_retry.app.flare_update.set_restart_retry_window(
+        Duration::from_secs(5),
+        Duration::from_millis(50),
+        Duration::from_millis(100),
+    );
+    let (st_r, _) = post_json(
+        &ta_retry.router,
+        "/api/flare-update/start",
+        &ta_retry.key,
+        r#"{"channel":"release","target_version":"v0.7.11"}"#,
+    )
+    .await;
+    assert_eq!(st_r, StatusCode::ACCEPTED);
+    let done_retry = wait_for_json(
+        &ta_retry.router,
+        "/api/flare-update",
+        Some(&ta_retry.key),
+        |cur| {
+            matches!(
+                cur["job"]["state"].as_str(),
+                Some("succeeded" | "failed" | "cancelled")
+            )
+        },
+    )
+    .await["job"]
+        .clone();
+    assert_eq!(done_retry["state"], "succeeded", "{done_retry}");
+    assert_eq!(done_retry["parity_ok"], true, "{done_retry}");
+    assert!(done_retry["error"].is_null(), "{done_retry}");
+    let attempts: u32 = std::fs::read_to_string(&counter_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        attempts >= 3,
+        "expected at least 3 non-wire verify attempts, got {attempts}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

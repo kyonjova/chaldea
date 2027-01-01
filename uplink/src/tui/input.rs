@@ -419,10 +419,9 @@ impl UiLoop {
     }
 
     fn logs_max_scroll(&self, log: &LogsPane) -> usize {
-        let (inner_w, visible_rows) =
-            super::render::estimate_logs_viewport(self.last_cols, self.last_rows);
-        let total_rows = super::ui::visual_log_row_count(&log.lines, log.wrap, inner_w);
-        total_rows.saturating_sub(visible_rows)
+        let vp = self.effective_logs_viewport();
+        let total_rows = super::ui::visual_log_row_count(&log.lines, log.wrap, vp.inner_w);
+        total_rows.saturating_sub(vp.visible_rows)
     }
 
     fn scroll_logs(&mut self, delta: isize) {
@@ -483,6 +482,7 @@ impl UiLoop {
             Key::Esc => {
                 if self.logs.is_some() {
                     self.logs = None;
+                    self.last_logs_viewport = None;
                     let _ = tx.try_send(ActionReq::CloseLogs);
                     true
                 } else {
@@ -593,6 +593,7 @@ impl UiLoop {
             Key::Char('l') | Key::Char('L') => {
                 if self.logs.is_some() {
                     self.logs = None;
+                    self.last_logs_viewport = None;
                     let _ = tx.try_send(ActionReq::CloseLogs);
                 } else if let Some((name, grp)) = self.state.featured_group() {
                     let group = name.to_owned();

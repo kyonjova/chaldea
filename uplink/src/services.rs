@@ -1523,8 +1523,15 @@ mod tests {
         assert_eq!(st_orbit.state, "ready");
         assert!(st_orbit.latency_ms.is_some());
 
-        // 2. Dropped listener -> stopped.
+        // 2. Closed port (reserved via a bound non-listening socket so parallel tests never
+        //    recycle the ephemeral port) -> stopped.
         drop(listener);
+        let reserved_closed = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved_closed
+            .bind("127.0.0.1:0".parse().unwrap())
+            .unwrap();
+        let closed_port = reserved_closed.local_addr().unwrap().port();
+        svc.config.url = format!("tcp://127.0.0.1:{closed_port}");
         let st = probe_once(&svc, &HashMap::new()).await;
         assert_eq!(st.state, "stopped");
         assert!(st.latency_ms.is_none());
@@ -1536,6 +1543,7 @@ mod tests {
         let st = probe_once(&svc, &HashMap::new()).await;
         assert_eq!(st.state, "starting");
         let _ = std::fs::remove_file(&pid_path);
+        drop(reserved_closed);
     }
 
     #[test]

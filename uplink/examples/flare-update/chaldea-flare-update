@@ -240,7 +240,7 @@ while [ "$#" -gt 0 ]; do
     --version) require_arg "$@"; RELEASE_VERSION="$2"; shift 2 ;;
     *)
       echo "[flare-update] unknown flag: $1" >&2
-      exit 2
+      exit 64
       ;;
   esac
 done
@@ -562,6 +562,6 @@ EOF
 
   *)
     echo "usage: $0 {build|install|verify|mark-release} [flags]" >&2
-    exit 2
+    exit 64
     ;;
 esac

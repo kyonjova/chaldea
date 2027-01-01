@@ -921,8 +921,10 @@ async fn audio_voices_multi_model_routing_selectors_stripping_and_disambiguation
     assert_eq!(last.pq, "/v1/audio/voices/narrator");
     assert!(!last.has_chaldea_model_header);
 
-    // 4. Multipart `model` form field routes POST /v1/audio/voices without mutating body.
+    // 4. Multipart `model` form field routes POST /v1/audio/voices and is stripped before
+    //    forwarding upstream while preserving all remaining parts byte-for-byte.
     let mp = "--BND\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nOrpheus-TTS\r\n--BND\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nhero\r\n--BND\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"ref.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFbytes\r\n--BND--\r\n";
+    let expected_stripped = "--BND\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nhero\r\n--BND\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"ref.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFbytes\r\n--BND--\r\n";
     let mp_resp = r
         .clone()
         .oneshot(
@@ -940,7 +942,10 @@ async fn audio_voices_multi_model_routing_selectors_stripping_and_disambiguation
     let last = hits.lock().unwrap().last().unwrap().clone();
     assert_eq!(last.backend, "tts-b");
     assert_eq!(last.method, "POST");
-    assert_eq!(last.body, mp, "multipart body must be forwarded unmutated");
+    assert_eq!(
+        last.body, expected_stripped,
+        "multipart routing 'model' part must be stripped while preserving remaining parts"
+    );
 
     // 5. `hotswap.model_map` alias routes cleanly.
     let map_resp = r
@@ -1127,6 +1132,118 @@ async fn audio_voices_multipart_rejects_malformed_and_oversized_model_field_with
     assert!(
         voice_hits.lock().unwrap().is_empty(),
         "malformed multipart audio voice requests must never reach upstream"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audio_voices_strips_model_part_preserves_ref_text_rejects_empty_and_duplicate_ct() {
+    let (r, _app, dir, srv, _speech_hits, voice_hits) = audio_fixture().await;
+    let auth = "Bearer sk-audio";
+
+    // 1. Multipart body with `name`, middle `model`, `ref_text`, and `audio` strips only `model`
+    //    and preserves every remaining part byte-for-byte.
+    let mp_middle = concat!(
+        "--B9\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nhero\r\n",
+        "--B9\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nQwen3-TTS\r\n",
+        "--B9\r\nContent-Disposition: form-data; name=\"ref_text\"\r\n\r\nHello world!\r\n",
+        "--B9\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"ref.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\x01\x02wav\r\n",
+        "--B9--\r\n"
+    );
+    let expected = concat!(
+        "--B9\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nhero\r\n",
+        "--B9\r\nContent-Disposition: form-data; name=\"ref_text\"\r\n\r\nHello world!\r\n",
+        "--B9\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"ref.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\x01\x02wav\r\n",
+        "--B9--\r\n"
+    );
+    let resp = call(
+        &r,
+        Method::POST,
+        "/v1/audio/voices",
+        Some(auth),
+        Some("multipart/form-data; boundary=B9"),
+        Body::from(mp_middle),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let last = voice_hits.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last.2, expected);
+
+    // 2. Even when `?model=` selects the endpoint, a trailing multipart `model` part is still stripped.
+    let mp_trailing = concat!(
+        "--B9\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nsidekick\r\n",
+        "--B9\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nQwen3-TTS\r\n",
+        "--B9--\r\n"
+    );
+    let resp_q = call(
+        &r,
+        Method::POST,
+        "/v1/audio/voices?model=Qwen3-TTS",
+        Some(auth),
+        Some("multipart/form-data; boundary=B9"),
+        Body::from(mp_trailing),
+    )
+    .await;
+    assert_eq!(resp_q.status(), StatusCode::OK);
+    let last_q = voice_hits.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        last_q.2,
+        "--B9\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nsidekick\r\n--B9--\r\n"
+    );
+
+    let hits_before_errors = voice_hits.lock().unwrap().len();
+
+    // 3. A multipart payload containing ONLY `model` (zero remaining parts after strip) fails closed with 400.
+    let model_only =
+        "--B9\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nQwen3-TTS\r\n--B9--\r\n";
+    let resp_empty = call(
+        &r,
+        Method::POST,
+        "/v1/audio/voices",
+        Some(auth),
+        Some("multipart/form-data; boundary=B9"),
+        Body::from(model_only),
+    )
+    .await;
+    assert_eq!(resp_empty.status(), StatusCode::BAD_REQUEST);
+    let empty_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp_empty.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(empty_json["error"]["code"], "invalid_multipart");
+
+    // 4. Duplicate Content-Type headers fail closed with 400 invalid_content_type.
+    let dup_ct = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/audio/voices")
+                .header(header::AUTHORIZATION, auth)
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=B9")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(mp_middle))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_ct.status(), StatusCode::BAD_REQUEST);
+    let dup_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(dup_ct.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dup_json["error"]["code"], "invalid_content_type");
+
+    assert_eq!(
+        voice_hits.lock().unwrap().len(),
+        hits_before_errors,
+        "rejected audio voice requests must not reach upstream"
     );
 
     srv.abort();

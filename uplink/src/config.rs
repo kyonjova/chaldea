@@ -900,6 +900,12 @@ impl Default for GatewayHookConfig {
 pub const DEFAULT_OPENAI_LISTEN: &str = "0.0.0.0:7979";
 /// Default max request body size accepted by `[openai]` (32 MiB to accommodate vision payloads).
 pub const DEFAULT_OPENAI_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Default seconds allowed for an upstream rank-0 server to emit initial HTTP or gRPC response headers.
+pub const DEFAULT_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS: u64 = 120;
+
+fn default_openai_response_header_timeout_seconds() -> u64 {
+    DEFAULT_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS
+}
 
 /// Action taken when `[openai.hotswap].idle_unload_minutes` expires for an idle group.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -1196,6 +1202,10 @@ pub struct OpenAiRouterConfig {
     pub max_body_bytes: usize,
     /// Seconds allowed to establish TCP connection to a rank-0 Flare server [default: `10`].
     pub connect_timeout_seconds: u64,
+    /// Seconds allowed for an upstream rank-0 server to emit HTTP or gRPC response headers
+    /// after the request is dispatched [default: `120`, clamped `5..=1800`].
+    #[serde(default = "default_openai_response_header_timeout_seconds")]
+    pub response_header_timeout_seconds: u64,
     /// Opt-in on-demand model hotswap policy (`[openai.hotswap]`).
     pub hotswap: OpenAiHotswapConfig,
 }
@@ -1207,6 +1217,11 @@ impl OpenAiRouterConfig {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    /// Clamped upstream response-header deadline (`5..=1800`s).
+    pub fn effective_response_header_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.response_header_timeout_seconds.clamp(5, 1800))
     }
 }
 
@@ -1227,6 +1242,10 @@ impl std::fmt::Debug for OpenAiRouterConfig {
             .field("include_http_services", &self.include_http_services)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("connect_timeout_seconds", &self.connect_timeout_seconds)
+            .field(
+                "response_header_timeout_seconds",
+                &self.response_header_timeout_seconds,
+            )
             .field("hotswap", &self.hotswap)
             .finish()
     }
@@ -1245,6 +1264,7 @@ impl Default for OpenAiRouterConfig {
             include_http_services: false,
             max_body_bytes: DEFAULT_OPENAI_MAX_BODY_BYTES,
             connect_timeout_seconds: 10,
+            response_header_timeout_seconds: DEFAULT_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS,
             hotswap: OpenAiHotswapConfig::default(),
         }
     }
@@ -1833,8 +1853,34 @@ connect_timeout_seconds = 5
         );
         assert!(ocfg.openai.include_http_services);
         assert_eq!(ocfg.openai.max_body_bytes, 16_777_216);
+        assert_eq!(
+            ocfg.openai.response_header_timeout_seconds,
+            DEFAULT_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS
+        );
+        assert_eq!(
+            ocfg.openai.effective_response_header_timeout(),
+            std::time::Duration::from_secs(120)
+        );
         let odbg = format!("{:?}", ocfg.openai);
         assert!(!odbg.contains("sk-super-secret-infer"));
+
+        // Verify explicit response_header_timeout_seconds parsing and clamping bounds (5..=1800s).
+        let low = Config::parse_str("[openai]\nresponse_header_timeout_seconds = 2\n").unwrap();
+        assert_eq!(low.config.openai.response_header_timeout_seconds, 2);
+        assert_eq!(
+            low.config.openai.effective_response_header_timeout(),
+            std::time::Duration::from_secs(5)
+        );
+        let mid = Config::parse_str("[openai]\nresponse_header_timeout_seconds = 90\n").unwrap();
+        assert_eq!(
+            mid.config.openai.effective_response_header_timeout(),
+            std::time::Duration::from_secs(90)
+        );
+        let high = Config::parse_str("[openai]\nresponse_header_timeout_seconds = 9999\n").unwrap();
+        assert_eq!(
+            high.config.openai.effective_response_header_timeout(),
+            std::time::Duration::from_secs(1800)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

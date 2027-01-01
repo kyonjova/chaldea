@@ -1199,9 +1199,15 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                         .filter(|s| !s.trim().is_empty())
                 })
                 .unwrap_or("");
-            // Lifecycle gauges intentionally omit `model` so swapping models on a group updates a
-            // single stable series instead of leaving two competing series until Prometheus's
-            // staleness window expires.
+            // Label taxonomy for group telemetry:
+            // - `lifecycle_lbl` (`{group}` only): lifecycle gauges (`chaldea_cluster_group_running`,
+            //   `chaldea_cluster_group_serving`) and per-launch Flare request/cache histogram metrics
+            //   (`chaldea_flare_*`) omit `model` so hot-swapping models on a group updates one stable
+            //   series without leaving competing stale series across Prometheus's staleness window.
+            // - `glbl` (`{group, model}`): model-attributed throughput, KV, MTP, Engram, and runtime
+            //   gauges (`chaldea_cluster_group_*`) intentionally carry `model` so queries can compare
+            //   throughput and speculative acceptance across models served by the same group;
+            //   aggregations across model swaps should group by `{group, model}` or filter active series.
             let lifecycle_lbl = [("group", gname)];
             let glbl = [("group", gname), ("model", model)];
 

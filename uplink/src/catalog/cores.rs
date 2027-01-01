@@ -226,7 +226,23 @@ pub(super) async fn search_flare_models_with_timeout(
     let hw = detect_cluster_hardware_detail(&app.store);
     let effective_platform =
         explicit_platform.or_else(|| hw.platform.filter(|p| is_valid_search_platform(p)));
-    let effective_tp = tp.or_else(|| (hw.gpus > 0).then(|| (hw.gpus as u32).min(64)));
+    if explicit_topology.as_deref() == Some("single-host")
+        && hw.max_node_gpus > 0
+        && let Some(t) = tp
+        && t > hw.max_node_gpus
+    {
+        return Err(CatalogError::BadRequest(format!(
+            "tp {t} exceeds maximum GPUs on any single reachable node ({}) for topology 'single-host'",
+            hw.max_node_gpus
+        )));
+    }
+    let effective_tp = match tp {
+        Some(t) => Some(t),
+        None if explicit_topology.as_deref() == Some("single-host") => {
+            Some(hw.max_node_gpus.clamp(1, 64))
+        }
+        None => (hw.gpus > 0).then(|| (hw.gpus as u32).min(64)),
+    };
 
     if explicit_topology.as_deref() == Some("multi-host") && effective_tp.is_none_or(|t| t <= 1) {
         return Err(CatalogError::BadRequest(

@@ -52,11 +52,11 @@ pub fn no_redirect_client() -> &'static Client {
     CLIENT.get_or_init(|| build_client(Policy::none(), Duration::from_secs(10), false))
 }
 
-/// Build a TLS-verifying non-redirecting client that resolves `host` to `addr` directly while
-/// preserving `host` for HTTP `Host`, TLS SNI, and X.509 certificate hostname verification.
-pub fn build_no_redirect_client_with_resolve(
+/// Build a TLS-verifying non-redirecting client that resolves `host` to all `addrs` in order
+/// while preserving `host` for HTTP `Host`, TLS SNI, and X.509 certificate hostname verification.
+pub fn build_no_redirect_client_with_resolve_addrs(
     host: &str,
-    addr: std::net::SocketAddr,
+    addrs: &[std::net::SocketAddr],
 ) -> Result<Client, reqwest::Error> {
     install_crypto_provider();
     Client::builder()
@@ -64,16 +64,17 @@ pub fn build_no_redirect_client_with_resolve(
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(30))
-        .resolve(host, addr)
+        .resolve_to_addrs(host, addrs)
         .build()
 }
 
-/// Test-only variant of [`build_no_redirect_client_with_resolve`] trusting an additional DER root
-/// certificate so unit tests can verify TLS SNI and hostname certificate validation end-to-end.
+/// Test-only variant of [`build_no_redirect_client_with_resolve_addrs`] trusting an additional
+/// DER root certificate so unit tests can verify multi-address failover, TLS SNI, and hostname
+/// certificate validation end-to-end.
 #[cfg(test)]
-pub fn build_no_redirect_client_with_resolve_and_ca(
+pub fn build_no_redirect_client_with_resolve_addrs_and_ca(
     host: &str,
-    addr: std::net::SocketAddr,
+    addrs: &[std::net::SocketAddr],
     ca_der: &[u8],
 ) -> Result<Client, reqwest::Error> {
     install_crypto_provider();
@@ -84,7 +85,7 @@ pub fn build_no_redirect_client_with_resolve_and_ca(
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(30))
         .add_root_certificate(cert)
-        .resolve(host, addr)
+        .resolve_to_addrs(host, addrs)
         .build()
 }
 
@@ -312,5 +313,72 @@ mod tests {
 
         tls_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_to_addrs_client_falls_back_past_dead_first_address() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::TlsAcceptor;
+
+        install_crypto_provider();
+
+        let ck = rcgen::generate_simple_self_signed(vec!["spark-0.example.test".to_owned()])
+            .expect("generate self-signed cert");
+        let ca_der = ck.cert.der().to_vec();
+        let key_der = ck.signing_key.serialize_der();
+        #[allow(deprecated)]
+        let server_cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(ca_der.clone())],
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_der)),
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(std::sync::Arc::new(server_cfg));
+
+        // Bind then drop a listener to guarantee an immediately refused dead first address.
+        let dead_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_tcp.local_addr().unwrap();
+        drop(dead_tcp);
+
+        let live_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_tcp.local_addr().unwrap();
+        let tls_srv = tokio::spawn(async move {
+            if let Ok((tcp, _)) = live_tcp.accept().await
+                && let Ok(mut tls_stream) = acceptor.accept(tcp).await
+            {
+                let mut buf = [0u8; 512];
+                let _ = tls_stream.read(&mut buf).await;
+                let _ = tls_stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                let _ = tls_stream.shutdown().await;
+            }
+        });
+
+        let client = build_no_redirect_client_with_resolve_addrs_and_ca(
+            "spark-0.example.test",
+            &[dead_addr, live_addr],
+            &ca_der,
+        )
+        .unwrap();
+        let url = format!("https://spark-0.example.test:{}/metrics", live_addr.port());
+        let resp = client
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .expect("client must fail over past dead first address to live second address");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let text = read_bounded_text(resp, &url, 1024, true).await.unwrap();
+        assert_eq!(text, "ok");
+
+        tls_srv.abort();
     }
 }

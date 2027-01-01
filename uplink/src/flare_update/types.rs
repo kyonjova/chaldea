@@ -200,14 +200,104 @@ pub struct FlareUpdateSettings {
     pub build_timeout_seconds: u64,
 }
 
+/// Three-state override for optional `target_version` request fields:
+/// - `Absent`: key omitted from JSON; inherit the saved setting.
+/// - `Clear`: key present as JSON `null` or empty/whitespace string; clear the pin.
+/// - `Pin(String)`: key present as a non-empty version string; override the pin.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TargetVersionOverride {
+    #[default]
+    Absent,
+    Clear,
+    Pin(String),
+}
+
+impl TargetVersionOverride {
+    pub fn resolve(&self, saved: Option<&str>) -> Option<String> {
+        match self {
+            Self::Absent => saved.map(str::to_owned),
+            Self::Clear => None,
+            Self::Pin(v) => Some(v.clone()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TargetVersionOverride {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match Option::<String>::deserialize(deserializer)? {
+            None => Ok(Self::Clear),
+            Some(s) if s.trim().is_empty() => Ok(Self::Clear),
+            Some(s) => Ok(Self::Pin(s)),
+        }
+    }
+}
+
+/// Bounded post-restart parity polling policy used after `flare orbit update` restarts agents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RestartRetryPolicy {
+    pub(super) deadline: Duration,
+    pub(super) initial_backoff: Duration,
+    pub(super) max_backoff: Duration,
+}
+
+impl Default for RestartRetryPolicy {
+    fn default() -> Self {
+        Self {
+            deadline: Duration::from_secs(30),
+            initial_backoff: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(2),
+        }
+    }
+}
+
+fn deserialize_present<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct FlareUpdateSettingsPatch {
+    enabled: bool,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    channel: Option<FlareUpdateChannel>,
+    #[serde(default)]
+    target_version: TargetVersionOverride,
+    core_dir: String,
+    core_repo_url: String,
+    core_branch: String,
+    build_selene: bool,
+    install_agent: bool,
+    update_recipes: bool,
+    recipes_nodes: RecipesNodeScope,
+    recipes_dir: String,
+    recipes_repo_url: String,
+    recipes_branch: String,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    update_diffusion_recipes: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    diffusion_recipes_dir: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    diffusion_recipes_repo_url: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    diffusion_recipes_branch: Option<String>,
+    build_timeout_seconds: u64,
+}
+
 impl FlareUpdateSettings {
     /// Parse an HTTP `POST /api/flare-update/config` JSON payload while rejecting unknown fields
-    /// (keeping on-disk `flare-update.json` deserialization downgrade-tolerant).
-    pub fn from_strict_json(bytes: &[u8]) -> Result<Self, String> {
+    /// and preserving omitted optional fields (`channel`, `target_version`, diffusion recipe
+    /// fields) from `base` (explicit JSON `target_version: null` or `""` clears the pin).
+    pub fn from_strict_json_merged(bytes: &[u8], base: &Self) -> Result<Self, String> {
         let invalid = |e: serde_json::Error| format!("invalid JSON: {e}");
         let mut de = serde_json::Deserializer::from_slice(bytes);
         let mut unknown = Vec::new();
-        let parsed: Self = serde_ignored::deserialize(&mut de, |path| {
+        let parsed: FlareUpdateSettingsPatch = serde_ignored::deserialize(&mut de, |path| {
             unknown.push(path.to_string());
         })
         .map_err(invalid)?;
@@ -215,7 +305,43 @@ impl FlareUpdateSettings {
         if !unknown.is_empty() {
             return Err(format!("unknown field(s): {}", unknown.join(", ")));
         }
-        Ok(parsed)
+        Ok(Self {
+            enabled: parsed.enabled,
+            channel: parsed.channel.unwrap_or(base.channel),
+            target_version: parsed
+                .target_version
+                .resolve(base.target_version.as_deref()),
+            core_dir: parsed.core_dir,
+            core_repo_url: parsed.core_repo_url,
+            core_branch: parsed.core_branch,
+            build_selene: parsed.build_selene,
+            install_agent: parsed.install_agent,
+            update_recipes: parsed.update_recipes,
+            recipes_nodes: parsed.recipes_nodes,
+            recipes_dir: parsed.recipes_dir,
+            recipes_repo_url: parsed.recipes_repo_url,
+            recipes_branch: parsed.recipes_branch,
+            update_diffusion_recipes: parsed
+                .update_diffusion_recipes
+                .unwrap_or(base.update_diffusion_recipes),
+            diffusion_recipes_dir: parsed
+                .diffusion_recipes_dir
+                .unwrap_or_else(|| base.diffusion_recipes_dir.clone()),
+            diffusion_recipes_repo_url: parsed
+                .diffusion_recipes_repo_url
+                .unwrap_or_else(|| base.diffusion_recipes_repo_url.clone()),
+            diffusion_recipes_branch: parsed
+                .diffusion_recipes_branch
+                .unwrap_or_else(|| base.diffusion_recipes_branch.clone()),
+            build_timeout_seconds: parsed.build_timeout_seconds,
+        })
+    }
+
+    /// Parse an HTTP `POST /api/flare-update/config` JSON payload against defaults while rejecting
+    /// unknown fields (keeping on-disk `flare-update.json` deserialization downgrade-tolerant).
+    #[cfg(test)]
+    pub fn from_strict_json(bytes: &[u8]) -> Result<Self, String> {
+        Self::from_strict_json_merged(bytes, &Self::default())
     }
     /// Return a copy with any embedded URL credentials redacted for safe API/audit/SSE exposure.
     pub fn redacted(&self) -> Self {
@@ -744,7 +870,7 @@ pub struct StartFlareUpdateRequest {
     #[serde(default)]
     pub channel: Option<FlareUpdateChannel>,
     #[serde(default)]
-    pub target_version: Option<String>,
+    pub target_version: TargetVersionOverride,
     #[serde(default)]
     pub core_repo_url: Option<String>,
     #[serde(default)]
@@ -787,6 +913,8 @@ pub struct VerifyFlareRequest {
     #[serde(default)]
     pub channel: Option<FlareUpdateChannel>,
     #[serde(default)]
+    pub target_version: TargetVersionOverride,
+    #[serde(default)]
     pub nodes: Vec<String>,
     #[serde(default = "default_check_remote")]
     pub check_remote: bool,
@@ -820,6 +948,7 @@ impl Default for VerifyFlareRequest {
     fn default() -> Self {
         Self {
             channel: None,
+            target_version: TargetVersionOverride::Absent,
             nodes: Vec::new(),
             check_remote: DEFAULT_CHECK_REMOTE,
             core_repo_url: None,

@@ -47,8 +47,9 @@ pub(super) fn render_logs_card(
     inlaid: bool,
 ) -> Vec<String> {
     let t = ctx.theme;
-    let inner = w.saturating_sub(4);
-    let visible_rows = total_rows.saturating_sub(3).max(3);
+    let vp = logs_card_viewport(w, total_rows);
+    let inner = vp.inner_w;
+    let visible_rows = vp.visible_rows;
     let mut body = Vec::with_capacity(visible_rows + 1);
     if lines.is_empty() {
         body.push(format!("{}Waiting for log lines…{}", fg(t.muted), RESET));

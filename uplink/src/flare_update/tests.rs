@@ -1062,50 +1062,398 @@ fn verify_helper_fallback_classifier_falls_back_only_when_helper_is_missing_or_u
     // Missing or unsupported helper on binary-only peers falls back cleanly.
     assert!(runner::should_fallback_from_verify_helper(
         Some(127),
-        "bash: /home/u/.local/bin/chaldea-flare-update: No such file or directory"
+        "bash: /home/u/.local/bin/chaldea-flare-update: No such file or directory",
+        false,
+    ));
+    assert!(runner::should_fallback_from_verify_helper(
+        Some(64),
+        "usage: chaldea-flare-update {build|install|verify|mark-release} [flags]",
+        false,
+    ));
+    assert!(runner::should_fallback_from_verify_helper(
+        Some(64),
+        "[flare-update] unknown flag: --foo",
+        false,
     ));
     assert!(runner::should_fallback_from_verify_helper(
         None,
-        "No such file or directory (os error 2)"
+        "cannot start command: No such file or directory (os error 2)",
+        true,
     ));
     assert!(runner::should_fallback_from_verify_helper(
         Some(2),
-        "usage: chaldea-flare-update {build|install} [flags]"
+        "usage: chaldea-flare-update {build|install} [flags]",
+        false,
     ));
-    assert!(runner::should_fallback_from_verify_helper(
+
+    // Generic "unknown" in exit-2 validation/path errors must NOT trigger fallback.
+    assert!(!runner::should_fallback_from_verify_helper(
         Some(2),
-        "unknown subcommand: verify"
+        "[flare-update] error: core_dir must start with '/': unknown/path",
+        false,
+    ));
+    assert!(!runner::should_fallback_from_verify_helper(
+        Some(2),
+        "unknown subcommand: verify",
+        false,
+    ));
+
+    // Signal termination or peer ssh spawn ENOENT (local_spawn_not_found = false) must NOT fall back.
+    assert!(!runner::should_fallback_from_verify_helper(
+        None,
+        "core repo not found",
+        false,
+    ));
+    assert!(!runner::should_fallback_from_verify_helper(
+        None,
+        "cannot start command: No such file or directory (os error 2)",
+        false,
     ));
 
     // Timeouts, SSH transport failures, cancellations, and runtime errors must NOT fall back.
     assert!(!runner::should_fallback_from_verify_helper(
         None,
-        "timed out after 30s"
+        "timed out after 30s",
+        false,
     ));
     assert!(!runner::should_fallback_from_verify_helper(
         Some(255),
-        "ssh: connect to host 192.0.2.10 port 22: Connection timed out"
+        "ssh: connect to host 192.0.2.10 port 22: Connection timed out",
+        false,
     ));
     assert!(!runner::should_fallback_from_verify_helper(
         Some(255),
-        "No such file or directory"
+        "No such file or directory",
+        false,
     ));
     assert!(!runner::should_fallback_from_verify_helper(
         None,
-        "cancelled"
+        "cancelled",
+        false,
     ));
     assert!(!runner::should_fallback_from_verify_helper(
         Some(1),
-        "permission denied reading repo"
+        "permission denied reading repo",
+        false,
     ));
     assert!(!runner::should_fallback_from_verify_helper(
         Some(1),
-        "foo: No such file or directory"
+        "foo: No such file or directory",
+        false,
     ));
     assert!(!runner::should_fallback_from_verify_helper(
         Some(1),
-        "bar: command not found"
+        "bar: command not found",
+        false,
     ));
+}
+
+#[test]
+fn helper_script_exits_64_on_unknown_subcommand_or_flag() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let root = std::env::temp_dir().join(format!(
+        "chaldea-helper-ex-usage-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let helper = root.join("chaldea-flare-update");
+    std::fs::write(
+        &helper,
+        include_str!("../../examples/flare-update/chaldea-flare-update"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let unknown_sub = Command::new(&helper)
+        .args(["bogus-subcommand"])
+        .output()
+        .unwrap();
+    assert_eq!(unknown_sub.status.code(), Some(64));
+
+    let unknown_flag = Command::new(&helper)
+        .args(["verify", "--bogus-flag", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(unknown_flag.status.code(), Some(64));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ssh_transport_255_classifier_distinguishes_transport_errors_from_helper_exit_255() {
+    // Genuine OpenSSH transport failures -> retry fallback target.
+    assert!(runner::is_ssh_transport_255(
+        false,
+        &["ssh: connect to host 192.0.2.10 port 22: Connection timed out".to_owned()]
+    ));
+    assert!(runner::is_ssh_transport_255(
+        false,
+        &["kex_exchange_identification: Connection closed by remote host".to_owned()]
+    ));
+    assert!(runner::is_ssh_transport_255(
+        false,
+        &["Permission denied (publickey).".to_owned()]
+    ));
+    assert!(runner::is_ssh_transport_255(
+        true,
+        &["client_loop: send disconnect: Broken pipe".to_owned()]
+    ));
+    assert!(runner::is_ssh_transport_255(false, &[]));
+
+    // Remote helper emitting [flare-update] or stdout before exiting 255 -> do NOT retry.
+    assert!(!runner::is_ssh_transport_255(
+        false,
+        &["[flare-update] error: cargo exited 255".to_owned()]
+    ));
+    assert!(!runner::is_ssh_transport_255(
+        false,
+        &["[flare-update] error: git connection refused".to_owned()]
+    ));
+    assert!(!runner::is_ssh_transport_255(
+        true,
+        &["fatal: helper returned 255".to_owned()]
+    ));
+}
+
+#[tokio::test]
+async fn fan_out_node_phases_maps_task_panic_to_explicit_node_failure() {
+    let nodes = vec![
+        ("spark-0".to_owned(), MaintRole::Controller),
+        ("spark-1".to_owned(), MaintRole::Peer),
+    ];
+    let outcomes = runner::fan_out_node_phases(&nodes, |node, _role| async move {
+        if node == "spark-1" {
+            panic!("simulated build task panic");
+        }
+        Ok(vec!["ok".to_owned()])
+    })
+    .await;
+
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes[0].0, "spark-0");
+    assert!(outcomes[0].2.is_ok());
+    assert_eq!(outcomes[1].0, "spark-1");
+    let err = outcomes[1]
+        .2
+        .as_ref()
+        .expect_err("panicked node must map to Err");
+    assert!(err.code.is_none());
+    assert!(
+        err.message.contains("task panicked or cancelled"),
+        "unexpected panic message: {}",
+        err.message
+    );
+}
+
+#[test]
+fn built_core_marker_parses_sentinels_and_remote_status_ignores_release_marker_as_sha() {
+    assert_eq!(
+        parity::parse_built_core_marker(Some("a1b2c3d")),
+        parity::BuiltCoreMarker::CommitSha("a1b2c3d")
+    );
+    assert_eq!(
+        parity::parse_built_core_marker(Some("release:0.8.0")),
+        parity::BuiltCoreMarker::Release("0.8.0")
+    );
+    assert_eq!(
+        parity::parse_built_core_marker(Some("binary-modified")),
+        parity::BuiltCoreMarker::BinaryModified
+    );
+    assert_eq!(
+        parity::parse_built_core_marker(None),
+        parity::BuiltCoreMarker::Missing
+    );
+    assert_eq!(
+        parity::parse_built_core_marker(Some("-")),
+        parity::BuiltCoreMarker::Missing
+    );
+
+    // After a release upgrade, `built_core_sha = "release:0.8.0"` must fall back to valid hex
+    // `core_sha` instead of feeding `"release:0.8.0"` into `shas_match`.
+    let release_marked_with_checkout = vec![(
+        "spark-0".into(),
+        MaintRole::Controller,
+        FlareNodeParity {
+            core_sha: Some("bbbbbbb".into()),
+            built_core_sha: Some("release:0.8.0".into()),
+            flare_version: Some("flare 0.8.0".into()),
+            agent_state: Some("active".into()),
+            ..FlareNodeParity::default()
+        },
+    )];
+    let st = build_remote_revision_status(
+        &release_marked_with_checkout,
+        UPSTREAM_CORE_REPO_URL,
+        UPSTREAM_CORE_BRANCH,
+        Ok("bbbbbbb000000000000000000000000000000000".into()),
+        Ok("bbbbbbb000000000000000000000000000000000".into()),
+        None,
+        None,
+    );
+    assert_eq!(st.core_update_available, Some(false));
+    assert_eq!(st.upstream_differs, Some(false));
+
+    // When `built_core_sha` is `release:0.8.0` and `core_sha` is absent (binary-only install),
+    // remote SHA comparison must stay `None` rather than reporting a false update available.
+    let release_only = vec![(
+        "spark-0".into(),
+        MaintRole::Controller,
+        FlareNodeParity {
+            core_sha: None,
+            built_core_sha: Some("release:0.8.0".into()),
+            flare_version: Some("flare 0.8.0".into()),
+            agent_state: Some("active".into()),
+            ..FlareNodeParity::default()
+        },
+    )];
+    let st_bin = build_remote_revision_status(
+        &release_only,
+        UPSTREAM_CORE_REPO_URL,
+        UPSTREAM_CORE_BRANCH,
+        Ok("bbbbbbb000000000000000000000000000000000".into()),
+        Ok("bbbbbbb000000000000000000000000000000000".into()),
+        None,
+        None,
+    );
+    assert_eq!(st_bin.core_update_available, None);
+    assert_eq!(st_bin.upstream_differs, None);
+
+    // `binary-modified` also never enters `shas_match` (falls back to valid hex `core_sha`).
+    let modified = vec![(
+        "spark-0".into(),
+        MaintRole::Controller,
+        FlareNodeParity {
+            core_sha: Some("bbbbbbb".into()),
+            built_core_sha: Some("binary-modified".into()),
+            flare_version: Some("flare 0.8.0".into()),
+            agent_state: Some("active".into()),
+            ..FlareNodeParity::default()
+        },
+    )];
+    let st_mod = build_remote_revision_status(
+        &modified,
+        UPSTREAM_CORE_REPO_URL,
+        UPSTREAM_CORE_BRANCH,
+        Ok("bbbbbbb000000000000000000000000000000000".into()),
+        Ok("bbbbbbb000000000000000000000000000000000".into()),
+        None,
+        None,
+    );
+    assert_eq!(st_mod.core_update_available, Some(false));
+    assert_eq!(st_mod.upstream_differs, Some(false));
+}
+
+#[test]
+fn target_version_override_three_state_and_settings_merge_preserve_omitted_fields() {
+    // 1. StartFlareUpdateRequest three-state target_version deserialization.
+    let req_absent: StartFlareUpdateRequest = serde_json::from_str(r#"{}"#).unwrap();
+    assert_eq!(
+        req_absent.target_version,
+        types::TargetVersionOverride::Absent
+    );
+    assert_eq!(
+        req_absent.target_version.resolve(Some("v0.8.0")).as_deref(),
+        Some("v0.8.0")
+    );
+
+    let req_null: StartFlareUpdateRequest =
+        serde_json::from_str(r#"{"target_version": null}"#).unwrap();
+    assert_eq!(req_null.target_version, types::TargetVersionOverride::Clear);
+    assert_eq!(req_null.target_version.resolve(Some("v0.8.0")), None);
+
+    let req_empty: StartFlareUpdateRequest =
+        serde_json::from_str(r#"{"target_version": ""}"#).unwrap();
+    assert_eq!(
+        req_empty.target_version,
+        types::TargetVersionOverride::Clear
+    );
+    assert_eq!(req_empty.target_version.resolve(Some("v0.8.0")), None);
+
+    let req_pin: StartFlareUpdateRequest =
+        serde_json::from_str(r#"{"target_version": "v0.9.0"}"#).unwrap();
+    assert_eq!(
+        req_pin.target_version.resolve(Some("v0.8.0")).as_deref(),
+        Some("v0.9.0")
+    );
+
+    // 2. VerifyFlareRequest three-state target_version deserialization.
+    let ver_absent: VerifyFlareRequest = serde_json::from_str(r#"{"channel":"release"}"#).unwrap();
+    assert_eq!(
+        ver_absent.target_version.resolve(Some("v0.8.0")).as_deref(),
+        Some("v0.8.0")
+    );
+    let ver_null: VerifyFlareRequest =
+        serde_json::from_str(r#"{"channel":"release","target_version":null}"#).unwrap();
+    assert_eq!(ver_null.target_version.resolve(Some("v0.8.0")), None);
+    let ver_pin: VerifyFlareRequest =
+        serde_json::from_str(r#"{"channel":"release","target_version":"v0.8.1"}"#).unwrap();
+    assert_eq!(
+        ver_pin.target_version.resolve(Some("v0.8.0")).as_deref(),
+        Some("v0.8.1")
+    );
+
+    // 3. Settings merge preserves omitted optional fields from saved settings,
+    //    while explicit `target_version: null` or `""` clears the saved pin.
+    let saved = FlareUpdateSettings {
+        enabled: true,
+        channel: FlareUpdateChannel::Release,
+        target_version: Some("v0.8.0".into()),
+        update_diffusion_recipes: true,
+        diffusion_recipes_dir: "~/custom/diffusion".into(),
+        diffusion_recipes_branch: "staging".into(),
+        ..FlareUpdateSettings::default()
+    };
+    let legacy_payload = r#"{
+        "enabled": true,
+        "core_dir": "~/hyperflare/repos/hyperflare-inference",
+        "core_repo_url": "https://github.com/NVIDIA/hyperflare-inference.git",
+        "core_branch": "main",
+        "build_selene": true,
+        "install_agent": true,
+        "update_recipes": true,
+        "recipes_nodes": "all",
+        "recipes_dir": "~/hyperflare/repos/hyperflare-recipes",
+        "recipes_repo_url": "https://github.com/local-inference-lab/hyperflare-recipes.git",
+        "recipes_branch": "main",
+        "build_timeout_seconds": 1800
+    }"#;
+    let merged =
+        FlareUpdateSettings::from_strict_json_merged(legacy_payload.as_bytes(), &saved).unwrap();
+    assert_eq!(merged.channel, FlareUpdateChannel::Release);
+    assert_eq!(merged.target_version.as_deref(), Some("v0.8.0"));
+    assert!(merged.update_diffusion_recipes);
+    assert_eq!(merged.diffusion_recipes_dir, "~/custom/diffusion");
+    assert_eq!(merged.diffusion_recipes_branch, "staging");
+
+    let clear_payload = r#"{
+        "enabled": true,
+        "target_version": null,
+        "core_dir": "~/hyperflare/repos/hyperflare-inference",
+        "core_repo_url": "https://github.com/NVIDIA/hyperflare-inference.git",
+        "core_branch": "main",
+        "build_selene": true,
+        "install_agent": true,
+        "update_recipes": true,
+        "recipes_nodes": "all",
+        "recipes_dir": "~/hyperflare/repos/hyperflare-recipes",
+        "recipes_repo_url": "https://github.com/local-inference-lab/hyperflare-recipes.git",
+        "recipes_branch": "main",
+        "build_timeout_seconds": 1800
+    }"#;
+    let cleared =
+        FlareUpdateSettings::from_strict_json_merged(clear_payload.as_bytes(), &saved).unwrap();
+    assert_eq!(cleared.channel, FlareUpdateChannel::Release);
+    assert_eq!(cleared.target_version, None);
+
+    // Default restart retry policy has 30s deadline and 500ms..2s bounded backoff.
+    let policy = types::RestartRetryPolicy::default();
+    assert_eq!(policy.deadline, Duration::from_secs(30));
+    assert_eq!(policy.initial_backoff, Duration::from_millis(500));
+    assert_eq!(policy.max_backoff, Duration::from_secs(2));
 }
 
 #[tokio::test]

@@ -207,47 +207,67 @@ pub fn clip_plain(text: &str, max_w: usize) -> String {
 
 /// Sanitize untrusted plain text and soft-wrap it to at most `max_w` display columns per row,
 /// preferring word boundaries (`' '`) and falling back to hard character breaks for long tokens.
+///
+/// Leading indentation on the first row is budgeted to at most half the viewport width (and
+/// strictly less than `max_w`), and consecutive spaces across wrap boundaries are collapsed so
+/// long leading or mid-line whitespace runs never emit blank wrapped rows.
 pub fn wrap_plain(text: &str, max_w: usize) -> Vec<String> {
     if max_w == 0 {
         return vec![String::new()];
     }
     let clean = sanitize_plain(text);
-    if clean.is_empty() {
+    if clean.trim().is_empty() {
         return vec![String::new()];
     }
+    let leading_spaces = clean.bytes().take_while(|&b| b == b' ').count();
+    let max_indent = (max_w / 2).min(max_w.saturating_sub(1));
+    let kept_indent = leading_spaces.min(max_indent);
+    let body = &clean[leading_spaces..];
+
     let mut rows = Vec::new();
-    let mut cur = String::new();
-    let mut cur_w = 0usize;
+    let mut cur = " ".repeat(kept_indent);
+    let mut cur_w = kept_indent;
     // Byte offset in `cur` right after the last non-leading breakable space on the current row.
     let mut last_space_byte: Option<usize> = None;
+    let mut skip_continuation_spaces = false;
 
-    for ch in clean.chars() {
+    for ch in body.chars() {
+        if skip_continuation_spaces {
+            if ch == ' ' {
+                continue;
+            }
+            skip_continuation_spaces = false;
+        }
         let cw = char_width(ch);
         if cur_w + cw > max_w && !cur.is_empty() {
             if ch == ' ' {
-                rows.push(cur.trim_end_matches(' ').to_owned());
+                let trimmed = cur.trim_end_matches(' ');
+                if !trimmed.is_empty() {
+                    rows.push(trimmed.to_owned());
+                }
                 cur.clear();
                 cur_w = 0;
                 last_space_byte = None;
+                skip_continuation_spaces = true;
                 continue;
             }
             if let Some(split_idx) = last_space_byte {
-                let prefix = cur[..split_idx].trim_end_matches(' ').to_owned();
+                let prefix = cur[..split_idx].trim_end_matches(' ');
                 let tail = cur[split_idx..].to_owned();
-                rows.push(prefix);
+                if !prefix.is_empty() {
+                    rows.push(prefix.to_owned());
+                }
                 cur = tail;
                 cur_w = cur.chars().map(char_width).sum();
                 last_space_byte = cur.rfind(' ').and_then(|pos| (pos > 0).then_some(pos + 1));
-                if ch == ' ' && cur.is_empty() {
-                    continue;
-                }
             } else {
-                rows.push(std::mem::take(&mut cur));
+                let trimmed = cur.trim_end_matches(' ');
+                if !trimmed.is_empty() {
+                    rows.push(trimmed.to_owned());
+                }
+                cur.clear();
                 cur_w = 0;
                 last_space_byte = None;
-                if ch == ' ' {
-                    continue;
-                }
             }
         }
         if cw > max_w && cur.is_empty() {
@@ -265,8 +285,9 @@ pub fn wrap_plain(text: &str, max_w: usize) -> Vec<String> {
             cur_w += cw;
         }
     }
-    if !cur.is_empty() || rows.is_empty() {
-        rows.push(cur);
+    let tail_trimmed = cur.trim_end_matches(' ');
+    if !tail_trimmed.is_empty() || rows.is_empty() {
+        rows.push(tail_trimmed.to_owned());
     }
     rows
 }

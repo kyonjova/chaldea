@@ -71,8 +71,23 @@ pub struct Saved {
     pub nodes: Vec<String>,
 }
 
+/// Maximum Unicode scalar values retained for each string metadata field in [`NodeAgentInfo`].
+pub const MAX_NODE_AGENT_FIELD_CHARS: usize = 128;
+
+fn sanitize_agent_field(raw: Option<String>) -> Option<String> {
+    let s = raw?;
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !c.is_control())
+        .skip_while(|c| c.is_whitespace())
+        .take(MAX_NODE_AGENT_FIELD_CHARS)
+        .collect();
+    let trimmed = cleaned.trim_end();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// Agent identity and capabilities advertised in the Orbit `HELLO` handshake (HyperFlare v0.7.11+).
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct NodeAgentInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_version: Option<String>,
@@ -88,6 +103,72 @@ pub struct NodeAgentInfo {
     pub roce_transport: bool,
 }
 
+#[derive(Deserialize)]
+struct RawNodeAgentInfo {
+    #[serde(default)]
+    cli_version: Option<String>,
+    #[serde(default)]
+    os: Option<String>,
+    #[serde(default)]
+    arch: Option<String>,
+    #[serde(default)]
+    instance_id: Option<String>,
+    #[serde(default)]
+    self_update: bool,
+    #[serde(default)]
+    roce_transport: bool,
+}
+
+impl NodeAgentInfo {
+    /// Strip control characters, trim whitespace, and cap each string field to
+    /// [`MAX_NODE_AGENT_FIELD_CHARS`]. Returns `None` if all fields are empty and both
+    /// capability flags are `false`.
+    pub fn sanitized(self) -> Option<Self> {
+        let cli_version = sanitize_agent_field(self.cli_version);
+        let os = sanitize_agent_field(self.os);
+        let arch = sanitize_agent_field(self.arch);
+        let instance_id = sanitize_agent_field(self.instance_id);
+        let has_any = cli_version.is_some()
+            || os.is_some()
+            || arch.is_some()
+            || instance_id.is_some()
+            || self.self_update
+            || self.roce_transport;
+        has_any.then_some(Self {
+            cli_version,
+            os,
+            arch,
+            instance_id,
+            self_update: self.self_update,
+            roce_transport: self.roce_transport,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeAgentInfo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawNodeAgentInfo::deserialize(deserializer)?;
+        Ok(Self {
+            cli_version: sanitize_agent_field(raw.cli_version),
+            os: sanitize_agent_field(raw.os),
+            arch: sanitize_agent_field(raw.arch),
+            instance_id: sanitize_agent_field(raw.instance_id),
+            self_update: raw.self_update,
+            roce_transport: raw.roce_transport,
+        })
+    }
+}
+
+fn deserialize_sanitized_agent<'de, D>(deserializer: D) -> Result<Option<NodeAgentInfo>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<NodeAgentInfo>::deserialize(deserializer)?.and_then(NodeAgentInfo::sanitized))
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct LsNode {
     pub name: String,
@@ -97,7 +178,11 @@ pub struct LsNode {
     pub error: Option<String>,
     #[serde(default)]
     pub groups: Vec<Run>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_sanitized_agent"
+    )]
     pub agent: Option<NodeAgentInfo>,
 }
 
@@ -205,7 +290,11 @@ pub struct SampleNode {
     pub gpus: Vec<Gpu>,
     #[serde(default)]
     pub groups: Vec<SampleGroup>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_sanitized_agent"
+    )]
     pub agent: Option<NodeAgentInfo>,
 }
 
@@ -654,5 +743,75 @@ mod tests {
             "Error: \"boom\""
         );
         assert_eq!(last_line(b""), "no error output");
+    }
+
+    #[test]
+    fn node_agent_info_sanitizes_control_chars_caps_length_and_drops_empty_objects() {
+        let huge = "x".repeat(256 * 1024);
+        let raw = serde_json::json!({
+            "name": "spark-0",
+            "reachable": true,
+            "agent": {
+                "cli_version": "  0.8.0\n\x00\x1b[31m  ",
+                "os": "linux\r\t",
+                "arch": "\x07aarch64",
+                "instance_id": huge,
+                "self_update": true,
+                "roce_transport": false
+            }
+        });
+        let node: LsNode = serde_json::from_value(raw).unwrap();
+        let agent = node.agent.expect("non-empty agent must remain Some");
+        assert_eq!(agent.cli_version.as_deref(), Some("0.8.0[31m"));
+        assert_eq!(agent.os.as_deref(), Some("linux"));
+        assert_eq!(agent.arch.as_deref(), Some("aarch64"));
+        assert_eq!(
+            agent.instance_id.as_deref().map(|s| s.chars().count()),
+            Some(MAX_NODE_AGENT_FIELD_CHARS)
+        );
+        assert!(agent.self_update);
+
+        // An agent object whose fields are all control/whitespace with both bools false becomes None.
+        let empty_raw = serde_json::json!({
+            "name": "spark-1",
+            "reachable": true,
+            "agent": {
+                "cli_version": "\n\t\x00   ",
+                "os": "",
+                "arch": "\x1b",
+                "instance_id": "   ",
+                "self_update": false,
+                "roce_transport": false
+            }
+        });
+        let empty_node: SampleNode = serde_json::from_value(empty_raw).unwrap();
+        assert!(
+            empty_node.agent.is_none(),
+            "all-empty sanitized agent must deserialize as None"
+        );
+
+        // Direct OrbitHello conversion applies the exact same sanitization.
+        let hello = crate::orbit::OrbitHello {
+            version: 7,
+            kind: "agent".into(),
+            name: "spark-0".into(),
+            public_key: String::new(),
+            controllers_revision: 0,
+            free_bytes: 0,
+            download_progress: false,
+            roce_hairpin: false,
+            cli_version: Some(" 0.8.1\r\n".into()),
+            os: Some("linux".into()),
+            arch: Some("aarch64".into()),
+            instance_id: Some("y".repeat(500)),
+            self_update: true,
+            roce_transport: true,
+        };
+        let from_hello = NodeAgentInfo::from_orbit_hello(&hello).unwrap();
+        assert_eq!(from_hello.cli_version.as_deref(), Some("0.8.1"));
+        assert_eq!(
+            from_hello.instance_id.as_deref().map(|s| s.chars().count()),
+            Some(MAX_NODE_AGENT_FIELD_CHARS)
+        );
     }
 }

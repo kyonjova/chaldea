@@ -5,6 +5,7 @@ pub struct FlareUpdateManager {
     pub(super) helper_cmd: Vec<String>,
     pub(super) skip_ls_remote: bool,
     pub(super) settings: Mutex<FlareUpdateSettings>,
+    pub(super) restart_retry_policy: Mutex<types::RestartRetryPolicy>,
     pub(super) inner: Mutex<Inner>,
     pub(super) shell: crate::util::JobShell<FlareUpdateEvent>,
     pub(super) verify_slots: Arc<Semaphore>,
@@ -100,6 +101,7 @@ impl FlareUpdateManager {
             helper_cmd: config.helper_cmd.clone(),
             skip_ls_remote: config.skip_ls_remote,
             settings: Mutex::new(settings),
+            restart_retry_policy: Mutex::new(types::RestartRetryPolicy::default()),
             inner: Mutex::new(Inner {
                 next_id,
                 job,
@@ -161,15 +163,41 @@ impl FlareUpdateManager {
             .clone()
     }
 
-    pub fn update_settings(
+    pub(super) fn restart_retry_policy(&self) -> types::RestartRetryPolicy {
+        *self
+            .restart_retry_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub fn set_restart_retry_window(
         &self,
-        next: FlareUpdateSettings,
-    ) -> Result<FlareUpdateSettings, String> {
-        let valid = validate_settings(&next)?;
+        deadline: Duration,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+    ) {
+        *self
+            .restart_retry_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = types::RestartRetryPolicy {
+            deadline,
+            initial_backoff,
+            max_backoff,
+        };
+    }
+
+    /// Parse a strict `POST /api/flare-update/config` payload, preserving omitted optional fields
+    /// (`channel`, `target_version`, diffusion recipe settings) from the currently saved
+    /// settings, then validate and persist atomically.
+    pub fn update_settings_from_json(&self, bytes: &[u8]) -> Result<FlareUpdateSettings, String> {
+        let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let merged = FlareUpdateSettings::from_strict_json_merged(bytes, &guard)?;
+        let valid = validate_settings(&merged)?;
         let path = self.state_dir.join("flare-update.json");
         write_atomic_json_0600(&path, &valid)
             .map_err(|e| format!("cannot save {}: {e}", path.display()))?;
-        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = valid.clone();
+        *guard = valid.clone();
         Ok(valid)
     }
 

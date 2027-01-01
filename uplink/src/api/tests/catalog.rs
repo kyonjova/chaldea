@@ -3462,3 +3462,166 @@ async fn catalog_models_search_enforces_hardware_defaults_guards_flag_injection_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_models_search_single_host_tp_cap_and_concurrency_limit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_test_dir("catalog-models-search-single-host-and-cap");
+    let mk_gpu = |idx: u32, rev: &str| crate::flare::Gpu {
+        index: idx,
+        name: "NVIDIA GPU".into(),
+        revision: rev.into(),
+        memory_total: 128 << 30,
+        memory_free: 120 << 30,
+        utilization: Some(0),
+        memory_utilization: Some(0),
+        temperature: Some(40),
+        clock_mhz: Some(2000),
+        group: None,
+        integrated: Some(false),
+    };
+
+    // 1. 2-node cluster with 4 GPUs per node (8 total GPUs, max_node_gpus = 4):
+    //    `?topology=single-host` defaults `tp` to 4 (NOT 8), and `?topology=single-host&tp=8`
+    //    is rejected with 400 Bad Request.
+    let store_2x4 = Arc::new(crate::metrics::Store::new());
+    store_2x4.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 1000,
+        nodes: vec![
+            crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: (0..4).map(|i| mk_gpu(i, "gb202")).collect(),
+                groups: vec![],
+                agent: None,
+            },
+            crate::flare::SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: (0..4).map(|i| mk_gpu(i, "gb202")).collect(),
+                groups: vec![],
+                agent: None,
+            },
+        ],
+    });
+    let ta_2x4 = TestApp::builder("models-search-2x4")
+        .dir(dir.join("2x4"))
+        .store(store_2x4)
+        .scoped_key("reader", KeyScope::Read)
+        .flare(Flare::cli(fake_flare_path(), Some("sparks".into()), vec![]))
+        .build();
+    let read_key = ta_2x4.key("reader").to_owned();
+
+    let (st_sh, resp_sh) = get_json(
+        &ta_2x4.router,
+        "/api/catalog/models/search?topology=single-host",
+        Some(&read_key),
+    )
+    .await;
+    assert_eq!(st_sh, StatusCode::OK, "{resp_sh}");
+    assert_eq!(resp_sh["topology"], "single-host");
+    assert_eq!(
+        resp_sh["tensor_parallel"], 4,
+        "single-host search must default tp to max_node_gpus (4), not cluster total (8): {resp_sh}"
+    );
+
+    let (st_ok_tp2, resp_tp2) = get_json(
+        &ta_2x4.router,
+        "/api/catalog/models/search?topology=single-host&tp=2",
+        Some(&read_key),
+    )
+    .await;
+    assert_eq!(st_ok_tp2, StatusCode::OK, "{resp_tp2}");
+    assert_eq!(resp_tp2["tensor_parallel"], 2);
+
+    let (st_bad_tp8, err_tp8) = get_json(
+        &ta_2x4.router,
+        "/api/catalog/models/search?topology=single-host&tp=8",
+        Some(&read_key),
+    )
+    .await;
+    assert_eq!(st_bad_tp8, StatusCode::BAD_REQUEST, "{err_tp8}");
+
+    // 2. Concurrency cap: 4 simultaneous searches hold all permits; a 5th concurrent search gets
+    //    429 Too Many Requests with Retry-After, and permits release cleanly once they finish.
+    let started_dir = dir.join("started");
+    std::fs::create_dir_all(&started_dir).unwrap();
+    let release_flag = dir.join("release");
+    let slow_flare = dir.join("slow-search-flare");
+    std::fs::write(
+        &slow_flare,
+        format!(
+            "#!/bin/sh\n\
+             touch \"{sd}/slot-$$\"\n\
+             i=0\n\
+             while [ ! -f \"{rf}\" ] && [ \"$i\" -lt 200 ]; do sleep 0.02; i=$((i + 1)); done\n\
+             printf '{{\"query\":\"\",\"platform\":\"gb202\",\"single_gpu_only\":false,\"tensor_parallel\":4,\"topology\":\"single-host\",\"filtered\":true,\"models\":[]}}\\n'\n",
+            sd = started_dir.display(),
+            rf = release_flag.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow_flare, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ta_cap = TestApp::builder("models-search-cap")
+        .dir(dir.join("cap"))
+        .scoped_key("reader", KeyScope::Read)
+        .flare(Flare::cli(slow_flare, None, vec![]))
+        .build();
+    let cap_key = ta_cap.key("reader").to_owned();
+
+    let mut in_flight = Vec::new();
+    for _ in 0..MAX_MODELS_SEARCH_CONCURRENCY {
+        let r = ta_cap.router.clone();
+        let k = cap_key.clone();
+        in_flight.push(tokio::spawn(async move {
+            get_json(&r, "/api/catalog/models/search?q=qwen", Some(&k)).await
+        }));
+    }
+
+    // Wait until all 4 subprocesses have started and hold all permits.
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let count = std::fs::read_dir(&started_dir)
+            .map(|d| d.count())
+            .unwrap_or(0);
+        if count >= MAX_MODELS_SEARCH_CONCURRENCY {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "timed out waiting for {MAX_MODELS_SEARCH_CONCURRENCY} search subprocesses to start (saw {count})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let extra_req = axum::http::Request::builder()
+        .uri("/api/catalog/models/search?q=qwen")
+        .header(header::AUTHORIZATION, format!("Bearer {cap_key}"))
+        .body(Body::empty())
+        .unwrap();
+    let extra_resp = ta_cap.router.clone().oneshot(extra_req).await.unwrap();
+    assert_eq!(extra_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(extra_resp.headers().contains_key(header::RETRY_AFTER));
+
+    // Release the 4 in-flight searches and confirm they all succeed and free permits.
+    std::fs::write(&release_flag, "go").unwrap();
+    for h in in_flight {
+        let (st, body) = h.await.unwrap();
+        assert_eq!(st, StatusCode::OK, "{body}");
+    }
+
+    let (st_after, body_after) = get_json(
+        &ta_cap.router,
+        "/api/catalog/models/search?q=qwen",
+        Some(&cap_key),
+    )
+    .await;
+    assert_eq!(st_after, StatusCode::OK, "{body_after}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

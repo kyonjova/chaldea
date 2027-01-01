@@ -1,4 +1,141 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::time::Instant;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NodePhaseError {
+    pub(super) code: Option<i32>,
+    pub(super) message: String,
+    pub(super) local_spawn_not_found: bool,
+}
+
+impl NodePhaseError {
+    fn new(code: Option<i32>, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            local_spawn_not_found: false,
+        }
+    }
+}
+
+/// Return `true` when an SSH exit code `255` indicates an OpenSSH transport failure rather than
+/// a remote helper exiting `255` for its own reason.
+pub(super) fn is_ssh_transport_255(stdout_non_empty: bool, stderr_lines: &[String]) -> bool {
+    let mut saw_flare_update = false;
+    for line in stderr_lines {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("[flare-update]") {
+            saw_flare_update = true;
+            continue;
+        }
+        if lower.contains("ssh:")
+            || lower.contains("connection ")
+            || lower.contains("could not resolve")
+            || lower.contains("no route to host")
+            || lower.contains("operation timed out")
+            || lower.contains("kex_exchange")
+            || lower.contains("permission denied")
+            || lower.contains("host key verification failed")
+            || lower.contains("broken pipe")
+        {
+            return true;
+        }
+    }
+    !stdout_non_empty && !saw_flare_update
+}
+
+fn is_spawn_enoent(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no such file or directory") || lower.contains("os error 2")
+}
+
+/// Execute per-item async tasks in parallel, retaining each item outside `tokio::spawn` so a
+/// task panic or cancellation (`JoinError`) is always returned paired with its item.
+pub(super) async fn fan_out_items<I, T, F, Fut>(
+    items: &[I],
+    make_future: F,
+) -> Vec<(I, Result<T, tokio::task::JoinError>)>
+where
+    I: Clone,
+    T: Send + 'static,
+    F: Fn(&I) -> Fut,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    let mut handles = Vec::with_capacity(items.len());
+    for item in items {
+        let fut = make_future(item);
+        handles.push((item.clone(), tokio::spawn(fut)));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for (item, handle) in handles {
+        out.push((item, handle.await));
+    }
+    out
+}
+
+/// Execute per-node phase futures in parallel and map any task panic/cancellation (`JoinError`)
+/// to an explicit [`NodePhaseError`] so callers always fail closed.
+pub(super) async fn fan_out_node_phases<F, Fut>(
+    nodes: &[(String, MaintRole)],
+    run: F,
+) -> Vec<(String, MaintRole, Result<Vec<String>, NodePhaseError>)>
+where
+    F: Fn(String, MaintRole) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<String>, NodePhaseError>> + Send + 'static,
+{
+    let results = fan_out_items(nodes, |(node, role)| run(node.clone(), *role)).await;
+    results
+        .into_iter()
+        .map(|((node, role), joined)| {
+            let res = match joined {
+                Ok(res) => res,
+                Err(join_err) => Err(NodePhaseError::new(
+                    None,
+                    format!("task panicked or cancelled: {join_err}"),
+                )),
+            };
+            (node, role, res)
+        })
+        .collect()
+}
+
+fn is_cancelled(cancel_rx: Option<&watch::Receiver<Option<String>>>) -> bool {
+    cancel_rx.is_some_and(|rx| rx.borrow().is_some())
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<Option<String>>) {
+    loop {
+        if cancel_rx.borrow().is_some() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Sleep for `dur`, returning `true` immediately if `cancel_rx` signals cancellation.
+async fn sleep_or_cancel(
+    dur: Duration,
+    cancel_rx: Option<&mut watch::Receiver<Option<String>>>,
+) -> bool {
+    match cancel_rx {
+        Some(rx) => {
+            if rx.borrow().is_some() {
+                return true;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(dur) => false,
+                _ = wait_for_cancel(rx) => true,
+            }
+        }
+        None => {
+            tokio::time::sleep(dur).await;
+            false
+        }
+    }
+}
 
 fn build_helper_command(
     app: &App,
@@ -55,13 +192,16 @@ async fn run_node_phase(
     timeout: Duration,
     cancel_rx: Option<watch::Receiver<Option<String>>>,
     orbit_addrs: &HashMap<String, String>,
-) -> Result<Vec<String>, (Option<i32>, String)> {
+) -> Result<Vec<String>, NodePhaseError> {
     let targets: Vec<Option<String>> = if role == MaintRole::Controller {
         vec![None]
     } else {
         let cands = candidate_targets(node, &app.config.ssh, orbit_addrs);
         if cands.is_empty() {
-            return Err((None, format!("no SSH target resolved for peer {node}")));
+            return Err(NodePhaseError::new(
+                None,
+                format!("no SSH target resolved for peer {node}"),
+            ));
         }
         cands.into_iter().map(Some).collect()
     };
@@ -69,7 +209,7 @@ async fn run_node_phase(
     let mut last_err = String::new();
     for (idx, target) in targets.iter().enumerate() {
         if cancel_rx.as_ref().is_some_and(|rx| rx.borrow().is_some()) {
-            return Err((None, "cancelled".into()));
+            return Err(NodePhaseError::new(None, "cancelled"));
         }
         if let (Some(id), Some(tgt)) = (job_id, target.as_deref()) {
             if idx == 0 {
@@ -100,11 +240,22 @@ async fn run_node_phase(
         };
 
         let collected = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stdout_non_empty = Arc::new(AtomicBool::new(false));
         let make_sink = |stream: &'static str| {
             let app_s = app.clone();
             let node_s = node.to_owned();
             let col = collected.clone();
+            let err_col = stderr_lines.clone();
+            let out_seen = stdout_non_empty.clone();
             move |line: String| {
+                if stream == "stdout" && !line.trim().is_empty() {
+                    out_seen.store(true, Ordering::Relaxed);
+                } else if stream == "stderr"
+                    && let Ok(mut ebuf) = err_col.lock()
+                {
+                    ebuf.push(line.clone());
+                }
                 if let Ok(mut buf) = col.lock() {
                     buf.push(line.clone());
                 }
@@ -123,13 +274,18 @@ async fn run_node_phase(
         )
         .await;
         let lines = collected.lock().map(|g| g.clone()).unwrap_or_default();
+        let stderr_buf = stderr_lines.lock().map(|g| g.clone()).unwrap_or_default();
 
         match outcome {
             Ok(RunOutcome::Exited(status)) if status.success() => return Ok(lines),
             Ok(RunOutcome::Exited(status)) => {
                 let code = status.code();
-                // SSH transport failure (exit 255): retry next SSH candidate if available.
-                if role == MaintRole::Peer && code == Some(255) && idx + 1 < targets.len() {
+                // Retry next SSH candidate only when exit 255 looks like an OpenSSH transport failure.
+                if role == MaintRole::Peer
+                    && code == Some(255)
+                    && idx + 1 < targets.len()
+                    && is_ssh_transport_255(stdout_non_empty.load(Ordering::Relaxed), &stderr_buf)
+                {
                     last_err = format!("ssh to {} exited 255", target.as_deref().unwrap_or(""));
                     continue;
                 }
@@ -139,20 +295,30 @@ async fn run_node_phase(
                     .find(|l| !l.trim().is_empty())
                     .cloned()
                     .unwrap_or_else(|| format!("exited with status {:?}", code));
-                return Err((code, tail));
+                return Err(NodePhaseError::new(code, tail));
             }
             Ok(RunOutcome::TimedOut) => {
-                return Err((None, format!("timed out after {}s", timeout.as_secs())));
+                return Err(NodePhaseError::new(
+                    None,
+                    format!("timed out after {}s", timeout.as_secs()),
+                ));
             }
-            Ok(RunOutcome::Cancelled(_)) => return Err((None, "cancelled".into())),
+            Ok(RunOutcome::Cancelled(_)) => return Err(NodePhaseError::new(None, "cancelled")),
             Err(RunError::Spawn(msg)) if idx + 1 < targets.len() => {
                 last_err = format!("cannot start command: {msg}");
                 continue;
             }
-            Err(err) => return Err((None, err.to_string())),
+            Err(RunError::Spawn(msg)) => {
+                return Err(NodePhaseError {
+                    code: None,
+                    local_spawn_not_found: role == MaintRole::Controller && is_spawn_enoent(&msg),
+                    message: format!("cannot start command: {msg}"),
+                });
+            }
+            Err(err) => return Err(NodePhaseError::new(None, err.to_string())),
         }
     }
-    Err((None, last_err))
+    Err(NodePhaseError::new(None, last_err))
 }
 
 fn node_recipe_tasks(
@@ -439,9 +605,11 @@ async fn finalize_verified_job(
         j.state = FlareUpdateState::Succeeded;
         j.parity_ok = Some(true);
         j.parity_mismatches.clear();
-        if !warnings.is_empty() {
-            j.error = Some(format!("warning: {}", warnings.join("; ")));
-        }
+        j.error = if warnings.is_empty() {
+            None
+        } else {
+            Some(format!("warning: {}", warnings.join("; ")))
+        };
         j.finished_at = Some(now_millis());
     }) {
         audit_flare_update(app, &snap, "flare_update_finished").await;
@@ -527,7 +695,7 @@ if [ -x \"$HOME/.local/bin/chaldea-flare-update\" ]; then \
     \"$HOME/.local/bin/chaldea-flare-update\" mark-release >/dev/null || rc=$?; \
   fi; \
   if [ \"$rc\" -eq 0 ]; then exit 0; fi; \
-  if [ \"$rc\" -ne 2 ]; then exit \"$rc\"; fi; \
+  if [ \"$rc\" -ne 2 ] && [ \"$rc\" -ne 64 ]; then exit \"$rc\"; fi; \
 fi; \
 bin=\"$HOME/.local/bin/flare\"; \
 marker=\"$HOME/.local/bin/.chaldea-flare-built-sha\"; \
@@ -581,6 +749,7 @@ pub(super) fn build_remote_mark_release_cmdline(version: Option<&str>) -> String
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_release_marker_on_node(
     app: &Arc<App>,
     job_id: u64,
@@ -588,7 +757,11 @@ async fn record_release_marker_on_node(
     role: MaintRole,
     version: &str,
     orbit_addrs: &HashMap<String, String>,
+    cancel_rx: Option<watch::Receiver<Option<String>>>,
 ) -> Result<(), String> {
+    if is_cancelled(cancel_rx.as_ref()) {
+        return Err("cancelled".to_owned());
+    }
     let norm = parity::normalize_release_version(version)
         .ok_or_else(|| format!("invalid observed release version '{version}'"))?;
     if !app.flare_update.helper_cmd.is_empty() {
@@ -600,14 +773,14 @@ async fn record_release_marker_on_node(
             role,
             &args,
             VERIFY_TIMEOUT,
-            None,
+            cancel_rx,
             orbit_addrs,
         )
         .await
         .map(|_| ())
-        .map_err(|(code, msg)| match code {
-            Some(c) => format!("mark-release helper exited {c}: {msg}"),
-            None => format!("mark-release helper failed: {msg}"),
+        .map_err(|err| match err.code {
+            Some(c) => format!("mark-release helper exited {c}: {}", err.message),
+            None => format!("mark-release helper failed: {}", err.message),
         });
     }
 
@@ -629,21 +802,45 @@ async fn record_release_marker_on_node(
     }
     let mut last_err = String::new();
     for target in cands {
+        if is_cancelled(cancel_rx.as_ref()) {
+            return Err("cancelled".to_owned());
+        }
         let cmd = crate::ssh::build_peer_ssh_command(&target, &remote_cmdline, 5, false);
-        match crate::proc_runner::run_bounded_output(cmd, VERIFY_TIMEOUT, 8 * 1024).await {
-            Ok(crate::proc_runner::BoundedOutcome::Exited(out)) if out.status.success() => {
+        let stderr_buf = Arc::new(Mutex::new(Vec::<String>::new()));
+        let err_sink_buf = stderr_buf.clone();
+        let mut cancel_clone = cancel_rx.clone();
+        match run_streaming_split(
+            cmd,
+            VERIFY_TIMEOUT,
+            cancel_clone.as_mut(),
+            |_| {},
+            move |line| {
+                if let Ok(mut buf) = err_sink_buf.lock()
+                    && buf.len() < 32
+                {
+                    buf.push(line);
+                }
+            },
+        )
+        .await
+        {
+            Ok(RunOutcome::Exited(status)) if status.success() => {
                 return Ok(());
             }
-            Ok(crate::proc_runner::BoundedOutcome::Exited(out)) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Ok(RunOutcome::Exited(status)) => {
+                let stderr = stderr_buf.lock().map(|g| g.join("; ")).unwrap_or_default();
+                let stderr = stderr.trim();
                 last_err = if stderr.is_empty() {
-                    format!("ssh {target} exited with status {:?}", out.status.code())
+                    format!("ssh {target} exited with status {:?}", status.code())
                 } else {
-                    format!("ssh {target} exited {:?}: {stderr}", out.status.code())
+                    format!("ssh {target} exited {:?}: {stderr}", status.code())
                 };
             }
-            Ok(crate::proc_runner::BoundedOutcome::TimedOut) => {
+            Ok(RunOutcome::TimedOut) => {
                 last_err = format!("ssh {target} timed out after {}s", VERIFY_TIMEOUT.as_secs());
+            }
+            Ok(RunOutcome::Cancelled(_)) => {
+                return Err("cancelled".to_owned());
             }
             Err(err) => {
                 last_err = format!("ssh {target} failed: {err}");
@@ -658,29 +855,33 @@ async fn record_release_markers_across_nodes(
     job_id: u64,
     verified_nodes: &[(String, MaintRole, String)],
     orbit_addrs: &HashMap<String, String>,
+    cancel_rx: Option<watch::Receiver<Option<String>>>,
 ) -> Vec<(String, String)> {
-    let mut handles = Vec::with_capacity(verified_nodes.len());
-    for (node, role, observed_ver) in verified_nodes {
+    let outcomes = fan_out_items(verified_nodes, |(node, role, observed_ver)| {
         let app_c = app.clone();
         let node_c = node.clone();
         let role_c = *role;
         let ver_c = observed_ver.clone();
         let orbit_c = orbit_addrs.clone();
-        handles.push((
-            node.clone(),
-            tokio::spawn(async move {
-                record_release_marker_on_node(&app_c, job_id, &node_c, role_c, &ver_c, &orbit_c)
-                    .await
-            }),
-        ));
-    }
+        let cancel_c = cancel_rx.clone();
+        async move {
+            record_release_marker_on_node(
+                &app_c, job_id, &node_c, role_c, &ver_c, &orbit_c, cancel_c,
+            )
+            .await
+        }
+    })
+    .await;
     let mut failures = Vec::new();
-    for (node, h) in handles {
-        match h.await {
+    for ((node, _, _), joined) in outcomes {
+        match joined {
             Ok(Ok(())) => {}
             Ok(Err(err)) => failures.push((node, err)),
             Err(join_err) => {
-                failures.push((node, format!("marker task failed: {join_err}")));
+                failures.push((
+                    node,
+                    format!("marker task panicked or cancelled: {join_err}"),
+                ));
             }
         }
     }
@@ -709,17 +910,10 @@ where
         + Send
         + 'static,
 {
-    let mut handles = Vec::with_capacity(all_nodes.len());
-    for (node, role) in all_nodes {
-        let node_c = node.clone();
-        let role_c = *role;
-        let fut = probe(node_c.clone(), role_c);
-        handles.push((node_c, role_c, tokio::spawn(fut)));
-    }
-
-    let mut out = Vec::with_capacity(all_nodes.len());
-    for (node, role, handle) in handles {
-        match handle.await {
+    let joined = fan_out_items(all_nodes, |(node, role)| probe(node.clone(), *role)).await;
+    let mut out = Vec::with_capacity(joined.len());
+    for ((node, role), res) in joined {
+        match res {
             Ok((parity, error)) => out.push(NodeVerifyOutcome {
                 node,
                 role,
@@ -735,7 +929,10 @@ where
                     node,
                     role,
                     parity,
-                    error: Some((None, format!("verify task failed: {join_err}"))),
+                    error: Some((
+                        None,
+                        format!("verify task panicked or cancelled: {join_err}"),
+                    )),
                 });
             }
         }
@@ -743,17 +940,25 @@ where
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleaseNodeScope {
+    Start,
+    Verify,
+}
+
 /// Resolve target nodes for `release` channel operations.
 ///
-/// When `OrbitWire` is available and `[maintenance].nodes` is empty, derives the cluster nodes
-/// directly from `orbit.toml` instead of relying on a cold `Store` or injecting `local_short`.
-/// In `start_update` (`reject_subset = true`), rejects a `[maintenance].nodes` configuration that
-/// omits any node present in `orbit.toml` because `flare orbit update` upgrades the entire cluster.
+/// When `OrbitWire` is available:
+/// - For [`ReleaseNodeScope::Verify`], always inspects the full `orbit.toml` cluster node list
+///   even if `[maintenance].nodes` restricts OS maintenance to a subset.
+/// - For [`ReleaseNodeScope::Start`], derives nodes from `orbit.toml` when `[maintenance].nodes`
+///   is empty, and rejects any `[maintenance].nodes` subset that omits an Orbit cluster node
+///   because `flare orbit update` upgrades the entire cluster.
 fn resolve_release_target_nodes(
     app: &App,
     requested: &[String],
     local_short: &str,
-    reject_subset: bool,
+    scope: ReleaseNodeScope,
 ) -> Result<(Vec<String>, Option<String>), MaintError> {
     if requested.is_empty()
         && let Some(wire) = app.flare.wire.as_ref().filter(|w| w.is_available())
@@ -768,31 +973,48 @@ fn resolve_release_target_nodes(
                 "no cluster nodes configured in orbit.toml".into(),
             ));
         }
-        if app.config.maintenance.nodes.is_empty() {
+        if scope == ReleaseNodeScope::Verify || app.config.maintenance.nodes.is_empty() {
             let (peers, controller) = plan_node_order(&orbit_nodes, local_short);
             if peers.is_empty() && controller.is_none() {
                 return Err(MaintError::BadRequest("no cluster nodes selected".into()));
             }
             return Ok((peers, controller));
         }
-        if reject_subset {
-            let missing: Vec<&str> = orbit_nodes
-                .iter()
-                .filter(|on| {
-                    !app.config
-                        .maintenance
-                        .nodes
-                        .iter()
-                        .any(|mn| crate::sys::same_spark_node(on, mn))
-                })
-                .map(String::as_str)
-                .collect();
-            if !missing.is_empty() {
-                return Err(MaintError::BadRequest(format!(
-                    "release channel updates the entire Orbit cluster via `flare orbit update`, but [maintenance].nodes omits cluster node(s) {}; clear [maintenance].nodes or list all Orbit cluster nodes",
-                    missing.join(", ")
-                )));
+        let missing: Vec<&str> = orbit_nodes
+            .iter()
+            .filter(|on| {
+                !app.config
+                    .maintenance
+                    .nodes
+                    .iter()
+                    .any(|mn| crate::sys::same_spark_node(on, mn))
+            })
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(MaintError::BadRequest(format!(
+                "release channel updates the entire Orbit cluster via `flare orbit update`, but [maintenance].nodes omits cluster node(s) {}; clear [maintenance].nodes or list all Orbit cluster nodes",
+                missing.join(", ")
+            )));
+        }
+    }
+    if requested.is_empty() && scope == ReleaseNodeScope::Verify {
+        let store_nodes = app.store.node_names();
+        if !app.config.maintenance.nodes.is_empty() && !store_nodes.is_empty() {
+            let mut combined = app.config.maintenance.nodes.clone();
+            for sn in store_nodes {
+                if !combined
+                    .iter()
+                    .any(|existing| crate::sys::same_spark_node(existing, &sn))
+                {
+                    combined.push(sn);
+                }
             }
+            let (peers, controller) = plan_node_order(&combined, local_short);
+            if peers.is_empty() && controller.is_none() {
+                return Err(MaintError::BadRequest("no cluster nodes selected".into()));
+            }
+            return Ok((peers, controller));
         }
     }
     resolve_target_nodes(app, requested, local_short)
@@ -1015,29 +1237,24 @@ async fn probe_node_flare_version_fallback(
 
 /// Return `true` only when `chaldea-flare-update verify` failed because the helper script is
 /// absent or does not support the `verify` subcommand (binary-only peer install). Transport
-/// failures (e.g. SSH exit 255), timeouts, and helper runtime errors return `false` so callers
-/// surface the root error instead of burning another full `VERIFY_TIMEOUT` in fallback probing.
-pub(super) fn should_fallback_from_verify_helper(code: Option<i32>, msg: &str) -> bool {
+/// failures (e.g. SSH exit 255), timeouts, signal terminations, missing `ssh`, and helper
+/// runtime/validation errors return `false` so callers surface the root error instead of burning
+/// another full `VERIFY_TIMEOUT` in fallback probing.
+pub(super) fn should_fallback_from_verify_helper(
+    code: Option<i32>,
+    msg: &str,
+    local_spawn_not_found: bool,
+) -> bool {
     if code == Some(255) {
         return false;
     }
-    if code == Some(127) {
+    if code == Some(64) || code == Some(127) {
         return true;
     }
-    let lower = msg.to_ascii_lowercase();
-    if lower.starts_with("timed out") || lower == "cancelled" {
-        return false;
+    if code.is_none() {
+        return local_spawn_not_found;
     }
-    if code.is_none()
-        && (lower.contains("no such file or directory")
-            || lower.contains("command not found")
-            || lower.contains("not found"))
-    {
-        return true;
-    }
-    if code == Some(2)
-        && (lower.contains("usage:") || lower.contains("unknown") || lower.contains("unrecognized"))
-    {
+    if code == Some(2) && msg.to_ascii_lowercase().contains("usage:") {
         return true;
     }
     false
@@ -1075,40 +1292,88 @@ fn evaluate_release_parity_result(
     (ok, mismatches)
 }
 
+fn wire_probe_is_ready(
+    all_nodes: &[(String, MaintRole)],
+    map: &BTreeMap<String, Result<crate::orbit::OrbitHello, String>>,
+    expected_norm: Option<&str>,
+) -> bool {
+    let mut observed: Option<String> = None;
+    for (node, _) in all_nodes {
+        let Some(Ok(hello)) = find_node_entry(map, node) else {
+            return false;
+        };
+        let Some(ver) = hello
+            .cli_version
+            .as_deref()
+            .and_then(parity::normalize_release_version)
+        else {
+            return false;
+        };
+        if let Some(exp) = expected_norm {
+            if !ver.eq_ignore_ascii_case(exp) {
+                return false;
+            }
+        } else if let Some(ref first) = observed {
+            if !ver.eq_ignore_ascii_case(first) {
+                return false;
+            }
+        } else {
+            observed = Some(ver);
+        }
+    }
+    !all_nodes.is_empty()
+}
+
 /// Collect `FlareNodeParity` across `all_nodes` in `release` mode.
 /// Prefers a fresh Orbit wire `HELLO` probe (zero SSH or `chaldea-flare-update` helper required),
 /// falling back to `chaldea-flare-update verify` or `flare --version` only when `OrbitWire` is inactive.
+///
+/// When `retry_policy` is `Some(policy)` (post-restart verification), retries across both wire
+/// and non-wire paths using bounded exponential backoff up to `policy.deadline`, aborting
+/// promptly if `cancel_rx` fires.
 ///
 /// When `wire.probe_all_hellos()` fails at the probe level on every attempt (e.g. unreadable
 /// controller key or malformed `orbit.toml`), preserves existing cached `NodeAgentInfo` in
 /// `app.store` and sets `fleet_probe_error = Some(...)` instead of misreporting every peer as
 /// unreachable.
+#[allow(clippy::too_many_arguments)]
 async fn collect_release_parity(
     app: &Arc<App>,
     job_id: Option<u64>,
     all_nodes: &[(String, MaintRole)],
     orbit_addrs: &HashMap<String, String>,
-    retry_for_restart: bool,
+    retry_policy: Option<types::RestartRetryPolicy>,
     expected_norm: Option<&str>,
+    mut cancel_rx: Option<watch::Receiver<Option<String>>>,
 ) -> ReleaseParityResult {
     if let Some(wire) = app.flare.wire.as_ref().filter(|w| w.is_available()) {
-        let attempts = if retry_for_restart { 5 } else { 1 };
+        let deadline = retry_policy.map(|p| Instant::now() + p.deadline);
+        let mut backoff = retry_policy.map(|p| p.initial_backoff).unwrap_or_default();
+        let max_backoff = retry_policy.map(|p| p.max_backoff).unwrap_or_default();
         let mut last_probe: Option<BTreeMap<String, Result<crate::orbit::OrbitHello, String>>> =
             None;
         let mut last_err: Option<String> = None;
-        for attempt in 0..attempts {
-            match wire.probe_all_hellos().await {
+
+        loop {
+            if is_cancelled(cancel_rx.as_ref()) {
+                break;
+            }
+            let probe_res = match cancel_rx.as_mut() {
+                Some(rx) => {
+                    tokio::select! {
+                        res = wire.probe_all_hellos() => Some(res),
+                        _ = wait_for_cancel(rx) => None,
+                    }
+                }
+                None => Some(wire.probe_all_hellos().await),
+            };
+            let Some(probe_res) = probe_res else {
+                break;
+            };
+            match probe_res {
                 Ok(map) => {
-                    let all_ready = all_nodes.iter().all(|(n, _)| {
-                        matches!(find_node_entry(&map, n), Some(Ok(hello)) if !retry_for_restart
-                        || expected_norm.is_none_or(|exp| {
-                            hello
-                                .cli_version
-                                .as_deref()
-                                .and_then(parity::normalize_release_version)
-                                .is_some_and(|v| v.eq_ignore_ascii_case(exp))
-                        }))
-                    });
+                    let all_ready = retry_policy.is_none()
+                        || wire_probe_is_ready(all_nodes, &map, expected_norm);
                     last_probe = Some(map);
                     last_err = None;
                     if all_ready {
@@ -1119,9 +1384,18 @@ async fn collect_release_parity(
                     last_err = Some(err.to_string());
                 }
             }
-            if attempt + 1 < attempts {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(dl) = deadline else {
+                break;
+            };
+            let now = Instant::now();
+            if now >= dl {
+                break;
             }
+            let wait = backoff.min(dl.saturating_duration_since(now));
+            if sleep_or_cancel(wait, cancel_rx.as_mut()).await {
+                break;
+            }
+            backoff = backoff.saturating_mul(2).min(max_backoff);
         }
 
         let Some(probed) = last_probe else {
@@ -1208,85 +1482,147 @@ async fn collect_release_parity(
         build_selene: false,
     };
 
-    let outcomes = verify_fanout(all_nodes, |node_c, role_c| {
-        let app_c = app.clone();
-        let args = verify_phase_args(&verify_spec, role_c);
-        let orbit_c = orbit_addrs.clone();
-        async move {
-            if use_helper {
-                match run_node_phase(
-                    app_c.clone(),
-                    job_id,
-                    &node_c,
-                    role_c,
-                    &args,
-                    VERIFY_TIMEOUT,
-                    None,
-                    &orbit_c,
-                )
-                .await
-                {
-                    Ok(lines) => (parse_verify_output(&lines), None),
-                    Err((code, msg)) => {
-                        let err_detail = match code {
-                            Some(c) => format!("verify helper exited {c}: {msg}"),
-                            None => format!("verify helper failed: {msg}"),
-                        };
-                        tracing::warn!(
-                            node = %node_c,
-                            exit_code = ?code,
-                            error = %msg,
-                            "release verify helper failed"
-                        );
-                        if let Some(id) = job_id {
-                            app_c.flare_update.append_line(
-                                id,
-                                &node_c,
-                                "stderr",
-                                format!("[chaldea] warning: {err_detail}"),
+    let deadline = retry_policy.map(|p| Instant::now() + p.deadline);
+    let mut backoff = retry_policy.map(|p| p.initial_backoff).unwrap_or_default();
+    let max_backoff = retry_policy.map(|p| p.max_backoff).unwrap_or_default();
+
+    loop {
+        let outcomes = verify_fanout(all_nodes, |node_c, role_c| {
+            let app_c = app.clone();
+            let args = verify_phase_args(&verify_spec, role_c);
+            let orbit_c = orbit_addrs.clone();
+            let cancel_c = cancel_rx.clone();
+            async move {
+                if is_cancelled(cancel_c.as_ref()) {
+                    return (
+                        FlareNodeParity::default(),
+                        Some((None, "cancelled".to_owned())),
+                    );
+                }
+                if use_helper {
+                    match run_node_phase(
+                        app_c.clone(),
+                        job_id,
+                        &node_c,
+                        role_c,
+                        &args,
+                        VERIFY_TIMEOUT,
+                        cancel_c.clone(),
+                        &orbit_c,
+                    )
+                    .await
+                    {
+                        Ok(lines) => (parse_verify_output(&lines), None),
+                        Err(err) => {
+                            if is_cancelled(cancel_c.as_ref()) {
+                                return (
+                                    FlareNodeParity::default(),
+                                    Some((None, "cancelled".to_owned())),
+                                );
+                            }
+                            let err_detail = match err.code {
+                                Some(c) => format!("verify helper exited {c}: {}", err.message),
+                                None => format!("verify helper failed: {}", err.message),
+                            };
+                            tracing::warn!(
+                                node = %node_c,
+                                exit_code = ?err.code,
+                                error = %err.message,
+                                "release verify helper failed"
                             );
-                        }
-                        if should_fallback_from_verify_helper(code, &msg) {
-                            let parity = probe_node_flare_version_fallback(
-                                &app_c, &node_c, role_c, &orbit_c,
-                            )
-                            .await;
-                            (parity, None)
-                        } else {
-                            (
-                                FlareNodeParity {
-                                    agent_state: Some("probe_error".to_owned()),
-                                    ..FlareNodeParity::default()
-                                },
-                                Some((code, err_detail)),
-                            )
+                            if let Some(id) = job_id {
+                                app_c.flare_update.append_line(
+                                    id,
+                                    &node_c,
+                                    "stderr",
+                                    format!("[chaldea] warning: {err_detail}"),
+                                );
+                            }
+                            if should_fallback_from_verify_helper(
+                                err.code,
+                                &err.message,
+                                err.local_spawn_not_found,
+                            ) {
+                                let parity = match cancel_c {
+                                    Some(mut rx) => {
+                                        tokio::select! {
+                                            p = probe_node_flare_version_fallback(&app_c, &node_c, role_c, &orbit_c) => p,
+                                            _ = wait_for_cancel(&mut rx) => FlareNodeParity::default(),
+                                        }
+                                    }
+                                    None => {
+                                        probe_node_flare_version_fallback(
+                                            &app_c, &node_c, role_c, &orbit_c,
+                                        )
+                                        .await
+                                    }
+                                };
+                                (parity, None)
+                            } else {
+                                (
+                                    FlareNodeParity {
+                                        agent_state: Some("probe_error".to_owned()),
+                                        ..FlareNodeParity::default()
+                                    },
+                                    Some((err.code, err_detail)),
+                                )
+                            }
                         }
                     }
+                } else {
+                    let parity = match cancel_c {
+                        Some(mut rx) => {
+                            tokio::select! {
+                                p = probe_node_flare_version_fallback(&app_c, &node_c, role_c, &orbit_c) => p,
+                                _ = wait_for_cancel(&mut rx) => FlareNodeParity::default(),
+                            }
+                        }
+                        None => {
+                            probe_node_flare_version_fallback(&app_c, &node_c, role_c, &orbit_c)
+                                .await
+                        }
+                    };
+                    (parity, None)
                 }
-            } else {
-                let parity =
-                    probe_node_flare_version_fallback(&app_c, &node_c, role_c, &orbit_c).await;
-                (parity, None)
+            }
+        })
+        .await;
+
+        let mut inputs = Vec::with_capacity(outcomes.len());
+        let mut map = BTreeMap::new();
+        let mut node_probe_errors = BTreeMap::new();
+        for outcome in outcomes {
+            inputs.push((outcome.node.clone(), outcome.role, outcome.parity.clone()));
+            map.insert(outcome.node.clone(), outcome.parity);
+            if let Some((_, err)) = outcome.error {
+                node_probe_errors.insert(outcome.node, err);
             }
         }
-    })
-    .await;
+        let result = ReleaseParityResult {
+            inputs,
+            nodes: map,
+            fleet_probe_error: None,
+            node_probe_errors,
+        };
 
-    let mut inputs = Vec::with_capacity(outcomes.len());
-    let mut map = BTreeMap::new();
-    let mut node_probe_errors = BTreeMap::new();
-    for outcome in outcomes {
-        inputs.push((outcome.node.clone(), outcome.role, outcome.parity.clone()));
-        map.insert(outcome.node.clone(), outcome.parity);
-        if let Some((_, err)) = outcome.error {
-            node_probe_errors.insert(outcome.node, err);
+        if is_cancelled(cancel_rx.as_ref()) {
+            return result;
         }
-    }
-    ReleaseParityResult {
-        inputs,
-        nodes: map,
-        fleet_probe_error: None,
-        node_probe_errors,
+        let Some(dl) = deadline else {
+            return result;
+        };
+        if evaluate_release_parity_result(&result, expected_norm).0 {
+            return result;
+        }
+        let now = Instant::now();
+        if now >= dl {
+            return result;
+        }
+        let wait = backoff.min(dl.saturating_duration_since(now));
+        if sleep_or_cancel(wait, cancel_rx.as_mut()).await {
+            return result;
+        }
+        backoff = backoff.saturating_mul(2).min(max_backoff);
     }
 }
 
@@ -1322,11 +1658,7 @@ pub async fn start_update(
                 .into(),
         ));
     }
-    let effective_target_version = match req.target_version {
-        Some(v) if v.trim().is_empty() => None,
-        Some(v) => Some(v),
-        None => saved.target_version.clone(),
-    };
+    let effective_target_version = req.target_version.resolve(saved.target_version.as_deref());
     let effective_update_recipes = req.update_recipes.unwrap_or(saved.update_recipes);
     reject_overrides_when_disabled(
         effective_update_recipes,
@@ -1379,7 +1711,7 @@ pub async fn start_update(
 
     let local_short = hostname_short();
     let (peers, controller) = if valid.channel == FlareUpdateChannel::Release {
-        resolve_release_target_nodes(app, &req.nodes, &local_short, true)?
+        resolve_release_target_nodes(app, &req.nodes, &local_short, ReleaseNodeScope::Start)?
     } else {
         resolve_target_nodes(app, &req.nodes, &local_short)?
     };
@@ -1655,8 +1987,13 @@ async fn run_fleet_flare_release_update(
         }
     }
 
-    // Verify fleet release parity across all Sparks (retrying briefly while agents restart),
-    // then refresh cached flare version, tool cache, and Orbit listings once peers settle.
+    if cancel_rx.borrow().is_some() {
+        finish_cancelled(&app, job_id).await;
+        return;
+    }
+
+    // Verify fleet release parity across all Sparks (retrying with bounded backoff while agents
+    // restart), then refresh cached flare version, tool cache, and Orbit listings once peers settle.
     app.flare_update.update_job(job_id, |j| {
         j.state = FlareUpdateState::Verifying;
         for ns in j.nodes.values_mut() {
@@ -1674,10 +2011,16 @@ async fn run_fleet_flare_release_update(
         Some(job_id),
         &all_nodes,
         &orbit_addrs,
-        true,
+        Some(app.flare_update.restart_retry_policy()),
         expected_norm.as_deref(),
+        Some(cancel_rx.clone()),
     )
     .await;
+
+    if cancel_rx.borrow().is_some() {
+        finish_cancelled(&app, job_id).await;
+        return;
+    }
 
     let (parity_ok, mismatches) =
         evaluate_release_parity_result(&parity_res, target.target_version.as_deref());
@@ -1724,9 +2067,18 @@ async fn run_fleet_flare_release_update(
 
     let mut marker_warnings = Vec::new();
     if !verified_for_markers.is_empty() {
-        let marker_failures =
-            record_release_markers_across_nodes(&app, job_id, &verified_for_markers, &orbit_addrs)
-                .await;
+        let marker_failures = record_release_markers_across_nodes(
+            &app,
+            job_id,
+            &verified_for_markers,
+            &orbit_addrs,
+            Some(cancel_rx.clone()),
+        )
+        .await;
+        if cancel_rx.borrow().is_some() {
+            finish_cancelled(&app, job_id).await;
+            return;
+        }
         for (node, err) in marker_failures {
             tracing::warn!(
                 job_id,
@@ -1747,6 +2099,11 @@ async fn run_fleet_flare_release_update(
     app.invalidate_flare_version().await;
     app.tool_cache.invalidate("flare").await;
     app.invalidate().await;
+
+    if cancel_rx.borrow().is_some() {
+        finish_cancelled(&app, job_id).await;
+        return;
+    }
 
     finalize_verified_job(
         &app,
@@ -1858,17 +2215,14 @@ async fn run_fleet_flare_update(
         all_nodes.push((ctrl.clone(), MaintRole::Controller));
     }
 
-    let mut build_handles = Vec::with_capacity(all_nodes.len());
-    for (node, role) in &all_nodes {
+    let build_outcomes = fan_out_node_phases(&all_nodes, |node_c, role_c| {
         let app_c = app.clone();
-        let node_c = node.clone();
-        let role_c = *role;
         let args = build_phase_args(&target, role_c);
         let cancel_c = cancel_rx.clone();
         let orbit_c = orbit_addrs.clone();
-        build_handles.push(tokio::spawn(async move {
-            let res = run_node_phase(
-                app_c.clone(),
+        async move {
+            run_node_phase(
+                app_c,
                 Some(job_id),
                 &node_c,
                 role_c,
@@ -1877,34 +2231,32 @@ async fn run_fleet_flare_update(
                 Some(cancel_c),
                 &orbit_c,
             )
-            .await;
-            (node_c, res)
-        }));
-    }
+            .await
+        }
+    })
+    .await;
 
     let mut build_failed = Vec::new();
-    for handle in build_handles {
-        if let Ok((node, res)) = handle.await {
-            match res {
-                Ok(_) => {
-                    app.flare_update.update_job(job_id, |j| {
-                        if let Some(ns) = j.nodes.get_mut(&node) {
-                            ns.status = FlareNodeStatus::Built;
-                            ns.exit_code = Some(0);
-                        }
-                    });
-                }
-                Err((code, msg)) => {
-                    build_failed.push(format!("{node}: {msg}"));
-                    app.flare_update.update_job(job_id, |j| {
-                        j.any_failed = true;
-                        if let Some(ns) = j.nodes.get_mut(&node) {
-                            ns.status = FlareNodeStatus::Failed;
-                            ns.exit_code = code;
-                            ns.error = Some(msg);
-                        }
-                    });
-                }
+    for (node, _role, res) in build_outcomes {
+        match res {
+            Ok(_) => {
+                app.flare_update.update_job(job_id, |j| {
+                    if let Some(ns) = j.nodes.get_mut(&node) {
+                        ns.status = FlareNodeStatus::Built;
+                        ns.exit_code = Some(0);
+                    }
+                });
+            }
+            Err(err) => {
+                build_failed.push(format!("{node}: {}", err.message));
+                app.flare_update.update_job(job_id, |j| {
+                    j.any_failed = true;
+                    if let Some(ns) = j.nodes.get_mut(&node) {
+                        ns.status = FlareNodeStatus::Failed;
+                        ns.exit_code = err.code;
+                        ns.error = Some(err.message);
+                    }
+                });
             }
         }
     }
@@ -1944,50 +2296,48 @@ async fn run_fleet_flare_update(
                 }
             }
         });
-        let mut handles = Vec::with_capacity(peers.len());
-        for peer in &peers {
+        let peer_nodes: Vec<(String, MaintRole)> =
+            peers.iter().map(|p| (p.clone(), MaintRole::Peer)).collect();
+        let peer_outcomes = fan_out_node_phases(&peer_nodes, |node_c, role_c| {
             let app_c = app.clone();
-            let node_c = peer.clone();
             let args_c = peer_install_args.clone();
             let cancel_c = cancel_rx.clone();
             let orbit_c = orbit_addrs.clone();
-            handles.push(tokio::spawn(async move {
-                let res = run_node_phase(
+            async move {
+                run_node_phase(
                     app_c,
                     Some(job_id),
                     &node_c,
-                    MaintRole::Peer,
+                    role_c,
                     &args_c,
                     INSTALL_TIMEOUT,
                     Some(cancel_c),
                     &orbit_c,
                 )
-                .await;
-                (node_c, res)
-            }));
-        }
-        for h in handles {
-            if let Ok((node, res)) = h.await {
-                match res {
-                    Ok(_) => {
-                        app.flare_update.update_job(job_id, |j| {
-                            if let Some(ns) = j.nodes.get_mut(&node) {
-                                ns.status = FlareNodeStatus::Installed;
-                                ns.exit_code = Some(0);
-                            }
-                        });
-                    }
-                    Err((code, msg)) => {
-                        install_failed.push(format!("{node}: {msg}"));
-                        app.flare_update.update_job(job_id, |j| {
-                            j.any_failed = true;
-                            if let Some(ns) = j.nodes.get_mut(&node) {
-                                ns.status = FlareNodeStatus::Failed;
-                                ns.exit_code = code;
-                                ns.error = Some(msg);
-                            }
-                        });
-                    }
+                .await
+            }
+        })
+        .await;
+        for (node, _role, res) in peer_outcomes {
+            match res {
+                Ok(_) => {
+                    app.flare_update.update_job(job_id, |j| {
+                        if let Some(ns) = j.nodes.get_mut(&node) {
+                            ns.status = FlareNodeStatus::Installed;
+                            ns.exit_code = Some(0);
+                        }
+                    });
+                }
+                Err(err) => {
+                    install_failed.push(format!("{node}: {}", err.message));
+                    app.flare_update.update_job(job_id, |j| {
+                        j.any_failed = true;
+                        if let Some(ns) = j.nodes.get_mut(&node) {
+                            ns.status = FlareNodeStatus::Failed;
+                            ns.exit_code = err.code;
+                            ns.error = Some(err.message);
+                        }
+                    });
                 }
             }
         }
@@ -2024,14 +2374,14 @@ async fn run_fleet_flare_update(
                     }
                 });
             }
-            Err((code, msg)) => {
-                install_failed.push(format!("{ctrl}: {msg}"));
+            Err(err) => {
+                install_failed.push(format!("{ctrl}: {}", err.message));
                 app.flare_update.update_job(job_id, |j| {
                     j.any_failed = true;
                     if let Some(ns) = j.nodes.get_mut(ctrl) {
                         ns.status = FlareNodeStatus::Failed;
-                        ns.exit_code = code;
-                        ns.error = Some(msg);
+                        ns.exit_code = err.code;
+                        ns.error = Some(err.message);
                     }
                 });
             }
@@ -2042,6 +2392,11 @@ async fn run_fleet_flare_update(
     app.invalidate_flare_version().await;
     app.tool_cache.invalidate("flare").await;
     app.invalidate().await;
+
+    if cancel_rx.borrow().is_some() {
+        finish_cancelled(&app, job_id).await;
+        return;
+    }
 
     // Stage 3: Verify fleet parity across all Sparks even if an install step warned/failed
     // so the operator sees exact installed SHAs and agent states on every Spark.
@@ -2059,6 +2414,7 @@ async fn run_fleet_flare_update(
         let app_c = app.clone();
         let args = verify_phase_args(&verify_spec, role_c);
         let orbit_c = orbit_addrs.clone();
+        let cancel_c = cancel_rx.clone();
         async move {
             match run_node_phase(
                 app_c,
@@ -2067,17 +2423,22 @@ async fn run_fleet_flare_update(
                 role_c,
                 &args,
                 VERIFY_TIMEOUT,
-                None,
+                Some(cancel_c),
                 &orbit_c,
             )
             .await
             {
                 Ok(lines) => (parse_verify_output(&lines), None),
-                Err(err) => (FlareNodeParity::default(), Some(err)),
+                Err(err) => (FlareNodeParity::default(), Some((err.code, err.message))),
             }
         }
     })
     .await;
+
+    if cancel_rx.borrow().is_some() {
+        finish_cancelled(&app, job_id).await;
+        return;
+    }
 
     let mut parity_inputs = Vec::with_capacity(outcomes.len());
     let mut parity_map = BTreeMap::new();
@@ -2157,7 +2518,10 @@ async fn finish_cancelled(app: &App, job_id: u64) {
         for ns in j.nodes.values_mut() {
             if matches!(
                 ns.status,
-                FlareNodeStatus::Pending | FlareNodeStatus::Building | FlareNodeStatus::Installing
+                FlareNodeStatus::Pending
+                    | FlareNodeStatus::Building
+                    | FlareNodeStatus::Installing
+                    | FlareNodeStatus::Verifying
             ) {
                 ns.status = FlareNodeStatus::Skipped;
             }
@@ -2238,17 +2602,29 @@ pub async fn verify_fleet_parity(
     let settings = app.flare_update.settings();
     let effective_channel = req.channel.unwrap_or(settings.channel);
     if effective_channel == FlareUpdateChannel::Release {
+        if !req.nodes.is_empty() {
+            return Err(MaintError::BadRequest(
+                "release channel verifies the entire Orbit cluster; omit `nodes` (or pass an empty list) instead of selecting a subset"
+                    .into(),
+            ));
+        }
+        let effective_target_version = match req
+            .target_version
+            .resolve(settings.target_version.as_deref())
+        {
+            Some(v) => Some(validate_target_version(&v).map_err(MaintError::BadRequest)?),
+            None => None,
+        };
         let local_short = hostname_short();
         let (peers, controller) =
-            resolve_release_target_nodes(app, &req.nodes, &local_short, false)?;
+            resolve_release_target_nodes(app, &req.nodes, &local_short, ReleaseNodeScope::Verify)?;
         let orbit_addrs = load_orbit_addresses(app.config.effective_orbit_config());
         let mut all_nodes: Vec<(String, MaintRole)> =
             peers.into_iter().map(|n| (n, MaintRole::Peer)).collect();
         if let Some(ctrl) = controller {
             all_nodes.push((ctrl, MaintRole::Controller));
         }
-        let expected_norm = settings
-            .target_version
+        let expected_norm = effective_target_version
             .as_deref()
             .and_then(parity::normalize_release_version);
         let parity_res = collect_release_parity(
@@ -2256,12 +2632,13 @@ pub async fn verify_fleet_parity(
             None,
             &all_nodes,
             &orbit_addrs,
-            false,
+            None,
             expected_norm.as_deref(),
+            None,
         )
         .await;
         let (parity_ok, mismatches) =
-            evaluate_release_parity_result(&parity_res, settings.target_version.as_deref());
+            evaluate_release_parity_result(&parity_res, effective_target_version.as_deref());
         let report = record_parity_report(
             app,
             ParityReport {
@@ -2416,7 +2793,7 @@ pub async fn verify_fleet_parity(
             .await
             {
                 Ok(lines) => (parse_verify_output(&lines), None),
-                Err(err) => (FlareNodeParity::default(), Some(err)),
+                Err(err) => (FlareNodeParity::default(), Some((err.code, err.message))),
             }
         }
     })

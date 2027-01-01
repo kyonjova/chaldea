@@ -522,39 +522,104 @@ async fn api_key_scopes_and_expiry_enforce_least_privilege() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn every_registered_route_has_explicit_scope_classification() {
-    assert_eq!(
-        PROTECTED_ROUTES.len(),
-        106,
-        "expected 106 protected (method, path) pairs in api::PROTECTED_ROUTES, got {}",
-        PROTECTED_ROUTES.len()
+#[tokio::test]
+async fn every_registered_route_has_explicit_scope_classification() {
+    assert!(
+        !REGISTERED_ROUTES.is_empty(),
+        "REGISTERED_ROUTES must not be empty"
     );
+
+    let ta = TestApp::builder("route-scope-inventory")
+        .recorded_metrics()
+        .flare(Flare::cli(PathBuf::from("flare"), None, vec![]))
+        .flare_version("0.8.0")
+        .build();
+    let router = ta.router.clone();
+
     let mut seen = std::collections::HashSet::new();
-    let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
-    for &(method, path, expected_scope) in PROTECTED_ROUTES {
+    let mut public_routes = std::collections::BTreeSet::new();
+    let mut protected_count = 0usize;
+
+    for &(method, path, expected_scope) in REGISTERED_ROUTES {
         assert!(
             seen.insert((method.clone(), path)),
-            "duplicate protected route entry: {method} {path}"
+            "duplicate registered route entry: {method} {path}"
         );
-        let scope = required_scope_explicit(method, path).unwrap_or_else(|| {
-            panic!("route {method} {path} is missing from required_scope_explicit")
-        });
-        assert_eq!(scope, expected_scope, "scope mismatch for {method} {path}");
+        assert_eq!(
+            route_scope_explicit(method, path),
+            Some(expected_scope),
+            "route_scope_explicit mismatch for {method} {path}"
+        );
         if *method == Method::GET {
             assert_eq!(
-                required_scope_explicit(&Method::HEAD, path),
+                route_scope_explicit(&Method::HEAD, path),
                 Some(expected_scope),
                 "HEAD scope mismatch for {path}"
             );
         }
-        match scope {
-            KeyScope::Read => read_n += 1,
-            KeyScope::Control => ctrl_n += 1,
-            KeyScope::Admin => admin_n += 1,
+
+        // Substitute path templates (`{name}`, `{id}`) with concrete values to exercise live routing.
+        let concrete_uri = path
+            .replace("{name}", "test-group")
+            .replace("{id}", "test-id");
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(method.clone())
+                    .uri(&concrete_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        match expected_scope {
+            RouteScope::Public => {
+                public_routes.insert((method.as_str(), path));
+                assert_eq!(
+                    required_scope_explicit(method, path),
+                    None,
+                    "public route {method} {path} must not have a KeyScope"
+                );
+                assert_ne!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "public route {method} {path} must allow unauthenticated requests"
+                );
+                assert_ne!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND,
+                    "public route {method} {path} must be mounted on api::router()"
+                );
+            }
+            RouteScope::Required(key_scope) => {
+                protected_count += 1;
+                assert_eq!(
+                    required_scope_explicit(method, path),
+                    Some(key_scope),
+                    "protected scope mismatch for {method} {path}"
+                );
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "protected route {method} {path} ({concrete_uri}) must reject unauthenticated calls with 401"
+                );
+            }
         }
     }
-    assert_eq!((read_n, ctrl_n, admin_n), (48, 25, 33));
+
+    let expected_public =
+        std::collections::BTreeSet::from([("GET", "/api/health"), ("GET", "/api/ready")]);
+    assert_eq!(
+        public_routes, expected_public,
+        "public route allowlist must stay strictly {{/api/health, /api/ready}}"
+    );
+    assert!(
+        protected_count > 0,
+        "expected protected routes in REGISTERED_ROUTES"
+    );
+
     // Unclassified routes and mismatched methods fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),
@@ -572,6 +637,7 @@ fn every_registered_route_has_explicit_scope_classification() {
         required_scope(&Method::HEAD, "/api/groups/build-command"),
         KeyScope::Admin
     );
+    let _ = std::fs::remove_dir_all(&ta.dir);
 }
 
 #[tokio::test]

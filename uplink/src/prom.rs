@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -695,6 +696,52 @@ pub fn format_host_header(host: &str, port: u16) -> String {
 
 const MAX_PROM_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Classified failure reason for rank-0 `/v1/models` and `/metrics` scrapes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScrapeError {
+    InvalidUrl,
+    Dns,
+    Timeout,
+    ConnectOrTls,
+    HttpStatus(u16),
+    BodyTooLarge,
+    NonPrometheus,
+}
+
+impl ScrapeError {
+    pub fn reason(&self) -> String {
+        match self {
+            Self::InvalidUrl => "invalid_url".to_owned(),
+            Self::Dns => "dns".to_owned(),
+            Self::Timeout => "timeout".to_owned(),
+            Self::ConnectOrTls => "connect_or_tls".to_owned(),
+            Self::HttpStatus(code) => format!("http_status({code})"),
+            Self::BodyTooLarge => "body_too_large".to_owned(),
+            Self::NonPrometheus => "non_prometheus".to_owned(),
+        }
+    }
+}
+
+fn classify_reqwest_error(err: &reqwest::Error) -> ScrapeError {
+    if err.is_timeout() {
+        return ScrapeError::Timeout;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let lower = e.to_string().to_ascii_lowercase();
+        if lower.contains("dns error")
+            || lower.contains("failed to lookup address")
+            || lower.contains("name or service not known")
+            || lower.contains("nodename nor servname")
+            || lower.contains("no such host")
+        {
+            return ScrapeError::Dns;
+        }
+        cur = e.source();
+    }
+    ScrapeError::ConnectOrTls
+}
+
 async fn http_get_with_client(
     client: &reqwest::Client,
     scheme: &str,
@@ -702,27 +749,33 @@ async fn http_get_with_client(
     port: u16,
     path: &str,
     timeout: Duration,
-) -> Option<String> {
+) -> Result<String, ScrapeError> {
     let host_hdr = format_host_header(host, port);
     let url = format!("{scheme}://{host_hdr}{path}");
-    tokio::time::timeout(timeout, async {
+    match tokio::time::timeout(timeout, async {
         let resp = client
             .get(&url)
             .timeout(timeout)
             .header(reqwest::header::ACCEPT, "*/*")
             .send()
             .await
-            .ok()?;
+            .map_err(|e| classify_reqwest_error(&e))?;
         if resp.status() != reqwest::StatusCode::OK {
-            return None;
+            return Err(ScrapeError::HttpStatus(resp.status().as_u16()));
         }
-        crate::http::read_bounded_text(resp, &url, MAX_PROM_RESPONSE_BYTES, false)
+        let (bytes, truncated) = crate::http::read_bounded_bytes(resp, MAX_PROM_RESPONSE_BYTES)
             .await
-            .ok()
+            .map_err(|e| classify_reqwest_error(&e))?;
+        if truncated {
+            return Err(ScrapeError::BodyTooLarge);
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     })
     .await
-    .ok()
-    .flatten()
+    {
+        Ok(res) => res,
+        Err(_) => Err(ScrapeError::Timeout),
+    }
 }
 
 fn parse_string_list(val: Option<&Value>) -> Vec<String> {
@@ -840,16 +893,19 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
             max: u32::try_from(s.get("max")?.as_u64()?).ok()?,
         })
     });
-    let embedding_dim = flare
-        .and_then(|f| f.get("embedding_dim"))
-        .or_else(|| item.get("embedding_dim"))
-        .and_then(Value::as_u64)
-        .filter(|&d| d > 0);
-    let score_dim = flare
-        .and_then(|f| f.get("score_dim"))
-        .or_else(|| item.get("score_dim"))
-        .and_then(Value::as_u64)
-        .filter(|&d| d > 0);
+    let positive_u64 = |obj: Option<&Value>, key: &str| {
+        obj.and_then(|o| o.get(key))
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+    };
+    let embedding_dim =
+        positive_u64(flare, "embedding_dim").or_else(|| positive_u64(Some(item), "embedding_dim"));
+    let score_dim =
+        positive_u64(flare, "score_dim").or_else(|| positive_u64(Some(item), "score_dim"));
+    let max_concurrency = positive_u64(flare, "max_concurrency")
+        .or_else(|| positive_u64(Some(item), "max_concurrency"));
+    let prefill_chunk_size = positive_u64(flare, "prefill_chunk_size")
+        .or_else(|| positive_u64(Some(item), "prefill_chunk_size"));
     ModelMetadata {
         id: item
             .get("id")
@@ -857,14 +913,8 @@ pub fn parse_models_json(body: &str) -> ModelMetadata {
             .unwrap_or_default()
             .to_owned(),
         max_model_len: item.get("max_model_len").and_then(Value::as_u64),
-        max_concurrency: flare
-            .and_then(|f| f.get("max_concurrency"))
-            .or_else(|| item.get("max_concurrency"))
-            .and_then(Value::as_u64),
-        prefill_chunk_size: flare
-            .and_then(|f| f.get("prefill_chunk_size"))
-            .or_else(|| item.get("prefill_chunk_size"))
-            .and_then(Value::as_u64),
+        max_concurrency,
+        prefill_chunk_size,
         modality,
         input_modalities,
         output_modalities,
@@ -1226,12 +1276,14 @@ pub struct Scraper {
     prev_at: Option<Instant>,
     prev_scalars: HashMap<String, f64>,
     prev_labeled: LabeledSeries,
-    /// Cached TLS-verifying client with `.resolve(raw_host, mapped_addr)` so HTTPS scrapes through
-    /// `orbit_addrs` preserve the original hostname for SNI and X.509 verification without
-    /// rebuilding a client on every 1 Hz poll.
-    resolved_https_client: Option<(String, std::net::SocketAddr, reqwest::Client)>,
+    /// Cached TLS-verifying client with `.resolve_to_addrs(raw_host, &addrs)` so HTTPS scrapes
+    /// through `orbit_addrs` preserve the original hostname for SNI and X.509 verification and
+    /// fail over across all resolved addresses without rebuilding a client on every 1 Hz poll.
+    resolved_https_client: Option<(String, Vec<std::net::SocketAddr>, reqwest::Client)>,
     #[cfg(test)]
     test_ca_der: Option<Vec<u8>>,
+    #[cfg(test)]
+    test_resolved_addrs: Option<Vec<std::net::SocketAddr>>,
 }
 
 fn extract_engram(
@@ -1608,7 +1660,9 @@ impl Scraper {
             .prev_at
             .map(|at| now.saturating_duration_since(at).as_secs_f64());
         let detail = self.compute_detail_with_dt(url, model, prom_text, dt_secs);
-        self.prev_at = Some(now);
+        if detail.is_some() {
+            self.prev_at = Some(now);
+        }
         detail
     }
 
@@ -1903,53 +1957,86 @@ impl Scraper {
         raw_host: &str,
         port: u16,
         mapped: &str,
-    ) -> Option<reqwest::Client> {
-        let sock_addr = if let Ok(ip) = mapped.parse::<std::net::IpAddr>() {
-            std::net::SocketAddr::new(ip, port)
+    ) -> Result<reqwest::Client, ScrapeError> {
+        #[cfg(test)]
+        let sock_addrs = if let Some(ref override_addrs) = self.test_resolved_addrs {
+            override_addrs.clone()
+        } else if let Ok(ip) = mapped.parse::<std::net::IpAddr>() {
+            vec![std::net::SocketAddr::new(ip, port)]
         } else {
-            tokio::time::timeout(HTTP_TIMEOUT, tokio::net::lookup_host((mapped, port)))
+            let iter = tokio::time::timeout(HTTP_TIMEOUT, tokio::net::lookup_host((mapped, port)))
                 .await
-                .ok()?
-                .ok()?
-                .next()?
+                .map_err(|_| ScrapeError::Timeout)?
+                .map_err(|_| ScrapeError::Dns)?;
+            let mut addrs = Vec::new();
+            for addr in iter {
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
+            addrs
         };
-        if let Some((ref cached_host, cached_addr, ref client)) = self.resolved_https_client
+        #[cfg(not(test))]
+        let sock_addrs = if let Ok(ip) = mapped.parse::<std::net::IpAddr>() {
+            vec![std::net::SocketAddr::new(ip, port)]
+        } else {
+            let iter = tokio::time::timeout(HTTP_TIMEOUT, tokio::net::lookup_host((mapped, port)))
+                .await
+                .map_err(|_| ScrapeError::Timeout)?
+                .map_err(|_| ScrapeError::Dns)?;
+            let mut addrs = Vec::new();
+            for addr in iter {
+                if !addrs.contains(&addr) {
+                    addrs.push(addr);
+                }
+            }
+            addrs
+        };
+        if sock_addrs.is_empty() {
+            return Err(ScrapeError::Dns);
+        }
+        if let Some((ref cached_host, ref cached_addrs, ref client)) = self.resolved_https_client
             && cached_host == raw_host
-            && cached_addr == sock_addr
+            && cached_addrs == &sock_addrs
         {
-            return Some(client.clone());
+            return Ok(client.clone());
         }
         #[cfg(test)]
         let built = if let Some(ref ca_der) = self.test_ca_der {
-            crate::http::build_no_redirect_client_with_resolve_and_ca(raw_host, sock_addr, ca_der)
+            crate::http::build_no_redirect_client_with_resolve_addrs_and_ca(
+                raw_host,
+                &sock_addrs,
+                ca_der,
+            )
         } else {
-            crate::http::build_no_redirect_client_with_resolve(raw_host, sock_addr)
+            crate::http::build_no_redirect_client_with_resolve_addrs(raw_host, &sock_addrs)
         };
         #[cfg(not(test))]
-        let built = crate::http::build_no_redirect_client_with_resolve(raw_host, sock_addr);
+        let built = crate::http::build_no_redirect_client_with_resolve_addrs(raw_host, &sock_addrs);
 
-        let client = built.ok()?;
-        self.resolved_https_client = Some((raw_host.to_owned(), sock_addr, client.clone()));
-        Some(client)
+        let client = built.map_err(|_| ScrapeError::ConnectOrTls)?;
+        self.resolved_https_client = Some((raw_host.to_owned(), sock_addrs, client.clone()));
+        Ok(client)
     }
 
-    /// Poll `url` (optionally mapping cluster node hostnames via `orbit.toml` addresses).
+    /// Poll `url` (optionally mapping cluster node hostnames via `orbit.toml` addresses),
+    /// returning a classified [`ScrapeError`] on failure.
     ///
     /// For `https://` endpoints whose host maps through `orbit_addrs`, preserves `raw_host` in
-    /// the request URL and binds DNS resolution via `reqwest::ClientBuilder::resolve` so TLS SNI
-    /// and X.509 certificate hostname verification validate the configured node hostname rather
-    /// than the internal IP address.
-    pub async fn poll_url_with_addrs(
+    /// the request URL and binds DNS resolution via `reqwest::ClientBuilder::resolve_to_addrs` so
+    /// TLS SNI and X.509 certificate hostname verification validate the configured node hostname
+    /// across all resolved addresses.
+    pub async fn poll_url_with_addrs_classified(
         &mut self,
         url: &str,
         orbit_addrs: &HashMap<String, String>,
-    ) -> Option<FlareDetail> {
+    ) -> Result<FlareDetail, ScrapeError> {
         let scheme = if url.trim_start().starts_with("https://") {
             "https"
         } else {
             "http"
         };
-        let (raw_host, port) = parse_http_url(url)?;
+        let (raw_host, port) = parse_http_url(url).ok_or(ScrapeError::InvalidUrl)?;
         let mapped = if raw_host != "127.0.0.1" && raw_host != "localhost" {
             orbit_addrs.get(&raw_host).filter(|m| *m != &raw_host)
         } else {
@@ -1978,7 +2065,7 @@ impl Scraper {
             .last_models
             .is_none_or(|t| now.duration_since(t) >= MODELS_TTL)
         {
-            if let Some(body) = http_get_with_client(
+            if let Ok(body) = http_get_with_client(
                 client,
                 scheme,
                 &request_host,
@@ -2005,6 +2092,18 @@ impl Scraper {
         )
         .await?;
         self.compute_detail(url, self.model.clone(), &prom_text)
+            .ok_or(ScrapeError::NonPrometheus)
+    }
+
+    #[cfg(test)]
+    pub async fn poll_url_with_addrs(
+        &mut self,
+        url: &str,
+        orbit_addrs: &HashMap<String, String>,
+    ) -> Option<FlareDetail> {
+        self.poll_url_with_addrs_classified(url, orbit_addrs)
+            .await
+            .ok()
     }
 
     #[cfg(test)]
@@ -2013,16 +2112,40 @@ impl Scraper {
     }
 }
 
-async fn poll_serving_groups(
+#[derive(Default)]
+struct GroupSlotState {
+    scraper: Scraper,
+    last_warn: Option<Instant>,
+    last_error: Option<ScrapeError>,
+}
+
+/// Per-group non-overlapping poll slot. An atomic `in_flight` guard ensures a slow or blackholed
+/// group skips overlapping ticks without stalling sibling groups' 1 Hz cadence.
+#[derive(Default)]
+struct GroupPollSlot {
+    in_flight: AtomicBool,
+    state: tokio::sync::Mutex<GroupSlotState>,
+}
+
+struct InFlightResetGuard {
+    flag: Arc<GroupPollSlot>,
+}
+
+impl Drop for InFlightResetGuard {
+    fn drop(&mut self) {
+        self.flag.in_flight.store(false, Ordering::Release);
+    }
+}
+
+fn dispatch_serving_group_polls(
     serving: Vec<(String, String)>,
     override_url: Option<&str>,
     urls: &HashMap<String, String>,
     orbit_addrs: &HashMap<String, String>,
-    scrapers: &mut HashMap<String, Scraper>,
-    last_warn: &mut HashMap<String, Instant>,
-    store: &Store,
-) {
-    let mut jobs = Vec::new();
+    slots: &mut HashMap<String, Arc<GroupPollSlot>>,
+    store: &Arc<Store>,
+) -> Vec<(String, tokio::task::JoinHandle<()>)> {
+    let mut spawned = Vec::new();
     for (name, launch) in serving {
         let Some(url) = override_url
             .or_else(|| urls.get(&name).map(String::as_str))
@@ -2030,76 +2153,97 @@ async fn poll_serving_groups(
         else {
             continue;
         };
-        let mut scraper = scrapers.remove(&name).unwrap_or_default();
-        if scraper.launch != launch {
-            last_warn.remove(&name);
-        }
-        if scraper.launch != launch || scraper.url != url {
-            scraper.reset(&launch, &url);
-        }
-        jobs.push(async move {
-            let detail = scraper.poll_url_with_addrs(&url, orbit_addrs).await;
-            let ok = if let Some(detail) = detail {
-                store.set_group_detail(&name, &launch, detail);
-                true
-            } else {
-                false
-            };
-            (name, url, scraper, ok)
-        });
-    }
-
-    for (name, url, scraper, ok) in futures_util::future::join_all(jobs).await {
-        scrapers.insert(name.clone(), scraper);
-        if ok {
-            last_warn.remove(&name);
-        } else if last_warn
-            .get(&name)
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        let slot = slots
+            .entry(name.clone())
+            .or_insert_with(|| Arc::new(GroupPollSlot::default()))
+            .clone();
+        if slot
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
-            last_warn.insert(name.clone(), Instant::now());
-            tracing::warn!(
-                group = %name,
-                url = %url,
-                timeout_ms = HTTP_TIMEOUT.as_millis() as u64,
-                "rank-0 Prometheus /metrics scrape returned no detail"
-            );
+            // Previous scrape for this group is still in flight; skip only this group.
+            continue;
         }
+        let guard = InFlightResetGuard { flag: slot.clone() };
+        let orbit_c = orbit_addrs.clone();
+        let store_c = store.clone();
+        let name_c = name.clone();
+        let handle = tokio::spawn(async move {
+            let _in_flight_guard = guard;
+            let mut st = slot.state.lock().await;
+            if st.scraper.launch != launch {
+                st.last_warn = None;
+                st.last_error = None;
+            }
+            if st.scraper.launch != launch || st.scraper.url != url {
+                st.scraper.reset(&launch, &url);
+            }
+            match st
+                .scraper
+                .poll_url_with_addrs_classified(&url, &orbit_c)
+                .await
+            {
+                Ok(detail) => {
+                    store_c.set_group_detail(&name_c, &launch, detail);
+                    st.last_warn = None;
+                    st.last_error = None;
+                }
+                Err(err) => {
+                    st.last_error = Some(err.clone());
+                    if st
+                        .last_warn
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                    {
+                        st.last_warn = Some(Instant::now());
+                        tracing::warn!(
+                            group = %name_c,
+                            url = %crate::gateway::redact_secret_url(&url),
+                            reason = %err.reason(),
+                            timeout_ms = HTTP_TIMEOUT.as_millis() as u64,
+                            "rank-0 Prometheus /metrics scrape failed"
+                        );
+                    }
+                }
+            }
+        });
+        spawned.push((name, handle));
     }
+    spawned
 }
 
 /// Background task that watches the store for serving groups, resolves each group's rank-zero
 /// URL (from `override_url`, ephemeral launch hints, `flare orbit ls --json`, or rank-0 node
-/// default port), maps peer hostnames via `orbit.toml`, and polls `/v1/models` + `/metrics`.
+/// default port), maps peer hostnames via `orbit.toml`, and dispatches independent per-group
+/// 1 Hz `/v1/models` + `/metrics` polls.
 pub async fn supervise(
     flare: Flare,
     store: Arc<Store>,
     override_url: Option<String>,
     orbit_config: Option<std::path::PathBuf>,
 ) {
-    let mut scrapers: HashMap<String, Scraper> = HashMap::new();
+    let mut slots: HashMap<String, Arc<GroupPollSlot>> = HashMap::new();
     let mut urls: HashMap<String, String> = HashMap::new();
     let mut known_launches: HashMap<String, String> = HashMap::new();
     let mut last_ls: Option<Instant> = None;
     let mut orbit_addrs: HashMap<String, String> = HashMap::new();
     let mut last_orbit_reload: Option<Instant> = None;
-    let mut last_warn: HashMap<String, Instant> = HashMap::new();
+    let mut ticker = tokio::time::interval(POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        ticker.tick().await;
         let serving = store.serving_launches();
         if serving.is_empty() {
-            scrapers.clear();
+            slots.clear();
             urls.clear();
             known_launches.clear();
-            last_warn.clear();
-            tokio::time::sleep(POLL_INTERVAL).await;
             continue;
         }
 
-        // Prune stale scrapers when one of several concurrent groups stops.
-        scrapers.retain(|name, _| serving.iter().any(|(n, _)| n == name));
+        // Prune stale slots when one of several concurrent groups stops.
+        slots.retain(|name, _| serving.iter().any(|(n, _)| n == name));
         known_launches.retain(|name, _| serving.iter().any(|(n, _)| n == name));
-        last_warn.retain(|name, _| serving.iter().any(|(n, _)| n == name));
 
         // Drop cached URLs for groups whose launch ID changed so re-placed groups re-resolve.
         for (name, launch) in &serving {
@@ -2150,18 +2294,14 @@ pub async fn supervise(
             last_orbit_reload = Some(Instant::now());
         }
 
-        poll_serving_groups(
+        let _ = dispatch_serving_group_polls(
             serving,
             override_url.as_deref(),
             &urls,
             &orbit_addrs,
-            &mut scrapers,
-            &mut last_warn,
+            &mut slots,
             &store,
-        )
-        .await;
-
-        tokio::time::sleep(POLL_INTERVAL).await;
+        );
     }
 }
 
@@ -3085,7 +3225,7 @@ flare_graph_launches_total{kind=\"encode\"} 49
             metrics: Some(crate::flare::Counters::default()),
             model: Some(model.into()),
         };
-        let store = Store::new();
+        let store = Arc::new(Store::new());
         store.ingest(&crate::flare::Sample {
             cluster: "sparks".into(),
             at: 1_900_000_000_000,
@@ -3109,12 +3249,11 @@ flare_graph_launches_total{kind=\"encode\"} 49
             ("grp-dead".into(), dead_url),
         ]);
         let orbit_addrs = HashMap::new();
-        let mut scrapers = HashMap::new();
-        let mut last_warn = HashMap::new();
+        let mut slots = HashMap::new();
 
         // Both grp-a and grp-b must reach the Barrier(2) concurrently; sequential execution would
         // time out at the barrier and fail the models fetch.
-        poll_serving_groups(
+        let handles = dispatch_serving_group_polls(
             vec![
                 ("grp-a".into(), "a-1".into()),
                 ("grp-b".into(), "b-1".into()),
@@ -3123,55 +3262,66 @@ flare_graph_launches_total{kind=\"encode\"} 49
             None,
             &urls,
             &orbit_addrs,
-            &mut scrapers,
-            &mut last_warn,
+            &mut slots,
             &store,
-        )
-        .await;
+        );
+        for (_, h) in handles {
+            h.await.unwrap();
+        }
 
         let live = store.live();
         assert_eq!(live["groups"]["grp-a"]["detail"]["model"]["id"], "model-a");
         assert_eq!(live["groups"]["grp-b"]["detail"]["model"]["id"], "model-b");
-        assert!(!last_warn.contains_key("grp-a"));
-        assert!(!last_warn.contains_key("grp-b"));
-        let first_warn = *last_warn
-            .get("grp-dead")
+        assert!(slots["grp-a"].state.lock().await.last_warn.is_none());
+        assert!(slots["grp-b"].state.lock().await.last_warn.is_none());
+        let first_warn = slots["grp-dead"]
+            .state
+            .lock()
+            .await
+            .last_warn
             .expect("dead group should record last_warn");
+        assert_eq!(
+            slots["grp-dead"].state.lock().await.last_error,
+            Some(ScrapeError::ConnectOrTls)
+        );
 
         // Backdate `last_warn` within the 60 s throttle window: polling the SAME launch must NOT
         // replace it, while a launch change resets `last_warn` immediately.
         let throttled_warn = first_warn
             .checked_sub(Duration::from_secs(5))
             .unwrap_or(first_warn);
-        last_warn.insert("grp-dead".into(), throttled_warn);
-        poll_serving_groups(
+        slots["grp-dead"].state.lock().await.last_warn = Some(throttled_warn);
+        for (_, h) in dispatch_serving_group_polls(
             vec![("grp-dead".into(), "d-1".into())],
             None,
             &urls,
             &orbit_addrs,
-            &mut scrapers,
-            &mut last_warn,
+            &mut slots,
             &store,
-        )
-        .await;
+        ) {
+            h.await.unwrap();
+        }
         assert_eq!(
-            last_warn.get("grp-dead"),
-            Some(&throttled_warn),
+            slots["grp-dead"].state.lock().await.last_warn,
+            Some(throttled_warn),
             "same launch within throttle window must retain existing last_warn"
         );
 
-        poll_serving_groups(
+        for (_, h) in dispatch_serving_group_polls(
             vec![("grp-dead".into(), "d-2".into())],
             None,
             &urls,
             &orbit_addrs,
-            &mut scrapers,
-            &mut last_warn,
+            &mut slots,
             &store,
-        )
-        .await;
-        let second_warn = *last_warn
-            .get("grp-dead")
+        ) {
+            h.await.unwrap();
+        }
+        let second_warn = slots["grp-dead"]
+            .state
+            .lock()
+            .await
+            .last_warn
             .expect("new launch failure should re-insert fresh last_warn");
         assert!(
             second_warn > throttled_warn,
@@ -3630,5 +3780,379 @@ flare_host_cache_reused_tokens_total 400
         assert!((rm2.prefix_cache_live_token_hit_rate.unwrap() - 0.6).abs() < 1e-9);
         assert!((rm2.host_cache_token_hit_rate.unwrap() - 0.2).abs() < 1e-9);
         assert!((rm2.host_cache_live_token_hit_rate.unwrap() - 0.4).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn blackholed_group_does_not_stall_healthy_group_independent_polls() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Fast healthy group increments a counter on each `/metrics` request.
+        let fast_hits = Arc::new(AtomicUsize::new(0));
+        let fast_hits_srv = fast_hits.clone();
+        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_url = format!("http://{}", fast_listener.local_addr().unwrap());
+        let fast_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = fast_listener.accept().await else {
+                    break;
+                };
+                let hits = fast_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /v1/models ") {
+                        r#"{"object":"list","data":[{"id":"fast-model"}]}"#.to_owned()
+                    } else {
+                        let count = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        format!("flare_active_requests {count}\n")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Slow/blackholed group accepts TCP connections and holds them open without replying.
+        let slow_accepts = Arc::new(AtomicUsize::new(0));
+        let slow_accepts_srv = slow_accepts.clone();
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
+        let slow_srv = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = slow_listener.accept().await else {
+                    break;
+                };
+                slow_accepts_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    drop(sock);
+                });
+            }
+        });
+
+        let mk_group = |name: &str, id: &str| crate::flare::SampleGroup {
+            id: id.into(),
+            name: name.into(),
+            rank: 0,
+            running: true,
+            sleeping: false,
+            sleep_level: None,
+            exit: None,
+            uptime_seconds: 10,
+            metrics_at: Some(1_900_000_000_000),
+            metrics: Some(crate::flare::Counters::default()),
+            model: Some(format!("{name}-model")),
+        };
+        let store = Arc::new(Store::new());
+        store.ingest(&crate::flare::Sample {
+            cluster: "sparks".into(),
+            at: 1_900_000_000_000,
+            nodes: vec![crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![mk_group("grp-fast", "f-1"), mk_group("grp-slow", "s-1")],
+                agent: None,
+            }],
+        });
+
+        let urls = HashMap::from([("grp-fast".into(), fast_url), ("grp-slow".into(), slow_url)]);
+        let orbit_addrs = HashMap::new();
+        let mut slots = HashMap::new();
+        let serving = vec![
+            ("grp-fast".into(), "f-1".into()),
+            ("grp-slow".into(), "s-1".into()),
+        ];
+
+        // Dispatch 3 ticks quickly: grp-fast completes all 3 without waiting on grp-slow,
+        // while grp-slow stays guarded by `in_flight` and is only dispatched once.
+        let mut slow_handles = Vec::new();
+        for tick in 0..3 {
+            let handles = dispatch_serving_group_polls(
+                serving.clone(),
+                None,
+                &urls,
+                &orbit_addrs,
+                &mut slots,
+                &store,
+            );
+            let mut spawned_fast = false;
+            for (name, h) in handles {
+                if name == "grp-fast" {
+                    spawned_fast = true;
+                    h.await.unwrap();
+                } else {
+                    slow_handles.push(h);
+                }
+            }
+            assert!(
+                spawned_fast,
+                "healthy group must be polled on every tick (tick {tick})"
+            );
+        }
+        assert_eq!(fast_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            slow_handles.len(),
+            1,
+            "blackholed slow group must skip overlapping ticks while in-flight"
+        );
+
+        for h in slow_handles {
+            h.abort();
+        }
+        fast_srv.abort();
+        slow_srv.abort();
+    }
+
+    #[test]
+    fn compute_detail_preserves_prev_at_across_non_prometheus_responses() {
+        let mut scraper = Scraper::default();
+        let meta = ModelMetadata {
+            id: "DeepSeek-V4".into(),
+            ..ModelMetadata::default()
+        };
+        let prom_t1 = "\
+flare_active_requests 1
+flare_engram_disk_reads_total 10
+flare_engram_disk_bytes_total 1000
+";
+        assert!(
+            scraper
+                .compute_detail("http://192.0.2.10:7777", meta.clone(), prom_t1)
+                .is_some()
+        );
+        let first_prev_at = scraper.prev_at.expect("valid scrape sets prev_at");
+
+        // Wait >50ms before the bogus HTML body and <30ms after it: if `prev_at` were wrongly
+        // overwritten by the bogus body, `dt` for prom_t2 would fall below 50ms (0 B/s) or be
+        // inflated ~4x; preserving `first_prev_at` computes the accurate rate over >=85ms.
+        std::thread::sleep(Duration::from_millis(65));
+
+        // Non-Prometheus 200 HTML body must return None and MUST NOT advance prev_at.
+        assert!(
+            scraper
+                .compute_detail(
+                    "http://192.0.2.10:7777",
+                    meta.clone(),
+                    "<html>restarting...</html>"
+                )
+                .is_none()
+        );
+        assert_eq!(
+            scraper.prev_at,
+            Some(first_prev_at),
+            "rejected non-Prometheus body must not advance prev_at"
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+        let prom_t2 = "\
+flare_active_requests 1
+flare_engram_disk_reads_total 20
+flare_engram_disk_bytes_total 2000
+";
+        let detail = scraper
+            .compute_detail("http://192.0.2.10:7777", meta, prom_t2)
+            .expect("valid follow-up scrape succeeds");
+        assert!(scraper.prev_at.unwrap() > first_prev_at);
+        let bps = detail
+            .engram
+            .as_ref()
+            .map(|e| e.disk_read_bps)
+            .expect("engram rate should be computed over full elapsed dt");
+        // Over >=85ms elapsed, 1000 bytes yields <= ~12_000 B/s (strictly > 0 and < 18_000 B/s).
+        assert!(
+            bps > 0.0 && bps < 18_000.0,
+            "unexpected engram disk_read_bps: {bps}"
+        );
+    }
+
+    #[tokio::test]
+    async fn classified_scrape_errors_report_http_status_non_prometheus_and_body_too_large() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(response: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let h = tokio::spawn(async move {
+                // Handle both /v1/models and /metrics requests.
+                for _ in 0..2 {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(&response).await;
+                }
+            });
+            (format!("http://{addr}"), h)
+        }
+
+        // 1. HTTP 503 -> ScrapeError::HttpStatus(503)
+        let (url_503, h503) =
+            serve_once(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec())
+                .await;
+        let mut s = Scraper::default();
+        assert_eq!(
+            s.poll_url_with_addrs_classified(&url_503, &HashMap::new())
+                .await,
+            Err(ScrapeError::HttpStatus(503))
+        );
+        h503.abort();
+
+        // 2. 200 HTML -> ScrapeError::NonPrometheus
+        let (url_html, hhtml) =
+            serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n<html></html>".to_vec())
+                .await;
+        let mut s2 = Scraper::default();
+        assert_eq!(
+            s2.poll_url_with_addrs_classified(&url_html, &HashMap::new())
+                .await,
+            Err(ScrapeError::NonPrometheus)
+        );
+        hhtml.abort();
+
+        // 3. Oversized > 2 MiB body -> ScrapeError::BodyTooLarge
+        let big_len = MAX_PROM_RESPONSE_BYTES + 1024;
+        let mut big_resp =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {big_len}\r\n\r\n").into_bytes();
+        big_resp.resize(big_resp.len() + big_len, b'a');
+        let (url_big, hbig) = serve_once(big_resp).await;
+        let mut s3 = Scraper {
+            last_models: Some(Instant::now()),
+            ..Scraper::default()
+        };
+        assert_eq!(
+            s3.poll_url_with_addrs_classified(&url_big, &HashMap::new())
+                .await,
+            Err(ScrapeError::BodyTooLarge)
+        );
+        hbig.abort();
+    }
+
+    #[test]
+    fn parse_models_json_validates_nested_flare_dims_before_top_level_fallback() {
+        // Nested `flare` has null / 0 / wrong-type values while top-level has valid positive ints.
+        let payload = r#"{
+            "object": "list",
+            "data": [{
+                "id": "embed-rerank-v1",
+                "embedding_dim": 1024,
+                "score_dim": 1,
+                "max_concurrency": 16,
+                "prefill_chunk_size": 2048,
+                "flare": {
+                    "embedding_dim": null,
+                    "score_dim": 0,
+                    "max_concurrency": "invalid",
+                    "prefill_chunk_size": 0
+                }
+            }]
+        }"#;
+        let meta = parse_models_json(payload);
+        assert_eq!(meta.embedding_dim, Some(1024));
+        assert_eq!(meta.score_dim, Some(1));
+        assert_eq!(meta.max_concurrency, Some(16));
+        assert_eq!(meta.prefill_chunk_size, Some(2048));
+        assert!(meta.serves_embeddings());
+        assert!(meta.serves_rerank());
+
+        // Valid positive nested `flare` values take precedence over top-level values.
+        let nested_wins = r#"{
+            "object": "list",
+            "data": [{
+                "id": "embed-v2",
+                "embedding_dim": 512,
+                "flare": { "embedding_dim": 2048 }
+            }]
+        }"#;
+        assert_eq!(parse_models_json(nested_wins).embedding_dim, Some(2048));
+    }
+
+    #[tokio::test]
+    async fn https_scraper_multi_addr_resolve_fails_over_past_dead_first_address() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsAcceptor;
+
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let ck = rcgen::generate_simple_self_signed(vec!["spark-0.example.test".to_owned()])
+            .expect("generate self-signed cert");
+        let cert_der = ck.cert.der().to_vec();
+        let key_der = ck.signing_key.serialize_der();
+        #[allow(deprecated)]
+        let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der.clone())],
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_der)),
+        )
+        .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let dead_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_tcp.local_addr().unwrap();
+        drop(dead_tcp);
+
+        let live_tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_tcp.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((tcp, _)) = live_tcp.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let n = tls.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /v1/models ") {
+                        r#"{"object":"list","data":[{"id":"multi-addr-model"}]}"#
+                    } else {
+                        "flare_active_requests 3\n"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        let orbit_addrs = HashMap::from([(
+            "spark-0.example.test".into(),
+            "orbit-multi.example.test".into(),
+        )]);
+        let mut scraper = Scraper {
+            test_ca_der: Some(cert_der),
+            test_resolved_addrs: Some(vec![dead_addr, live_addr]),
+            ..Scraper::default()
+        };
+        let url = format!("https://spark-0.example.test:{}", live_addr.port());
+        let detail = scraper
+            .poll_url_with_addrs_classified(&url, &orbit_addrs)
+            .await
+            .expect("multi-address HTTPS scrape must fail over past dead address");
+        assert_eq!(detail.model.id, "multi-addr-model");
+
+        srv.abort();
     }
 }

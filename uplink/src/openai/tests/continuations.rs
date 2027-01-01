@@ -830,7 +830,9 @@ async fn h2c_grpc_coexists_with_http1_enforces_grpc_auth_and_routes_get_capabili
         "failed CreateContinuation must not register a continuation ID"
     );
 
-    // 7. Compressed gRPC frame (compressed == 1) forwards opaquely without failing.
+    // 7. Non-identity grpc-encoding and compressed gRPC frames fail closed with UNIMPLEMENTED (12)
+    //    and advertise grpc-accept-encoding: identity without forwarding upstream.
+    let hits_before_comp = hits.lock().unwrap().len();
     let compressed_res = h2c_unary_grpc(
         addr,
         "/flare.continuations.v1.ContinuationService/GetCapabilities",
@@ -842,14 +844,19 @@ async fn h2c_grpc_coexists_with_http1_enforces_grpc_auth_and_routes_get_capabili
     )
     .await;
     assert_eq!(compressed_res.status, StatusCode::OK);
-    assert_eq!(compressed_res.grpc_status(), Some("0"));
-    {
-        let log = hits.lock().unwrap();
-        let last = log.last().unwrap();
-        assert_eq!(last.frames.len(), 1);
-        assert_eq!(last.frames[0].0, 1);
-        assert_eq!(last.frames[0].1, vec![0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02]);
-    }
+    assert_eq!(compressed_res.grpc_status(), Some("12"));
+    assert_eq!(
+        compressed_res
+            .headers
+            .get("grpc-accept-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("identity")
+    );
+    assert_eq!(
+        hits.lock().unwrap().len(),
+        hits_before_comp,
+        "compressed gRPC requests must be rejected before hitting upstream"
+    );
 
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
@@ -1453,10 +1460,12 @@ async fn stalled_grpc_client_body_and_first_frame_return_deadline_exceeded() {
     let err = read_body_bounded_with_timeout(
         Body::new(ChannelBody { rx: rx_unary }),
         1024,
+        Arc::new(tokio::sync::Semaphore::new(64)),
         Duration::from_millis(50),
     )
     .await
-    .unwrap_err();
+    .err()
+    .expect("stalled unary body must time out");
     assert_eq!(err.status(), StatusCode::OK);
     assert_eq!(
         err.headers()
@@ -1477,6 +1486,7 @@ async fn stalled_grpc_client_body_and_first_frame_return_deadline_exceeded() {
     let err = read_first_grpc_frame_with_timeout(
         Body::new(ChannelBody { rx: rx_stream }),
         1024,
+        Arc::new(tokio::sync::Semaphore::new(64)),
         Duration::from_millis(50),
     )
     .await
@@ -1841,6 +1851,965 @@ esac
         Some("dormant-coder")
     );
     assert_eq!(app.openai.hotswap_counters().succeeded, 1);
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grpc_h2c_handshake_and_response_header_timeouts_return_deadline_exceeded_and_release_guards()
+ {
+    // 1. Upstream that accepts TCP and stalls forever without speaking HTTP/2 triggers handshake timeout.
+    let hs_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hs_addr = hs_listener.local_addr().unwrap();
+    let hs_release = Arc::new(Notify::new());
+    let hs_release_bg = hs_release.clone();
+    let hs_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = hs_listener.accept().await {
+            let rel = hs_release_bg.clone();
+            tokio::spawn(async move {
+                let _keep_open = stream;
+                rel.notified().await;
+            });
+        }
+    });
+
+    // 2. Upstream that completes h2c handshake, reads request, and stalls before sending response HEADERS.
+    let hdr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hdr_addr = hdr_listener.local_addr().unwrap();
+    let hdr_release = Arc::new(Notify::new());
+    let hdr_release_bg = hdr_release.clone();
+    let hdr_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = hdr_listener.accept().await {
+            let rel = hdr_release_bg.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                    let rel = rel.clone();
+                    async move {
+                        rel.notified().await;
+                        let resp = hyper::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/grpc")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let (app, dir) = make_test_app(
+        "grpc-deadlines",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    app.openai
+        .set_connect_timeout_override_for_test(Some(Duration::from_millis(120)));
+    app.openai
+        .set_response_header_timeout_override_for_test(Some(Duration::from_millis(120)));
+
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_000_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![
+                make_sample_group("hs-stall", "l-hs", "HS-Model", 0, 0),
+                make_sample_group("hdr-stall", "l-hdr", "HDR-Model", 0, 0),
+            ],
+            agent: None,
+        }],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "hs-stall",
+        "l-hs",
+        FlareDetail {
+            url: format!("http://{hs_addr}"),
+            model: ModelMetadata {
+                id: "HS-Model".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "hdr-stall",
+        "l-hdr",
+        FlareDetail {
+            url: format!("http://{hdr_addr}"),
+            model: ModelMetadata {
+                id: "HDR-Model".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let (addr, shutdown_tx, server_handle) = spawn_chaldea_openai_server(app.clone()).await;
+
+    let hs_res = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/GetCapabilities",
+        &[("x-chaldea-model", "HS-Model")],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    assert_eq!(hs_res.status, StatusCode::OK);
+    assert_eq!(hs_res.grpc_status(), Some("4"));
+    assert_eq!(app.openai.inflight_count("hs-stall"), 0);
+    assert_eq!(app.openai.in_flight_activity().0, 0);
+    assert_eq!(
+        app.openai.grpc_buffer_budget.available_permits(),
+        GRPC_BUFFER_BUDGET_PERMITS
+    );
+
+    let hdr_res = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/GetCapabilities",
+        &[("x-chaldea-model", "HDR-Model")],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    assert_eq!(hdr_res.status, StatusCode::OK);
+    assert_eq!(hdr_res.grpc_status(), Some("4"));
+    assert_eq!(app.openai.inflight_count("hdr-stall"), 0);
+    assert_eq!(app.openai.counters().0, 0);
+    assert_eq!(app.openai.in_flight_activity().0, 0);
+    assert_eq!(
+        app.openai.grpc_buffer_budget.available_permits(),
+        GRPC_BUFFER_BUDGET_PERMITS
+    );
+
+    hs_release.notify_waiters();
+    hdr_release.notify_waiters();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    hs_srv.abort();
+    hdr_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grpc_initial_read_tracks_in_flight_activity_and_enforces_body_and_buffer_budget() {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let (url, srv) =
+        spawn_mock_helios_grpc("budget-grp", hits.clone(), MockHeliosGrpcHooks::default()).await;
+
+    let (app, dir) = make_test_app(
+        "grpc-budget",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            max_body_bytes: 512,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(&app.store, "budget-grp", "Qwen3-Coder", &url, 0, 0);
+    let (addr, shutdown_tx, server_handle) = spawn_chaldea_openai_server(app.clone()).await;
+
+    // 1. Unary body exceeding `openai.max_body_bytes` (512) fails with RESOURCE_EXHAUSTED (8).
+    let oversized_unary = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/CreateContinuation",
+        &[],
+        grpc_frame(0, &vec![b'a'; 600]),
+    )
+    .await;
+    assert_eq!(oversized_unary.grpc_status(), Some("8"));
+
+    // 2. Streaming frame 1 exceeding `openai.max_body_bytes` (512) fails with RESOURCE_EXHAUSTED (8).
+    let oversized_stream = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/Session",
+        &[],
+        grpc_frame(0, &vec![b'b'; 600]),
+    )
+    .await;
+    assert_eq!(oversized_stream.grpc_status(), Some("8"));
+    assert!(
+        hits.lock().unwrap().is_empty(),
+        "oversized gRPC requests must never reach upstream"
+    );
+
+    // 3. Exhausting global `grpc_buffer_budget` causes new requests to fail with RESOURCE_EXHAUSTED (8).
+    let held_permits = app
+        .openai
+        .grpc_buffer_budget
+        .clone()
+        .try_acquire_many_owned(GRPC_BUFFER_BUDGET_PERMITS as u32)
+        .unwrap();
+    let sat_unary = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/GetCapabilities",
+        &[],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    assert_eq!(sat_unary.grpc_status(), Some("8"));
+    let sat_stream = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/Session",
+        &[],
+        grpc_frame(0, &encode_session_start_turn("")),
+    )
+    .await;
+    assert_eq!(sat_stream.grpc_status(), Some("8"));
+    assert!(hits.lock().unwrap().is_empty());
+    drop(held_permits);
+    assert_eq!(
+        app.openai.grpc_buffer_budget.available_permits(),
+        GRPC_BUFFER_BUDGET_PERMITS
+    );
+
+    // 4. Slow client upload during initial gRPC frame read is counted in `in_flight_activity()`.
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake(TokioIo::new(tcp))
+        .await
+        .unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let (req_tx, req_rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+    // Send partial frame 1 header claiming 32 bytes payload, withholding the remaining payload bytes.
+    req_tx
+        .send(Ok(Frame::data(Bytes::from_static(&[0, 0, 0, 0, 32, 1, 2]))))
+        .await
+        .unwrap();
+    let req = hyper::Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "http://{addr}/flare.continuations.v1.ContinuationService/Session"
+        ))
+        .version(hyper::Version::HTTP_2)
+        .header(header::CONTENT_TYPE, "application/grpc")
+        .header(header::TE, "trailers")
+        .body(ChannelBody { rx: req_rx })
+        .unwrap();
+    let resp_task = tokio::spawn(async move { sender.send_request(req).await });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.openai.in_flight_activity().0 == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        app.openai.in_flight_activity().0 >= 1,
+        "slow initial gRPC frame upload must appear in in_flight_activity()"
+    );
+
+    // Close client stream early -> returns INVALID_ARGUMENT (3) and releases reading guard + budget.
+    drop(req_tx);
+    let resp = resp_task.await.unwrap().unwrap();
+    assert_eq!(
+        resp.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("3")
+    );
+    let _ = driver.await;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.openai.in_flight_activity().0 != 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(app.openai.in_flight_activity().0, 0);
+    assert_eq!(
+        app.openai.grpc_buffer_budget.available_permits(),
+        GRPC_BUFFER_BUDGET_PERMITS
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grpc_rejects_duplicate_ct_compression_on_all_rpcs_and_strips_accept_encoding() {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let (url, srv) =
+        spawn_mock_helios_grpc("strict-grp", hits.clone(), MockHeliosGrpcHooks::default()).await;
+
+    let (app, dir) = make_test_app(
+        "grpc-strict-ingress",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(&app.store, "strict-grp", "Qwen3-Coder", &url, 0, 0);
+    let (addr, shutdown_tx, server_handle) = spawn_chaldea_openai_server(app.clone()).await;
+
+    // 1. Duplicate Content-Type headers fail closed with INVALID_ARGUMENT (3).
+    {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = hyper::Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "http://{addr}/flare.continuations.v1.ContinuationService/GetCapabilities"
+            ))
+            .version(hyper::Version::HTTP_2)
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .header(header::TE, "trailers")
+            .body(Full::new(Bytes::from(grpc_frame(0, &[]))))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("3")
+        );
+        drop(sender);
+        let _ = driver.await;
+    }
+
+    // 2. Non-gRPC Content-Type on ContinuationService fails closed with INVALID_ARGUMENT (3).
+    {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = hyper::Request::builder()
+            .method(Method::POST)
+            .uri(format!(
+                "http://{addr}/flare.continuations.v1.ContinuationService/GetCapabilities"
+            ))
+            .version(hyper::Version::HTTP_2)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::TE, "trailers")
+            .body(Full::new(Bytes::from(grpc_frame(0, &[]))))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(
+            resp.headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("3")
+        );
+        drop(sender);
+        let _ = driver.await;
+    }
+
+    // 3. Compressed frame (compressed == 1) is rejected with UNIMPLEMENTED (12) +
+    //    `grpc-accept-encoding: identity` across EVERY ContinuationRpc method even when
+    //    `grpc-encoding` is omitted or set to `identity`.
+    for method in [
+        "GetCapabilities",
+        "CreateContinuation",
+        "GetContinuation",
+        "DeleteContinuation",
+        "Append",
+        "Session",
+    ] {
+        let res = h2c_unary_grpc(
+            addr,
+            &format!("/flare.continuations.v1.ContinuationService/{method}"),
+            &[("grpc-encoding", "identity")],
+            grpc_frame(1, &[0x1f, 0x8b, 0x08, 0x00]),
+        )
+        .await;
+        assert_eq!(
+            res.grpc_status(),
+            Some("12"),
+            "compressed frame on {method} must return UNIMPLEMENTED"
+        );
+        assert_eq!(
+            res.headers
+                .get("grpc-accept-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("identity"),
+            "compressed frame on {method} must advertise identity"
+        );
+    }
+
+    // 4. Non-identity grpc-encoding header (`identity, gzip`) fails closed before upstream.
+    let bad_enc = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/CreateContinuation",
+        &[("grpc-encoding", "identity, gzip")],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    assert_eq!(bad_enc.grpc_status(), Some("12"));
+    assert_eq!(
+        bad_enc
+            .headers
+            .get("grpc-accept-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("identity")
+    );
+    assert!(
+        hits.lock().unwrap().is_empty(),
+        "rejected gRPC requests must never reach upstream"
+    );
+
+    // 5. Valid identity request succeeds and strips `grpc-accept-encoding` before forwarding upstream.
+    let ok = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/GetCapabilities",
+        &[
+            ("grpc-encoding", "identity"),
+            ("grpc-accept-encoding", "gzip, deflate, identity"),
+        ],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    assert_eq!(ok.grpc_status(), Some("0"));
+    {
+        let log = hits.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(
+            !log[0].headers.contains_key("grpc-accept-encoding"),
+            "grpc-accept-encoding must be stripped before forwarding upstream"
+        );
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grpc_maps_non_200_non_grpc_ct_eof_without_trailers_and_preserves_logical_authority() {
+    let seen_authorities: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_auth_bg = seen_authorities.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let mock_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let seen_auth = seen_auth_bg.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let seen_auth = seen_auth.clone();
+                    async move {
+                        if let Some(auth) = req.uri().authority() {
+                            seen_auth.lock().unwrap().push(auth.as_str().to_owned());
+                        }
+                        let mode = req
+                            .headers()
+                            .get("x-test-mode")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("ok")
+                            .to_owned();
+                        let mut body = req.into_body();
+                        while body.frame().await.is_some() {}
+
+                        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+                        match mode.as_str() {
+                            "http-503" => {
+                                let _ = tx
+                                    .send(Ok(Frame::data(Bytes::from_static(
+                                        br#"{"error":{"message":"backend overloaded"}}"#,
+                                    ))))
+                                    .await;
+                                drop(tx);
+                                Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                                        .header(header::CONTENT_TYPE, "application/json")
+                                        .body(ChannelBody { rx })
+                                        .unwrap(),
+                                )
+                            }
+                            "http-200-text" => {
+                                let _ = tx
+                                    .send(Ok(Frame::data(Bytes::from_static(b"plain text"))))
+                                    .await;
+                                drop(tx);
+                                Ok(hyper::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "text/plain")
+                                    .body(ChannelBody { rx })
+                                    .unwrap())
+                            }
+                            "eof-no-trailers" => {
+                                // Emit a DATA frame carrying a continuation ID, then close WITHOUT trailers!
+                                let _ = tx
+                                    .send(Ok(Frame::data(Bytes::from(grpc_frame(
+                                        0,
+                                        &encode_continuation_info("cont_eof_should_rollback"),
+                                    )))))
+                                    .await;
+                                drop(tx);
+                                Ok(hyper::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/grpc")
+                                    .body(ChannelBody { rx })
+                                    .unwrap())
+                            }
+                            _ => {
+                                let _ = tx
+                                    .send(Ok(Frame::data(Bytes::from(grpc_frame(
+                                        0,
+                                        &encode_continuation_info("cont_ok_auth"),
+                                    )))))
+                                    .await;
+                                let mut trailers = HeaderMap::new();
+                                trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                                let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                                Ok(hyper::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/grpc")
+                                    .body(ChannelBody { rx })
+                                    .unwrap())
+                            }
+                        }
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // Temporary orbit.toml mapping logical node name `spark-2` -> `127.0.0.1`.
+    let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("chaldea-grpc-edge-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let orbit_toml = dir.join("orbit.toml");
+    std::fs::write(
+        &orbit_toml,
+        "[[node]]\nname = \"spark-2\"\naddress = \"127.0.0.1:9000\"\n",
+    )
+    .unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let _ = keys.create("admin").unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let cfg = Config {
+        flare: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+        orbit_config: Some(orbit_toml),
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
+    let store = Arc::new(Store::new());
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+    seed_serving_group(
+        &app.store,
+        "edge-grp",
+        "Qwen3-Coder",
+        &format!("http://spark-2:{}", upstream_addr.port()),
+        0,
+        0,
+    );
+
+    let (addr, shutdown_tx, server_handle) = spawn_chaldea_openai_server(app.clone()).await;
+
+    // 1. Valid call preserves logical `:authority` (`spark-2:<port>`), not `127.0.0.1:<port>`.
+    let ok = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/CreateContinuation",
+        &[("x-test-mode", "ok")],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    assert_eq!(ok.grpc_status(), Some("0"));
+    assert_eq!(
+        seen_authorities.lock().unwrap().last().map(String::as_str),
+        Some(format!("spark-2:{}", upstream_addr.port()).as_str())
+    );
+
+    // 2. Upstream 503 Service Unavailable maps to gRPC UNAVAILABLE (14) and increments errors_total.
+    let err_before = app.openai.counters().2;
+    let r503 = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/GetCapabilities",
+        &[("x-test-mode", "http-503")],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    assert_eq!(r503.status, StatusCode::OK);
+    assert!(is_grpc_content_type(&r503.headers));
+    assert_eq!(r503.grpc_status(), Some("14"));
+    assert_eq!(r503.grpc_message(), Some("backend%20overloaded"));
+    assert_eq!(app.openai.counters().2, err_before + 1);
+
+    // 3. Upstream 200 OK with non-gRPC Content-Type maps to gRPC INTERNAL (13) and increments errors_total.
+    let err_before = app.openai.counters().2;
+    let r200_text = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/GetCapabilities",
+        &[("x-test-mode", "http-200-text")],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    assert_eq!(r200_text.status, StatusCode::OK);
+    assert!(is_grpc_content_type(&r200_text.headers));
+    assert_eq!(r200_text.grpc_status(), Some("13"));
+    assert_eq!(app.openai.counters().2, err_before + 1);
+
+    // 4. Upstream DATA followed by EOF without trailers synthesizes UNAVAILABLE (14), increments
+    //    errors_total, and rolls back the optimistically recorded continuation ID.
+    let err_before = app.openai.counters().2;
+    let reof = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/CreateContinuation",
+        &[("x-test-mode", "eof-no-trailers")],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    assert_eq!(reof.status, StatusCode::OK);
+    assert_eq!(reof.grpc_status(), Some("14"));
+    assert_eq!(app.openai.counters().2, err_before + 1);
+    assert!(
+        app.openai
+            .continuations
+            .lookup("cont_eof_should_rollback")
+            .is_none(),
+        "EOF without trailers must roll back optimistically recorded continuation ID"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    mock_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grpc_optimistic_recording_retains_on_early_disconnect_and_rolls_back_append_error() {
+    let release_trailers = Arc::new(Notify::new());
+    let release_bg = release_trailers.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let mock_srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let release = release_bg.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let release = release.clone();
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let mode = req
+                            .headers()
+                            .get("x-test-mode")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("ok")
+                            .to_owned();
+                        let mut body = req.into_body();
+                        while body.frame().await.is_some() {}
+
+                        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+                        if mode == "hold-trailers" {
+                            let frame_bytes = if path.ends_with("/CreateContinuation") {
+                                grpc_frame(0, &encode_continuation_info("cont_early_drop_create"))
+                            } else {
+                                grpc_frame(0, &encode_append_resp("cont_early_drop_append"))
+                            };
+                            let _ = tx.send(Ok(Frame::data(Bytes::from(frame_bytes)))).await;
+                            tokio::spawn(async move {
+                                release.notified().await;
+                                let mut trailers = HeaderMap::new();
+                                trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                                let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                            });
+                        } else if mode == "append-data-error" {
+                            let _ = tx
+                                .send(Ok(Frame::data(Bytes::from(grpc_frame(
+                                    0,
+                                    &encode_append_resp("cont_append_should_rollback"),
+                                )))))
+                                .await;
+                            let mut trailers = HeaderMap::new();
+                            trailers.insert("grpc-status", HeaderValue::from_static("13"));
+                            let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                        } else {
+                            let _ = tx
+                                .send(Ok(Frame::data(Bytes::from(grpc_frame(
+                                    0,
+                                    &encode_continuation_info("cont_get_ok"),
+                                )))))
+                                .await;
+                            let mut trailers = HeaderMap::new();
+                            trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                            let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                        }
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/grpc")
+                                .body(ChannelBody { rx })
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let (app, dir) = make_test_app(
+        "grpc-optimistic",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(
+        &app.store,
+        "opt-grp",
+        "Qwen3-Coder",
+        &format!("http://{upstream_addr}"),
+        0,
+        0,
+    );
+    let (addr, shutdown_tx, server_handle) = spawn_chaldea_openai_server(app.clone()).await;
+
+    // 1. CreateContinuation: client reads DATA frame and drops stream BEFORE trailers arrive ->
+    //    ID stays registered so follow-up GetContinuation routes cleanly.
+    for (rpc_path, payload, expected_id) in [
+        (
+            "/flare.continuations.v1.ContinuationService/CreateContinuation",
+            grpc_frame(0, &[]),
+            "cont_early_drop_create",
+        ),
+        (
+            "/flare.continuations.v1.ContinuationService/Append",
+            grpc_frame(0, &encode_append_header_req("")),
+            "cont_early_drop_append",
+        ),
+    ] {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        let driver = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = hyper::Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{addr}{rpc_path}"))
+            .version(hyper::Version::HTTP_2)
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .header(header::TE, "trailers")
+            .header("x-test-mode", "hold-trailers")
+            .body(Full::new(Bytes::from(payload)))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let mut body = resp.into_body();
+        let first_frame = body.frame().await.unwrap().unwrap();
+        assert!(first_frame.data_ref().is_some());
+        // Disconnect client BEFORE trailers ever arrive.
+        drop(body);
+        drop(sender);
+        driver.abort();
+
+        assert_eq!(
+            app.openai
+                .continuations
+                .lookup(expected_id)
+                .map(|e| e.group),
+            Some("opt-grp".to_owned()),
+            "{rpc_path} ID must remain registered after client disconnects post-DATA"
+        );
+
+        // Follow-up GetContinuation succeeds using the optimistically recorded entry.
+        let mut get_msg = Vec::new();
+        encode_len_field(1, expected_id.as_bytes(), &mut get_msg);
+        let got = h2c_unary_grpc(
+            addr,
+            "/flare.continuations.v1.ContinuationService/GetContinuation",
+            &[],
+            grpc_frame(0, &get_msg),
+        )
+        .await;
+        assert_eq!(got.grpc_status(), Some("0"));
+    }
+
+    // 2. Append returning DATA + non-zero trailers (13) rolls back the optimistic registration.
+    let err_append = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/Append",
+        &[("x-test-mode", "append-data-error")],
+        grpc_frame(0, &encode_append_header_req("")),
+    )
+    .await;
+    assert_eq!(err_append.grpc_status(), Some("13"));
+    assert!(
+        app.openai
+            .continuations
+            .lookup("cont_append_should_rollback")
+            .is_none(),
+        "failed Append must roll back optimistically recorded continuation ID"
+    );
+
+    release_trailers.notify_waiters();
+    let _ = shutdown_tx.send(());
+    let _ = server_handle.await;
+    mock_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn grpc_root_append_routes_unpinned_and_invalid_ids_or_malformed_wire_return_invalid_argument()
+ {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let (url, srv) =
+        spawn_mock_helios_grpc("cls-grp", hits.clone(), MockHeliosGrpcHooks::default()).await;
+
+    let (app, dir) = make_test_app(
+        "grpc-classify",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(&app.store, "cls-grp", "Qwen3-Coder", &url, 0, 0);
+    let (addr, shutdown_tx, server_handle) = spawn_chaldea_openai_server(app.clone()).await;
+
+    // 1. Root Append with empty parent_continuation_id inside AppendHeader routes unpinned and succeeds.
+    let root_append = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/Append",
+        &[],
+        grpc_frame(0, &encode_append_header_req("")),
+    )
+    .await;
+    assert_eq!(root_append.grpc_status(), Some("0"));
+    let root_appended_id =
+        peek_append_response_id(&decode_grpc_frames(&root_append.data)[0].1).unwrap();
+    assert!(app.openai.continuations.lookup(&root_appended_id).is_some());
+
+    let hits_before_rejects = hits.lock().unwrap().len();
+
+    // 2. Append missing AppendHeader (empty payload or AppendChunk-only first frame) -> INVALID_ARGUMENT (3).
+    let append_empty = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/Append",
+        &[],
+        grpc_frame(0, &[]),
+    )
+    .await;
+    assert_eq!(append_empty.grpc_status(), Some("3"));
+
+    let append_chunk_only = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/Append",
+        &[],
+        grpc_frame(0, &encode_append_chunk_req(b"orphan-chunk")),
+    )
+    .await;
+    assert_eq!(append_chunk_only.grpc_status(), Some("3"));
+
+    // 3. Malformed protobuf wire bytes -> INVALID_ARGUMENT (3) on all RPCs.
+    let bad_wire = &[0x0a, 0x7f, b'a', b'b'];
+    for method in [
+        "GetCapabilities",
+        "CreateContinuation",
+        "GetContinuation",
+        "DeleteContinuation",
+        "Append",
+        "Session",
+    ] {
+        let res = h2c_unary_grpc(
+            addr,
+            &format!("/flare.continuations.v1.ContinuationService/{method}"),
+            &[],
+            grpc_frame(0, bad_wire),
+        )
+        .await;
+        assert_eq!(
+            res.grpc_status(),
+            Some("3"),
+            "malformed wire on {method} must return INVALID_ARGUMENT"
+        );
+    }
+
+    // 4. Invalid continuation ID (contains whitespace) -> INVALID_ARGUMENT (3).
+    let mut bad_direct = Vec::new();
+    encode_len_field(1, b"bad id with space", &mut bad_direct);
+    for method in ["GetContinuation", "DeleteContinuation"] {
+        let res = h2c_unary_grpc(
+            addr,
+            &format!("/flare.continuations.v1.ContinuationService/{method}"),
+            &[],
+            grpc_frame(0, &bad_direct),
+        )
+        .await;
+        assert_eq!(res.grpc_status(), Some("3"), "{method}");
+    }
+    let bad_append_id = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/Append",
+        &[],
+        grpc_frame(0, &encode_append_header_req("bad id")),
+    )
+    .await;
+    assert_eq!(bad_append_id.grpc_status(), Some("3"));
+
+    let bad_sess_id = h2c_unary_grpc(
+        addr,
+        "/flare.continuations.v1.ContinuationService/Session",
+        &[],
+        grpc_frame(0, &encode_session_start_turn("bad\tid")),
+    )
+    .await;
+    assert_eq!(bad_sess_id.grpc_status(), Some("3"));
+
+    // 5. Empty/absent continuation_id on GetContinuation and DeleteContinuation -> NOT_FOUND (5).
+    for method in ["GetContinuation", "DeleteContinuation"] {
+        let res = h2c_unary_grpc(
+            addr,
+            &format!("/flare.continuations.v1.ContinuationService/{method}"),
+            &[],
+            grpc_frame(0, &[]),
+        )
+        .await;
+        assert_eq!(
+            res.grpc_status(),
+            Some("5"),
+            "absent ID on {method} must return NOT_FOUND"
+        );
+    }
+
+    assert_eq!(
+        hits.lock().unwrap().len(),
+        hits_before_rejects,
+        "invalid continuation requests must be rejected before reaching upstream"
+    );
 
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;

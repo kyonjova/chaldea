@@ -21,7 +21,8 @@ use super::proxy::{
 use super::*;
 
 use chaldea_prism::grpc::{
-    ContinuationRpc, GrpcFrameTap, TapFrameEvent, percent_encode_grpc_message,
+    ContinuationRpc, GrpcFrameTap, HEADER_GRPC_ACCEPT_ENCODING, TapFrameEvent,
+    percent_encode_grpc_message, validate_grpc_identity_encoding,
 };
 pub(super) use chaldea_prism::grpc::{
     GRPC_CONTINUATIONS_PREFIX, GRPC_STATUS_DEADLINE_EXCEEDED, GRPC_STATUS_FAILED_PRECONDITION,
@@ -30,10 +31,11 @@ pub(super) use chaldea_prism::grpc::{
     GRPC_STATUS_UNIMPLEMENTED, GrpcFramePeek, is_grpc_content_type, peek_grpc_frame,
 };
 use chaldea_prism::headers::{
-    HEADER_CHALDEA_GROUP, HEADER_CHALDEA_MODEL, strip_hop_by_hop_headers,
+    HEADER_CHALDEA_GROUP, HEADER_CHALDEA_MODEL, single_content_type, strip_hop_by_hop_headers,
 };
 use chaldea_prism::proto::{
-    is_valid_continuation_id, peek_create_response_id, peek_request_continuation_id,
+    ContinuationIdPeek, classify_request_continuation_id, is_valid_continuation_id,
+    peek_create_response_id,
 };
 #[cfg(test)]
 pub(super) use chaldea_prism::proto::{
@@ -48,6 +50,10 @@ pub(super) const CONTINUATION_IDLE_TTL: Duration = Duration::from_secs(3600);
 const MAX_GRPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Bounded timeout for reading a unary gRPC body or frame 1 of a streaming RPC.
 const GRPC_INITIAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum upstream error payload bytes drained when mapping non-gRPC HTTP responses to gRPC status.
+const MAX_NON_GRPC_ERROR_BODY_BYTES: usize = 4096;
+/// Deadline for draining a non-gRPC HTTP error body from upstream.
+const NON_GRPC_ERROR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// HTTP/2 server limits on `:7979` to bound per-connection memory and stream fan-out.
 const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 256;
 const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
@@ -128,6 +134,72 @@ impl ContinuationRegistry {
             .remove(id);
     }
 
+    /// Optimistically record a newly produced continuation ID when parsed from a response `DATA`
+    /// frame. Returns `Some(id)` when this call inserted a new entry (so callers can roll it back
+    /// on non-zero trailers or stream failure), or `None` when the ID was invalid or already
+    /// present in the registry.
+    pub(super) fn record_optimistic(
+        &self,
+        id: String,
+        group: String,
+        rank0_url: String,
+        instance_epoch: String,
+    ) -> Option<String> {
+        if !is_valid_continuation_id(&id) {
+            return None;
+        }
+        let now = Instant::now();
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired(&mut map, now);
+        if let Some(existing) = map.get_mut(&id) {
+            if existing.group == group
+                && existing.rank0_url == rank0_url
+                && existing.instance_epoch == instance_epoch
+            {
+                existing.last_seen = now;
+            }
+            return None;
+        }
+        if map.len() >= MAX_CONTINUATION_ENTRIES {
+            let victim = map
+                .iter()
+                .min_by_key(|(_, v)| v.last_seen)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = victim {
+                map.remove(&k);
+            }
+        }
+        map.insert(
+            id.clone(),
+            ContinuationEntry {
+                group,
+                rank0_url,
+                instance_epoch,
+                last_seen: now,
+            },
+        );
+        Some(id)
+    }
+
+    /// Evict `id` only if it is still mapped to the exact `(group, rank0_url, instance_epoch)`
+    /// replica that optimistically recorded it.
+    pub(super) fn rollback_if_owned(
+        &self,
+        id: &str,
+        group: &str,
+        rank0_url: &str,
+        instance_epoch: &str,
+    ) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(id)
+            && entry.group == group
+            && entry.rank0_url == rank0_url
+            && entry.instance_epoch == instance_epoch
+        {
+            map.remove(id);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn entries_for_test(
         &self,
@@ -156,6 +228,46 @@ pub(super) fn grpc_error_response(code: u8, message: &str) -> Response {
     builder
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Build a gRPC Trailers-Only `UNIMPLEMENTED` (`12`) response advertising `grpc-accept-encoding: identity`.
+fn grpc_compression_unimplemented_response(message: &str) -> Response {
+    let mut resp = grpc_error_response(GRPC_STATUS_UNIMPLEMENTED, message);
+    resp.headers_mut().insert(
+        HEADER_GRPC_ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    resp
+}
+
+async fn drain_bounded_body(
+    mut body: hyper::body::Incoming,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Bytes {
+    let read_fut = async {
+        let mut out = Vec::new();
+        while let Some(frame_res) = body.frame().await {
+            let Ok(frame) = frame_res else {
+                break;
+            };
+            if let Some(data) = frame.data_ref() {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = remaining.min(data.len());
+                out.extend_from_slice(&data[..take]);
+                if out.len() >= max_bytes {
+                    break;
+                }
+            }
+        }
+        Bytes::from(out)
+    };
+    tokio::time::timeout(timeout, read_fut)
+        .await
+        .unwrap_or_default()
 }
 
 /// Translate an HTTP error `Response` returned by `ensure_hotswapped_group` or
@@ -215,7 +327,7 @@ async fn resolve_pinned_target(
     extensions: &axum::http::Extensions,
     headers: &HeaderMap,
     uri: &axum::http::Uri,
-) -> Result<Vec<RouteTarget>, Box<Response>> {
+) -> Result<(Vec<RouteTarget>, InflightGuard), Box<Response>> {
     let Some(entry) = app.openai.continuations.lookup(continuation_id) else {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
         return Err(Box::new(grpc_error_response(
@@ -254,9 +366,11 @@ async fn resolve_pinned_target(
                 "continuation expired after group restart or hotswap",
             )));
         };
-        return Ok(vec![awake]);
+        let guard = app.openai.acquire_inflight(&awake.group);
+        return Ok((vec![awake], guard));
     }
-    Ok(vec![live])
+    let guard = app.openai.acquire_inflight(&live.group);
+    Ok((vec![live], guard))
 }
 
 async fn resolve_unpinned_targets(
@@ -264,7 +378,7 @@ async fn resolve_unpinned_targets(
     extensions: &axum::http::Extensions,
     headers: &HeaderMap,
     uri: &axum::http::Uri,
-) -> Result<Vec<RouteTarget>, Box<Response>> {
+) -> Result<(Vec<RouteTarget>, InflightGuard), Box<Response>> {
     let explicit_model = headers
         .get(HEADER_CHALDEA_MODEL)
         .and_then(|v| v.to_str().ok())
@@ -272,8 +386,8 @@ async fn resolve_unpinned_targets(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let mut targets = collect_targets(app);
     let policy = resolve_policy_warm(app).await;
+    let mut targets = collect_targets(app);
 
     let (requested_model, is_active_alias) = match explicit_model {
         Some(m) => {
@@ -406,22 +520,72 @@ async fn resolve_unpinned_targets(
         }
     }
 
-    Ok(ranked.into_iter().cloned().collect())
+    let guard = app.openai.acquire_inflight(&ranked[0].group);
+    Ok((ranked.into_iter().cloned().collect(), guard))
 }
 
 // ---- Request body framing helpers ----
 
-async fn read_body_bounded(body: Body, max_bytes: usize) -> Result<Bytes, Box<Response>> {
-    read_body_bounded_with_timeout(body, max_bytes, GRPC_INITIAL_READ_TIMEOUT).await
+/// Incremental RAII reservation against `OpenAiRouterState::grpc_buffer_budget` in `64 KiB` quanta.
+pub(super) struct GrpcBufferReservation {
+    budget: Arc<tokio::sync::Semaphore>,
+    reserved_quanta: u32,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl GrpcBufferReservation {
+    fn new(budget: Arc<tokio::sync::Semaphore>) -> Self {
+        Self {
+            budget,
+            reserved_quanta: 0,
+            permit: None,
+        }
+    }
+
+    fn reserve_up_to(&mut self, total_bytes: usize) -> Result<(), ()> {
+        let needed_usize = total_bytes.div_ceil(GRPC_BUFFER_QUANTUM_BYTES);
+        let needed = u32::try_from(needed_usize).map_err(|_| ())?;
+        if needed <= self.reserved_quanta {
+            return Ok(());
+        }
+        let delta = needed - self.reserved_quanta;
+        let extra = self
+            .budget
+            .clone()
+            .try_acquire_many_owned(delta)
+            .map_err(|_| ())?;
+        if let Some(ref mut existing) = self.permit {
+            existing.merge(extra);
+        } else {
+            self.permit = Some(extra);
+        }
+        self.reserved_quanta = needed;
+        Ok(())
+    }
+}
+
+pub(super) struct UnaryGrpcBody {
+    bytes: Bytes,
+    permit: GrpcBufferReservation,
+}
+
+async fn read_body_bounded(
+    body: Body,
+    max_bytes: usize,
+    budget: Arc<tokio::sync::Semaphore>,
+) -> Result<UnaryGrpcBody, Box<Response>> {
+    read_body_bounded_with_timeout(body, max_bytes, budget, GRPC_INITIAL_READ_TIMEOUT).await
 }
 
 pub(super) async fn read_body_bounded_with_timeout(
     mut body: Body,
     max_bytes: usize,
+    budget: Arc<tokio::sync::Semaphore>,
     timeout: Duration,
-) -> Result<Bytes, Box<Response>> {
+) -> Result<UnaryGrpcBody, Box<Response>> {
     let read_fut = async {
         let mut out = Vec::new();
+        let mut reservation = GrpcBufferReservation::new(budget);
         while let Some(frame_res) = body.frame().await {
             let frame = frame_res.map_err(|err| {
                 Box::new(grpc_error_response(
@@ -430,16 +594,26 @@ pub(super) async fn read_body_bounded_with_timeout(
                 ))
             })?;
             if let Some(data) = frame.data_ref() {
-                if out.len().saturating_add(data.len()) > max_bytes {
+                let new_len = out.len().saturating_add(data.len());
+                if new_len > max_bytes {
                     return Err(Box::new(grpc_error_response(
                         GRPC_STATUS_RESOURCE_EXHAUSTED,
                         "gRPC request frame exceeded maximum allowed size",
                     )));
                 }
+                if reservation.reserve_up_to(new_len).is_err() {
+                    return Err(Box::new(grpc_error_response(
+                        GRPC_STATUS_RESOURCE_EXHAUSTED,
+                        "gRPC request buffer budget exhausted",
+                    )));
+                }
                 out.extend_from_slice(data);
             }
         }
-        Ok(Bytes::from(out))
+        Ok(UnaryGrpcBody {
+            bytes: Bytes::from(out),
+            permit: reservation,
+        })
     };
     tokio::time::timeout(timeout, read_fut).await.map_err(|_| {
         Box::new(grpc_error_response(
@@ -455,61 +629,75 @@ pub(super) struct FirstGrpcFrame {
     prefix: Bytes,
     /// Remaining live request body stream.
     rest: Body,
+    /// Global buffer permit held until `prefix` is handed off to the upstream HTTP/2 writer.
+    permit: GrpcBufferReservation,
 }
 
 async fn read_first_grpc_frame(
     body: Body,
     max_frame_bytes: usize,
+    budget: Arc<tokio::sync::Semaphore>,
 ) -> Result<FirstGrpcFrame, Box<Response>> {
-    read_first_grpc_frame_with_timeout(body, max_frame_bytes, GRPC_INITIAL_READ_TIMEOUT).await
+    read_first_grpc_frame_with_timeout(body, max_frame_bytes, budget, GRPC_INITIAL_READ_TIMEOUT)
+        .await
 }
 
 pub(super) async fn read_first_grpc_frame_with_timeout(
     mut body: Body,
     max_frame_bytes: usize,
+    budget: Arc<tokio::sync::Semaphore>,
     timeout: Duration,
 ) -> Result<FirstGrpcFrame, Box<Response>> {
     let read_fut = async {
         let mut buf = Vec::new();
         let mut expected_total: Option<usize> = None;
+        let mut reservation = GrpcBufferReservation::new(budget);
 
         loop {
-            if expected_total.is_none() && buf.len() >= 5 {
-                let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-                if msg_len > max_frame_bytes {
-                    return Err(Box::new(grpc_error_response(
-                        GRPC_STATUS_RESOURCE_EXHAUSTED,
-                        "initial gRPC frame exceeded maximum allowed size",
-                    )));
-                }
-                let total = 5usize.checked_add(msg_len).ok_or_else(|| {
-                    Box::new(grpc_error_response(
-                        GRPC_STATUS_RESOURCE_EXHAUSTED,
-                        "initial gRPC frame length overflow",
-                    ))
-                })?;
-                expected_total = Some(total);
-            }
             if let Some(total) = expected_total
                 && buf.len() >= total
             {
                 return Ok(FirstGrpcFrame {
                     prefix: Bytes::from(buf),
                     rest: body,
+                    permit: reservation,
                 });
             }
             match body.frame().await {
                 Some(Ok(frame)) => {
                     if let Some(data) = frame.data_ref() {
-                        let cap = expected_total
-                            .unwrap_or(5)
-                            .max(max_frame_bytes.saturating_add(5));
-                        // Guard against an unbounded chunk arriving before the 5-byte header or
-                        // far beyond a single frame.
-                        if buf.len().saturating_add(data.len()) > cap.saturating_add(1024 * 1024) {
+                        let new_len = buf.len().saturating_add(data.len());
+                        if expected_total.is_none() && new_len >= 5 {
+                            let mut hdr = [0u8; 5];
+                            let from_buf = buf.len().min(5);
+                            hdr[..from_buf].copy_from_slice(&buf[..from_buf]);
+                            hdr[from_buf..].copy_from_slice(&data[..5 - from_buf]);
+                            let msg_len =
+                                u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                            let total = 5usize.checked_add(msg_len).ok_or_else(|| {
+                                Box::new(grpc_error_response(
+                                    GRPC_STATUS_RESOURCE_EXHAUSTED,
+                                    "initial gRPC frame length overflow",
+                                ))
+                            })?;
+                            if total > max_frame_bytes {
+                                return Err(Box::new(grpc_error_response(
+                                    GRPC_STATUS_RESOURCE_EXHAUSTED,
+                                    "initial gRPC frame exceeded maximum allowed size",
+                                )));
+                            }
+                            expected_total = Some(total);
+                        }
+                        if new_len > max_frame_bytes {
                             return Err(Box::new(grpc_error_response(
                                 GRPC_STATUS_RESOURCE_EXHAUSTED,
-                                "initial gRPC frame chunk exceeded maximum allowed size",
+                                "initial gRPC frame exceeded maximum allowed size",
+                            )));
+                        }
+                        if reservation.reserve_up_to(new_len).is_err() {
+                            return Err(Box::new(grpc_error_response(
+                                GRPC_STATUS_RESOURCE_EXHAUSTED,
+                                "gRPC request buffer budget exhausted",
                             )));
                         }
                         buf.extend_from_slice(data);
@@ -542,6 +730,7 @@ pub(super) async fn read_first_grpc_frame_with_timeout(
 /// then forwards all remaining frames live from the client `Body`.
 struct ReplayGrpcBody {
     prefix: Option<Bytes>,
+    prefix_permit: Option<GrpcBufferReservation>,
     rest: Body,
     _guard: Arc<ActiveStreamGuard>,
 }
@@ -554,10 +743,11 @@ impl HttpBody for ReplayGrpcBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        if let Some(prefix) = self.prefix.take()
-            && !prefix.is_empty()
-        {
-            return Poll::Ready(Some(Ok(Frame::data(prefix))));
+        if let Some(prefix) = self.prefix.take() {
+            self.prefix_permit = None;
+            if !prefix.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(prefix))));
+            }
         }
         Pin::new(&mut self.rest).poll_frame(cx)
     }
@@ -626,7 +816,10 @@ struct GrpcResponseBody<S> {
     rank0_url: String,
     instance_epoch: String,
     tap: GrpcFrameTap,
-    pending_register_id: Option<String>,
+    /// Newly recorded continuation IDs from `CreateContinuation` / `Append` `DATA` frames that
+    /// remain registered if the client disconnects before trailers, and roll back if trailers
+    /// report a non-zero `grpc-status` or if the upstream stream fails / ends without trailers.
+    optimistic_register_ids: Vec<String>,
     pending_delete_id: Option<String>,
     saw_trailers: bool,
     finished: bool,
@@ -634,6 +827,19 @@ struct GrpcResponseBody<S> {
     _send_request: S,
     _conn_driver: AbortOnDrop,
     _guard: GrpcLifecycleGuard,
+}
+
+impl<S> GrpcResponseBody<S> {
+    fn rollback_optimistic_ids(&mut self) {
+        for id in self.optimistic_register_ids.drain(..) {
+            self.registry.rollback_if_owned(
+                &id,
+                &self.group,
+                &self.rank0_url,
+                &self.instance_epoch,
+            );
+        }
+    }
 }
 
 impl<S: Unpin> HttpBody for GrpcResponseBody<S> {
@@ -657,20 +863,34 @@ impl<S: Unpin> HttpBody for GrpcResponseBody<S> {
                     let group = &this.group;
                     let rank0_url = &this.rank0_url;
                     let instance_epoch = &this.instance_epoch;
-                    let pending_register_id = &mut this.pending_register_id;
+                    let optimistic_register_ids = &mut this.optimistic_register_ids;
                     this.tap.feed(data, |event| {
                         let TapFrameEvent::Uncompressed(msg) = event else {
                             return;
                         };
                         match rpc {
                             ContinuationRpc::CreateContinuation => {
-                                if let Some(id) = peek_create_response_id(msg) {
-                                    *pending_register_id = Some(id);
+                                if let Some(id) = peek_create_response_id(msg)
+                                    && let Some(recorded) = registry.record_optimistic(
+                                        id,
+                                        group.clone(),
+                                        rank0_url.clone(),
+                                        instance_epoch.clone(),
+                                    )
+                                {
+                                    optimistic_register_ids.push(recorded);
                                 }
                             }
                             ContinuationRpc::Append => {
-                                if let Some(id) = peek_append_response_id(msg) {
-                                    *pending_register_id = Some(id);
+                                if let Some(id) = peek_append_response_id(msg)
+                                    && let Some(recorded) = registry.record_optimistic(
+                                        id,
+                                        group.clone(),
+                                        rank0_url.clone(),
+                                        instance_epoch.clone(),
+                                    )
+                                {
+                                    optimistic_register_ids.push(recorded);
                                 }
                             }
                             ContinuationRpc::Session => {
@@ -694,28 +914,37 @@ impl<S: Unpin> HttpBody for GrpcResponseBody<S> {
                         .get("grpc-status")
                         .and_then(|v| v.to_str().ok())
                         .map(str::trim);
-                    if status_str == Some("0")
-                        && let Some(id) = this.pending_register_id.take()
-                    {
-                        this.registry.record(
-                            id,
-                            this.group.clone(),
-                            this.rank0_url.clone(),
-                            this.instance_epoch.clone(),
-                        );
+                    if status_str == Some("0") {
+                        this.optimistic_register_ids.clear();
+                    } else {
+                        this.rollback_optimistic_ids();
                     }
                     if matches!(status_str, Some("0" | "5"))
                         && let Some(del_id) = this.pending_delete_id.take()
                     {
                         this.registry.remove(&del_id);
                     }
+                    if status_str.is_none() {
+                        this.errors_total.fetch_add(1, Ordering::Relaxed);
+                        let mut patched = trailers.clone();
+                        patched.insert("grpc-status", HeaderValue::from_static("14"));
+                        let encoded = percent_encode_grpc_message(
+                            "upstream gRPC trailers missing grpc-status",
+                        );
+                        if let Ok(hv) = HeaderValue::from_str(&encoded) {
+                            patched.insert("grpc-message", hv);
+                        }
+                        return Poll::Ready(Some(Ok(Frame::trailers(patched))));
+                    }
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(err))) => {
                 this.finished = true;
+                this.rollback_optimistic_ids();
                 this.errors_total.fetch_add(1, Ordering::Relaxed);
                 if !this.saw_trailers {
+                    this.saw_trailers = true;
                     let mut trailers = HeaderMap::new();
                     trailers.insert(
                         "grpc-status",
@@ -732,6 +961,22 @@ impl<S: Unpin> HttpBody for GrpcResponseBody<S> {
             }
             Poll::Ready(None) => {
                 this.finished = true;
+                if !this.saw_trailers {
+                    this.saw_trailers = true;
+                    this.rollback_optimistic_ids();
+                    this.errors_total.fetch_add(1, Ordering::Relaxed);
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert(
+                        "grpc-status",
+                        HeaderValue::from_static("14"), // UNAVAILABLE
+                    );
+                    let encoded =
+                        percent_encode_grpc_message("upstream gRPC stream ended without trailers");
+                    if let Ok(hv) = HeaderValue::from_str(&encoded) {
+                        trailers.insert("grpc-message", hv);
+                    }
+                    return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+                }
                 Poll::Ready(None)
             }
         }
@@ -743,6 +988,7 @@ impl<S: Unpin> HttpBody for GrpcResponseBody<S> {
 async fn connect_first_h2c_target<'a>(
     app: &App,
     ranked: &'a [RouteTarget],
+    initial_guard: InflightGuard,
 ) -> Result<
     (
         &'a RouteTarget,
@@ -754,43 +1000,65 @@ async fn connect_first_h2c_target<'a>(
     ),
     Box<Response>,
 > {
-    let connect_timeout =
-        Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
+    let connect_timeout = app.openai.effective_connect_timeout(app);
     let mut last_err: Option<(u8, String)> = None;
+    let mut active_guard: Option<InflightGuard> = Some(initial_guard);
 
-    for candidate in ranked {
-        let (raw_host, port, base_path) = match parse_upstream_http_url(&candidate.url) {
+    for (idx, candidate) in ranked.iter().enumerate() {
+        let candidate_guard = if idx == 0 {
+            active_guard
+                .take()
+                .unwrap_or_else(|| app.openai.acquire_inflight(&candidate.group))
+        } else {
+            let next_guard = app.openai.acquire_inflight(&candidate.group);
+            drop(active_guard.take());
+            next_guard
+        };
+        let (logical_host, port, base_path) = match parse_upstream_http_url(&candidate.url) {
             Ok(parts) => parts,
             Err(msg) => {
                 last_err = Some((GRPC_STATUS_UNAVAILABLE, msg));
+                active_guard = Some(candidate_guard);
                 continue;
             }
         };
-        let host = app.openai.resolve_orbit_host(app, &raw_host).await;
-        let inflight_guard = app.openai.acquire_inflight(&candidate.group);
-        match tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await
+        let connect_host = app.openai.resolve_orbit_host(app, &logical_host).await;
+        match tokio::time::timeout(
+            connect_timeout,
+            TcpStream::connect((connect_host.as_str(), port)),
+        )
+        .await
         {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
-                return Ok((candidate, stream, host, port, base_path, inflight_guard));
+                return Ok((
+                    candidate,
+                    stream,
+                    logical_host,
+                    port,
+                    base_path,
+                    candidate_guard,
+                ));
             }
             Ok(Err(err)) => {
                 last_err = Some((
                     GRPC_STATUS_UNAVAILABLE,
                     format!(
-                        "cannot connect to upstream {} ({host}:{port}): {err}",
+                        "cannot connect to upstream {} ({connect_host}:{port}): {err}",
                         candidate.group
                     ),
                 ));
+                active_guard = Some(candidate_guard);
             }
             Err(_) => {
                 last_err = Some((
                     GRPC_STATUS_DEADLINE_EXCEEDED,
                     format!(
-                        "timed out connecting to upstream {} ({host}:{port})",
+                        "timed out connecting to upstream {} ({connect_host}:{port})",
                         candidate.group
                     ),
                 ));
+                active_guard = Some(candidate_guard);
             }
         }
     }
@@ -824,6 +1092,8 @@ fn build_upstream_grpc_request<B>(
 
     let mut cleaned = incoming_headers.clone();
     strip_hop_by_hop_headers(&mut cleaned);
+    // Strip grpc-accept-encoding so upstream servers never negotiate compressed response frames.
+    cleaned.remove(HEADER_GRPC_ACCEPT_ENCODING);
     let mut has_content_type = false;
     for (k, v) in &cleaned {
         let name = k.as_str();
@@ -853,7 +1123,7 @@ struct UpstreamGrpcSession<S> {
     guard: GrpcLifecycleGuard,
 }
 
-fn build_downstream_grpc_response<S: Unpin + Send + 'static>(
+async fn build_downstream_grpc_response<S: Unpin + Send + 'static>(
     app: &App,
     target: &RouteTarget,
     rpc: ContinuationRpc,
@@ -862,6 +1132,22 @@ fn build_downstream_grpc_response<S: Unpin + Send + 'static>(
     session: UpstreamGrpcSession<S>,
 ) -> Response {
     let status = upstream_resp.status();
+    if status != StatusCode::OK || !is_grpc_content_type(upstream_resp.headers()) {
+        let body_bytes = drain_bounded_body(
+            upstream_resp.into_body(),
+            MAX_NON_GRPC_ERROR_BODY_BYTES,
+            NON_GRPC_ERROR_DRAIN_TIMEOUT,
+        )
+        .await;
+        drop(session);
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        let synthetic = Response::builder()
+            .status(status)
+            .body(Body::from(body_bytes))
+            .unwrap_or_else(|_| status.into_response());
+        return http_error_response_to_grpc(synthetic).await;
+    }
+
     let initial_grpc_status = upstream_resp
         .headers()
         .get("grpc-status")
@@ -892,7 +1178,7 @@ fn build_downstream_grpc_response<S: Unpin + Send + 'static>(
         rank0_url: target.url.clone(),
         instance_epoch: target.launch.clone(),
         tap: GrpcFrameTap::with_max_frame_bytes(MAX_GRPC_FRAME_BYTES),
-        pending_register_id: None,
+        optimistic_register_ids: Vec::new(),
         pending_delete_id: if initial_grpc_status.is_some() {
             None
         } else {
@@ -920,41 +1206,50 @@ fn build_downstream_grpc_response<S: Unpin + Send + 'static>(
 
 enum InitialGrpcPayload {
     Streaming(FirstGrpcFrame),
-    Unary(Bytes),
+    Unary(UnaryGrpcBody),
 }
 
 fn extract_pinned_continuation_id(
     rpc: ContinuationRpc,
     frame_bytes: &[u8],
 ) -> Result<Option<String>, Box<Response>> {
-    match rpc {
-        ContinuationRpc::Append
-        | ContinuationRpc::GetContinuation
-        | ContinuationRpc::DeleteContinuation => match peek_grpc_frame(frame_bytes) {
-            Some(GrpcFramePeek::Uncompressed(msg)) => {
-                match peek_request_continuation_id(rpc, msg) {
-                    Some(id) => Ok(Some(id)),
-                    None => Err(Box::new(grpc_error_response(
-                        GRPC_STATUS_NOT_FOUND,
-                        "continuation not found",
-                    ))),
-                }
-            }
-            Some(GrpcFramePeek::Compressed) => Ok(None),
-            None => Err(Box::new(grpc_error_response(
+    let msg = match peek_grpc_frame(frame_bytes) {
+        Some(GrpcFramePeek::Uncompressed(msg)) => msg,
+        Some(GrpcFramePeek::Compressed) => {
+            return Err(Box::new(grpc_compression_unimplemented_response(
+                "compressed gRPC frames are not supported; use identity encoding",
+            )));
+        }
+        None => {
+            return Err(Box::new(grpc_error_response(
                 GRPC_STATUS_INVALID_ARGUMENT,
                 "malformed gRPC request frame",
-            ))),
+            )));
+        }
+    };
+
+    match classify_request_continuation_id(rpc, msg) {
+        ContinuationIdPeek::Present(id) => Ok(Some(id)),
+        ContinuationIdPeek::MalformedWire => Err(Box::new(grpc_error_response(
+            GRPC_STATUS_INVALID_ARGUMENT,
+            "malformed protobuf request payload",
+        ))),
+        ContinuationIdPeek::InvalidId => Err(Box::new(grpc_error_response(
+            GRPC_STATUS_INVALID_ARGUMENT,
+            "invalid continuation_id",
+        ))),
+        ContinuationIdPeek::AbsentOrEmpty => match rpc {
+            ContinuationRpc::GetCapabilities
+            | ContinuationRpc::CreateContinuation
+            | ContinuationRpc::Append
+            | ContinuationRpc::Session => Ok(None),
+            ContinuationRpc::GetContinuation | ContinuationRpc::DeleteContinuation => {
+                Err(Box::new(grpc_error_response(
+                    GRPC_STATUS_NOT_FOUND,
+                    "continuation not found",
+                )))
+            }
         },
-        ContinuationRpc::Session => match peek_grpc_frame(frame_bytes) {
-            Some(GrpcFramePeek::Uncompressed(msg)) => Ok(peek_request_continuation_id(rpc, msg)),
-            Some(GrpcFramePeek::Compressed) => Ok(None),
-            None => Err(Box::new(grpc_error_response(
-                GRPC_STATUS_INVALID_ARGUMENT,
-                "malformed initial gRPC frame",
-            ))),
-        },
-        ContinuationRpc::GetCapabilities | ContinuationRpc::CreateContinuation => Ok(None),
     }
 }
 
@@ -979,8 +1274,28 @@ pub(super) async fn proxy_continuations_grpc(
     let headers = parts.headers;
     let uri = parts.uri;
 
+    if let Err(msg) = single_content_type(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return grpc_error_response(GRPC_STATUS_INVALID_ARGUMENT, msg);
+    }
+    if !is_grpc_content_type(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return grpc_error_response(
+            GRPC_STATUS_INVALID_ARGUMENT,
+            "Content-Type must be application/grpc",
+        );
+    }
+    if let Err(msg) = validate_grpc_identity_encoding(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return grpc_compression_unimplemented_response(msg);
+    }
+
+    let reading_guard = app.openai.acquire_grpc_reading();
+    let max_grpc_bytes = app.config.openai.max_body_bytes.min(MAX_GRPC_FRAME_BYTES);
+    let budget = app.openai.grpc_buffer_budget.clone();
+
     let payload = if rpc.is_streaming() {
-        match read_first_grpc_frame(body, MAX_GRPC_FRAME_BYTES).await {
+        match read_first_grpc_frame(body, max_grpc_bytes, budget).await {
             Ok(first) => InitialGrpcPayload::Streaming(first),
             Err(err_resp) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -988,8 +1303,8 @@ pub(super) async fn proxy_continuations_grpc(
             }
         }
     } else {
-        match read_body_bounded(body, MAX_GRPC_FRAME_BYTES).await {
-            Ok(bytes) => InitialGrpcPayload::Unary(bytes),
+        match read_body_bounded(body, max_grpc_bytes, budget).await {
+            Ok(unary) => InitialGrpcPayload::Unary(unary),
             Err(err_resp) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                 return *err_resp;
@@ -999,7 +1314,7 @@ pub(super) async fn proxy_continuations_grpc(
 
     let peek_bytes = match &payload {
         InitialGrpcPayload::Streaming(first) => first.prefix.as_ref(),
-        InitialGrpcPayload::Unary(bytes) => bytes.as_ref(),
+        InitialGrpcPayload::Unary(unary) => unary.bytes.as_ref(),
     };
     let pinned_id = match extract_pinned_continuation_id(rpc, peek_bytes) {
         Ok(id) => id,
@@ -1009,20 +1324,22 @@ pub(super) async fn proxy_continuations_grpc(
         }
     };
 
-    let ranked = if let Some(ref cid) = pinned_id {
+    let (ranked, initial_guard) = if let Some(ref cid) = pinned_id {
         match resolve_pinned_target(&app, cid, &extensions, &headers, &uri).await {
-            Ok(r) => r,
+            Ok(pair) => pair,
             Err(err_resp) => return *err_resp,
         }
     } else {
         match resolve_unpinned_targets(&app, &extensions, &headers, &uri).await {
-            Ok(r) => r,
+            Ok(pair) => pair,
             Err(err_resp) => return *err_resp,
         }
     };
+    // Per-group `initial_guard` now accounts for this request in `in_flight_activity()`.
+    drop(reading_guard);
 
-    let (target, tcp_stream, host, port, base_path, inflight_guard) =
-        match connect_first_h2c_target(&app, &ranked).await {
+    let (target, tcp_stream, logical_host, port, base_path, inflight_guard) =
+        match connect_first_h2c_target(&app, &ranked, initial_guard).await {
             Ok(conn) => conn,
             Err(err_resp) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -1031,29 +1348,39 @@ pub(super) async fn proxy_continuations_grpc(
         };
     app.store.touch_group_activity(&target.group);
 
-    let (mut send_request, conn) =
-        match hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+    let connect_timeout = app.openai.effective_connect_timeout(&app);
+    let (mut send_request, conn) = match tokio::time::timeout(
+        connect_timeout,
+        hyper::client::conn::http2::Builder::new(TokioExecutor::new())
             .adaptive_window(true)
-            .handshake(TokioIo::new(tcp_stream))
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                return grpc_error_response(
-                    GRPC_STATUS_UNAVAILABLE,
-                    &format!(
-                        "HTTP/2 handshake with upstream {} failed: {err}",
-                        target.group
-                    ),
-                );
-            }
-        };
+            .handshake(TokioIo::new(tcp_stream)),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return grpc_error_response(
+                GRPC_STATUS_UNAVAILABLE,
+                &format!(
+                    "HTTP/2 handshake with upstream {} failed: {err}",
+                    target.group
+                ),
+            );
+        }
+        Err(_) => {
+            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+            return grpc_error_response(
+                GRPC_STATUS_DEADLINE_EXCEEDED,
+                &format!("HTTP/2 handshake with upstream {} timed out", target.group),
+            );
+        }
+    };
     let conn_driver = AbortOnDrop(tokio::spawn(async move {
         let _ = conn.await;
     }));
 
-    let (upstream_body, guard) = match payload {
+    let (upstream_body, guard, unary_permit) = match payload {
         InitialGrpcPayload::Streaming(first) => {
             app.openai.active_streams.fetch_add(1, Ordering::Relaxed);
             let active_guard = Arc::new(ActiveStreamGuard {
@@ -1066,22 +1393,25 @@ pub(super) async fn proxy_continuations_grpc(
             });
             let replay_body = ReplayGrpcBody {
                 prefix: Some(first.prefix),
+                prefix_permit: Some(first.permit),
                 rest: first.rest,
                 _guard: active_guard.clone(),
             };
             (
                 GrpcUpstreamBody::Streaming(replay_body),
                 GrpcLifecycleGuard::Streaming(active_guard),
+                None,
             )
         }
-        InitialGrpcPayload::Unary(req_bytes) => (
-            GrpcUpstreamBody::Unary(Full::new(req_bytes)),
+        InitialGrpcPayload::Unary(unary) => (
+            GrpcUpstreamBody::Unary(Full::new(unary.bytes)),
             GrpcLifecycleGuard::Unary(inflight_guard),
+            Some(unary.permit),
         ),
     };
 
     let upstream_req = match build_upstream_grpc_request(
-        &host,
+        &logical_host,
         port,
         &base_path,
         &method,
@@ -1095,16 +1425,31 @@ pub(super) async fn proxy_continuations_grpc(
         }
     };
 
-    let upstream_resp = match send_request.send_request(upstream_req).await {
-        Ok(resp) => resp,
-        Err(err) => {
-            app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-            return grpc_error_response(
-                GRPC_STATUS_UNAVAILABLE,
-                &format!("upstream gRPC request to {} failed: {err}", target.group),
-            );
-        }
-    };
+    let header_timeout = app.openai.effective_response_header_timeout(&app);
+    let upstream_resp =
+        match tokio::time::timeout(header_timeout, send_request.send_request(upstream_req)).await {
+            Ok(Ok(resp)) => {
+                drop(unary_permit);
+                resp
+            }
+            Ok(Err(err)) => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                return grpc_error_response(
+                    GRPC_STATUS_UNAVAILABLE,
+                    &format!("upstream gRPC request to {} failed: {err}", target.group),
+                );
+            }
+            Err(_) => {
+                app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                return grpc_error_response(
+                    GRPC_STATUS_DEADLINE_EXCEEDED,
+                    &format!(
+                        "timed out waiting for upstream gRPC response headers from {}",
+                        target.group
+                    ),
+                );
+            }
+        };
 
     let pending_delete_id = (rpc == ContinuationRpc::DeleteContinuation)
         .then_some(pinned_id)
@@ -1121,6 +1466,7 @@ pub(super) async fn proxy_continuations_grpc(
             guard,
         },
     )
+    .await
 }
 
 /// Serve the dedicated OpenAI/gRPC router on `listener` with HTTP/1.1 + HTTP/2 (`h2c`)

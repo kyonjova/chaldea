@@ -141,6 +141,16 @@ pub(super) async fn search_catalog_models(
             ));
         }
     };
+    let _permit = app
+        .models_search_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many concurrent catalog model searches; retry shortly".to_owned(),
+            )
+        })?;
     let resp = catalog::search_flare_models(
         &app,
         query.q.as_deref(),

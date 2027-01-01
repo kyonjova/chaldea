@@ -7,8 +7,10 @@
 //! omitted selectors keep the single-endpoint fail-closed behavior.
 
 use axum::extract::rejection::BytesRejection;
+use chaldea_prism::multipart::{
+    extract_multipart_boundary_from_headers, scan_multipart_field, strip_multipart_field_parts,
+};
 
-use super::multipart::try_extract_multipart_field;
 use super::proxy::{send_upstream_http, stream_upstream_response};
 use super::*;
 
@@ -108,11 +110,21 @@ fn format_path_with_query(base_path: &str, query: Option<&str>) -> String {
 async fn select_audio_voice_target(
     app: &App,
     selector: Option<&str>,
-) -> Result<RouteTarget, Box<Response>> {
+) -> Result<(RouteTarget, InflightGuard), Box<Response>> {
+    let sel = selector.map(str::trim).filter(|s| !s.is_empty());
+    let policy = if sel.is_some() {
+        resolve_policy_warm(app).await
+    } else {
+        None
+    };
     let mut targets = active_audio_speech_targets(app);
-    let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(sel) = sel else {
         return match targets.len() {
-            1 => Ok(targets.pop().expect("single target")),
+            1 => {
+                let target = targets.pop().expect("single target");
+                let guard = app.openai.acquire_inflight(&target.group);
+                Ok((target, guard))
+            }
             0 => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                 Err(Box::new(openai_error(
@@ -148,7 +160,11 @@ async fn select_audio_voice_target(
         .is_some_and(|alias| alias == sel);
     if is_active_alias {
         return match targets.len() {
-            1 => Ok(targets.pop().expect("single target")),
+            1 => {
+                let target = targets.pop().expect("single target");
+                let guard = app.openai.acquire_inflight(&target.group);
+                Ok((target, guard))
+            }
             0 => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                 Err(Box::new(openai_error(
@@ -186,19 +202,22 @@ async fn select_audio_voice_target(
     if matches.is_empty() {
         matches = targets.iter().filter(|t| t.group == sel).cloned().collect();
     }
-    if matches.is_empty() {
-        let policy = resolve_policy_warm(app).await;
-        if let Some(mapped_group) = policy.as_ref().and_then(|p| p.alias_target(sel)) {
-            matches = targets
-                .iter()
-                .filter(|t| t.group == mapped_group)
-                .cloned()
-                .collect();
-        }
+    if matches.is_empty()
+        && let Some(mapped_group) = policy.as_ref().and_then(|p| p.alias_target(sel))
+    {
+        matches = targets
+            .iter()
+            .filter(|t| t.group == mapped_group)
+            .cloned()
+            .collect();
     }
 
     match matches.len() {
-        1 => Ok(matches.pop().expect("single match")),
+        1 => {
+            let target = matches.pop().expect("single match");
+            let guard = app.openai.acquire_inflight(&target.group);
+            Ok((target, guard))
+        }
         0 => {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
             let detail = if targets.is_empty() {
@@ -246,6 +265,7 @@ async fn select_audio_voice_target(
 async fn forward_audio_request(
     app: &App,
     target: &RouteTarget,
+    inflight_guard: InflightGuard,
     method: Method,
     path_and_query: &str,
     headers: &HeaderMap,
@@ -261,6 +281,7 @@ async fn forward_audio_request(
         headers,
         body,
         false,
+        inflight_guard,
     )
     .await
     {
@@ -282,17 +303,37 @@ pub(super) async fn list_audio_voices(
 ) -> Response {
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
+    if let Err(msg) = chaldea_prism::headers::single_content_type(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_content_type",
+            msg,
+        );
+    }
     let (query_sel, stripped_query) = extract_and_strip_model_query(&uri);
     let selector = query_sel.or_else(|| extract_header_model_selector(&headers));
-    let target = match select_audio_voice_target(&app, selector.as_deref()).await {
-        Ok(target) => target,
+    let (target, inflight_guard) = match select_audio_voice_target(&app, selector.as_deref()).await
+    {
+        Ok(pair) => pair,
         Err(response) => return *response,
     };
     let pq = format_path_with_query("/v1/audio/voices", stripped_query.as_deref());
-    forward_audio_request(&app, &target, Method::GET, &pq, &headers, &[]).await
+    forward_audio_request(
+        &app,
+        &target,
+        inflight_guard,
+        Method::GET,
+        &pq,
+        &headers,
+        &[],
+    )
+    .await
 }
 
-/// `POST /v1/audio/voices`: forwards a multipart WAV upload/token to the selected TTS server.
+/// `POST /v1/audio/voices`: forwards a multipart WAV upload/token to the selected TTS server,
+/// stripping any Chaldea routing `model` multipart part before forwarding upstream.
 pub(super) async fn create_audio_voice(
     State(app): State<Arc<App>>,
     uri: axum::http::Uri,
@@ -301,6 +342,15 @@ pub(super) async fn create_audio_voice(
 ) -> Response {
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
+    if let Err(msg) = chaldea_prism::headers::single_content_type(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_content_type",
+            msg,
+        );
+    }
     let body = match body_res {
         Ok(body) => body,
         Err(rejection) => {
@@ -320,34 +370,44 @@ pub(super) async fn create_audio_voice(
     };
     let (query_sel, stripped_query) = extract_and_strip_model_query(&uri);
     let mut selector = query_sel.or_else(|| extract_header_model_selector(&headers));
-    if selector.is_none() && is_multipart_form_data(&headers) {
-        let Some(content_type) = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned)
-        else {
+    let mut forward_body = body;
+    if is_multipart_form_data(&headers) {
+        let Some(boundary) = extract_multipart_boundary_from_headers(&headers) else {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
             return openai_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "invalid_multipart",
-                "multipart/form-data Content-Type header must be valid UTF-8",
+                "multipart/form-data Content-Type must include a valid boundary parameter",
             );
         };
-        let body_for_scan = body.clone();
+        let body_for_scan = forward_body.clone();
         match tokio::task::spawn_blocking(move || {
-            try_extract_multipart_field(&body_for_scan, &content_type, "model")
+            let scan = scan_multipart_field(&body_for_scan, &boundary, "model")?;
+            let stripped = if !scan.part_ranges.is_empty() {
+                Some(strip_multipart_field_parts(&body_for_scan, &scan)?)
+            } else {
+                None
+            };
+            Ok::<_, chaldea_prism::multipart::MultipartError>((scan.model, stripped))
         })
         .await
         {
-            Ok(Ok(found)) => selector = found,
-            Ok(Err(msg)) => {
+            Ok(Ok((found_model, stripped))) => {
+                if selector.is_none() {
+                    selector = found_model;
+                }
+                if let Some(rewritten) = stripped {
+                    forward_body = Bytes::from(rewritten);
+                }
+            }
+            Ok(Err(err)) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                 return openai_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     "invalid_multipart",
-                    msg,
+                    err.into_field_message("model"),
                 );
             }
             Err(err) => {
@@ -361,12 +421,22 @@ pub(super) async fn create_audio_voice(
             }
         }
     }
-    let target = match select_audio_voice_target(&app, selector.as_deref()).await {
-        Ok(target) => target,
+    let (target, inflight_guard) = match select_audio_voice_target(&app, selector.as_deref()).await
+    {
+        Ok(pair) => pair,
         Err(response) => return *response,
     };
     let pq = format_path_with_query("/v1/audio/voices", stripped_query.as_deref());
-    forward_audio_request(&app, &target, Method::POST, &pq, &headers, body.as_ref()).await
+    forward_audio_request(
+        &app,
+        &target,
+        inflight_guard,
+        Method::POST,
+        &pq,
+        &headers,
+        forward_body.as_ref(),
+    )
+    .await
 }
 
 /// Validate and percent-encode a voice ID/name as one URL path segment.
@@ -401,6 +471,15 @@ pub(super) async fn delete_audio_voice(
 ) -> Response {
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
+    if let Err(msg) = chaldea_prism::headers::single_content_type(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_content_type",
+            msg,
+        );
+    }
     let encoded = match path_res
         .ok()
         .and_then(|AxumPath(voice_id)| encode_voice_path_segment(&voice_id))
@@ -418,13 +497,23 @@ pub(super) async fn delete_audio_voice(
     };
     let (query_sel, stripped_query) = extract_and_strip_model_query(&uri);
     let selector = query_sel.or_else(|| extract_header_model_selector(&headers));
-    let target = match select_audio_voice_target(&app, selector.as_deref()).await {
-        Ok(target) => target,
+    let (target, inflight_guard) = match select_audio_voice_target(&app, selector.as_deref()).await
+    {
+        Ok(pair) => pair,
         Err(response) => return *response,
     };
     let base_path = format!("/v1/audio/voices/{encoded}");
     let pq = format_path_with_query(&base_path, stripped_query.as_deref());
-    forward_audio_request(&app, &target, Method::DELETE, &pq, &headers, &[]).await
+    forward_audio_request(
+        &app,
+        &target,
+        inflight_guard,
+        Method::DELETE,
+        &pq,
+        &headers,
+        &[],
+    )
+    .await
 }
 
 #[cfg(test)]

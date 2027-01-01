@@ -1,5 +1,54 @@
 use super::*;
 
+/// Parsed representation of `.chaldea-flare-built-sha` reported by `chaldea-flare-update verify`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BuiltCoreMarker<'a> {
+    CommitSha(&'a str),
+    Release(&'a str),
+    BinaryModified,
+    Missing,
+}
+
+/// Returns true if `raw` is a git commit SHA prefix/hash of at least 7 ASCII hex digits.
+pub(super) fn is_hex_sha(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() >= 7 && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Classify a node's `built_core_sha` marker into a typed sentinel or commit SHA.
+pub(super) fn parse_built_core_marker(raw: Option<&str>) -> BuiltCoreMarker<'_> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty() && *s != "-") else {
+        return BuiltCoreMarker::Missing;
+    };
+    if s == "binary-modified" {
+        return BuiltCoreMarker::BinaryModified;
+    }
+    if let Some(ver) = s.strip_prefix("release:") {
+        return BuiltCoreMarker::Release(ver);
+    }
+    if is_hex_sha(s) {
+        return BuiltCoreMarker::CommitSha(s);
+    }
+    BuiltCoreMarker::Missing
+}
+
+/// Resolve the git commit SHA representing a node's core build for remote revision comparison.
+/// Uses a `CommitSha` built-binary marker when present, otherwise falls back to a valid hex
+/// `core_sha` checkout revision — never passing `release:<ver>` or `binary-modified` sentinels
+/// into SHA comparison.
+pub(super) fn effective_node_core_sha(p: &FlareNodeParity) -> Option<&str> {
+    match parse_built_core_marker(p.built_core_sha.as_deref()) {
+        BuiltCoreMarker::CommitSha(sha) => Some(sha),
+        BuiltCoreMarker::Release(_)
+        | BuiltCoreMarker::BinaryModified
+        | BuiltCoreMarker::Missing => p
+            .core_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_hex_sha(s)),
+    }
+}
+
 /// Parse `CHALDEA_VERIFY_*=value` markers emitted by `chaldea-flare-update verify`.
 pub(super) fn parse_verify_output(lines: &[String]) -> FlareNodeParity {
     let mut p = FlareNodeParity::default();
@@ -49,20 +98,20 @@ pub(super) fn compute_fleet_parity(
                     .entry(sha.to_owned())
                     .or_default()
                     .push(name.clone());
-                if let Some(built) = p.built_core_sha.as_deref()
-                    && !built.is_empty()
-                    && !built.starts_with("release:")
-                    && !shas_match(built, sha)
-                {
-                    if built == "binary-modified" {
+                match parse_built_core_marker(p.built_core_sha.as_deref()) {
+                    BuiltCoreMarker::BinaryModified => {
                         mismatches.push(format!(
                             "{name}: installed flare binary changed outside Chaldea (binary-modified; repo at {sha}) — re-run `chaldea-flare-update install` or trigger a Fleet Flare Update to refresh"
                         ));
-                    } else {
+                    }
+                    BuiltCoreMarker::CommitSha(built) if !shas_match(built, sha) => {
                         mismatches.push(format!(
                             "{name}: installed flare binary ({built}) differs from checked-out repo ({sha}) — rebuild needed"
                         ));
                     }
+                    BuiltCoreMarker::CommitSha(_)
+                    | BuiltCoreMarker::Release(_)
+                    | BuiltCoreMarker::Missing => {}
                 }
             }
             _ => missing_core_nodes.push(name.clone()),
@@ -317,10 +366,7 @@ pub(super) fn short_sha(sha: &str) -> String {
 fn shas_match(a: &str, b: &str) -> bool {
     let a = a.trim();
     let b = b.trim();
-    if a.len() < 7 || b.len() < 7 {
-        return false;
-    }
-    if !a.bytes().all(|c| c.is_ascii_hexdigit()) || !b.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if !is_hex_sha(a) || !is_hex_sha(b) {
         return false;
     }
     let min_len = a.len().min(b.len());
@@ -406,10 +452,12 @@ pub(super) fn build_remote_revision_status(
         ..RemoteRevisionStatus::default()
     };
 
-    // Effective fleet core SHA per node: prefer the actual built-binary marker when present.
+    // Effective fleet core SHA per node: prefer a hex `CommitSha` built-binary marker when
+    // present, falling back to a valid hex `core_sha` checkout revision. Non-SHA markers
+    // (`release:<ver>`, `binary-modified`) are never compared as git commits.
     let node_core_shas: Vec<Option<&str>> = nodes
         .iter()
-        .map(|(_, _, p)| p.built_core_sha.as_deref().or(p.core_sha.as_deref()))
+        .map(|(_, _, p)| effective_node_core_sha(p))
         .collect();
 
     match remote_core {

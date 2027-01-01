@@ -1199,6 +1199,7 @@ async fn responses_oversized_chunked_json_spills_non_destructively_and_strips_ac
         sleeping: false,
         source: "flare",
     };
+    let initial_guard = app.openai.acquire_inflight("big-grp");
     let (upstream, inflight_guard) = send_upstream_http(
         &app,
         &url,
@@ -1208,6 +1209,7 @@ async fn responses_oversized_chunked_json_spills_non_destructively_and_strips_ac
         &HeaderMap::new(),
         br#"{"model":"Big-Model","input":"big"}"#,
         true,
+        initial_guard,
     )
     .await
     .unwrap();

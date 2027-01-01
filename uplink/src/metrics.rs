@@ -81,7 +81,11 @@ pub struct Peak {
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
 pub struct Peaks {
     pub prefill_tps: Option<Peak>,
+    /// Peak aggregate decode throughput (`generated_tokens / s`) across any concurrency.
     pub generation_tps: Option<Peak>,
+    /// Peak single-stream (`c=1`) decode throughput (`generated_tokens / s`) across rate
+    /// windows where at most one request ran and zero requests queued.
+    pub c1_generation_tps: Option<Peak>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -220,13 +224,14 @@ pub enum MemoryKind {
     Device,
 }
 
-/// Detected live cluster GPU hardware summary (platform revision, total reachable GPUs, and
-/// count of reachable GPU-bearing nodes so 1-node multi-GPU hosts infer `single-host`).
+/// Detected live cluster GPU hardware summary (platform revision, total reachable GPUs,
+/// count of reachable GPU-bearing nodes, and maximum GPUs on any single reachable node).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClusterHardware {
     pub platform: Option<String>,
     pub gpus: usize,
     pub reachable_gpu_nodes: usize,
+    pub max_node_gpus: u32,
 }
 
 struct NodeHistory {
@@ -335,6 +340,14 @@ pub struct UpsLiveSummary {
     pub last_poll_at: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeAgentSource {
+    /// Direct Orbit wire `HELLO` probe or 1 Hz metrics stream.
+    WireOrStream,
+    /// `flare orbit ls` listing (may omit `agent` when running an older CLI binary).
+    Ls,
+}
+
 #[derive(Default)]
 struct Inner {
     cluster: String,
@@ -350,10 +363,10 @@ struct Inner {
     launches: BTreeMap<String, Launch>,
     /// Per-node extra telemetry (local host/NVML on controller, optional SSH on peer nodes).
     node_extras: BTreeMap<String, (HostSample, Vec<NvmlGpuExtra>)>,
-    /// Per-node Orbit `HELLO` agent telemetry with monotonic observation timestamp (kept separate
-    /// from `nodes` so agent-only probes never fabricate placeholder `reachable: true` empty-GPU
-    /// `NodeHistory` entries).
-    node_agents: BTreeMap<String, (Option<NodeAgentInfo>, Instant)>,
+    /// Per-node Orbit `HELLO` agent telemetry with monotonic observation timestamp and source
+    /// precedence (kept separate from `nodes` so agent-only probes never fabricate placeholder
+    /// `reachable: true` empty-GPU `NodeHistory` entries).
+    node_agents: BTreeMap<String, (Option<NodeAgentInfo>, Instant, NodeAgentSource)>,
     /// Most recent unexpected exit of a serving group.
     last_crash: Option<GroupExit>,
     /// Latest ComfyUI state when `[comfy]` is configured.
@@ -498,9 +511,33 @@ impl GroupHistory {
             kv_cached_tokens: counters.cached_pages.saturating_mul(counters.page_tokens),
             first_response_median_seconds: counters.first_response.median_seconds,
         };
+        let finished_delta = counters
+            .completed
+            .saturating_sub(before.completed)
+            .saturating_add(counters.failed.saturating_sub(before.failed));
+        let requests_touched = counters.active.saturating_add(finished_delta);
+        let is_c1_window = elapsed > 0.0
+            && counters.active <= 1
+            && counters.pending == 0
+            && requests_touched == 1
+            && self
+                .window
+                .iter()
+                .all(|(_, c)| c.active <= 1 && c.pending == 0)
+            && !(before.active == 1
+                && counters.active == 1
+                && self.window.iter().any(|(_, c)| c.active != 1));
         for (peak, value) in [
             (&mut self.peaks.prefill_tps, point.prefill_tps),
             (&mut self.peaks.generation_tps, point.generation_tps),
+            (
+                &mut self.peaks.c1_generation_tps,
+                if is_c1_window {
+                    point.generation_tps
+                } else {
+                    0.0
+                },
+            ),
         ] {
             if value > 0.0 && peak.is_none_or(|peak| value > peak.value) {
                 *peak = Some(Peak { value, at });
@@ -573,7 +610,9 @@ impl NodeHistory {
             "host": host,
             "gpus": gpus,
         });
-        if let Some(agent) = agent {
+        if self.reachable
+            && let Some(agent) = agent
+        {
             obj["agent"] = json!(agent);
         }
         obj
@@ -900,11 +939,20 @@ impl Inner {
             history.reachable = node.reachable;
             history.error.clone_from(&node.error);
             if !node.reachable {
-                self.node_agents.insert(node.name.clone(), (None, now_inst));
+                self.node_agents.insert(
+                    node.name.clone(),
+                    (None, now_inst, NodeAgentSource::WireOrStream),
+                );
                 continue;
             }
-            self.node_agents
-                .insert(node.name.clone(), (node.agent.clone(), now_inst));
+            self.node_agents.insert(
+                node.name.clone(),
+                (
+                    node.agent.clone().and_then(NodeAgentInfo::sanitized),
+                    now_inst,
+                    NodeAgentSource::WireOrStream,
+                ),
+            );
             history.gpus = node
                 .gpus
                 .iter()
@@ -1012,14 +1060,31 @@ impl Inner {
         })
     }
 
-    fn upsert_node_agent(&mut self, name: &str, agent: Option<NodeAgentInfo>, now: Instant) {
-        match agent {
+    fn upsert_node_agent(
+        &mut self,
+        name: &str,
+        agent: Option<NodeAgentInfo>,
+        now: Instant,
+        source: NodeAgentSource,
+        preserve_fresh_wire_when_none: bool,
+    ) {
+        let sanitized = agent.and_then(NodeAgentInfo::sanitized);
+        if preserve_fresh_wire_when_none
+            && sanitized.is_none()
+            && let Some((Some(_), prev_at, NodeAgentSource::WireOrStream)) =
+                self.node_agents.get(name)
+            && now.saturating_duration_since(*prev_at) < STALE
+        {
+            return;
+        }
+        match sanitized {
             Some(info) => {
-                self.node_agents.insert(name.to_owned(), (Some(info), now));
+                self.node_agents
+                    .insert(name.to_owned(), (Some(info), now, source));
             }
             None => {
                 if let Some(slot) = self.node_agents.get_mut(name) {
-                    *slot = (None, now);
+                    *slot = (None, now, source);
                 }
             }
         }
@@ -1032,7 +1097,7 @@ impl Inner {
                 .find(|(k, _)| matches_local_host(name, k))
                 .map(|(_, v)| v)
         });
-        let agent = self.node_agents.get(name).and_then(|(a, _)| a.as_ref());
+        let agent = self.node_agents.get(name).and_then(|(a, _, _)| a.as_ref());
         match extra {
             Some((host, nvml)) => node.live(Some(host), nvml, agent),
             None => node.live(None, &[], agent),
@@ -1819,21 +1884,23 @@ impl Store {
             .collect()
     }
 
-    /// Read the cluster's GPU hardware revision (e.g. `"gb10"`), total reachable GPU count, and
-    /// reachable GPU-bearing node count directly from `inner.nodes` without JSON serialization.
+    /// Read the cluster's GPU hardware revision (e.g. `"gb10"`), total reachable GPU count,
+    /// reachable GPU-bearing node count, and maximum GPUs on any single reachable node directly
+    /// from `inner.nodes` without JSON serialization. Unreachable nodes are excluded so stale
+    /// offline GPU history never determines cluster platform or capacity.
     pub fn cluster_hardware(&self) -> ClusterHardware {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut platform: Option<String> = None;
         let mut gpus = 0usize;
         let mut reachable_gpu_nodes = 0usize;
+        let mut max_node_gpus = 0u32;
         for node in inner.nodes.values() {
-            if node.gpus.is_empty() {
+            if !node.reachable || node.gpus.is_empty() {
                 continue;
             }
-            if node.reachable {
-                gpus += node.gpus.len();
-                reachable_gpu_nodes += 1;
-            }
+            gpus += node.gpus.len();
+            reachable_gpu_nodes += 1;
+            max_node_gpus = max_node_gpus.max(u32::try_from(node.gpus.len()).unwrap_or(u32::MAX));
             if platform.is_none() {
                 for g in &node.gpus {
                     if !g.revision.is_empty() {
@@ -1847,27 +1914,39 @@ impl Store {
             platform,
             gpus,
             reachable_gpu_nodes,
+            max_node_gpus,
         }
     }
 
-    /// Names of reachable cluster nodes with observed GPU samples whose GPUs are not currently
-    /// held by any running group. Nodes without GPU telemetry (including agent-only probes) are
-    /// never advertised as free.
+    /// Names of reachable cluster nodes with fresh observed GPU samples whose GPUs are not
+    /// currently held by any running launch or group. Returns empty when the metrics stream is
+    /// absent or stale (`>= STALE`), and never advertises nodes without GPU telemetry as free.
     pub fn free_node_names(&self) -> Vec<String> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.received.is_none_or(|r| r.elapsed() >= STALE) {
+            return Vec::new();
+        }
         inner
             .nodes
             .iter()
             .filter(|(_, node)| {
                 node.reachable
                     && !node.gpus.is_empty()
-                    && !node
-                        .gpus
-                        .iter()
-                        .any(|g| g.group.as_deref().is_some_and(|s| !s.is_empty()))
+                    && node.gpus.iter().all(|g| {
+                        g.launch.as_deref().is_none_or(str::is_empty)
+                            && g.group.as_deref().is_none_or(str::is_empty)
+                    })
             })
             .map(|(name, _)| name.clone())
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_received_at(&self, received: Option<Instant>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .received = received;
     }
 
     /// Cached Orbit `HELLO` agent telemetry per node name (cleared when a node goes unreachable).
@@ -1878,7 +1957,7 @@ impl Store {
             .unwrap_or_else(|e| e.into_inner())
             .node_agents
             .iter()
-            .map(|(name, (agent, _))| (name.clone(), agent.clone()))
+            .map(|(name, (agent, _, _))| (name.clone(), agent.clone()))
             .collect()
     }
 
@@ -1891,15 +1970,17 @@ impl Store {
             .unwrap_or_else(|e| e.into_inner())
             .node_agents
             .iter()
-            .filter(|(_, (_, observed_at))| now.saturating_duration_since(*observed_at) <= max_age)
-            .map(|(name, (agent, _))| (name.clone(), agent.clone()))
+            .filter(|(_, (_, observed_at, _))| {
+                now.saturating_duration_since(*observed_at) <= max_age
+            })
+            .map(|(name, (agent, _, _))| (name.clone(), agent.clone()))
             .collect()
     }
 
     #[cfg(test)]
     pub(crate) fn set_node_agent_observed_at(&self, name: &str, observed_at: Instant) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, ts)) = inner.node_agents.get_mut(name) {
+        if let Some((_, ts, _)) = inner.node_agents.get_mut(name) {
             *ts = observed_at;
         }
     }
@@ -1911,24 +1992,36 @@ impl Store {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for (name, agent) in agents {
-            inner.upsert_node_agent(name, agent.clone(), now);
+            inner.upsert_node_agent(
+                name,
+                agent.clone(),
+                now,
+                NodeAgentSource::WireOrStream,
+                false,
+            );
         }
     }
 
     /// Merge Orbit `HELLO` agent metadata observed on `flare orbit ls` (`LsNode.agent`) into the
     /// agent side map so `/api/cluster` and `/api/metrics` reflect fresh peer identity even before
-    /// the next 1 Hz metrics sample, and clear stale agent info whenever a node is unreachable or
-    /// stops advertising agent telemetry.
+    /// the next 1 Hz metrics sample. Clears stale cached info when a node is unreachable, while
+    /// preserving fresh (`< STALE`) wire/stream agent metadata when a reachable `ls` entry omits
+    /// `agent`.
     pub fn sync_node_agents_from_ls(&self, nodes: &[crate::flare::LsNode]) {
         let now = Instant::now();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for node in nodes {
-            let agent = if node.reachable {
-                node.agent.clone()
+            if node.reachable {
+                inner.upsert_node_agent(
+                    &node.name,
+                    node.agent.clone(),
+                    now,
+                    NodeAgentSource::Ls,
+                    true,
+                );
             } else {
-                None
-            };
-            inner.upsert_node_agent(&node.name, agent, now);
+                inner.upsert_node_agent(&node.name, None, now, NodeAgentSource::Ls, false);
+            }
         }
     }
 
@@ -3236,5 +3329,311 @@ pub(crate) mod tests {
                 "node_agents() should still retain display telemetry"
             );
         }
+    }
+
+    #[test]
+    fn cluster_hardware_ignores_unreachable_stale_gpu_and_computes_max_node_gpus() {
+        let mk_gpu = |idx: u32, rev: &str| crate::flare::Gpu {
+            index: idx,
+            name: "NVIDIA GPU".into(),
+            revision: rev.into(),
+            integrated: Some(false),
+            memory_total: 128 << 30,
+            memory_free: 120 << 30,
+            utilization: Some(0),
+            memory_utilization: Some(0),
+            temperature: Some(40),
+            clock_mhz: Some(2000),
+            group: None,
+        };
+
+        let store = Store::new();
+        // Both nodes online initially: spark-0 (gb10, 1 GPU) and spark-1 (gb202, 4 GPUs).
+        store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 1000,
+            nodes: vec![
+                crate::flare::SampleNode {
+                    name: "spark-0".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![mk_gpu(0, "gb10")],
+                    groups: vec![],
+                    agent: None,
+                },
+                crate::flare::SampleNode {
+                    name: "spark-1".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: (0..4).map(|i| mk_gpu(i, "gb202")).collect(),
+                    groups: vec![],
+                    agent: None,
+                },
+            ],
+        });
+        let hw_both = store.cluster_hardware();
+        assert_eq!(hw_both.gpus, 5);
+        assert_eq!(hw_both.reachable_gpu_nodes, 2);
+        assert_eq!(hw_both.max_node_gpus, 4);
+
+        // spark-0 goes offline while retaining historical GPU reading: platform MUST come from
+        // reachable spark-1 (`gb202`), never offline spark-0 (`gb10`).
+        store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 2000,
+            nodes: vec![
+                crate::flare::SampleNode {
+                    name: "spark-0".into(),
+                    reachable: false,
+                    error: Some("connection refused".into()),
+                    gpus: vec![],
+                    groups: vec![],
+                    agent: None,
+                },
+                crate::flare::SampleNode {
+                    name: "spark-1".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: (0..4).map(|i| mk_gpu(i, "gb202")).collect(),
+                    groups: vec![],
+                    agent: None,
+                },
+            ],
+        });
+        let hw_one = store.cluster_hardware();
+        assert_eq!(hw_one.platform.as_deref(), Some("gb202"));
+        assert_eq!(hw_one.gpus, 4);
+        assert_eq!(hw_one.reachable_gpu_nodes, 1);
+        assert_eq!(hw_one.max_node_gpus, 4);
+
+        // When all GPU nodes go offline, platform must be None and gpus/max_node_gpus == 0.
+        store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 3000,
+            nodes: vec![
+                crate::flare::SampleNode {
+                    name: "spark-0".into(),
+                    reachable: false,
+                    error: Some("offline".into()),
+                    gpus: vec![],
+                    groups: vec![],
+                    agent: None,
+                },
+                crate::flare::SampleNode {
+                    name: "spark-1".into(),
+                    reachable: false,
+                    error: Some("offline".into()),
+                    gpus: vec![],
+                    groups: vec![],
+                    agent: None,
+                },
+            ],
+        });
+        let hw_none = store.cluster_hardware();
+        assert_eq!(hw_none.platform, None);
+        assert_eq!(hw_none.gpus, 0);
+        assert_eq!(hw_none.reachable_gpu_nodes, 0);
+        assert_eq!(hw_none.max_node_gpus, 0);
+    }
+
+    #[test]
+    fn ls_sync_preserves_fresh_wire_agent_and_unreachable_node_hides_agent_in_live() {
+        let store = Store::new();
+        let wire_agent = crate::flare::NodeAgentInfo {
+            cli_version: Some("0.8.0".into()),
+            os: Some("linux".into()),
+            arch: Some("aarch64".into()),
+            instance_id: Some("wire-inst".into()),
+            self_update: true,
+            roce_transport: true,
+        };
+        store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 1000,
+            nodes: vec![crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![],
+                groups: vec![],
+                agent: Some(wire_agent.clone()),
+            }],
+        });
+
+        // A reachable `flare orbit ls` entry without `agent` must NOT wipe a fresh (<10s) wire agent.
+        store.sync_node_agents_from_ls(&[crate::flare::LsNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            groups: vec![],
+            agent: None,
+        }]);
+        assert_eq!(
+            store.node_agents().get("spark-0"),
+            Some(&Some(wire_agent.clone())),
+            "reachable ls without agent must preserve fresh wire agent"
+        );
+
+        // An unreachable `ls` entry DOES clear it.
+        store.sync_node_agents_from_ls(&[crate::flare::LsNode {
+            name: "spark-0".into(),
+            reachable: false,
+            error: Some("offline".into()),
+            groups: vec![],
+            agent: None,
+        }]);
+        assert_eq!(store.node_agents().get("spark-0"), Some(&None));
+
+        // Even if a side-map agent entry exists while NodeHistory.reachable == false, `live()`
+        // must omit `"agent"`.
+        store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 2000,
+            nodes: vec![crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: false,
+                error: Some("offline".into()),
+                gpus: vec![],
+                groups: vec![],
+                agent: None,
+            }],
+        });
+        store.sync_node_agents(&[("spark-0".into(), Some(wire_agent))]);
+        assert!(
+            store.live()["nodes"]["spark-0"].get("agent").is_none(),
+            "unreachable node must never emit agent in live(): {}",
+            store.live()
+        );
+    }
+
+    #[test]
+    fn free_node_names_checks_raw_launch_occupancy_and_sample_freshness() {
+        let mk_gpu = |launch: Option<&str>| crate::flare::Gpu {
+            index: 0,
+            name: "NVIDIA GB10".into(),
+            revision: "gb10".into(),
+            integrated: Some(true),
+            memory_total: 128 << 30,
+            memory_free: 120 << 30,
+            utilization: Some(0),
+            memory_utilization: Some(0),
+            temperature: Some(40),
+            clock_mhz: Some(2000),
+            group: launch.map(str::to_owned),
+        };
+
+        let store = Store::new();
+        // GPU holds an unmapped launch ID (absent from `groups` so derived `group` is None),
+        // while spark-1 is truly idle.
+        store.ingest(&Sample {
+            cluster: "sparks".into(),
+            at: 1000,
+            nodes: vec![
+                crate::flare::SampleNode {
+                    name: "spark-0".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![mk_gpu(Some("orphan-launch-99"))],
+                    groups: vec![],
+                    agent: None,
+                },
+                crate::flare::SampleNode {
+                    name: "spark-1".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![mk_gpu(None)],
+                    groups: vec![],
+                    agent: None,
+                },
+            ],
+        });
+        assert_eq!(
+            store.free_node_names(),
+            vec!["spark-1".to_owned()],
+            "node with non-empty raw gpu.launch must not be advertised as free"
+        );
+
+        // Once the metrics stream becomes stale (>= STALE) or absent, no node is advertised free.
+        if let Some(stale) = Instant::now().checked_sub(STALE + Duration::from_secs(1)) {
+            store.set_received_at(Some(stale));
+            assert!(
+                store.free_node_names().is_empty(),
+                "stale metrics store must return no free nodes"
+            );
+        }
+        store.set_received_at(None);
+        assert!(store.free_node_names().is_empty());
+    }
+
+    #[test]
+    fn c1_generation_peak_tracks_single_stream_and_ignores_batched_drain_tails() {
+        let mk_sample =
+            |at: u64, gen_toks: u64, active: u64, pending: u64, completed: u64| Sample {
+                cluster: "sparks".into(),
+                at,
+                nodes: vec![crate::flare::SampleNode {
+                    name: "spark-0".into(),
+                    reachable: true,
+                    error: None,
+                    gpus: vec![],
+                    groups: vec![crate::flare::SampleGroup {
+                        id: "ds41f-1".into(),
+                        name: "ds41f".into(),
+                        rank: 0,
+                        running: true,
+                        sleeping: false,
+                        sleep_level: None,
+                        exit: None,
+                        uptime_seconds: at / 1000,
+                        metrics_at: Some(at),
+                        metrics: Some(Counters {
+                            generated_tokens: gen_toks,
+                            active,
+                            pending,
+                            completed,
+                            ..Counters::default()
+                        }),
+                        model: Some("deepseek-v4".into()),
+                    }],
+                    agent: None,
+                }],
+            };
+
+        let store = Store::new();
+        // t=1s..3s: pure c=1 request generating 70 tok/s.
+        store.ingest(&mk_sample(1000, 0, 1, 0, 0));
+        store.ingest(&mk_sample(2000, 70, 1, 0, 0));
+        store.ingest(&mk_sample(3000, 140, 1, 0, 0));
+
+        // t=4s..5s: c=4 batched burst generating 240 tok/s, then 3 streams finish at t=6s
+        // leaving active=1 while the 2-second rate window still spans the batched burst.
+        store.ingest(&mk_sample(4000, 380, 4, 0, 0));
+        store.ingest(&mk_sample(5000, 620, 4, 0, 0));
+        store.ingest(&mk_sample(6000, 730, 1, 0, 3));
+
+        let live = store.history(60, None);
+        let peaks = &live["groups"]["ds41f"]["peaks"];
+        let total_peak = peaks["generation_tps"]["value"].as_f64().unwrap();
+        let c1_peak = peaks["c1_generation_tps"]["value"].as_f64().unwrap();
+        assert!(
+            (total_peak - 240.0).abs() < 0.01,
+            "expected total peak 240.0 tok/s, got {total_peak}"
+        );
+        assert!(
+            (c1_peak - 70.0).abs() < 0.01,
+            "batched drain tail must not contaminate c=1 peak (expected 70.0, got {c1_peak})"
+        );
+
+        // Once the batched samples age out of the 2s rate window (t=7s..8s) at steady c=1 75 tok/s,
+        // c1_generation_tps advances to 75.0 while total remains 240.0.
+        store.ingest(&mk_sample(7000, 805, 1, 0, 3));
+        store.ingest(&mk_sample(8000, 880, 1, 0, 3));
+        let live2 = store.history(60, None);
+        let peaks2 = &live2["groups"]["ds41f"]["peaks"];
+        assert!(
+            (peaks2["c1_generation_tps"]["value"].as_f64().unwrap() - 75.0).abs() < 0.01,
+            "steady post-burst c=1 window should update c1 peak to 75.0"
+        );
+        assert!((peaks2["generation_tps"]["value"].as_f64().unwrap() - 240.0).abs() < 0.01);
     }
 }

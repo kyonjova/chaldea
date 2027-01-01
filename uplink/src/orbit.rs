@@ -100,33 +100,19 @@ impl OrbitHello {
 }
 
 impl NodeAgentInfo {
-    /// Extract agent version, platform, and capability telemetry from a peer `OrbitHello`.
-    /// Returns `None` when the peer did not advertise any v0.7.11+ telemetry fields.
+    /// Extract and sanitize agent version, platform, and capability telemetry from a peer
+    /// `OrbitHello`. Returns `None` when the peer did not advertise any non-empty v0.7.11+
+    /// telemetry fields.
     pub(crate) fn from_orbit_hello(hello: &OrbitHello) -> Option<Self> {
-        let non_empty = |v: &Option<String>| {
-            v.as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
-        let cli_version = non_empty(&hello.cli_version);
-        let os = non_empty(&hello.os);
-        let arch = non_empty(&hello.arch);
-        let instance_id = non_empty(&hello.instance_id);
-        let has_any = cli_version.is_some()
-            || os.is_some()
-            || arch.is_some()
-            || instance_id.is_some()
-            || hello.self_update
-            || hello.roce_transport;
-        has_any.then_some(Self {
-            cli_version,
-            os,
-            arch,
-            instance_id,
+        Self {
+            cli_version: hello.cli_version.clone(),
+            os: hello.os.clone(),
+            arch: hello.arch.clone(),
+            instance_id: hello.instance_id.clone(),
             self_update: hello.self_update,
             roce_transport: hello.roce_transport,
-        })
+        }
+        .sanitized()
     }
 }
 

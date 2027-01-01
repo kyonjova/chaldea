@@ -807,3 +807,82 @@ async fn standalone_idle_unload_sleep_action_sleeps_idle_group_with_auto_level()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn idle_watchdogs_defer_for_inflight_and_grpc_reading_guards() {
+    use crate::flare::Saved;
+
+    let mut cfg = OpenAiRouterConfig {
+        enabled: true,
+        require_auth: false,
+        ..OpenAiRouterConfig::default()
+    };
+    cfg.hotswap.enabled = true;
+    cfg.hotswap.allowed_groups = vec!["baseline".into(), "worker".into()];
+    cfg.hotswap.idle_return_group = Some("baseline".into());
+    cfg.hotswap.idle_return_seconds = 10;
+    cfg.hotswap.idle_unload_minutes = 5;
+    cfg.hotswap.min_dwell_seconds = 0;
+
+    let (app, dir) = make_test_app("idle-watchdogs-inflight-guards", cfg);
+    app.store.set_saved_groups(&[
+        Saved {
+            name: "baseline".into(),
+            core: "/cores/base".into(),
+            state: "stopped".into(),
+            model: Some("Base-Model".into()),
+            url: None,
+            nodes: vec!["spark-0".into()],
+        },
+        Saved {
+            name: "worker".into(),
+            core: "/cores/worker".into(),
+            state: "running".into(),
+            model: Some("Worker-Model".into()),
+            url: Some("http://127.0.0.1:9".into()),
+            nodes: vec!["spark-0".into()],
+        },
+    ]);
+    seed_serving_group(
+        &app.store,
+        "worker",
+        "Worker-Model",
+        "http://127.0.0.1:9",
+        0,
+        0,
+    );
+    app.store.set_group_activity_age_for_test(
+        "worker",
+        Duration::from_secs(600),
+        Duration::from_secs(600),
+    );
+
+    let future_now_ms = now_millis() + 600_000;
+
+    // 1. Pre-header / non-streaming HTTP request holding `InflightGuard` (with `active_streams == 0`
+    //    and `store.total_active_requests() == 0`) must block `idle_return_tick` with `ActiveTraffic`.
+    {
+        let _inflight = app.openai.acquire_inflight("worker");
+        assert_eq!(
+            idle_return_tick(&app, future_now_ms).await,
+            IdleReturnTickOutcome::ActiveTraffic
+        );
+    }
+
+    // 2. Unary / server-streaming gRPC request still reading its initial request frame
+    //    (`GrpcReadingGuard` held prior to group resolution) must block BOTH `idle_return_tick`
+    //    and `idle_unload_tick` with `ActiveTraffic`.
+    {
+        let _grpc_reading = app.openai.acquire_grpc_reading();
+        assert_eq!(
+            idle_return_tick(&app, future_now_ms).await,
+            IdleReturnTickOutcome::ActiveTraffic
+        );
+        assert_eq!(
+            idle_unload_tick(&app).await,
+            IdleUnloadTickOutcome::ActiveTraffic
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

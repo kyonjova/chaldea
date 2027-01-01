@@ -4019,3 +4019,616 @@ async fn responses_and_tokenize_exclude_dedicated_asr_and_route_to_legacy_empty_
     legacy_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn upstream_response_header_timeout_returns_504_and_releases_inflight_guard() {
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let accepted = Arc::new(Notify::new());
+    let accepted_bg = accepted.clone();
+    let release = Arc::new(Notify::new());
+    let release_bg = release.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stalled_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let accepted = accepted_bg.clone();
+            let release = release_bg.clone();
+            tokio::spawn(async move {
+                let mut sink = [0u8; 1024];
+                let _ = stream.read(&mut sink).await;
+                accepted.notify_waiters();
+                release.notified().await;
+            });
+        }
+    });
+
+    let (app, dir) = make_test_app(
+        "http-header-timeout",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    app.openai
+        .set_response_header_timeout_override_for_test(Some(Duration::from_millis(120)));
+    seed_serving_group(
+        &app.store,
+        "slow-grp",
+        "Slow-LLM",
+        &format!("http://{addr}"),
+        0,
+        0,
+    );
+    let r = router(app.clone());
+
+    // 1. POST /v1/chat/completions times out waiting for response headers with 504 and drops guard.
+    let err_before = app.openai.counters().2;
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"Slow-LLM","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["error"]["code"], "upstream_timeout");
+    assert_eq!(app.openai.counters().2, err_before + 1);
+    assert_eq!(app.openai.inflight_count("slow-grp"), 0);
+    assert_eq!(app.openai.in_flight_activity().0, 0);
+
+    // 2. GET /v1/responses/{id} (`send_upstream_http` path) also returns 504 and releases guard.
+    let resp2 = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/responses/resp_timeout_1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::GATEWAY_TIMEOUT);
+    let body2: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp2.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body2["error"]["code"], "upstream_timeout");
+    assert_eq!(app.openai.inflight_count("slow-grp"), 0);
+    assert_eq!(app.openai.in_flight_activity().0, 0);
+
+    release.notify_waiters();
+    stalled_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn upstream_malformed_status_line_and_101_upgrade_return_502_without_leaking_peer_data() {
+    use tokio::net::TcpListener;
+
+    let raw_responses: Vec<&'static [u8]> = vec![
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nX-Peer-Secret: leaked\r\n\r\nraw-upgrade-payload",
+        b"GARBAGE-PROTOCOL\r\nX-Peer-Secret: leaked\r\n\r\nleaked-body",
+        b"HTTP/2 200 OK\r\nX-Peer-Secret: leaked\r\n\r\nleaked-body",
+        b"HTTP/1.1 2000 OK\r\nX-Peer-Secret: leaked\r\n\r\nleaked-body",
+        b"HTTP/1.1 200OK\r\nX-Peer-Secret: leaked\r\n\r\nleaked-body",
+    ];
+
+    let idx = Arc::new(AtomicUsize::new(0));
+    let idx_bg = idx.clone();
+    let responses_bg = raw_responses.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let i = idx_bg.fetch_add(1, Ordering::Relaxed);
+            let payload = responses_bg[i % responses_bg.len()];
+            tokio::spawn(async move {
+                let mut sink = [0u8; 1024];
+                let _ = stream.read(&mut sink).await;
+                let _ = stream.write_all(payload).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let (app, dir) = make_test_app(
+        "http-strict-status",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(
+        &app.store,
+        "bad-proto-grp",
+        "Bad-Proto",
+        &format!("http://{addr}"),
+        0,
+        0,
+    );
+    let r = router(app.clone());
+
+    for case_idx in 0..raw_responses.len() {
+        let err_before = app.openai.counters().2;
+        let resp = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"model":"Bad-Proto","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "case {case_idx} must return 502"
+        );
+        assert!(
+            resp.headers().get("x-peer-secret").is_none(),
+            "case {case_idx} must not forward peer headers"
+        );
+        assert!(
+            resp.headers().get(header::UPGRADE).is_none(),
+            "case {case_idx} must not forward Upgrade header"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("leaked-body"), "case {case_idx}: {text}");
+        assert!(
+            !text.contains("raw-upgrade-payload"),
+            "case {case_idx}: {text}"
+        );
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            parsed["error"]["code"], "upstream_protocol_error",
+            "case {case_idx}: {parsed}"
+        );
+        assert_eq!(app.openai.counters().2, err_before + 1);
+        assert_eq!(app.openai.inflight_count("bad-proto-grp"), 0);
+    }
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn chunked_upstream_consumes_valid_trailers_and_rejects_oversized_or_truncated_trailers() {
+    use tokio::net::TcpListener;
+
+    let oversized_trailer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n\
+         2\r\n{{}}\r\n0\r\nX-Huge: {}\r\n\r\n",
+        "a".repeat(20 * 1024)
+    );
+    let cases: Vec<Vec<u8>> = vec![
+        // 0: Valid streaming chunked response with HTTP trailers.
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n\
+          a\r\ndata: ok\n\n\r\n0\r\nX-Trailer-Digest: sha256=abc\r\nX-Second: 1\r\n\r\n"
+            .to_vec(),
+        // 1: Valid buffered JSON response on /v1/responses with HTTP trailers.
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n\
+          19\r\n{\"id\":\"resp_tr_1\",\"ok\":1}\r\n0\r\nX-Trailer: done\r\n\r\n"
+            .to_vec(),
+        // 2: Streaming chunked response with oversized (> 16 KiB) trailer fails cleanly.
+        oversized_trailer.into_bytes(),
+        // 3: Streaming chunked response ending after `0\r\n` without terminating `\r\n` fails cleanly.
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n\
+          5\r\nhello\r\n0\r\n"
+            .to_vec(),
+    ];
+
+    let idx = Arc::new(AtomicUsize::new(0));
+    let idx_bg = idx.clone();
+    let cases_bg = cases.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let i = idx_bg.fetch_add(1, Ordering::Relaxed);
+            let payload = cases_bg[i].clone();
+            tokio::spawn(async move {
+                let mut sink = [0u8; 2048];
+                let _ = stream.read(&mut sink).await;
+                let _ = stream.write_all(&payload).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let (app, dir) = make_test_app(
+        "chunked-trailers",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(
+        &app.store,
+        "tr-grp",
+        "Trailer-LLM",
+        &format!("http://{addr}"),
+        0,
+        0,
+    );
+    let r = router(app.clone());
+
+    // Case 0: streaming with valid trailers succeeds and leaves zero errors.
+    let resp0 = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"Trailer-LLM","stream":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp0.status(), StatusCode::OK);
+    let bytes0 = resp0.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes0.as_ref(), b"data: ok\n\n");
+    assert_eq!(app.openai.counters().2, 0);
+
+    // Case 1: buffered JSON `/v1/responses` with valid trailers succeeds and records affinity ID.
+    let resp1 = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/responses")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"Trailer-LLM","input":"hi"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let bytes1 = resp1.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(bytes1.as_ref(), br#"{"id":"resp_tr_1","ok":1}"#);
+    assert!(app.openai.responses.lookup("resp_tr_1").is_some());
+    assert_eq!(app.openai.counters().2, 0);
+
+    // Case 2: oversized (> 16 KiB) chunked trailer errors out the stream and increments errors_total.
+    let resp2 = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"Trailer-LLM","stream":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp2.into_body().collect().await.is_err());
+    assert_eq!(app.openai.counters().2, 1);
+
+    // Case 3: truncated chunked trailer (missing final CRLF) errors out and increments errors_total.
+    let resp3 = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"Trailer-LLM","stream":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(resp3.into_body().collect().await.is_err());
+    assert_eq!(app.openai.counters().2, 2);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn http_proxy_preserves_logical_orbit_host_header_and_rejects_duplicate_ct_and_empty_multipart()
+ {
+    use tokio::net::TcpListener;
+
+    let seen_hosts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_hosts_bg = seen_hosts.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen_hosts_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                for line in head.split("\r\n") {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("host")
+                    {
+                        seen.lock().unwrap().push(v.trim().to_owned());
+                    }
+                }
+                let body = r#"{"id":"cmpl-1","choices":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Write a temporary orbit.toml mapping logical node name `spark-2` -> `127.0.0.1`.
+    let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-openai-logical-host-{}-{id}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let orbit_toml = dir.join("orbit.toml");
+    std::fs::write(
+        &orbit_toml,
+        "[[node]]\nname = \"spark-2\"\naddress = \"127.0.0.1:9000\"\n",
+    )
+    .unwrap();
+
+    let mut keys = Keys::open(&dir).unwrap();
+    let _ = keys.create("admin").unwrap();
+    let state_dir = dir.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let cfg = Config {
+        flare: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-flare"),
+        orbit_config: Some(orbit_toml),
+        openai: OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+        ..Config::default()
+    };
+    let store = Arc::new(Store::new());
+    let flare = Flare::cli(cfg.flare.clone(), None, Vec::new());
+    let app = Arc::new(App::new(cfg, flare, store, keys, None, state_dir));
+
+    seed_serving_group(
+        &app.store,
+        "orbit-grp",
+        "Orbit-LLM",
+        &format!("http://spark-2:{}", addr.port()),
+        0,
+        0,
+    );
+    let r = router(app.clone());
+
+    // 1. TCP connects to 127.0.0.1:<port> while HTTP Host header preserves logical `spark-2:<port>`.
+    let ok_resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"Orbit-LLM","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let expected_host = format!("spark-2:{}", addr.port());
+    assert_eq!(seen_hosts.lock().unwrap().clone(), vec![expected_host]);
+
+    // 2. Duplicate Content-Type headers are rejected with 400 across HTTP routes without hitting upstream.
+    let hits_before = seen_hosts.lock().unwrap().len();
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/v1/chat/completions",
+            r#"{"model":"Orbit-LLM","messages":[]}"#,
+        ),
+        (
+            Method::POST,
+            "/v1/responses",
+            r#"{"model":"Orbit-LLM","input":"hi"}"#,
+        ),
+        (Method::GET, "/v1/videos", ""),
+        (Method::GET, "/v1/audio/voices", ""),
+    ] {
+        let dup = r
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+        let j: Value = serde_json::from_slice(
+            &axum::body::to_bytes(dup.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(j["error"]["code"], "invalid_content_type", "uri={uri}");
+    }
+
+    // 3. Empty multipart body fails closed with 400 invalid_multipart instead of forwarding.
+    let empty_mp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/images/edits")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=EMPTY")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_mp.status(), StatusCode::BAD_REQUEST);
+    let emp_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(empty_mp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(emp_json["error"]["code"], "invalid_multipart");
+
+    assert_eq!(
+        seen_hosts.lock().unwrap().len(),
+        hits_before,
+        "rejected requests must never hit upstream"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn http_failover_reserves_next_replica_inflight_guard_and_releases_on_completion() {
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    // Bind and immediately drop a TCP listener to obtain a guaranteed connect-refused port for replica 0.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let live_entered = Arc::new(Notify::new());
+    let live_entered_bg = live_entered.clone();
+    let live_release = Arc::new(Notify::new());
+    let live_release_bg = live_release.clone();
+    let live_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_addr = live_listener.local_addr().unwrap();
+    let live_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = live_listener.accept().await {
+            let mut sink = [0u8; 2048];
+            let _ = stream.read(&mut sink).await;
+            live_entered_bg.notify_waiters();
+            live_release_bg.notified().await;
+            let body = r#"{"id":"cmpl-failover","choices":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (app, dir) = make_test_app(
+        "http-failover-guard",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    let sample = Sample {
+        cluster: "sparks".into(),
+        at: 1_796_785_000_000,
+        nodes: vec![SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![
+                // Replica 0 has lower reported load so it is ranked first and fails connect.
+                make_sample_group("rep-dead", "l-dead", "Failover-LLM", 0, 0),
+                make_sample_group("rep-live", "l-live", "Failover-LLM", 1, 0),
+            ],
+            agent: None,
+        }],
+    };
+    app.store.ingest(&sample);
+    app.store.set_group_detail(
+        "rep-dead",
+        "l-dead",
+        FlareDetail {
+            url: format!("http://{dead_addr}"),
+            model: ModelMetadata {
+                id: "Failover-LLM".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+    app.store.set_group_detail(
+        "rep-live",
+        "l-live",
+        FlareDetail {
+            url: format!("http://{live_addr}"),
+            model: ModelMetadata {
+                id: "Failover-LLM".into(),
+                ..ModelMetadata::default()
+            },
+            ..FlareDetail::default()
+        },
+    );
+
+    let r = router(app.clone());
+    let req_task = tokio::spawn(async move {
+        r.oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"Failover-LLM","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), live_entered.notified())
+        .await
+        .expect("failover must reach rep-live");
+    assert_eq!(app.openai.inflight_count("rep-dead"), 0);
+    assert_eq!(app.openai.inflight_count("rep-live"), 1);
+    assert_eq!(app.openai.in_flight_activity().0, 1);
+
+    live_release.notify_waiters();
+    let resp = req_task.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("x-chaldea-group").unwrap(), "rep-live");
+    let _ = resp.into_body().collect().await.unwrap();
+
+    assert_eq!(app.openai.inflight_count("rep-dead"), 0);
+    assert_eq!(app.openai.inflight_count("rep-live"), 0);
+    assert_eq!(app.openai.in_flight_activity().0, 0);
+
+    live_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

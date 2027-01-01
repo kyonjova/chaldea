@@ -53,20 +53,89 @@ fn fmt_bps(bps: f64) -> String {
     }
 }
 
-/// Approximate log pane `(inner_width, visible_rows)` matching the docked vs overlay layout in
-/// [`render_frame`], used by keyboard scrolling when logs wrap across multiple visual rows.
-pub(super) fn estimate_logs_viewport(cols: usize, rows: usize) -> (usize, usize) {
-    let w = if cols >= 112 {
-        ((cols - 2) / 2).max(78).min(cols)
+/// Exact inner viewport dimensions (`inner_w`, `visible_rows`) of the rendered logs card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LogsViewport {
+    pub(super) inner_w: usize,
+    pub(super) visible_rows: usize,
+}
+
+/// Output of [`render_frame_with_layout`], pairing the ANSI frame with the exact logs viewport
+/// rendered on that frame (when logs are open and visible).
+pub(super) struct RenderedFrame {
+    pub(super) ansi: String,
+    pub(super) logs_viewport: Option<LogsViewport>,
+}
+
+/// Compute the inner `(inner_w, visible_rows)` inside a logs card of outer size `(w, total_rows)`.
+pub(super) fn logs_card_viewport(w: usize, total_rows: usize) -> LogsViewport {
+    LogsViewport {
+        inner_w: w.saturating_sub(4).max(1),
+        visible_rows: total_rows.saturating_sub(3).max(3),
+    }
+}
+
+fn overlay_logs_card_size(cols: usize, rows: usize) -> (usize, usize) {
+    let cols = cols.max(60);
+    let rows = rows.max(16);
+    let w = (cols * 3 / 4)
+        .clamp(72, 110)
+        .min(cols.saturating_sub(4).max(56));
+    let h = rows.saturating_sub(6).clamp(8, 28);
+    (w, h)
+}
+
+/// Pure logs-card geometry shared by [`render_frame_with_layout`] and [`compute_logs_viewport`].
+/// Returns `(card_w, card_total_rows, inlaid, LogsViewport)` when the logs card is visible.
+pub(super) fn compute_logs_geometry(
+    cols: usize,
+    rows: usize,
+    content_end: usize,
+    has_modal: bool,
+) -> Option<(usize, usize, bool, LogsViewport)> {
+    let cols = cols.max(60);
+    let rows = rows.max(16);
+    let dock_avail = rows.saturating_sub(1).saturating_sub(content_end);
+    if dock_avail >= 6 {
+        let left_w = if cols >= 112 {
+            ((cols - 2) / 2).max(78).min(cols)
+        } else {
+            cols
+        };
+        Some((
+            left_w,
+            dock_avail,
+            true,
+            logs_card_viewport(left_w, dock_avail),
+        ))
+    } else if !has_modal {
+        let (w, h) = overlay_logs_card_size(cols, rows);
+        Some((w, h, false, logs_card_viewport(w, h)))
     } else {
-        cols.max(56)
-    };
-    let inner = w.saturating_sub(4).max(1);
-    let visible_rows = rows.saturating_sub(24).max(6);
-    (inner, visible_rows)
+        None
+    }
+}
+
+/// Compute the exact logs viewport (`inner_w`, `visible_rows`) for `ctx` at `(cols, rows)` using
+/// the same layout pass as [`render_frame`]. Used by keyboard scrolling before a cached frame
+/// layout exists (or after a resize).
+pub(super) fn compute_logs_viewport(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> LogsViewport {
+    if let Some(vp) = render_frame_with_layout(ctx, cols, rows).logs_viewport {
+        return vp;
+    }
+    let (w, h) = overlay_logs_card_size(cols, rows);
+    logs_card_viewport(w, h)
 }
 
 pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
+    render_frame_with_layout(ctx, cols, rows).ansi
+}
+
+pub(super) fn render_frame_with_layout(
+    ctx: &RenderCtx<'_>,
+    cols: usize,
+    rows: usize,
+) -> RenderedFrame {
     let cols = cols.max(60);
     let rows = rows.max(16);
 
@@ -163,46 +232,30 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
     // live logs stay visible simultaneously (even while opening [m] Models, [v] Services, etc.).
     let mut logs_docked_width: Option<usize> = None;
     let mut logs_fallback_overlay: Option<Vec<String>> = None;
-    if let Some(log) = ctx.logs {
-        let dock_avail = rows.saturating_sub(1).saturating_sub(content_end);
-        if dock_avail >= 6 {
-            let left_w = if cols >= 112 {
-                ((cols - 2) / 2).max(78).min(cols)
-            } else {
-                cols
-            };
-            lines.extend(render_logs_card(
-                ctx,
-                &log.group,
-                log.launch.as_deref(),
-                &log.lines,
-                log.scroll,
-                log.follow,
-                log.wrap,
-                log.ended,
-                left_w,
-                dock_avail,
-                true,
-            ));
-            logs_docked_width = Some(left_w);
-        } else if ctx.modal.is_none() {
-            let w = (cols * 3 / 4)
-                .clamp(72, 110)
-                .min(cols.saturating_sub(4).max(56));
-            let h = rows.saturating_sub(6).clamp(8, 28);
-            logs_fallback_overlay = Some(render_logs_card(
-                ctx,
-                &log.group,
-                log.launch.as_deref(),
-                &log.lines,
-                log.scroll,
-                log.follow,
-                log.wrap,
-                log.ended,
-                w,
-                h,
-                false,
-            ));
+    let mut logs_viewport: Option<LogsViewport> = None;
+    if let Some(log) = ctx.logs
+        && let Some((card_w, card_h, inlaid, vp)) =
+            compute_logs_geometry(cols, rows, content_end, ctx.modal.is_some())
+    {
+        logs_viewport = Some(vp);
+        let rendered_card = render_logs_card(
+            ctx,
+            &log.group,
+            log.launch.as_deref(),
+            &log.lines,
+            log.scroll,
+            log.follow,
+            log.wrap,
+            log.ended,
+            card_w,
+            card_h,
+            inlaid,
+        );
+        if inlaid {
+            lines.extend(rendered_card);
+            logs_docked_width = Some(card_w);
+        } else {
+            logs_fallback_overlay = Some(rendered_card);
         }
     }
 
@@ -246,7 +299,10 @@ pub fn render_frame(ctx: &RenderCtx<'_>, cols: usize, rows: usize) -> String {
         buf.push_str(&pad_ansi(ln, cols));
     }
     buf.push_str("\x1b[J");
-    buf
+    RenderedFrame {
+        ansi: buf,
+        logs_viewport,
+    }
 }
 
 fn format_nodes_compact(nodes: &[String]) -> String {

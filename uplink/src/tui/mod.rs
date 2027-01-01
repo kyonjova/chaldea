@@ -406,6 +406,7 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
         next_log_stream_id: 1,
         last_cols: 120,
         last_rows: 32,
+        last_logs_viewport: None,
     };
 
     loop {
@@ -436,7 +437,9 @@ pub fn run(config_dir: &Path, opts: TopOptions) -> Result<(), Failure> {
             paused: ui_state.paused,
             now_s: epoch_secs(),
         };
-        let frame = render_frame(&ctx, cols, rows);
+        let rendered = render::render_frame_with_layout(&ctx, cols, rows);
+        ui_state.last_logs_viewport = rendered.logs_viewport.map(|vp| (cols, rows, vp));
+        let frame = rendered.ansi;
         {
             let mut out = io::stdout().lock();
             if out.write_all(frame.as_bytes()).is_err() || out.flush().is_err() {
@@ -588,11 +591,36 @@ struct UiLoop {
     next_log_stream_id: u64,
     last_cols: usize,
     last_rows: usize,
+    last_logs_viewport: Option<(usize, usize, render::LogsViewport)>,
 }
 
 impl UiLoop {
     fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
         self.toast = Some((msg.into(), is_err, Instant::now()));
+    }
+
+    /// Return the exact rendered logs viewport `(inner_w, visible_rows)`, using the cached
+    /// layout from the latest frame when `(cols, rows)` matches or computing it directly via the
+    /// renderer's shared geometry pass before the first frame or after a resize.
+    fn effective_logs_viewport(&self) -> render::LogsViewport {
+        if let Some((cols, rows, vp)) = self.last_logs_viewport
+            && cols == self.last_cols
+            && rows == self.last_rows
+        {
+            return vp;
+        }
+        let toast_ref = self.toast.as_ref().map(|(m, e, _)| (m.clone(), *e));
+        let ctx = RenderCtx {
+            theme: self.theme,
+            caps: self.caps,
+            state: &self.state,
+            logs: self.logs.as_ref(),
+            modal: self.modal.as_ref(),
+            toast: toast_ref.as_ref(),
+            paused: self.paused,
+            now_s: 0.0,
+        };
+        render::compute_logs_viewport(&ctx, self.last_cols, self.last_rows)
     }
 
     fn apply_event(&mut self, ev: ClientEvent) {
@@ -678,6 +706,7 @@ impl UiLoop {
             initial_lines.extend(op.log.clone());
             initial_lines.push("─── live launch stream ───".into());
         }
+        self.last_logs_viewport = None;
         self.logs = Some(LogsPane {
             stream_id,
             group: group.clone(),
@@ -698,6 +727,7 @@ impl UiLoop {
     fn open_service_logs(&mut self, service_id: String, tx: &mpsc::Sender<ActionReq>) {
         let stream_id = self.next_log_stream_id;
         self.next_log_stream_id = self.next_log_stream_id.wrapping_add(1).max(1);
+        self.last_logs_viewport = None;
         self.logs = Some(LogsPane {
             stream_id,
             group: format!("service:{service_id}"),
@@ -741,6 +771,7 @@ mod tests {
             next_log_stream_id: 1,
             last_cols: 120,
             last_rows: 40,
+            last_logs_viewport: None,
         };
 
         // Neither running -> toast, no action sent.
@@ -1896,6 +1927,7 @@ mod tests {
             next_log_stream_id: 2,
             last_cols: 120,
             last_rows: 36,
+            last_logs_viewport: None,
         };
 
         let render_with = |ui: &UiLoop| -> String {
@@ -1943,5 +1975,152 @@ mod tests {
         assert!(ui.logs.as_ref().unwrap().wrap);
         assert!(ui.handle_key(Key::Up, &tx));
         assert!(!ui.logs.as_ref().unwrap().follow);
+    }
+
+    #[test]
+    fn wrap_plain_never_emits_blank_rows_for_long_leading_or_continuation_whitespace() {
+        // Long leading whitespace run exceeding `max_w` must not produce empty rows.
+        let leading = format!("{}hello world", " ".repeat(24));
+        let rows = ui::wrap_plain(&leading, 10);
+        assert!(
+            rows.iter().all(|r| !r.trim().is_empty()),
+            "leading spaces must not emit blank rows: {rows:?}"
+        );
+        for row in &rows {
+            assert!(ui::visible_len(row) <= 10, "row exceeded max_w: {row:?}");
+        }
+        assert_eq!(
+            rows.join(" ").split_whitespace().collect::<Vec<_>>(),
+            vec!["hello", "world"]
+        );
+
+        // Long mid-line whitespace run exceeding `max_w` must not produce blank continuation rows.
+        let mid = format!("alpha{}beta", " ".repeat(25));
+        let mid_rows = ui::wrap_plain(&mid, 10);
+        assert_eq!(mid_rows, vec!["alpha", "beta"]);
+
+        // Whitespace-only input collapses to a single empty visual row.
+        assert_eq!(ui::wrap_plain(&" ".repeat(30), 10), vec![""]);
+
+        // Wide CJK chars after leading spaces on a narrow viewport never emit blank rows.
+        let cjk = ui::wrap_plain("     日本語", 2);
+        assert_eq!(cjk, vec!["日", "本", "語"]);
+
+        // Modest indentation that fits is preserved on row 0.
+        assert_eq!(ui::wrap_plain("  key: val", 20), vec!["  key: val"]);
+
+        // `visual_log_row_count` stays 100% consistent with `wrap_plain`.
+        let lines = vec![leading, mid, " ".repeat(30), "  key: val".into()];
+        let expected: usize = lines.iter().map(|l| ui::wrap_plain(l, 10).len()).sum();
+        assert_eq!(ui::visual_log_row_count(&lines, true, 10), expected);
+    }
+
+    #[test]
+    fn logs_scroll_viewport_matches_rendered_overlay_and_docked_geometry_with_zero_dead_presses() {
+        let (tx, _rx) = mpsc::channel(8);
+        let st = demo_state();
+        let lines: Vec<String> = (0..40).map(|i| format!("log-entry-{i:02}")).collect();
+
+        // 1. At 80x28 with demo_state, there is insufficient vertical room to dock below the Flare
+        //    card so logs open as a centered overlay (w = 72 -> inner_w = 68, h = 28-6 = 22 ->
+        //    19 visible rows). Scrolling up once from follow=true MUST move the topmost visible
+        //    row immediately (zero dead key presses past real max_scroll).
+        let mut ui_overlay = UiLoop {
+            theme: resolve_theme(None),
+            caps: CapStyle::Round,
+            logs_wrap: true,
+            state: st.clone(),
+            logs: Some(LogsPane {
+                stream_id: 1,
+                group: "glm53f".into(),
+                launch: None,
+                lines: lines.clone(),
+                scroll: 0,
+                follow: true,
+                wrap: true,
+                ended: false,
+            }),
+            modal: None,
+            toast: None,
+            paused: false,
+            next_log_stream_id: 2,
+            last_cols: 80,
+            last_rows: 28,
+            last_logs_viewport: None,
+        };
+        let render_overlay = |ui: &mut UiLoop| -> String {
+            let ctx = RenderCtx {
+                theme: ui.theme,
+                caps: ui.caps,
+                state: &ui.state,
+                logs: ui.logs.as_ref(),
+                modal: None,
+                toast: None,
+                paused: false,
+                now_s: 1.0,
+            };
+            let rendered = render::render_frame_with_layout(&ctx, 80, 28);
+            ui.last_logs_viewport = rendered.logs_viewport.map(|vp| (80, 28, vp));
+            strip_ansi(&rendered.ansi)
+        };
+        let bottom_frame = render_overlay(&mut ui_overlay);
+        let vp = ui_overlay
+            .last_logs_viewport
+            .expect("overlay viewport rendered")
+            .2;
+        assert_eq!(vp.inner_w, 68);
+        assert_eq!(vp.visible_rows, 19);
+        assert!(bottom_frame.contains("log-entry-39"));
+        assert!(!bottom_frame.contains("log-entry-20"));
+
+        // Single Up press immediately steps back by 1 row (revealing log-entry-20, hiding 39).
+        assert!(ui_overlay.handle_key(Key::Up, &tx));
+        assert_eq!(ui_overlay.logs.as_ref().unwrap().scroll, 40 - 19 - 1);
+        let up_one_frame = render_overlay(&mut ui_overlay);
+        assert!(
+            up_one_frame.contains("log-entry-20") && !up_one_frame.contains("log-entry-39"),
+            "first Up key press in overlay logs must move viewport immediately:\n{up_one_frame}"
+        );
+
+        // 2. At 140x50, logs are docked below the Flare card; pre-frame-1 `effective_logs_viewport`
+        //    agrees 100% with the actual rendered viewport.
+        let ui_docked = UiLoop {
+            theme: resolve_theme(None),
+            caps: CapStyle::Round,
+            logs_wrap: true,
+            state: st,
+            logs: Some(LogsPane {
+                stream_id: 2,
+                group: "glm53f".into(),
+                launch: None,
+                lines,
+                scroll: 0,
+                follow: true,
+                wrap: true,
+                ended: false,
+            }),
+            modal: None,
+            toast: None,
+            paused: false,
+            next_log_stream_id: 3,
+            last_cols: 140,
+            last_rows: 50,
+            last_logs_viewport: None,
+        };
+        let pre_render_vp = ui_docked.effective_logs_viewport();
+        let ctx = RenderCtx {
+            theme: ui_docked.theme,
+            caps: ui_docked.caps,
+            state: &ui_docked.state,
+            logs: ui_docked.logs.as_ref(),
+            modal: None,
+            toast: None,
+            paused: false,
+            now_s: 1.0,
+        };
+        let rendered_vp = render::render_frame_with_layout(&ctx, 140, 50)
+            .logs_viewport
+            .expect("docked viewport rendered");
+        assert_eq!(pre_render_vp, rendered_vp);
     }
 }
