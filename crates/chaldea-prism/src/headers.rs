@@ -12,6 +12,10 @@ pub const HEADER_CHALDEA_REQUEST_ID: &str = "x-chaldea-request-id";
 /// Not stripped by `chaldea-prism`: Uplink strips it before forwarding to Helios,
 /// while Gateway forwards the prefix-stripped value to Uplink.
 pub const HEADER_CHALDEA_MODEL: &str = "x-chaldea-model";
+/// gRPC message compression header (`grpc-encoding`).
+pub const HEADER_GRPC_ENCODING: &str = "grpc-encoding";
+/// gRPC accepted compression advertisement header (`grpc-accept-encoding`).
+pub const HEADER_GRPC_ACCEPT_ENCODING: &str = "grpc-accept-encoding";
 
 const FIXED_HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
@@ -169,6 +173,28 @@ pub fn extract_consistent_api_key(headers: &HeaderMap) -> Option<&str> {
     }
 }
 
+/// Return the single trimmed `Content-Type` header value from `headers`, if present.
+///
+/// Fails closed when more than one `Content-Type` header entry is present (RFC 9110 §8.3)
+/// or when the single entry is non-UTF-8 or empty after trimming.
+pub fn single_content_type(headers: &HeaderMap) -> Result<Option<&str>, &'static str> {
+    let mut iter = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err("duplicate Content-Type headers are not permitted");
+    }
+    let trimmed = first
+        .to_str()
+        .map_err(|_| "malformed Content-Type header")?
+        .trim();
+    if trimmed.is_empty() {
+        return Err("malformed Content-Type header");
+    }
+    Ok(Some(trimmed))
+}
+
 const BLOCKED_INFERENCE_V1_SEGMENTS: &[&[u8]] =
     &[b"sleep", b"wake_up", b"is_sleeping", b"cache", b"worker"];
 
@@ -185,31 +211,50 @@ const MAX_BLOCKED_SEGMENT_LEN: usize = {
     max
 };
 
+/// Maximum input byte length eligible for multi-pass percent-decoding.
+const MAX_MULTIPASS_DECODE_LEN: usize = 8192;
+/// Maximum total percent-decode passes performed when checking blocked inference paths.
+const MAX_DECODE_PASSES: usize = 3;
+
 struct PercentDecodedBytes<'a> {
     bytes: &'a [u8],
     pos: usize,
+    decoded_any: bool,
+    emitted_percent: bool,
 }
 
 impl<'a> PercentDecodedBytes<'a> {
-    fn new(input: &'a str) -> Self {
+    fn new(input: &'a [u8]) -> Self {
         Self {
-            bytes: input.as_bytes(),
+            bytes: input,
             pos: 0,
+            decoded_any: false,
+            emitted_percent: false,
         }
     }
+}
 
-    fn next_byte(&mut self) -> Option<u8> {
+impl Iterator for PercentDecodedBytes<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
         let &b = self.bytes.get(self.pos)?;
-        if b == b'%'
+        let out = if b == b'%'
             && let (Some(&hi), Some(&lo)) =
                 (self.bytes.get(self.pos + 1), self.bytes.get(self.pos + 2))
             && let (Some(h), Some(l)) = (decode_hex_nibble(hi), decode_hex_nibble(lo))
         {
             self.pos += 3;
-            return Some((h << 4) | l);
+            self.decoded_any = true;
+            (h << 4) | l
+        } else {
+            self.pos += 1;
+            b
+        };
+        if out == b'%' {
+            self.emitted_percent = true;
         }
-        self.pos += 1;
-        Some(b)
+        Some(out)
     }
 }
 
@@ -220,6 +265,40 @@ fn decode_hex_nibble(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+fn decode_percent_once(input: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    let mut decoded_any = false;
+    let mut pos = 0;
+    while pos < input.len() {
+        if input[pos] == b'%'
+            && let (Some(&hi), Some(&lo)) = (input.get(pos + 1), input.get(pos + 2))
+            && let (Some(h), Some(l)) = (decode_hex_nibble(hi), decode_hex_nibble(lo))
+        {
+            out.push((h << 4) | l);
+            pos += 3;
+            decoded_any = true;
+        } else {
+            out.push(input[pos]);
+            pos += 1;
+        }
+    }
+    decoded_any
+}
+
+fn has_valid_percent_escape(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%'
+            && decode_hex_nibble(bytes[i + 1]).is_some()
+            && decode_hex_nibble(bytes[i + 2]).is_some()
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 const INLINE_SEG_STACK_CAP: usize = 16;
@@ -270,6 +349,10 @@ impl SegStack {
         }
     }
 
+    fn starts_with_v1(&self) -> bool {
+        self.inline_len >= 1 && self.inline[0] == SegClass::V1
+    }
+
     fn starts_with_v1_blocked(&self) -> bool {
         self.inline_len >= 2
             && self.inline[0] == SegClass::V1
@@ -285,12 +368,12 @@ fn is_path_sep(b: u8) -> bool {
 ///
 /// Consumes all bytes up to the next `/` or `\` delimiter (or end of input),
 /// even when the segment exceeds [`MAX_BLOCKED_SEGMENT_LEN`].
-fn read_next_segment_token(iter: &mut PercentDecodedBytes<'_>) -> Option<SegToken> {
+fn read_next_segment_token<I: Iterator<Item = u8>>(iter: &mut I) -> Option<SegToken> {
     let mut buf = [0u8; MAX_BLOCKED_SEGMENT_LEN];
     loop {
-        let mut first = iter.next_byte()?;
+        let mut first = iter.next()?;
         while is_path_sep(first) {
-            first = iter.next_byte()?;
+            first = iter.next()?;
         }
 
         let mut len = 0usize;
@@ -306,7 +389,7 @@ fn read_next_segment_token(iter: &mut PercentDecodedBytes<'_>) -> Option<SegToke
             } else {
                 overflowed = true;
             }
-            cur = iter.next_byte();
+            cur = iter.next();
         }
 
         if overflowed {
@@ -332,35 +415,18 @@ fn read_next_segment_token(iter: &mut PercentDecodedBytes<'_>) -> Option<SegToke
     }
 }
 
-/// Return `true` when `path` targets a Helios server-control or internal operational
-/// endpoint under `/v1/*` that inference listeners must never proxy.
-///
-/// Strips any query or fragment defensively, performs a single-pass `%XX`
-/// percent-decode, treats both `/` and `\` as segment separators, collapses
-/// repeated separators and `.` segments, and resolves `..` dot-segments per
-/// RFC 3986 §5.2.4 (clamped at root). Matches ASCII case-insensitively on
-/// segment boundaries for `/v1/sleep`, `/v1/wake_up`, `/v1/is_sleeping`,
-/// `/v1/cache`, and `/v1/worker` (exact path or any subpath).
-///
-/// To fail closed against non-normalizing upstreams, returns `true` if either
-/// the normalized path or the unnormalized (`.`-collapsed) leading segments
-/// begin with `/v1/<blocked>`.
-pub fn is_blocked_inference_path(path: &str) -> bool {
-    let raw_path = path.split(['?', '#']).next().unwrap_or("");
-    let mut bytes = PercentDecodedBytes::new(raw_path);
+#[derive(Clone, Copy)]
+struct PathCheck {
+    blocked: bool,
+    starts_with_v1: bool,
+}
 
-    let Some(first) = bytes.next_byte() else {
-        return false;
-    };
-    if !is_path_sep(first) {
-        return false;
-    }
-
+fn classify_after_leading_sep<I: Iterator<Item = u8>>(iter: &mut I) -> PathCheck {
     let mut raw0: Option<SegClass> = None;
     let mut raw1: Option<SegClass> = None;
     let mut normalized = SegStack::new();
 
-    while let Some(token) = read_next_segment_token(&mut bytes) {
+    while let Some(token) = read_next_segment_token(iter) {
         let raw_class = match token {
             SegToken::Parent => {
                 normalized.pop();
@@ -378,8 +444,113 @@ pub fn is_blocked_inference_path(path: &str) -> bool {
         }
     }
 
-    normalized.starts_with_v1_blocked()
-        || (raw0 == Some(SegClass::V1) && raw1 == Some(SegClass::Blocked))
+    PathCheck {
+        blocked: normalized.starts_with_v1_blocked()
+            || (raw0 == Some(SegClass::V1) && raw1 == Some(SegClass::Blocked)),
+        starts_with_v1: normalized.starts_with_v1() || raw0 == Some(SegClass::V1),
+    }
+}
+
+fn classify_plain_bytes(bytes: &[u8]) -> PathCheck {
+    let mut iter = bytes.iter().copied();
+    let Some(first) = iter.next() else {
+        return PathCheck {
+            blocked: false,
+            starts_with_v1: false,
+        };
+    };
+    if !is_path_sep(first) {
+        return PathCheck {
+            blocked: false,
+            starts_with_v1: false,
+        };
+    }
+    classify_after_leading_sep(&mut iter)
+}
+
+struct Pass1Result {
+    check: PathCheck,
+    may_need_more_passes: bool,
+}
+
+fn classify_percent_decoded_once(raw_bytes: &[u8]) -> Pass1Result {
+    let mut iter = PercentDecodedBytes::new(raw_bytes);
+    let Some(first) = iter.next() else {
+        return Pass1Result {
+            check: PathCheck {
+                blocked: false,
+                starts_with_v1: false,
+            },
+            may_need_more_passes: false,
+        };
+    };
+    if !is_path_sep(first) {
+        return Pass1Result {
+            check: PathCheck {
+                blocked: false,
+                starts_with_v1: false,
+            },
+            // Only a leading `%` after pass 1 can decode into `/` or `\` on a later pass.
+            may_need_more_passes: first == b'%',
+        };
+    }
+    let check = classify_after_leading_sep(&mut iter);
+    Pass1Result {
+        check,
+        may_need_more_passes: iter.decoded_any && iter.emitted_percent,
+    }
+}
+
+/// Return `true` when `path` targets a Helios server-control or internal operational
+/// endpoint under `/v1/*` that inference listeners must never proxy.
+///
+/// Strips any query or fragment defensively, treats both `/` and `\` as segment
+/// separators, collapses repeated separators and `.` segments, and resolves `..`
+/// dot-segments per RFC 3986 §5.2.4 (clamped at root). Matches ASCII
+/// case-insensitively on segment boundaries for `/v1/sleep`, `/v1/wake_up`,
+/// `/v1/is_sleeping`, `/v1/cache`, and `/v1/worker` (exact path or any subpath).
+///
+/// Performs a zero-allocation first `%XX` decode pass and, when `%` bytes remain
+/// that could form further escapes, runs up to 3 total decode passes (stopping at
+/// fixpoint). Fails closed (`true`) if any pass matches a blocked path (normalized
+/// or unnormalized leading segments), if an input exceeding 8192 bytes contains `%`
+/// under `/v1/*` or requires multi-pass `%XX` decoding, or if valid `%XX` escapes
+/// still remain anywhere in the path after 3 decode passes.
+pub fn is_blocked_inference_path(path: &str) -> bool {
+    let raw_path = path.split(['?', '#']).next().unwrap_or("");
+    let raw_bytes = raw_path.as_bytes();
+
+    let pass1 = classify_percent_decoded_once(raw_bytes);
+    if pass1.check.blocked {
+        return true;
+    }
+    if !raw_bytes.contains(&b'%') {
+        return false;
+    }
+    if raw_bytes.len() > MAX_MULTIPASS_DECODE_LEN {
+        return pass1.check.starts_with_v1 || pass1.may_need_more_passes;
+    }
+    if !pass1.may_need_more_passes {
+        return false;
+    }
+
+    let mut current = Vec::with_capacity(raw_bytes.len());
+    if !decode_percent_once(raw_bytes, &mut current) {
+        return false;
+    }
+
+    let mut next = Vec::with_capacity(current.len());
+    for _pass in 2..=MAX_DECODE_PASSES {
+        if !decode_percent_once(&current, &mut next) {
+            return false;
+        }
+        if classify_plain_bytes(&next).blocked {
+            return true;
+        }
+        std::mem::swap(&mut current, &mut next);
+    }
+
+    has_valid_percent_escape(&current)
 }
 
 #[cfg(test)]
@@ -508,6 +679,70 @@ mod tests {
         assert_eq!(HEADER_CHALDEA_GROUP, "x-chaldea-group");
         assert_eq!(HEADER_CHALDEA_REQUEST_ID, "x-chaldea-request-id");
         assert_eq!(HEADER_CHALDEA_MODEL, "x-chaldea-model");
+        assert_eq!(HEADER_GRPC_ENCODING, "grpc-encoding");
+        assert_eq!(HEADER_GRPC_ACCEPT_ENCODING, "grpc-accept-encoding");
+    }
+
+    #[test]
+    fn single_content_type_handles_absent_single_duplicate_and_malformed() {
+        use http::HeaderValue;
+
+        assert_eq!(single_content_type(&HeaderMap::new()), Ok(None));
+
+        let mut single = HeaderMap::new();
+        single.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("  application/json; charset=utf-8  "),
+        );
+        assert_eq!(
+            single_content_type(&single),
+            Ok(Some("application/json; charset=utf-8"))
+        );
+
+        let mut dup_distinct = HeaderMap::new();
+        dup_distinct.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        dup_distinct.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; boundary=B"),
+        );
+        assert_eq!(
+            single_content_type(&dup_distinct),
+            Err("duplicate Content-Type headers are not permitted")
+        );
+
+        let mut dup_identical = HeaderMap::new();
+        dup_identical.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/grpc"),
+        );
+        dup_identical.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/grpc"),
+        );
+        assert_eq!(
+            single_content_type(&dup_identical),
+            Err("duplicate Content-Type headers are not permitted")
+        );
+
+        let mut empty_val = HeaderMap::new();
+        empty_val.insert(header::CONTENT_TYPE, HeaderValue::from_static("   \t "));
+        assert_eq!(
+            single_content_type(&empty_val),
+            Err("malformed Content-Type header")
+        );
+
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_bytes(b"application/\xff").unwrap(),
+        );
+        assert_eq!(
+            single_content_type(&non_utf8),
+            Err("malformed Content-Type header")
+        );
     }
 
     #[test]
@@ -950,5 +1185,81 @@ mod tests {
                 "expected allowed inference path for {path:?}"
             );
         }
+    }
+
+    #[test]
+    fn blocked_inference_path_handles_multipass_percent_encoding_and_bounds() {
+        // Double- and triple-encoded blocked endpoints, separators, and dot-segments fail closed.
+        for path in [
+            "/v1/%2573leep",
+            "/v1/%252573leep",
+            "/v1/%25%37%33leep",
+            "/v1/%25%32%35%37%33leep",
+            "/v1/%%373leep",
+            "%%32fv1/sleep",
+            "%252fv1%252fsleep",
+            "%25252fv1%25252fsleep",
+            "/v1/chat/%252e%252e/sleep",
+            "/v1/chat/%25252e%25252e/worker",
+            "/v1/cache%252freset",
+            "/v1/cache%255creset",
+            "/v1/sleep%252f",
+            "/v1/sleep%252f../chat/completions",
+            // 4+ layers of encoding anywhere in the path fail closed after 3 decode passes.
+            "/v1/%25252573leep",
+            "/v1/models/nvidia%2525252FDeepSeek-V4",
+            "/foo/../v1/%25252573leep",
+            "/%252525761/sleep",
+            "/v2/%2525252e%2525252e/v1/sleep",
+            "%2525252fv1/sleep",
+            "/v2/%25252573leep",
+        ] {
+            assert!(
+                is_blocked_inference_path(path),
+                "expected blocked inference path for {path:?}"
+            );
+        }
+
+        // Legitimate model IDs with encoded slashes (1, 2, or 3 layers reaching fixpoint) remain allowed.
+        for path in [
+            "/v1/models/nvidia%2FDeepSeek-V4",
+            "/v1/models/nvidia%252FDeepSeek-V4",
+            "/v1/models/nvidia%25252FDeepSeek-V4",
+            "/v1/models/foo%ZZbar",
+            "/v1/models/foo%25%ZZbar",
+            // Query/fragment percent-encoding is stripped before inspection.
+            "/v1/chat/completions?next=%25252573leep",
+            "/v1/chat/completions#%25252573leep",
+        ] {
+            assert!(
+                !is_blocked_inference_path(path),
+                "expected allowed inference path for {path:?}"
+            );
+        }
+
+        // Oversized (> 8192 bytes) inputs with `%` under `/v1/*` or multi-pass escapes fail closed without large allocations.
+        let huge_v1_percent = format!("/v1/models/{}%2Ftail", "a".repeat(8200));
+        assert!(is_blocked_inference_path(&huge_v1_percent));
+
+        let huge_v1_normalized_percent = format!("/foo/../v1/models/{}%2Ftail", "a".repeat(8200));
+        assert!(is_blocked_inference_path(&huge_v1_normalized_percent));
+
+        let huge_double_encoded_v1 = format!("/%25761/sleep/{}", "a".repeat(8200));
+        assert!(is_blocked_inference_path(&huge_double_encoded_v1));
+
+        let huge_double_encoded_dotdot = format!("/a/%252e%252e/v1/sleep/{}", "a".repeat(8200));
+        assert!(is_blocked_inference_path(&huge_double_encoded_dotdot));
+
+        let huge_double_encoded_leading_slash = format!("%252fv1/sleep/{}", "a".repeat(8200));
+        assert!(is_blocked_inference_path(
+            &huge_double_encoded_leading_slash
+        ));
+
+        // Oversized inputs without `%` under `/v1/*` or single-pass `%` outside `/v1/*` remain allowed.
+        let huge_v1_plain = format!("/v1/models/{}", "a".repeat(8200));
+        assert!(!is_blocked_inference_path(&huge_v1_plain));
+
+        let huge_v2_percent = format!("/v2/models/{}%2Ftail", "a".repeat(8200));
+        assert!(!is_blocked_inference_path(&huge_v2_percent));
     }
 }

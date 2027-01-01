@@ -1,7 +1,9 @@
 //! gRPC 5-byte length-prefixed framing helpers, `ContinuationService` RPC taxonomy,
 //! and incremental zero-copy-header `GrpcFrameTap`.
 
-use http::{HeaderMap, header};
+use http::HeaderMap;
+
+pub use crate::headers::{HEADER_GRPC_ACCEPT_ENCODING, HEADER_GRPC_ENCODING};
 
 /// HTTP/2 path prefix for `flare.continuations.v1.ContinuationService`.
 pub const GRPC_CONTINUATIONS_PREFIX: &str = "/flare.continuations.v1.ContinuationService/";
@@ -107,32 +109,55 @@ fn is_http_tchar(b: u8) -> bool {
         )
 }
 
-/// Return `true` if `Content-Type` has media type `application/grpc` or
-/// `application/grpc+<token>` (ASCII case-insensitive, allowing RFC 9110 OWS
-/// around the media type and optional `;` parameters).
+const GRPC_IDENTITY_REQUIRED_ERR: &str =
+    "compressed gRPC frames are not supported; use identity encoding";
+
+/// Return `true` if a single valid `Content-Type` header has media type
+/// `application/grpc` or `application/grpc+<token>` (ASCII case-insensitive,
+/// allowing RFC 9110 OWS around the media type and optional `;` parameters).
+///
+/// Fails closed (`false`) when `Content-Type` is absent, malformed, or duplicated.
 pub fn is_grpc_content_type(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            let media_type = ct
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim_matches(|c| c == ' ' || c == '\t');
-            let bytes = media_type.as_bytes();
-            if bytes.len() < 16 || !bytes[..16].eq_ignore_ascii_case(b"application/grpc") {
-                return false;
+    let Ok(Some(ct)) = crate::headers::single_content_type(headers) else {
+        return false;
+    };
+    let media_type = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| c == ' ' || c == '\t');
+    let bytes = media_type.as_bytes();
+    if bytes.len() < 16 || !bytes[..16].eq_ignore_ascii_case(b"application/grpc") {
+        return false;
+    }
+    match bytes.get(16) {
+        None => true,
+        Some(&b'+') => {
+            let suffix = &bytes[17..];
+            !suffix.is_empty() && suffix.iter().all(|&b| is_http_tchar(b))
+        }
+        Some(_) => false,
+    }
+}
+
+/// Validate that any `grpc-encoding` header values specify only `identity` encoding.
+///
+/// Permits an absent `grpc-encoding` header or header entries whose comma-separated
+/// trimmed tokens are all non-empty and ASCII case-insensitively equal to `"identity"`.
+/// Rejects non-UTF-8 values, empty values, empty list items, or any other codec.
+pub fn validate_grpc_identity_encoding(headers: &HeaderMap) -> Result<(), &'static str> {
+    for raw in headers.get_all(HEADER_GRPC_ENCODING) {
+        let Ok(text) = raw.to_str() else {
+            return Err(GRPC_IDENTITY_REQUIRED_ERR);
+        };
+        for part in text.split(',') {
+            let token = part.trim();
+            if token.is_empty() || !token.eq_ignore_ascii_case("identity") {
+                return Err(GRPC_IDENTITY_REQUIRED_ERR);
             }
-            match bytes.get(16) {
-                None => true,
-                Some(&b'+') => {
-                    let suffix = &bytes[17..];
-                    !suffix.is_empty() && suffix.iter().all(|&b| is_http_tchar(b))
-                }
-                Some(_) => false,
-            }
-        })
+        }
+    }
+    Ok(())
 }
 
 /// Percent-encode a `grpc-message` header/trailer value per gRPC over HTTP/2
@@ -332,7 +357,7 @@ impl GrpcFrameTap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::HeaderValue;
+    use http::{HeaderValue, header};
 
     fn frame(compressed: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(5 + payload.len());
@@ -421,6 +446,105 @@ mod tests {
         assert_eq!(
             percent_encode_grpc_message("bad 100% input\n✓"),
             "bad%20100%25%20input%0A%E2%9C%93"
+        );
+
+        // Duplicate Content-Type headers fail closed even when both specify gRPC.
+        let mut dup_same = HeaderMap::new();
+        dup_same.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/grpc"),
+        );
+        dup_same.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/grpc"),
+        );
+        assert!(!is_grpc_content_type(&dup_same));
+
+        let mut dup_mixed = HeaderMap::new();
+        dup_mixed.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/grpc"),
+        );
+        dup_mixed.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(!is_grpc_content_type(&dup_mixed));
+    }
+
+    #[test]
+    fn validate_grpc_identity_encoding_permits_absent_or_identity_and_rejects_compression() {
+        assert_eq!(HEADER_GRPC_ENCODING, "grpc-encoding");
+        assert_eq!(HEADER_GRPC_ACCEPT_ENCODING, "grpc-accept-encoding");
+
+        // Absent header is permitted.
+        assert_eq!(validate_grpc_identity_encoding(&HeaderMap::new()), Ok(()));
+
+        // Single and comma-separated identity values (case-insensitive, trimmed) are permitted.
+        for val in [
+            "identity",
+            "IDENTITY",
+            "  Identity\t",
+            "identity, identity",
+            " identity , IDENTITY ",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(HEADER_GRPC_ENCODING, HeaderValue::from_str(val).unwrap());
+            assert_eq!(
+                validate_grpc_identity_encoding(&h),
+                Ok(()),
+                "expected identity encoding to be accepted for {val:?}"
+            );
+        }
+
+        // Multiple identity headers are permitted.
+        let mut multi_ok = HeaderMap::new();
+        multi_ok.append(HEADER_GRPC_ENCODING, HeaderValue::from_static("identity"));
+        multi_ok.append(HEADER_GRPC_ENCODING, HeaderValue::from_static("IDENTITY"));
+        assert_eq!(validate_grpc_identity_encoding(&multi_ok), Ok(()));
+
+        // Empty values, empty comma elements, and non-identity codecs are rejected.
+        for bad in [
+            "",
+            "   ",
+            ",",
+            "identity,",
+            ",identity",
+            "identity, ,identity",
+            "gzip",
+            "deflate",
+            "zstd",
+            "snappy",
+            "identity, gzip",
+            "gzip, identity",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(HEADER_GRPC_ENCODING, HeaderValue::from_str(bad).unwrap());
+            assert_eq!(
+                validate_grpc_identity_encoding(&h),
+                Err(GRPC_IDENTITY_REQUIRED_ERR),
+                "expected rejection for grpc-encoding={bad:?}"
+            );
+        }
+
+        // Multi-header with mixed identity + gzip fails closed.
+        let mut multi_bad = HeaderMap::new();
+        multi_bad.append(HEADER_GRPC_ENCODING, HeaderValue::from_static("identity"));
+        multi_bad.append(HEADER_GRPC_ENCODING, HeaderValue::from_static("gzip"));
+        assert_eq!(
+            validate_grpc_identity_encoding(&multi_bad),
+            Err(GRPC_IDENTITY_REQUIRED_ERR)
+        );
+
+        // Non-UTF-8 header value fails closed.
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(
+            HEADER_GRPC_ENCODING,
+            HeaderValue::from_bytes(b"identity\xff").unwrap(),
+        );
+        assert_eq!(
+            validate_grpc_identity_encoding(&non_utf8),
+            Err(GRPC_IDENTITY_REQUIRED_ERR)
         );
     }
 

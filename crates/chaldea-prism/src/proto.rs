@@ -362,50 +362,100 @@ pub fn parse_session_server_event_kind(msg: &[u8]) -> Option<SessionServerEventK
     (ok && valid).then_some(kind)
 }
 
-fn peek_string_field(msg: &[u8], target_field: u32) -> Option<String> {
-    let mut found: Option<&[u8]> = None;
-    if !visit_wire_fields(msg, |field_num, field| {
-        if field_num == target_field
-            && let WireField::Len(slice) = field
-        {
-            found = Some(slice);
-        }
-    }) {
-        return None;
-    }
-    let slice = found?;
-    let s = std::str::from_utf8(slice).ok()?;
-    (!s.is_empty()).then(|| s.to_owned())
+/// Typed result of inspecting the routing continuation identifier in a request message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContinuationIdPeek {
+    /// A valid non-empty continuation identifier is present.
+    Present(String),
+    /// The message is structurally valid and carries no continuation identifier (or an empty one).
+    AbsentOrEmpty,
+    /// The continuation identifier failed UTF-8 decoding or [`is_valid_continuation_id`].
+    InvalidId,
+    /// Outer or nested protobuf wire framing is malformed, or a required outer message is missing.
+    MalformedWire,
 }
 
-fn peek_nested_continuation_id(msg: &[u8], outer_field: u32) -> Option<String> {
-    let mut found: Option<String> = None;
-    let mut valid = true;
+fn classify_direct_continuation_id(msg: &[u8]) -> ContinuationIdPeek {
+    let mut last_slice: Option<&[u8]> = None;
+    let mut any_invalid_utf8 = false;
+    let ok = visit_wire_fields(msg, |field_num, field| {
+        if field_num == 1
+            && let WireField::Len(slice) = field
+        {
+            if std::str::from_utf8(slice).is_err() {
+                any_invalid_utf8 = true;
+            }
+            last_slice = Some(slice);
+        }
+    });
+    if !ok {
+        return ContinuationIdPeek::MalformedWire;
+    }
+    if any_invalid_utf8 {
+        return ContinuationIdPeek::InvalidId;
+    }
+    match last_slice {
+        None | Some(b"") => ContinuationIdPeek::AbsentOrEmpty,
+        Some(slice) => match std::str::from_utf8(slice) {
+            Ok(s) if is_valid_continuation_id(s) => ContinuationIdPeek::Present(s.to_owned()),
+            _ => ContinuationIdPeek::InvalidId,
+        },
+    }
+}
+
+fn classify_nested_continuation_id(
+    msg: &[u8],
+    outer_field: u32,
+    require_outer_field: bool,
+    clear_on_field: Option<u32>,
+) -> ContinuationIdPeek {
+    let mut has_outer = false;
+    let mut nested_malformed = false;
+    let mut any_invalid_utf8 = false;
+    let mut last_id: Option<&[u8]> = None;
+
     let ok = visit_wire_fields(msg, |field_num, field| {
         if field_num == outer_field
             && let WireField::Len(sub) = field
         {
-            let mut inner_slice: Option<&[u8]> = None;
+            has_outer = true;
             if !visit_wire_fields(sub, |inner_num, inner_field| {
                 if inner_num == 1
-                    && let WireField::Len(s) = inner_field
+                    && let WireField::Len(slice) = inner_field
                 {
-                    inner_slice = Some(s);
+                    if std::str::from_utf8(slice).is_err() {
+                        any_invalid_utf8 = true;
+                    }
+                    last_id = Some(slice);
                 }
             }) {
-                valid = false;
-                return;
+                nested_malformed = true;
             }
-            if let Some(slice) = inner_slice {
-                match std::str::from_utf8(slice) {
-                    Ok("") => found = None,
-                    Ok(s) if is_valid_continuation_id(s) => found = Some(s.to_owned()),
-                    _ => valid = false,
-                }
-            }
+        } else if clear_on_field == Some(field_num) && matches!(field, WireField::Len(_)) {
+            has_outer = false;
+            last_id = None;
         }
     });
-    (ok && valid).then_some(found).flatten()
+
+    if !ok || nested_malformed {
+        return ContinuationIdPeek::MalformedWire;
+    }
+    if require_outer_field && !has_outer {
+        return ContinuationIdPeek::MalformedWire;
+    }
+    if !has_outer {
+        return ContinuationIdPeek::AbsentOrEmpty;
+    }
+    if any_invalid_utf8 {
+        return ContinuationIdPeek::InvalidId;
+    }
+    match last_id {
+        None | Some(b"") => ContinuationIdPeek::AbsentOrEmpty,
+        Some(slice) => match std::str::from_utf8(slice) {
+            Ok(s) if is_valid_continuation_id(s) => ContinuationIdPeek::Present(s.to_owned()),
+            _ => ContinuationIdPeek::InvalidId,
+        },
+    }
 }
 
 /// Parsed continuation identity and model metadata from a direct
@@ -434,8 +484,10 @@ pub fn parse_continuation_response(msg: &[u8]) -> Option<ContinuationResponseMet
 /// Peek direct field `1` (`continuation_id`) from `GetContinuationRequest`,
 /// `DeleteContinuationRequest`, or `ContinuationInfo`.
 pub fn peek_continuation_id(msg: &[u8]) -> Option<String> {
-    let id = peek_string_field(msg, 1)?;
-    is_valid_continuation_id(&id).then_some(id)
+    match classify_direct_continuation_id(msg) {
+        ContinuationIdPeek::Present(id) => Some(id),
+        _ => None,
+    }
 }
 
 /// Peek `continuation_id` from a `CreateContinuation` response (`ContinuationInfo` field `1`).
@@ -445,7 +497,7 @@ pub fn peek_create_response_id(msg: &[u8]) -> Option<String> {
 
 /// Peek `AppendRequest` field `1` (`AppendHeader`) -> field `1` (`parent_continuation_id`).
 pub fn peek_append_parent_id(msg: &[u8]) -> Option<String> {
-    peek_nested_continuation_id(msg, 1)
+    peek_request_continuation_id(ContinuationRpc::Append, msg)
 }
 
 /// Peek `AppendResponse` field `1` (`ContinuationInfo`) -> field `1` (`continuation_id`).
@@ -458,7 +510,7 @@ pub fn peek_append_response_id(msg: &[u8]) -> Option<String> {
 /// Peek `SessionClientEvent` field `1` (`StartTurn`) -> field `1` (`parent_continuation_id`).
 /// Returns `None` when `parent_continuation_id` is absent or empty (root turn).
 pub fn peek_session_start_parent_id(msg: &[u8]) -> Option<String> {
-    peek_nested_continuation_id(msg, 1)
+    peek_request_continuation_id(ContinuationRpc::Session, msg)
 }
 
 /// Peek `SessionServerEvent` field `6` (`TurnCompleted`) -> field `1` (`ContinuationInfo`) ->
@@ -471,15 +523,36 @@ pub fn peek_session_turn_completed_id(msg: &[u8]) -> Option<String> {
     is_valid_continuation_id(&id).then_some(id)
 }
 
+/// Classify the routing continuation identifier in an uncompressed request message for `rpc`.
+///
+/// Distinguishes valid present IDs, structurally valid absent/empty IDs (such as root
+/// `Append` / `Session` turns or unpinned RPCs), invalid IDs (non-UTF-8 or failing
+/// [`is_valid_continuation_id`]), and malformed protobuf framing (including an initial
+/// `AppendRequest` missing field `1` `AppendHeader` or carrying only `AppendChunk`).
+pub fn classify_request_continuation_id(rpc: ContinuationRpc, msg: &[u8]) -> ContinuationIdPeek {
+    match rpc {
+        ContinuationRpc::GetCapabilities | ContinuationRpc::CreateContinuation => {
+            if visit_wire_fields(msg, |_, _| {}) {
+                ContinuationIdPeek::AbsentOrEmpty
+            } else {
+                ContinuationIdPeek::MalformedWire
+            }
+        }
+        ContinuationRpc::GetContinuation | ContinuationRpc::DeleteContinuation => {
+            classify_direct_continuation_id(msg)
+        }
+        ContinuationRpc::Append => classify_nested_continuation_id(msg, 1, true, Some(2)),
+        ContinuationRpc::Session => classify_nested_continuation_id(msg, 1, false, None),
+    }
+}
+
 /// Peek the routing continuation identifier from an uncompressed request message for `rpc`.
 pub fn peek_request_continuation_id(rpc: ContinuationRpc, msg: &[u8]) -> Option<String> {
-    match rpc {
-        ContinuationRpc::GetContinuation | ContinuationRpc::DeleteContinuation => {
-            peek_continuation_id(msg)
-        }
-        ContinuationRpc::Append => peek_append_parent_id(msg),
-        ContinuationRpc::Session => peek_session_start_parent_id(msg),
-        ContinuationRpc::GetCapabilities | ContinuationRpc::CreateContinuation => None,
+    match classify_request_continuation_id(rpc, msg) {
+        ContinuationIdPeek::Present(id) => Some(id),
+        ContinuationIdPeek::AbsentOrEmpty
+        | ContinuationIdPeek::InvalidId
+        | ContinuationIdPeek::MalformedWire => None,
     }
 }
 
@@ -1138,5 +1211,212 @@ mod tests {
         let mut truncated = direct.clone();
         truncated.truncate(truncated.len() - 2);
         assert_eq!(parse_continuation_response(&truncated), None);
+    }
+
+    #[test]
+    fn classify_request_continuation_id_covers_all_rpcs_and_outcomes() {
+        let bad_wire = [0x0a, 0x05, b'a', b'b']; // truncated len field
+        let too_long = "x".repeat(MAX_CONTINUATION_ID_LEN + 1);
+
+        // GetCapabilities & CreateContinuation: valid wire -> AbsentOrEmpty, bad wire -> MalformedWire.
+        for rpc in [
+            ContinuationRpc::GetCapabilities,
+            ContinuationRpc::CreateContinuation,
+        ] {
+            assert_eq!(
+                classify_request_continuation_id(rpc, &[]),
+                ContinuationIdPeek::AbsentOrEmpty
+            );
+            let mut valid = Vec::new();
+            encode_len_field(1, b"ignored-model", &mut valid);
+            assert_eq!(
+                classify_request_continuation_id(rpc, &valid),
+                ContinuationIdPeek::AbsentOrEmpty
+            );
+            assert_eq!(
+                classify_request_continuation_id(rpc, &bad_wire),
+                ContinuationIdPeek::MalformedWire
+            );
+        }
+
+        // GetContinuation & DeleteContinuation: present, absent/empty, invalid ID/UTF-8, malformed wire.
+        for rpc in [
+            ContinuationRpc::GetContinuation,
+            ContinuationRpc::DeleteContinuation,
+        ] {
+            let mut valid = Vec::new();
+            encode_len_field(1, b"cont_42", &mut valid);
+            assert_eq!(
+                classify_request_continuation_id(rpc, &valid),
+                ContinuationIdPeek::Present("cont_42".to_owned())
+            );
+            assert_eq!(
+                classify_request_continuation_id(rpc, &[]),
+                ContinuationIdPeek::AbsentOrEmpty
+            );
+            let mut empty_id = Vec::new();
+            encode_len_field(1, b"", &mut empty_id);
+            assert_eq!(
+                classify_request_continuation_id(rpc, &empty_id),
+                ContinuationIdPeek::AbsentOrEmpty
+            );
+            let mut cleared = valid.clone();
+            encode_len_field(1, b"", &mut cleared);
+            assert_eq!(
+                classify_request_continuation_id(rpc, &cleared),
+                ContinuationIdPeek::AbsentOrEmpty
+            );
+            let mut bad_space = Vec::new();
+            encode_len_field(1, b"bad id", &mut bad_space);
+            assert_eq!(
+                classify_request_continuation_id(rpc, &bad_space),
+                ContinuationIdPeek::InvalidId
+            );
+            let mut bad_len = Vec::new();
+            encode_len_field(1, too_long.as_bytes(), &mut bad_len);
+            assert_eq!(
+                classify_request_continuation_id(rpc, &bad_len),
+                ContinuationIdPeek::InvalidId
+            );
+            let mut bad_utf8 = Vec::new();
+            encode_len_field(1, &[0xff, 0xfe], &mut bad_utf8);
+            assert_eq!(
+                classify_request_continuation_id(rpc, &bad_utf8),
+                ContinuationIdPeek::InvalidId
+            );
+            assert_eq!(
+                classify_request_continuation_id(rpc, &bad_wire),
+                ContinuationIdPeek::MalformedWire
+            );
+            // Wire truncation overrides an earlier invalid ID.
+            let mut invalid_then_trunc = bad_space.clone();
+            invalid_then_trunc.extend_from_slice(&bad_wire);
+            assert_eq!(
+                classify_request_continuation_id(rpc, &invalid_then_trunc),
+                ContinuationIdPeek::MalformedWire
+            );
+        }
+
+        // Append: missing AppendHeader / AppendChunk-only -> MalformedWire;
+        // valid AppendHeader with absent/empty parent -> AbsentOrEmpty (valid root Append);
+        // valid non-empty parent -> Present; invalid parent -> InvalidId; bad wire -> MalformedWire.
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Append, &[]),
+            ContinuationIdPeek::MalformedWire
+        );
+        let mut chunk_only = Vec::new();
+        encode_len_field(2, b"chunk-data", &mut chunk_only);
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Append, &chunk_only),
+            ContinuationIdPeek::MalformedWire
+        );
+
+        let mut root_hdr_empty = Vec::new();
+        encode_len_field(1, b"", &mut root_hdr_empty);
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Append, &root_hdr_empty),
+            ContinuationIdPeek::AbsentOrEmpty
+        );
+
+        let mut root_hdr_explicit_empty_inner = Vec::new();
+        encode_len_field(1, b"", &mut root_hdr_explicit_empty_inner);
+        let mut root_append_explicit_empty = Vec::new();
+        encode_len_field(
+            1,
+            &root_hdr_explicit_empty_inner,
+            &mut root_append_explicit_empty,
+        );
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Append, &root_append_explicit_empty),
+            ContinuationIdPeek::AbsentOrEmpty
+        );
+
+        let mut pinned_hdr = Vec::new();
+        encode_len_field(1, b"cont_parent_7", &mut pinned_hdr);
+        let mut pinned_append = Vec::new();
+        encode_len_field(1, &pinned_hdr, &mut pinned_append);
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Append, &pinned_append),
+            ContinuationIdPeek::Present("cont_parent_7".to_owned())
+        );
+
+        // AppendHeader overwritten by a trailing AppendChunk oneof lacks AppendHeader -> MalformedWire.
+        let mut hdr_then_chunk = pinned_append.clone();
+        encode_len_field(2, b"chunk-bytes", &mut hdr_then_chunk);
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Append, &hdr_then_chunk),
+            ContinuationIdPeek::MalformedWire
+        );
+
+        let mut bad_id_hdr = Vec::new();
+        encode_len_field(1, b"bad\nid", &mut bad_id_hdr);
+        let mut bad_id_append = Vec::new();
+        encode_len_field(1, &bad_id_hdr, &mut bad_id_append);
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Append, &bad_id_append),
+            ContinuationIdPeek::InvalidId
+        );
+
+        let mut bad_utf8_hdr = Vec::new();
+        encode_len_field(1, &[0x80, 0x81], &mut bad_utf8_hdr);
+        let mut bad_utf8_append = Vec::new();
+        encode_len_field(1, &bad_utf8_hdr, &mut bad_utf8_append);
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Append, &bad_utf8_append),
+            ContinuationIdPeek::InvalidId
+        );
+
+        let mut bad_nested_append = Vec::new();
+        encode_len_field(1, &bad_wire, &mut bad_nested_append);
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Append, &bad_nested_append),
+            ContinuationIdPeek::MalformedWire
+        );
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Append, &bad_wire),
+            ContinuationIdPeek::MalformedWire
+        );
+
+        // Session: absent StartTurn (empty or CancelTurn) -> AbsentOrEmpty;
+        // StartTurn with absent/empty parent -> AbsentOrEmpty; present -> Present;
+        // invalid ID/UTF-8 -> InvalidId; outer/nested wire corruption -> MalformedWire.
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Session, &[]),
+            ContinuationIdPeek::AbsentOrEmpty
+        );
+        let mut cancel_turn = Vec::new();
+        encode_len_field(2, b"", &mut cancel_turn);
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Session, &cancel_turn),
+            ContinuationIdPeek::AbsentOrEmpty
+        );
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Session, &root_hdr_empty),
+            ContinuationIdPeek::AbsentOrEmpty
+        );
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Session, &root_append_explicit_empty),
+            ContinuationIdPeek::AbsentOrEmpty
+        );
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Session, &pinned_append),
+            ContinuationIdPeek::Present("cont_parent_7".to_owned())
+        );
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Session, &bad_id_append),
+            ContinuationIdPeek::InvalidId
+        );
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Session, &bad_utf8_append),
+            ContinuationIdPeek::InvalidId
+        );
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Session, &bad_nested_append),
+            ContinuationIdPeek::MalformedWire
+        );
+        assert_eq!(
+            classify_request_continuation_id(ContinuationRpc::Session, &bad_wire),
+            ContinuationIdPeek::MalformedWire
+        );
     }
 }

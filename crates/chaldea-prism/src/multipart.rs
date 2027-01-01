@@ -1,8 +1,9 @@
 //! Binary-safe `multipart/form-data` scanner and `"model"` field rewriter.
 
+use std::fmt;
 use std::ops::Range;
 
-use http::{HeaderMap, header};
+use http::HeaderMap;
 
 /// Maximum number of multipart parts scanned to bound per-request CPU work.
 pub const MAX_MULTIPART_PARTS: usize = 64;
@@ -14,6 +15,12 @@ pub const MAX_MULTIPART_TEXT_FIELD_BYTES: usize = 1024;
 pub struct MultipartScan {
     pub model: Option<String>,
     pub model_ranges: Vec<Range<usize>>,
+    /// Full part byte ranges (`delim_start..next_delim_start`) for every part
+    /// matching the scanned field name, spanning from the start of its
+    /// `--<boundary>` delimiter up to the start of the following delimiter.
+    pub part_ranges: Vec<Range<usize>>,
+    /// Total number of parts scanned before the closing delimiter.
+    pub total_parts: usize,
     pub first_boundary_offset: Option<usize>,
 }
 
@@ -26,12 +33,15 @@ pub struct MultipartPrefixRewrite {
     pub rewritten_body: Option<Vec<u8>>,
 }
 
-/// Return `true` when `Content-Type` has media type `multipart/form-data`.
+/// Return `true` when a single valid `Content-Type` header has media type
+/// `multipart/form-data`.
+///
+/// Fails closed (`false`) when `Content-Type` is absent, malformed, or duplicated.
 pub fn is_multipart_form_data(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(is_multipart_content_type_str)
+    matches!(
+        crate::headers::single_content_type(headers),
+        Ok(Some(ct)) if is_multipart_content_type_str(ct)
+    )
 }
 
 fn is_multipart_content_type_str(content_type: &str) -> bool {
@@ -247,8 +257,19 @@ pub fn extract_multipart_boundary(content_type: &str) -> Option<String> {
     boundary
 }
 
+/// Extract the `boundary` parameter from a single `multipart/form-data`
+/// `Content-Type` header in `headers`.
+///
+/// Fails closed (`None`) when `Content-Type` is absent, malformed, or duplicated,
+/// or when the `boundary` parameter fails [`extract_multipart_boundary`] validation.
+pub fn extract_multipart_boundary_from_headers(headers: &HeaderMap) -> Option<String> {
+    let ct = crate::headers::single_content_type(headers).ok()??;
+    extract_multipart_boundary(ct)
+}
+
+/// Failure returned while scanning or rewriting a `multipart/form-data` body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MultipartError {
+pub enum MultipartError {
     MissingOpeningBoundary,
     MissingClosingBoundary,
     ObsFoldHeaders,
@@ -260,10 +281,13 @@ enum MultipartError {
     FieldTooLong,
     FieldNotUtf8,
     ConflictingFields,
+    EmptyMultipart,
+    InvalidPartRange,
 }
 
 impl MultipartError {
-    const fn as_model_static_str(self) -> &'static str {
+    /// Return a static error message parameterized for `"model"` field scanning.
+    pub const fn as_model_static_str(self) -> &'static str {
         match self {
             Self::MissingOpeningBoundary => "malformed multipart: missing opening boundary",
             Self::MissingClosingBoundary => "malformed multipart: missing closing boundary",
@@ -286,10 +310,13 @@ impl MultipartError {
             }
             Self::FieldNotUtf8 => "Multipart 'model' field must be valid UTF-8",
             Self::ConflictingFields => "Multipart body contains conflicting 'model' fields",
+            Self::EmptyMultipart => "malformed multipart: body has no remaining parts",
+            Self::InvalidPartRange => "malformed multipart: invalid part range",
         }
     }
 
-    fn into_field_message(self, field_name: &str) -> String {
+    /// Format an error message referencing `field_name` for field-specific failures.
+    pub fn into_field_message(self, field_name: &str) -> String {
         match self {
             Self::FieldTooLong => format!(
                 "Multipart '{field_name}' field exceeds maximum allowed length ({MAX_MULTIPART_TEXT_FIELD_BYTES} bytes)"
@@ -302,6 +329,14 @@ impl MultipartError {
         }
     }
 }
+
+impl fmt::Display for MultipartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_model_static_str())
+    }
+}
+
+impl std::error::Error for MultipartError {}
 
 fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
     if needle.is_empty() || start + needle.len() > haystack.len() {
@@ -670,19 +705,19 @@ fn parse_disposition_field_name(headers_bytes: &[u8]) -> Result<Option<String>, 
     Ok(resolved)
 }
 
-fn scan_multipart_field(
+/// Byte-safe zero-copy scanner for non-file UTF-8 text parts matching `field_name`
+/// in a `multipart/form-data` body.
+///
+/// Records both the value byte spans (`model_ranges`) and full part spans
+/// (`part_ranges`, from each part's `--<boundary>` delimiter to the start of the
+/// next delimiter) so callers can either rewrite values in place or excise whole
+/// parts via [`strip_multipart_field_parts`]. Rejects empty bodies with
+/// [`MultipartError::MissingOpeningBoundary`].
+pub fn scan_multipart_field(
     body: &[u8],
     boundary: &str,
     field_name: &str,
 ) -> Result<MultipartScan, MultipartError> {
-    if body.is_empty() {
-        return Ok(MultipartScan {
-            model: None,
-            model_ranges: Vec::new(),
-            first_boundary_offset: None,
-        });
-    }
-
     let delim = format!("--{boundary}");
     let delim_bytes = delim.as_bytes();
     let mut header_cache = HeaderScanCache::new();
@@ -732,8 +767,10 @@ fn scan_multipart_field(
         return Err(MultipartError::MissingOpeningBoundary);
     };
 
+    let mut current_delim_start = first_boundary_offset;
     let mut resolved_model: Option<String> = None;
     let mut model_ranges: Vec<Range<usize>> = Vec::new();
+    let mut part_ranges: Vec<Range<usize>> = Vec::new();
     let mut parts_seen: usize = 0;
 
     loop {
@@ -765,7 +802,7 @@ fn scan_multipart_field(
                 match classify_boundary_after(body, after, &mut header_cache) {
                     BoundaryClassification::Boundary(next_kind) => {
                         let end = if preceded_by_crlf { idx - 2 } else { idx - 1 };
-                        break Some((end, next_kind));
+                        break Some((end, idx, next_kind));
                     }
                     BoundaryClassification::MalformedHeaders {
                         err,
@@ -781,7 +818,7 @@ fn scan_multipart_field(
             scan = idx + 1;
         };
 
-        let Some((body_end, next_kind)) = next_boundary else {
+        let Some((body_end, next_delim_start, next_kind)) = next_boundary else {
             return Err(MultipartError::MissingClosingBoundary);
         };
 
@@ -794,6 +831,7 @@ fn scan_multipart_field(
             let raw_val =
                 std::str::from_utf8(raw_slice).map_err(|_| MultipartError::FieldNotUtf8)?;
             let trimmed = raw_val.trim();
+            part_ranges.push(current_delim_start..next_delim_start);
             if !trimmed.is_empty() {
                 if let Some(prev) = &resolved_model {
                     if prev != trimmed {
@@ -806,14 +844,52 @@ fn scan_multipart_field(
             }
         }
 
+        current_delim_start = next_delim_start;
         current_kind = next_kind;
     }
 
     Ok(MultipartScan {
         model: resolved_model,
         model_ranges,
+        part_ranges,
+        total_parts: parts_seen,
         first_boundary_offset: Some(first_boundary_offset),
     })
+}
+
+/// Remove every matched part recorded in `scan.part_ranges` from `body`, preserving
+/// preamble, remaining parts, closing delimiter, and epilogue byte-for-byte.
+///
+/// Fails closed with [`MultipartError::EmptyMultipart`] when stripping leaves zero
+/// parts in the multipart body, or [`MultipartError::InvalidPartRange`] if any range
+/// in `scan.part_ranges` is out of bounds or unsorted/overlapping.
+pub fn strip_multipart_field_parts(
+    body: &[u8],
+    scan: &MultipartScan,
+) -> Result<Vec<u8>, MultipartError> {
+    if scan.total_parts <= scan.part_ranges.len() {
+        return Err(MultipartError::EmptyMultipart);
+    }
+    if scan.part_ranges.is_empty() {
+        return Ok(body.to_vec());
+    }
+    let mut removed_bytes = 0usize;
+    let mut prev_end = 0usize;
+    for range in &scan.part_ranges {
+        if range.start < prev_end || range.start > range.end || range.end > body.len() {
+            return Err(MultipartError::InvalidPartRange);
+        }
+        removed_bytes += range.end - range.start;
+        prev_end = range.end;
+    }
+    let mut rebuilt = Vec::with_capacity(body.len() - removed_bytes);
+    let mut cursor = 0usize;
+    for range in &scan.part_ranges {
+        rebuilt.extend_from_slice(&body[cursor..range.start]);
+        cursor = range.end;
+    }
+    rebuilt.extend_from_slice(&body[cursor..]);
+    Ok(rebuilt)
 }
 
 /// Byte-safe zero-copy scanner for `"model"` form fields in a `multipart/form-data` body.
@@ -927,7 +1003,7 @@ pub fn rewrite_multipart_model_prefix(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::HeaderValue;
+    use http::{HeaderValue, header};
 
     #[test]
     fn detects_multipart_headers_and_extracts_boundary() {
@@ -937,6 +1013,10 @@ mod tests {
             HeaderValue::from_static("multipart/form-data; boundary=\"abc-123\""),
         );
         assert!(is_multipart_form_data(&h));
+        assert_eq!(
+            extract_multipart_boundary_from_headers(&h).as_deref(),
+            Some("abc-123")
+        );
         assert_eq!(
             extract_multipart_boundary("multipart/form-data; boundary=\"abc-123\"").as_deref(),
             Some("abc-123")
@@ -954,6 +1034,31 @@ mod tests {
             extract_multipart_boundary("multipart/form-data; boundary=\"\""),
             None
         );
+
+        // Duplicate Content-Type headers fail closed across HeaderMap helpers.
+        let mut dup_same = HeaderMap::new();
+        dup_same.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; boundary=abc"),
+        );
+        dup_same.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; boundary=abc"),
+        );
+        assert!(!is_multipart_form_data(&dup_same));
+        assert_eq!(extract_multipart_boundary_from_headers(&dup_same), None);
+
+        let mut dup_mixed = HeaderMap::new();
+        dup_mixed.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; boundary=abc"),
+        );
+        dup_mixed.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(!is_multipart_form_data(&dup_mixed));
+        assert_eq!(extract_multipart_boundary_from_headers(&dup_mixed), None);
     }
 
     #[test]
@@ -1424,14 +1529,221 @@ mod tests {
             scan_multipart_model_fields(b"just plain text without boundaries", "B").unwrap_err();
         assert!(err.contains("missing opening boundary"), "got: {err}");
 
-        // Empty body and properly closed 0-part multipart body return Ok with model = None.
-        let empty = scan_multipart_model_fields(b"", "B").unwrap();
-        assert_eq!(empty.model, None);
-        assert_eq!(empty.first_boundary_offset, None);
+        // Empty 0-byte body fails closed with MissingOpeningBoundary.
+        assert_eq!(
+            scan_multipart_field(b"", "B", "model"),
+            Err(MultipartError::MissingOpeningBoundary)
+        );
+        let err = scan_multipart_model_fields(b"", "B").unwrap_err();
+        assert!(err.contains("missing opening boundary"), "got: {err}");
 
-        let closed_zero = scan_multipart_model_fields(b"--B--\r\n", "B").unwrap();
+        // Properly closed 0-part multipart body scans with total_parts = 0 and fails closed on strip.
+        let closed_zero = scan_multipart_field(b"--B--\r\n", "B", "model").unwrap();
         assert_eq!(closed_zero.model, None);
+        assert_eq!(closed_zero.total_parts, 0);
+        assert!(closed_zero.part_ranges.is_empty());
         assert_eq!(closed_zero.first_boundary_offset, Some(0));
+        assert_eq!(
+            strip_multipart_field_parts(b"--B--\r\n", &closed_zero),
+            Err(MultipartError::EmptyMultipart)
+        );
+    }
+
+    #[test]
+    fn strip_multipart_field_parts_excises_first_middle_last_multiple_and_lf_parts() {
+        let boundary = "VOICEB";
+        let audio_bytes: Vec<u8> = vec![
+            b'R', b'I', b'F', b'F', 0x00, 0xff, 0xfe, b'\r', b'\n', b'-', b'-', b'V', b'O', b'I',
+            b'C', b'E', b'B', b'\r', b'\n', b'n', b'o', b't', 0x00, 0xde, 0xad,
+        ];
+
+        // Helper building a multipart body from `(is_model, raw_part_headers_and_body)` using `eol`.
+        let build_body = |parts: &[(&str, &[u8])], preamble: &[u8], epilogue: &[u8], eol: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(preamble);
+            for (hdrs, payload) in parts {
+                out.extend_from_slice(b"--");
+                out.extend_from_slice(boundary.as_bytes());
+                out.extend_from_slice(eol);
+                out.extend_from_slice(hdrs.as_bytes());
+                out.extend_from_slice(eol);
+                out.extend_from_slice(eol);
+                out.extend_from_slice(payload);
+                out.extend_from_slice(eol);
+            }
+            out.extend_from_slice(b"--");
+            out.extend_from_slice(boundary.as_bytes());
+            out.extend_from_slice(b"--");
+            out.extend_from_slice(epilogue);
+            out
+        };
+
+        let model_hdr = "Content-Disposition: form-data; name=\"model\"";
+        let name_hdr = "Content-Disposition: form-data; name=\"name\"";
+        let audio_hdr_crlf = "Content-Disposition: form-data; name=\"audio\"; filename=\"ref.wav\"\r\nContent-Type: audio/wav";
+        let audio_hdr_lf = "Content-Disposition: form-data; name=\"audio\"; filename=\"ref.wav\"\nContent-Type: audio/wav";
+
+        // 1. Strip first part (CRLF, with preamble and epilogue).
+        let first_body = build_body(
+            &[
+                (model_hdr, b"Qwen3-TTS"),
+                (name_hdr, b"narrator"),
+                (audio_hdr_crlf, &audio_bytes),
+            ],
+            b"preamble text\r\n",
+            b"\r\nepilogue text",
+            b"\r\n",
+        );
+        let scan_first = scan_multipart_field(&first_body, boundary, "model").unwrap();
+        assert_eq!(scan_first.model.as_deref(), Some("Qwen3-TTS"));
+        assert_eq!(scan_first.total_parts, 3);
+        assert_eq!(scan_first.part_ranges.len(), 1);
+        let stripped_first = strip_multipart_field_parts(&first_body, &scan_first).unwrap();
+        let expected_first = build_body(
+            &[(name_hdr, b"narrator"), (audio_hdr_crlf, &audio_bytes)],
+            b"preamble text\r\n",
+            b"\r\nepilogue text",
+            b"\r\n",
+        );
+        assert_eq!(stripped_first, expected_first);
+        let rescan_first = scan_multipart_field(&stripped_first, boundary, "model").unwrap();
+        assert_eq!(rescan_first.model, None);
+        assert_eq!(rescan_first.total_parts, 2);
+        assert_eq!(
+            scan_multipart_field(&stripped_first, boundary, "name")
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("narrator")
+        );
+
+        // 2. Strip middle part (CRLF).
+        let mid_body = build_body(
+            &[
+                (name_hdr, b"narrator"),
+                (model_hdr, b"Qwen3-TTS"),
+                (audio_hdr_crlf, &audio_bytes),
+            ],
+            b"",
+            b"\r\n",
+            b"\r\n",
+        );
+        let scan_mid = scan_multipart_field(&mid_body, boundary, "model").unwrap();
+        let stripped_mid = strip_multipart_field_parts(&mid_body, &scan_mid).unwrap();
+        let expected_mid = build_body(
+            &[(name_hdr, b"narrator"), (audio_hdr_crlf, &audio_bytes)],
+            b"",
+            b"\r\n",
+            b"\r\n",
+        );
+        assert_eq!(stripped_mid, expected_mid);
+
+        // 3. Strip last part (CRLF, no trailing newline after closing delimiter).
+        let last_body = build_body(
+            &[
+                (name_hdr, b"narrator"),
+                (audio_hdr_crlf, &audio_bytes),
+                (model_hdr, b"Qwen3-TTS"),
+            ],
+            b"",
+            b"",
+            b"\r\n",
+        );
+        let scan_last = scan_multipart_field(&last_body, boundary, "model").unwrap();
+        let stripped_last = strip_multipart_field_parts(&last_body, &scan_last).unwrap();
+        let expected_last = build_body(
+            &[(name_hdr, b"narrator"), (audio_hdr_crlf, &audio_bytes)],
+            b"",
+            b"",
+            b"\r\n",
+        );
+        assert_eq!(stripped_last, expected_last);
+
+        // 4. Strip multiple matched parts (including an empty `model` part) with bare LF line endings.
+        let multi_lf = build_body(
+            &[
+                (model_hdr, b"Qwen3-TTS"),
+                (name_hdr, b"narrator"),
+                (model_hdr, b""),
+                (audio_hdr_lf, &audio_bytes),
+                (model_hdr, b"Qwen3-TTS"),
+            ],
+            b"",
+            b"\n",
+            b"\n",
+        );
+        let scan_multi = scan_multipart_field(&multi_lf, boundary, "model").unwrap();
+        assert_eq!(scan_multi.model.as_deref(), Some("Qwen3-TTS"));
+        assert_eq!(scan_multi.total_parts, 5);
+        assert_eq!(scan_multi.part_ranges.len(), 3);
+        let stripped_multi = strip_multipart_field_parts(&multi_lf, &scan_multi).unwrap();
+        let expected_multi = build_body(
+            &[(name_hdr, b"narrator"), (audio_hdr_lf, &audio_bytes)],
+            b"",
+            b"\n",
+            b"\n",
+        );
+        assert_eq!(stripped_multi, expected_multi);
+        assert!(
+            stripped_multi
+                .windows(audio_bytes.len())
+                .any(|w| w == audio_bytes)
+        );
+
+        // 5. Stripping when no matched parts exist preserves the body unchanged.
+        let no_model_scan = scan_multipart_field(&expected_mid, boundary, "model").unwrap();
+        assert!(no_model_scan.part_ranges.is_empty());
+        assert_eq!(
+            strip_multipart_field_parts(&expected_mid, &no_model_scan).unwrap(),
+            expected_mid
+        );
+
+        // 6. Stripping all parts leaves zero parts and fails closed with EmptyMultipart.
+        let model_only = build_body(&[(model_hdr, b"Qwen3-TTS")], b"", b"\r\n", b"\r\n");
+        let scan_only = scan_multipart_field(&model_only, boundary, "model").unwrap();
+        assert_eq!(scan_only.total_parts, 1);
+        assert_eq!(scan_only.part_ranges.len(), 1);
+        assert_eq!(
+            strip_multipart_field_parts(&model_only, &scan_only),
+            Err(MultipartError::EmptyMultipart)
+        );
+
+        // Duplicate model parts only -> also EmptyMultipart.
+        let dup_model_only = build_body(
+            &[(model_hdr, b"Qwen3-TTS"), (model_hdr, b"Qwen3-TTS")],
+            b"",
+            b"\r\n",
+            b"\r\n",
+        );
+        let scan_dup_only = scan_multipart_field(&dup_model_only, boundary, "model").unwrap();
+        assert_eq!(
+            strip_multipart_field_parts(&dup_model_only, &scan_dup_only),
+            Err(MultipartError::EmptyMultipart)
+        );
+
+        // 7. Out-of-bounds or overlapping ranges fail closed with InvalidPartRange.
+        let bad_oob = MultipartScan {
+            model: Some("x".to_owned()),
+            model_ranges: Vec::new(),
+            part_ranges: std::iter::once(0..first_body.len() + 1).collect(),
+            total_parts: 2,
+            first_boundary_offset: Some(0),
+        };
+        assert_eq!(
+            strip_multipart_field_parts(&first_body, &bad_oob),
+            Err(MultipartError::InvalidPartRange)
+        );
+        let bad_overlap = MultipartScan {
+            model: Some("x".to_owned()),
+            model_ranges: Vec::new(),
+            part_ranges: vec![0..10, 5..15],
+            total_parts: 3,
+            first_boundary_offset: Some(0),
+        };
+        assert_eq!(
+            strip_multipart_field_parts(&first_body, &bad_overlap),
+            Err(MultipartError::InvalidPartRange)
+        );
     }
 
     #[test]
