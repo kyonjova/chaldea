@@ -66,6 +66,7 @@ async fn ready_fd_and_lifecycle_stdin_eof_graceful_shutdown_truncates_wal() {
         .env("UPLINK_INFERENCE_KEY", "sk-inf-only")
         .env("UPLINK_API_KEY", "sk-ctrl-only")
         .env("CHALDEA_GATEWAY_ADMIN_TOKEN", "cli-test-admin-token")
+        .env("CHALDEA_GATEWAY_USAGE_RETENTION_DAYS", "180")
         .env("CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS", "5")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -145,6 +146,7 @@ async fn ready_fd_and_lifecycle_stdin_eof_graceful_shutdown_truncates_wal() {
     let status_json: Value =
         serde_json::from_slice(&status.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(status_json["state"], "running");
+    assert_eq!(status_json["usage_retention_days"], 180);
 
     // Close stdin pipe -> triggers --lifecycle-stdin EOF graceful shutdown even while
     // HTTP keep-alive client is still alive!

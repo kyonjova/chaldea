@@ -19,7 +19,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use chaldea_gateway::admin::{AdminApiState, bind_loopback_admin_tcp, build_admin_router};
 use chaldea_gateway::config::{
-    DEFAULT_MAX_BUFFERED_BODY_BYTES, DEFAULT_MAX_CONNECTIONS, GatewayConfig, UpstreamBaseUrl,
+    DEFAULT_MAX_BUFFERED_BODY_BYTES, DEFAULT_MAX_CONNECTIONS, DEFAULT_USAGE_RETENTION_DAYS,
+    GatewayConfig, UpstreamBaseUrl,
 };
 use chaldea_gateway::metrics::GatewayMetrics;
 use chaldea_gateway::proxy::{ProxyState, build_proxy_router, serve_proxy_listener};
@@ -206,6 +207,8 @@ async fn start_mock_uplink() -> (
         .route("/v1/videos/{id}/content", get(mock_video_content))
         .route("/v1/large-json", get(mock_large_json))
         .route("/v1/budget-json", get(mock_budget_json))
+        .route("/v1/stalled-json", get(mock_stalled_json))
+        .route("/v1/trickle-json", get(mock_trickle_json))
         .route("/v1/spilled-cl-json", get(mock_spilled_cl_json))
         .route("/v1/chunked-trailer-json", get(mock_chunked_trailer_json))
         .route("/v1/chunked-trailer-text", get(mock_chunked_trailer_text))
@@ -293,6 +296,24 @@ async fn mock_list_models(req: Request) -> Response {
             ]
         })
         .to_string();
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response();
+    }
+    if query == "mode=rewrite_grow" {
+        // Fits within 1 x 64 KiB budget permit unprefixed, but adding `"spark/"` grows the
+        // rewritten catalog payload past 64 KiB into a second permit.
+        let base_overhead =
+            br#"{"object":"list","data":[{"id":"m","object":"model","pad":""}]}"#.len();
+        let pad_len = 65_536 - base_overhead - 2;
+        let body = format!(
+            r#"{{"object":"list","data":[{{"id":"m","object":"model","pad":"{}"}}]}}"#,
+            "p".repeat(pad_len)
+        );
+        assert_eq!(body.len(), 65_534);
         return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "application/json")],
@@ -983,6 +1004,40 @@ impl GatewayHarness {
         max_connections: usize,
         budget_timeout: Duration,
     ) -> Self {
+        Self::start_full(
+            max_body_bytes,
+            max_buffered_body_bytes,
+            max_connections,
+            budget_timeout,
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+        )
+        .await
+    }
+
+    async fn start_with_response_timeouts(
+        frame_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Self {
+        Self::start_full(
+            1024 * 1024,
+            DEFAULT_MAX_BUFFERED_BODY_BYTES,
+            DEFAULT_MAX_CONNECTIONS,
+            Duration::from_secs(5),
+            frame_timeout,
+            total_timeout,
+        )
+        .await
+    }
+
+    async fn start_full(
+        max_body_bytes: usize,
+        max_buffered_body_bytes: usize,
+        max_connections: usize,
+        budget_timeout: Duration,
+        response_frame_timeout: Duration,
+        response_total_timeout: Duration,
+    ) -> Self {
         let dir = TempDir::new("harness");
         let (uplink_url, uplink_hits, stream_gate, uplink_task) = start_mock_uplink().await;
 
@@ -998,6 +1053,7 @@ impl GatewayHarness {
             max_buffered_body_bytes,
             max_connections,
             request_retention_days: 30,
+            usage_retention_days: DEFAULT_USAGE_RETENTION_DAYS,
             shutdown_grace_secs: 5,
             admin_token: ADMIN_TOKEN.to_owned(),
             ca_cert: None,
@@ -1023,7 +1079,8 @@ impl GatewayHarness {
                 Arc::clone(&metrics),
                 started_at,
             )
-            .with_body_budget_timeout(budget_timeout),
+            .with_body_budget_timeout(budget_timeout)
+            .with_response_body_timeouts(response_frame_timeout, response_total_timeout),
         );
         let proxy_router = build_proxy_router(proxy_state);
 
@@ -1032,6 +1089,7 @@ impl GatewayHarness {
             listen_addr: proxy_addr.to_string(),
             model_prefix: "spark/".to_owned(),
             retention_days: 30,
+            usage_retention_days: DEFAULT_USAGE_RETENTION_DAYS,
             started_at,
             admin: store.admin().clone(),
             logs: store.logs().clone(),
@@ -2281,6 +2339,7 @@ async fn loopback_admin_api_crud_cursor_pagination_and_usage_key_enrichment() {
     assert_eq!(st_json["total_keys"], 1);
     assert_eq!(st_json["active_keys"], 0);
     assert_eq!(st_json["retention_days"], 30);
+    assert_eq!(st_json["usage_retention_days"], 365);
 
     gw.shutdown().await;
 }
@@ -4601,7 +4660,7 @@ async fn images_generations_partial_images_streaming_sse_passthrough() {
     .unwrap();
     assert!(
         prom_text.contains("chaldea_gateway_parse_fallbacks_total 0"),
-        "SseProtocol::Generic bypass must not increment parse_fallbacks_total on >256 KiB SSE frames:\n{prom_text}"
+        "passthrough SSE bypass must not increment parse_fallbacks_total on >256 KiB SSE frames:\n{prom_text}"
     );
 
     gw.shutdown().await;
@@ -4867,6 +4926,620 @@ async fn passthrough_empty_204_trailers_and_spilled_cl_log_true_status_not_499()
         .find(|r| r.bytes_out == (128 * 1024) as u64)
         .expect("spilled Content-Length JSON row");
     assert_eq!(spilled_row.status, 200);
+
+    gw.shutdown().await;
+}
+
+async fn mock_stalled_json(headers: HeaderMap) -> Response {
+    if let Err(r) = assert_uplink_auth(&headers) {
+        return *r;
+    }
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+    tokio::spawn(async move {
+        let _ = tx
+            .send(Ok(Frame::data(Bytes::from_static(b"{\"partial\":"))))
+            .await;
+        // Hold the channel open without sending further bytes so frame timeout expires.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        drop(tx);
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::new(ChannelBody { rx }))
+        .unwrap()
+}
+
+async fn mock_trickle_json(headers: HeaderMap) -> Response {
+    if let Err(r) = assert_uplink_auth(&headers) {
+        return *r;
+    }
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+    tokio::spawn(async move {
+        if tx
+            .send(Ok(Frame::data(Bytes::from_static(b"{\"data\":\""))))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        loop {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            if tx
+                .send(Ok(Frame::data(Bytes::from_static(b"a"))))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::new(ChannelBody { rx }))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn grpc_pre_method_auth_duplicate_content_type_and_identity_only_encoding() {
+    let gw = GatewayHarness::start(1024 * 1024).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "grpc-hardening".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Unauthenticated probe to unknown ContinuationService method returns UNAUTHENTICATED (16)
+    //    and increments auth_rejected without inserting a SQLite row.
+    let unauth_unknown = gw
+        .h2_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .version(Version::HTTP_2)
+                .uri(format!(
+                    "{}/flare.continuations.v1.ContinuationService/NoSuchMethod",
+                    gw.proxy_base
+                ))
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_unknown.status(), StatusCode::OK);
+    assert_eq!(unauth_unknown.headers().get("grpc-status").unwrap(), "16");
+
+    // 2. Authenticated call to unknown ContinuationService method returns UNIMPLEMENTED (12).
+    let auth_unknown = gw
+        .h2_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .version(Version::HTTP_2)
+                .uri(format!(
+                    "{}/flare.continuations.v1.ContinuationService/NoSuchMethod",
+                    gw.proxy_base
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_unknown.status(), StatusCode::OK);
+    assert_eq!(auth_unknown.headers().get("grpc-status").unwrap(), "12");
+
+    // 3. Duplicate Content-Type headers are rejected with 400 on HTTP (OpenAI & Anthropic)
+    //    and INVALID_ARGUMENT (3) on gRPC without hitting upstream.
+    let dup_http = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/chat/completions", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=B")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_http.status(), StatusCode::BAD_REQUEST);
+    let dup_http_json: Value =
+        serde_json::from_slice(&dup_http.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dup_http_json["error"]["code"], "invalid_content_type");
+
+    let dup_anth = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/messages", gw.proxy_base))
+                .header("x-api-key", &key.secret)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_anth.status(), StatusCode::BAD_REQUEST);
+    let dup_anth_json: Value =
+        serde_json::from_slice(&dup_anth.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dup_anth_json["type"], "error");
+    assert_eq!(dup_anth_json["error"]["type"], "invalid_request_error");
+
+    let dup_grpc = gw
+        .h2_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .version(Version::HTTP_2)
+                .uri(format!(
+                    "{}/flare.continuations.v1.ContinuationService/GetCapabilities",
+                    gw.proxy_base
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::from(grpc_frame(b"")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_grpc.status(), StatusCode::OK);
+    assert_eq!(dup_grpc.headers().get("grpc-status").unwrap(), "3");
+
+    // 4. Non-identity grpc-encoding header returns UNIMPLEMENTED (12) + grpc-accept-encoding: identity.
+    for method in ["GetCapabilities", "Session"] {
+        let comp_hdr = gw
+            .h2_client
+            .request(
+                hyper::Request::builder()
+                    .method(Method::POST)
+                    .version(Version::HTTP_2)
+                    .uri(format!(
+                        "{}/flare.continuations.v1.ContinuationService/{method}",
+                        gw.proxy_base
+                    ))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                    .header(header::CONTENT_TYPE, "application/grpc")
+                    .header("grpc-encoding", "gzip")
+                    .body(Body::from(grpc_frame(b"")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(comp_hdr.status(), StatusCode::OK);
+        assert_eq!(comp_hdr.headers().get("grpc-status").unwrap(), "12");
+        assert_eq!(
+            comp_hdr.headers().get("grpc-accept-encoding").unwrap(),
+            "identity"
+        );
+    }
+
+    // 5. Compressed gRPC frame (`compressed == 1`) with absent grpc-encoding header fails closed
+    //    on unary GetCapabilities (before contacting upstream) with UNIMPLEMENTED (12) + identity header.
+    let mut compressed_wire = vec![1u8, 0, 0, 0, 4];
+    compressed_wire.extend_from_slice(b"gzip");
+    let comp_unary = gw
+        .h2_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .version(Version::HTTP_2)
+                .uri(format!(
+                    "{}/flare.continuations.v1.ContinuationService/GetCapabilities",
+                    gw.proxy_base
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::from(compressed_wire.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp_unary.status(), StatusCode::OK);
+    assert_eq!(comp_unary.headers().get("grpc-status").unwrap(), "12");
+    assert_eq!(
+        comp_unary.headers().get("grpc-accept-encoding").unwrap(),
+        "identity"
+    );
+
+    assert_eq!(
+        gw.uplink_hits(),
+        0,
+        "header and unary pre-upstream rejections must not reach uplink"
+    );
+
+    // 6. Compressed gRPC frame on streaming Append is rejected by RequestHeaderTap with
+    //    UNIMPLEMENTED (12) + grpc-accept-encoding: identity.
+    let comp_stream = gw
+        .h2_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .version(Version::HTTP_2)
+                .uri(format!(
+                    "{}/flare.continuations.v1.ContinuationService/Append",
+                    gw.proxy_base
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::from(compressed_wire))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(comp_stream.status(), StatusCode::OK);
+    assert_eq!(comp_stream.headers().get("grpc-status").unwrap(), "12");
+    assert_eq!(
+        comp_stream.headers().get("grpc-accept-encoding").unwrap(),
+        "identity"
+    );
+
+    // 7. Explicit `grpc-encoding: identity` succeeds normally.
+    let ok_identity = gw
+        .h2_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .version(Version::HTTP_2)
+                .uri(format!(
+                    "{}/flare.continuations.v1.ContinuationService/GetCapabilities",
+                    gw.proxy_base
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .header("grpc-encoding", "identity")
+                .body(Body::from(grpc_frame(b"")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_identity.status(), StatusCode::OK);
+    let ok_collected = ok_identity.into_body().collect().await.unwrap();
+    assert_eq!(
+        ok_collected
+            .trailers()
+            .and_then(|t| t.get("grpc-status"))
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+
+    // Verify Prometheus recorded auth_rejected for the unauthenticated unknown method probe.
+    let prom = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/metrics", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {METRICS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prom_text = String::from_utf8(
+        prom.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        prom_text.contains(
+            "chaldea_gateway_requests_total{endpoint=\"/flare.continuations.v1.ContinuationService/*\",protocol=\"continuations\",status_class=\"grpc_err\",outcome=\"auth_rejected\"} 1"
+        ),
+        "expected auth_rejected counter for unauthenticated unknown method:\n{prom_text}"
+    );
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn buffered_json_response_deadlines_return_504_upstream_timeout() {
+    let gw = GatewayHarness::start_with_response_timeouts(
+        Duration::from_millis(60),
+        Duration::from_millis(160),
+    )
+    .await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "resp-timeout-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    for path in ["/v1/stalled-json", "/v1/trickle-json"] {
+        let resp = gw
+            .h1_client
+            .request(
+                hyper::Request::builder()
+                    .uri(format!("{}{path}", gw.proxy_base))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::GATEWAY_TIMEOUT,
+            "expected 504 on {path}"
+        );
+        let j: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j["error"]["code"], "upstream_timeout");
+    }
+
+    gw.store().logs().flush().await.unwrap();
+    let page = gw
+        .store()
+        .read_pool()
+        .query_requests(RequestLogFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+    for row in &page.items {
+        assert_eq!(row.status, 504);
+        assert_eq!(row.error_code.as_deref(), Some("upstream_timeout"));
+    }
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn body_budget_post_rewrite_growth_fails_closed_with_503() {
+    // 128 KiB total budget (2 x 64 KiB permits).
+    let gw =
+        GatewayHarness::start_with_budget(512 * 1024, 128 * 1024, Duration::from_millis(50)).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "rewrite-grow-key".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    // Hold 1 of 2 permits (64 KiB) with an in-flight request body so only 1 permit remains free.
+    let (slow_tx, slow_rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+    slow_tx
+        .send(Ok(Frame::data(Bytes::from_static(b"p"))))
+        .await
+        .unwrap();
+    let slow_client = gw.h1_client.clone();
+    let slow_uri = format!("{}/v1/echo-headers", gw.proxy_base);
+    let slow_auth = format!("Bearer {}", key.secret);
+    let slow_task = tokio::spawn(async move {
+        let resp = slow_client
+            .request(
+                hyper::Request::builder()
+                    .method(Method::POST)
+                    .uri(slow_uri)
+                    .header(header::AUTHORIZATION, slow_auth)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, "65536")
+                    .body(Body::new(ChannelBody { rx: slow_rx }))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.unwrap();
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let prom = gw
+                .h1_client
+                .request(
+                    hyper::Request::builder()
+                        .uri(format!("{}/metrics", gw.proxy_base))
+                        .header(header::AUTHORIZATION, format!("Bearer {METRICS_TOKEN}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let text = String::from_utf8(
+                prom.into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            if text.contains("chaldea_gateway_body_budget_used_bytes 65536") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("in-flight request must hold 64 KiB budget permit");
+
+    // 1. JSON request body (65,530 bytes <= 64 KiB) grows past 64 KiB after injecting
+    //    `stream_options.include_usage: true` -> fails closed with 503 body_budget_exhausted.
+    let req_template = r#"{"model":"qwen3-32b","stream":true,"pad":""}"#;
+    let req_pad = 65_530 - req_template.len();
+    let grow_req_json = format!(
+        r#"{{"model":"qwen3-32b","stream":true,"pad":"{}"}}"#,
+        "x".repeat(req_pad)
+    );
+    assert_eq!(grow_req_json.len(), 65_530);
+
+    let req_grow_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{}/v1/chat/completions", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(grow_req_json))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(req_grow_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let rj: Value = serde_json::from_slice(
+        &req_grow_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(rj["error"]["code"], "body_budget_exhausted");
+
+    // 2. Catalog response (65,534 bytes <= 64 KiB) grows past 64 KiB after prefixing
+    //    `spark/` -> fails closed with 503 body_budget_exhausted and never leaks bare IDs.
+    let cat_grow_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/v1/models?mode=rewrite_grow", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cat_grow_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let cat_text = String::from_utf8(
+        cat_grow_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!cat_text.contains("\"id\":\"m\""));
+    let cj: Value = serde_json::from_str(&cat_text).unwrap();
+    assert_eq!(cj["error"]["code"], "body_budget_exhausted");
+
+    // Finish slow request and verify budget gauge returns to 0 with 2 body_budget rejections.
+    slow_tx
+        .send(Ok(Frame::data(Bytes::from(vec![b'p'; 65535]))))
+        .await
+        .unwrap();
+    drop(slow_tx);
+    slow_task.await.unwrap();
+
+    let prom = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/metrics", gw.proxy_base))
+                .header(header::AUTHORIZATION, format!("Bearer {METRICS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prom_text = String::from_utf8(
+        prom.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prom_text.contains("chaldea_gateway_body_budget_used_bytes 0"));
+    assert!(
+        prom_text.contains("chaldea_gateway_admission_rejected_total{reason=\"body_budget\"} 2")
+    );
+
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn admin_usage_coalesces_unrouted_errors_and_reconciles_unknown_filter() {
+    let gw = GatewayHarness::start(1024 * 1024).await;
+    let key = gw
+        .store()
+        .admin()
+        .create_key(CreateKeyInput {
+            name: "admin-rollup".to_owned(),
+            notes: None,
+        })
+        .await
+        .unwrap();
+
+    for bogus in ["bogus-a", "bogus-b", "bogus-c"] {
+        let resp = gw
+            .h1_client
+            .request(
+                hyper::Request::builder()
+                    .uri(format!("{}/v1/models/{bogus}", gw.proxy_base))
+                    .header(header::AUTHORIZATION, format!("Bearer {}", key.secret))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let _ = resp.into_body().collect().await.unwrap();
+    }
+
+    gw.store().logs().flush().await.unwrap();
+
+    let usage_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/admin/usage", gw.admin_base))
+                .header("x-chaldea-admin-token", ADMIN_TOKEN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(usage_resp.status(), StatusCode::OK);
+    let usage_json: Value =
+        serde_json::from_slice(&usage_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let top_models = usage_json["top_models"].as_array().unwrap();
+    assert_eq!(top_models.len(), 1);
+    assert_eq!(top_models[0]["model"], "_unknown");
+    assert_eq!(top_models[0]["requests"], 3);
+    assert_eq!(top_models[0]["errors"], 3);
+
+    let reqs_resp = gw
+        .h1_client
+        .request(
+            hyper::Request::builder()
+                .uri(format!("{}/admin/requests?model=_unknown", gw.admin_base))
+                .header("x-chaldea-admin-token", ADMIN_TOKEN)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reqs_resp.status(), StatusCode::OK);
+    let reqs_json: Value =
+        serde_json::from_slice(&reqs_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(reqs_json["requests"].as_array().unwrap().len(), 3);
 
     gw.shutdown().await;
 }

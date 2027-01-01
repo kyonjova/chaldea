@@ -15,7 +15,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use crate::fs_sec::{AuditEvent, AuditLog};
+use crate::fs_sec::{
+    AuditEvent, AuditLockGuard, AuditLog, PreparedAuditWrite, lock_audit_exclusive,
+};
 
 use super::migrations::{WalCheckpointMode, checkpoint_wal, open_and_migrate_gateway_db};
 use super::{StoreError, now_unix_ms};
@@ -31,6 +33,7 @@ const MAX_KEY_NAME_CHARS: usize = 80;
 const MAX_KEY_NOTES_CHARS: usize = 1024;
 const MAX_SETTING_KEY_LEN: usize = 128;
 const MAX_SETTING_JSON_BYTES: usize = 64 * 1024;
+const PENDING_AUDIT_SETTING_KEY: &str = "_pending_audit";
 
 const DUMMY_SECRET_RAW: [u8; 32] = [0x5au8; 32];
 const DUMMY_SECRET_HASH: [u8; 32] = [0xa5u8; 32];
@@ -256,6 +259,11 @@ fn validate_key_notes(raw: &str) -> Result<String, StoreError> {
 }
 
 fn validate_setting_key(key: &str) -> Result<(), StoreError> {
+    if key == PENDING_AUDIT_SETTING_KEY {
+        return Err(StoreError::InvalidInput(
+            "setting key is reserved for internal audit recovery".to_string(),
+        ));
+    }
     if key.is_empty()
         || key.len() > MAX_SETTING_KEY_LEN
         || !key
@@ -395,11 +403,89 @@ fn query_key_by_id(conn: &Connection, id: &str) -> Result<Option<VirtualKeyRecor
     .map_err(StoreError::from)
 }
 
+fn query_key_with_hash(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(VirtualKeyRecord, [u8; 32])>, StoreError> {
+    let row_opt = conn
+        .query_row(
+            "SELECT id, name, key_prefix, enabled, notes, created_at_ms, updated_at_ms,
+                    rotated_at_ms, revoked_at_ms, last_used_at_ms, secret_hash
+             FROM virtual_keys
+             WHERE id = ?1",
+            [id],
+            |row| {
+                let record = row_to_key_record(row)?;
+                let hash_blob: Vec<u8> = row.get(10)?;
+                Ok((record, hash_blob))
+            },
+        )
+        .optional()?;
+    match row_opt {
+        Some((record, hash_blob)) => {
+            let secret_hash: [u8; 32] = hash_blob.try_into().map_err(|_| {
+                StoreError::Internal(format!("corrupt secret_hash length for key {id}"))
+            })?;
+            Ok(Some((record, secret_hash)))
+        }
+        None => Ok(None),
+    }
+}
+
+fn stage_pending_audit(
+    tx: &rusqlite::Transaction<'_>,
+    event_json: &str,
+    now: i64,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO gateway_settings (key, value_json, updated_at_ms)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at_ms = excluded.updated_at_ms",
+        params![PENDING_AUDIT_SETTING_KEY, event_json, now],
+    )?;
+    Ok(())
+}
+
+fn flush_pending_audit_locked(
+    conn: &Connection,
+    audit: &mut AuditLog,
+    lock: &AuditLockGuard,
+) -> Result<(), StoreError> {
+    let pending: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM gateway_settings WHERE key = ?1",
+            [PENDING_AUDIT_SETTING_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(event_json) = pending else {
+        return Ok(());
+    };
+    let trimmed = event_json.trim();
+    if !trimmed.is_empty() {
+        let already_at_tail = audit
+            .last_line_locked(lock)?
+            .is_some_and(|last| last == trimmed);
+        if !already_at_tail {
+            let prepared = audit.prepare_raw_line_locked(lock, trimmed)?;
+            audit.commit_prepared_locked(lock, prepared)?;
+        }
+    }
+    conn.execute(
+        "DELETE FROM gateway_settings WHERE key = ?1",
+        [PENDING_AUDIT_SETTING_KEY],
+    )?;
+    Ok(())
+}
+
 struct AdminWriterState {
     conn: Connection,
     audit: AuditLog,
     cache: Arc<RwLock<Arc<HashMap<String, CachedKey>>>>,
     rng: SystemRandom,
+    has_pending_audit: bool,
 }
 
 impl AdminWriterState {
@@ -457,6 +543,48 @@ impl AdminWriterState {
         Ok(keys)
     }
 
+    fn clear_pending_audit_after_write(&mut self) {
+        if let Err(err) = self.conn.execute(
+            "DELETE FROM gateway_settings WHERE key = ?1",
+            [PENDING_AUDIT_SETTING_KEY],
+        ) {
+            self.has_pending_audit = true;
+            tracing::warn!(error = %err, "failed to clear _pending_audit recovery marker");
+        }
+    }
+
+    /// Commits a preflighted audit write after `tx.commit()` has already persisted both the
+    /// mutation and its `_pending_audit` outbox row. Never fails the already-committed mutation
+    /// (which would discard a one-time minted or rotated plaintext virtual key secret); instead
+    /// retains `has_pending_audit = true` so the staged record is replayed before any subsequent
+    /// mutation or on startup.
+    fn finish_committed_audit(
+        &mut self,
+        lock: &AuditLockGuard,
+        prepared: PreparedAuditWrite,
+        action: &'static str,
+    ) {
+        match self.audit.commit_prepared_locked(lock, prepared) {
+            Ok(()) => self.clear_pending_audit_after_write(),
+            Err(err) => {
+                self.has_pending_audit = true;
+                tracing::error!(
+                    action,
+                    error = %err,
+                    "audit log write failed after SQLite commit; staged _pending_audit retained for replay"
+                );
+            }
+        }
+    }
+
+    fn ensure_no_pending_audit(&mut self, lock: &AuditLockGuard) -> Result<(), StoreError> {
+        if self.has_pending_audit {
+            flush_pending_audit_locked(&self.conn, &mut self.audit, lock)?;
+            self.has_pending_audit = false;
+        }
+        Ok(())
+    }
+
     fn create_key(&mut self, input: CreateKeyInput) -> Result<CreatedVirtualKey, StoreError> {
         let name = validate_key_name(&input.name)?;
         let notes = validate_key_notes(input.notes.as_deref().unwrap_or(""))?;
@@ -465,6 +593,19 @@ impl AdminWriterState {
         let (secret_raw, secret_hash) = mint_secret(&self.rng)?;
         let secret = format_virtual_key(&id, &secret_raw);
         let now = now_unix_ms();
+
+        let audit_lock = lock_audit_exclusive(self.audit.dir())?;
+        self.ensure_no_pending_audit(&audit_lock)?;
+
+        let event = AuditEvent {
+            ts_ms: now,
+            action: "key.create".to_string(),
+            target_id: Some(id.clone()),
+            detail: serde_json::json!({
+                "name": name,
+                "key_prefix": key_prefix,
+            }),
+        };
 
         let tx = self
             .conn
@@ -477,18 +618,8 @@ impl AdminWriterState {
             params![id, name, key_prefix, secret_hash.as_slice(), notes, now],
         )?;
 
-        // Append the audit event BEFORE committing SQLite so any audit failure rolls back
-        // the transaction automatically with zero DB or auth-cache mutation.
-        self.audit.append(&AuditEvent {
-            ts_ms: now,
-            action: "key.create".to_string(),
-            target_id: Some(id.clone()),
-            detail: serde_json::json!({
-                "name": name,
-                "key_prefix": key_prefix,
-            }),
-        })?;
-
+        let prepared = self.audit.prepare_locked(&audit_lock, &event)?;
+        stage_pending_audit(&tx, prepared.event_json(), now)?;
         tx.commit()?;
 
         swap_cache_entry(
@@ -501,6 +632,8 @@ impl AdminWriterState {
                 secret_hash,
             }),
         );
+
+        self.finish_committed_audit(&audit_lock, prepared, "key.create");
 
         let record = VirtualKeyRecord {
             id,
@@ -526,7 +659,13 @@ impl AdminWriterState {
         id: &str,
         input: UpdateKeyInput,
     ) -> Result<VirtualKeyRecord, StoreError> {
-        let existing = query_key_by_id(&self.conn, id)?
+        let audit_lock = lock_audit_exclusive(self.audit.dir())?;
+        self.ensure_no_pending_audit(&audit_lock)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (existing, secret_hash) = query_key_with_hash(&tx, id)?
             .ok_or_else(|| StoreError::NotFound(format!("virtual key not found: {id}")))?;
         if existing.revoked_at_ms.is_some() {
             return Err(StoreError::Conflict(
@@ -545,26 +684,14 @@ impl AdminWriterState {
         let new_enabled = input.enabled.unwrap_or(existing.enabled);
         let now = now_unix_ms();
 
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE virtual_keys
              SET name = ?2, notes = ?3, enabled = ?4, updated_at_ms = ?5
              WHERE id = ?1",
             params![id, new_name, new_notes, i64::from(new_enabled), now],
         )?;
-        let secret_hash_blob: Vec<u8> = tx.query_row(
-            "SELECT secret_hash FROM virtual_keys WHERE id = ?1",
-            [id],
-            |r| r.get(0),
-        )?;
-        let secret_hash: [u8; 32] = secret_hash_blob.try_into().map_err(|_| {
-            StoreError::Internal(format!("corrupt secret_hash length for key {id}"))
-        })?;
 
-        // Append audit BEFORE committing so failure rolls back SQLite and leaves cache untouched.
-        self.audit.append(&AuditEvent {
+        let event = AuditEvent {
             ts_ms: now,
             action: "key.update".to_string(),
             target_id: Some(id.to_string()),
@@ -572,9 +699,18 @@ impl AdminWriterState {
                 "name": new_name,
                 "enabled": new_enabled,
             }),
-        })?;
-
+        };
+        let prepared = self.audit.prepare_locked(&audit_lock, &event)?;
+        stage_pending_audit(&tx, prepared.event_json(), now)?;
         tx.commit()?;
+
+        let updated = VirtualKeyRecord {
+            name: new_name.clone(),
+            notes: new_notes,
+            enabled: new_enabled,
+            updated_at_ms: now,
+            ..existing
+        };
 
         if new_enabled {
             swap_cache_entry(
@@ -582,8 +718,8 @@ impl AdminWriterState {
                 id,
                 Some(CachedKey {
                     id: id.to_string(),
-                    name: new_name.clone(),
-                    key_prefix: existing.key_prefix.clone(),
+                    name: new_name,
+                    key_prefix: updated.key_prefix.clone(),
                     secret_hash,
                 }),
             );
@@ -591,12 +727,19 @@ impl AdminWriterState {
             swap_cache_entry(&self.cache, id, None);
         }
 
-        query_key_by_id(&self.conn, id)?
-            .ok_or_else(|| StoreError::NotFound(format!("virtual key disappeared: {id}")))
+        self.finish_committed_audit(&audit_lock, prepared, "key.update");
+
+        Ok(updated)
     }
 
     fn rotate_key(&mut self, id: &str) -> Result<CreatedVirtualKey, StoreError> {
-        let existing = query_key_by_id(&self.conn, id)?
+        let audit_lock = lock_audit_exclusive(self.audit.dir())?;
+        self.ensure_no_pending_audit(&audit_lock)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = query_key_by_id(&tx, id)?
             .ok_or_else(|| StoreError::NotFound(format!("virtual key not found: {id}")))?;
         if existing.revoked_at_ms.is_some() {
             return Err(StoreError::Conflict(
@@ -608,9 +751,6 @@ impl AdminWriterState {
         let secret = format_virtual_key(&existing.id, &secret_raw);
         let now = now_unix_ms();
 
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE virtual_keys
              SET secret_hash = ?2, rotated_at_ms = ?3, updated_at_ms = ?3
@@ -618,27 +758,32 @@ impl AdminWriterState {
             params![id, secret_hash.as_slice(), now],
         )?;
 
-        // Append audit BEFORE committing so an audit failure rolls back cleanly without
-        // invalidating the old secret or losing the new secret.
-        self.audit.append(&AuditEvent {
+        let event = AuditEvent {
             ts_ms: now,
             action: "key.rotate".to_string(),
             target_id: Some(existing.id.clone()),
             detail: serde_json::json!({
                 "key_prefix": existing.key_prefix,
             }),
-        })?;
-
+        };
+        let prepared = self.audit.prepare_locked(&audit_lock, &event)?;
+        stage_pending_audit(&tx, prepared.event_json(), now)?;
         tx.commit()?;
 
-        if existing.enabled {
+        let updated = VirtualKeyRecord {
+            updated_at_ms: now,
+            rotated_at_ms: Some(now),
+            ..existing
+        };
+
+        if updated.enabled {
             swap_cache_entry(
                 &self.cache,
                 id,
                 Some(CachedKey {
-                    id: existing.id.clone(),
-                    name: existing.name.clone(),
-                    key_prefix: existing.key_prefix.clone(),
+                    id: updated.id.clone(),
+                    name: updated.name.clone(),
+                    key_prefix: updated.key_prefix.clone(),
                     secret_hash,
                 }),
             );
@@ -646,22 +791,25 @@ impl AdminWriterState {
             swap_cache_entry(&self.cache, id, None);
         }
 
-        let record = query_key_by_id(&self.conn, id)?
-            .ok_or_else(|| StoreError::NotFound(format!("virtual key disappeared: {id}")))?;
+        self.finish_committed_audit(&audit_lock, prepared, "key.rotate");
+
         Ok(CreatedVirtualKey {
-            key: record,
+            key: updated,
             secret,
         })
     }
 
     fn revoke_key(&mut self, id: &str) -> Result<VirtualKeyRecord, StoreError> {
-        let existing = query_key_by_id(&self.conn, id)?
-            .ok_or_else(|| StoreError::NotFound(format!("virtual key not found: {id}")))?;
-        let now = now_unix_ms();
+        let audit_lock = lock_audit_exclusive(self.audit.dir())?;
+        self.ensure_no_pending_audit(&audit_lock)?;
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = query_key_by_id(&tx, id)?
+            .ok_or_else(|| StoreError::NotFound(format!("virtual key not found: {id}")))?;
+        let now = now_unix_ms();
+
         tx.execute(
             "UPDATE virtual_keys
              SET revoked_at_ms = COALESCE(revoked_at_ms, ?2),
@@ -671,21 +819,29 @@ impl AdminWriterState {
             params![id, now],
         )?;
 
-        self.audit.append(&AuditEvent {
+        let event = AuditEvent {
             ts_ms: now,
             action: "key.revoke".to_string(),
-            target_id: Some(existing.id),
+            target_id: Some(existing.id.clone()),
             detail: serde_json::json!({
                 "key_prefix": existing.key_prefix,
             }),
-        })?;
-
+        };
+        let prepared = self.audit.prepare_locked(&audit_lock, &event)?;
+        stage_pending_audit(&tx, prepared.event_json(), now)?;
         tx.commit()?;
 
         swap_cache_entry(&self.cache, id, None);
 
-        query_key_by_id(&self.conn, id)?
-            .ok_or_else(|| StoreError::NotFound(format!("virtual key disappeared: {id}")))
+        self.finish_committed_audit(&audit_lock, prepared, "key.revoke");
+
+        let revoked_at_ms = existing.revoked_at_ms.or(Some(now));
+        Ok(VirtualKeyRecord {
+            enabled: false,
+            updated_at_ms: now,
+            revoked_at_ms,
+            ..existing
+        })
     }
 
     fn flush_last_used(&mut self, batch: &[(String, i64)]) -> Result<(), StoreError> {
@@ -734,6 +890,9 @@ impl AdminWriterState {
         validate_setting_json(value_json)?;
         let now = now_unix_ms();
 
+        let audit_lock = lock_audit_exclusive(self.audit.dir())?;
+        self.ensure_no_pending_audit(&audit_lock)?;
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -746,14 +905,17 @@ impl AdminWriterState {
             params![key, value_json, now],
         )?;
 
-        self.audit.append(&AuditEvent {
+        let event = AuditEvent {
             ts_ms: now,
             action: "setting.update".to_string(),
             target_id: Some(key.to_string()),
             detail: serde_json::json!({ "key": key }),
-        })?;
-
+        };
+        let prepared = self.audit.prepare_locked(&audit_lock, &event)?;
+        stage_pending_audit(&tx, prepared.event_json(), now)?;
         tx.commit()?;
+
+        self.finish_committed_audit(&audit_lock, prepared, "setting.update");
 
         Ok(GatewaySetting {
             key: key.to_string(),
@@ -763,13 +925,18 @@ impl AdminWriterState {
     }
 }
 
-/// Opens `gateway.db` and `gateway-audit.jsonl`, warms the in-memory virtual-key cache,
-/// and spawns the dedicated `AdminWriter` OS thread.
+/// Opens `gateway.db` and `gateway-audit.jsonl`, replays any uncommitted crash-recovery
+/// audit record, warms the in-memory virtual-key cache, and spawns the dedicated
+/// `AdminWriter` OS thread.
 pub fn spawn_admin_writer(
     data_dir: &Path,
 ) -> Result<(AdminHandle, JoinHandle<Result<(), StoreError>>), StoreError> {
     let conn = open_and_migrate_gateway_db(data_dir)?;
-    let audit = AuditLog::open(data_dir)?;
+    let mut audit = AuditLog::open(data_dir)?;
+    {
+        let lock = lock_audit_exclusive(audit.dir())?;
+        flush_pending_audit_locked(&conn, &mut audit, &lock)?;
+    }
     let initial_cache = load_active_cache(&conn)?;
     let cache = Arc::new(RwLock::new(Arc::new(initial_cache)));
     let verifier = KeyVerifier {
@@ -782,6 +949,7 @@ pub fn spawn_admin_writer(
         audit,
         cache,
         rng: SystemRandom::new(),
+        has_pending_audit: false,
     };
 
     let join_handle = thread::Builder::new()
@@ -1434,5 +1602,386 @@ mod tests {
             .join()
             .expect("join thread")
             .expect("clean admin shutdown");
+    }
+
+    #[tokio::test]
+    async fn tx_commit_failure_writes_zero_phantom_audit_lines() {
+        let dir = TempDir::new("commit-fail-no-phantom");
+        let (admin, handle) = spawn_admin_writer(dir.path()).expect("spawn admin writer");
+        let existing = admin
+            .create_key(CreateKeyInput {
+                name: "base-key".to_string(),
+                notes: Some("orig".to_string()),
+            })
+            .await
+            .unwrap();
+        admin.set_setting("k1", "1").await.unwrap();
+        drop(admin);
+        handle.join().unwrap().unwrap();
+
+        let audit_path = dir.path().join(AUDIT_LOG_FILENAME);
+        let audit_before = fs::read_to_string(&audit_path).unwrap();
+        let line_count_before = audit_before.lines().count();
+        assert_eq!(line_count_before, 2);
+
+        // Install a deferred FK check triggered when `_pending_audit` is staged so
+        // `prepare_locked` and all statements inside `tx` succeed, and `tx.commit()` itself fails.
+        {
+            let conn = open_and_migrate_gateway_db(dir.path()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE test_fk_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE test_fk_child (
+                     parent_id INTEGER REFERENCES test_fk_parent(id) DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER test_fail_on_commit
+                 AFTER INSERT ON gateway_settings
+                 WHEN NEW.key = '_pending_audit'
+                 BEGIN
+                     INSERT INTO test_fk_child (parent_id) VALUES (999999);
+                 END;
+                 CREATE TRIGGER test_fail_on_commit_upd
+                 AFTER UPDATE ON gateway_settings
+                 WHEN NEW.key = '_pending_audit'
+                 BEGIN
+                     INSERT INTO test_fk_child (parent_id) VALUES (999999);
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let (admin, handle) = spawn_admin_writer(dir.path()).expect("reopen with commit failure");
+        assert!(matches!(
+            admin
+                .create_key(CreateKeyInput {
+                    name: "phantom-create".to_string(),
+                    notes: None,
+                })
+                .await,
+            Err(StoreError::Sqlite(_))
+        ));
+        assert!(matches!(
+            admin
+                .update_key(
+                    &existing.key.id,
+                    UpdateKeyInput {
+                        name: Some("phantom-update".to_string()),
+                        enabled: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(StoreError::Sqlite(_))
+        ));
+        assert!(matches!(
+            admin.rotate_key(&existing.key.id).await,
+            Err(StoreError::Sqlite(_))
+        ));
+        assert!(matches!(
+            admin.revoke_key(&existing.key.id).await,
+            Err(StoreError::Sqlite(_))
+        ));
+        assert!(matches!(
+            admin.set_setting("k1", "2").await,
+            Err(StoreError::Sqlite(_))
+        ));
+
+        // Zero phantom lines were appended to gateway-audit.jsonl and auth cache stayed intact.
+        let audit_after = fs::read_to_string(&audit_path).unwrap();
+        assert_eq!(audit_after, audit_before);
+        assert_eq!(audit_after.lines().count(), line_count_before);
+        assert!(admin.verify(&existing.secret).is_some());
+        assert_eq!(admin.list_keys().await.unwrap().len(), 1);
+        assert_eq!(
+            admin.get_setting("k1").await.unwrap().unwrap().value_json,
+            "1"
+        );
+
+        drop(admin);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_replays_pending_audit_once_and_deduplicates_tail_line() {
+        let dir = TempDir::new("pending-audit-replay");
+        let (admin, handle) = spawn_admin_writer(dir.path()).expect("spawn admin writer");
+        // Public setting APIs reject the reserved recovery key.
+        assert!(matches!(
+            admin.get_setting(PENDING_AUDIT_SETTING_KEY).await,
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            admin.set_setting(PENDING_AUDIT_SETTING_KEY, "{}").await,
+            Err(StoreError::InvalidInput(_))
+        ));
+        drop(admin);
+        handle.join().unwrap().unwrap();
+
+        let staged_event = AuditEvent {
+            ts_ms: 1_700_000_001_234,
+            action: "key.create".to_string(),
+            target_id: Some("recovered_key_1".to_string()),
+            detail: serde_json::json!({ "name": "recovered", "key_prefix": "sk-chaldea-vk_recovered" }),
+        };
+        let staged_json = serde_json::to_string(&staged_event).unwrap();
+
+        // 1. Simulate crash after tx.commit() and before audit write: `_pending_audit` is replayed.
+        {
+            let conn = open_and_migrate_gateway_db(dir.path()).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO gateway_settings (key, value_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![PENDING_AUDIT_SETTING_KEY, staged_json, 1_700_000_001_234i64],
+            )
+            .unwrap();
+        }
+        let (admin1, handle1) = spawn_admin_writer(dir.path()).expect("replay on startup");
+        let audit_path = dir.path().join(AUDIT_LOG_FILENAME);
+        let lines1: Vec<String> = fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines1, vec![staged_json.clone()]);
+        drop(admin1);
+        handle1.join().unwrap().unwrap();
+
+        // `_pending_audit` must have been deleted from gateway_settings.
+        {
+            let conn = open_and_migrate_gateway_db(dir.path()).unwrap();
+            let remaining: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM gateway_settings WHERE key = ?1",
+                    [PENDING_AUDIT_SETTING_KEY],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(remaining, None);
+
+            // 2. Simulate crash after audit write and before deleting `_pending_audit`:
+            //    startup must deduplicate against the tail line and remove `_pending_audit`.
+            conn.execute(
+                "INSERT OR REPLACE INTO gateway_settings (key, value_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params![PENDING_AUDIT_SETTING_KEY, staged_json, 1_700_000_001_234i64],
+            )
+            .unwrap();
+        }
+        let (admin2, handle2) = spawn_admin_writer(dir.path()).expect("dedup replay on startup");
+        let lines2: Vec<String> = fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            lines2,
+            vec![staged_json],
+            "tail-matching pending audit must not be duplicated"
+        );
+        drop(admin2);
+        handle2.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn in_memory_key_mutation_records_match_persisted_rows_and_idempotent_revoke() {
+        let dir = TempDir::new("in-mem-records");
+        let (admin, handle) = spawn_admin_writer(dir.path()).expect("spawn admin writer");
+
+        let created = admin
+            .create_key(CreateKeyInput {
+                name: "k-orig".to_string(),
+                notes: Some("n1".to_string()),
+            })
+            .await
+            .unwrap();
+        admin
+            .flush_last_used(vec![(created.key.id.clone(), 55_000)])
+            .await
+            .unwrap();
+
+        let updated = admin
+            .update_key(
+                &created.key.id,
+                UpdateKeyInput {
+                    name: Some("k-upd".to_string()),
+                    notes: Some("n2".to_string()),
+                    enabled: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.last_used_at_ms, Some(55_000));
+        assert_eq!(
+            Some(updated.clone()),
+            admin.get_key(&created.key.id).await.unwrap()
+        );
+
+        let rotated = admin.rotate_key(&created.key.id).await.unwrap();
+        assert_eq!(rotated.key.last_used_at_ms, Some(55_000));
+        assert!(rotated.key.rotated_at_ms.is_some());
+        assert_eq!(
+            Some(rotated.key.clone()),
+            admin.get_key(&created.key.id).await.unwrap()
+        );
+
+        let revoked1 = admin.revoke_key(&created.key.id).await.unwrap();
+        assert!(!revoked1.enabled);
+        let first_revoked_at = revoked1.revoked_at_ms.expect("revoked_at_ms set");
+        assert_eq!(
+            Some(revoked1.clone()),
+            admin.get_key(&created.key.id).await.unwrap()
+        );
+
+        // Second revoke preserves original revoked_at_ms just like COALESCE(revoked_at_ms, ?2).
+        let revoked2 = admin.revoke_key(&created.key.id).await.unwrap();
+        assert_eq!(revoked2.revoked_at_ms, Some(first_revoked_at));
+        assert_eq!(
+            Some(revoked2),
+            admin.get_key(&created.key.id).await.unwrap()
+        );
+
+        drop(admin);
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn post_commit_audit_io_failure_preserves_committed_secrets_and_replays_pending_audit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            // Root bypasses mode 0500 directory write checks (CAP_DAC_OVERRIDE).
+            return;
+        }
+
+        struct RestoreDirMode<'a>(&'a Path);
+        impl Drop for RestoreDirMode<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let dir = TempDir::new("post-commit-audit-fail");
+        let conn = open_and_migrate_gateway_db(dir.path()).unwrap();
+        // Use a small 220-byte rotation threshold so the first event fills `gateway-audit.jsonl`
+        // and the second event triggers `needs_rotation = true` (`fs::rename` inside `dir`).
+        let audit = AuditLog::open_with_max_bytes(dir.path(), 220).unwrap();
+        let initial_cache = load_active_cache(&conn).unwrap();
+        let cache = Arc::new(RwLock::new(Arc::new(initial_cache)));
+        let verifier = KeyVerifier {
+            cache: Arc::clone(&cache),
+        };
+        let mut state = AdminWriterState {
+            conn,
+            audit,
+            cache,
+            rng: SystemRandom::new(),
+            has_pending_audit: false,
+        };
+
+        // 1. Seed one key while directory is writable (0700) so WAL/SHM/lock/audit files exist
+        //    and `gateway-audit.jsonl` has non-zero bytes (>0, so next write triggers rotation).
+        let base_key = state
+            .create_key(CreateKeyInput {
+                name: "seed-key-filling-audit-window".to_string(),
+                notes: None,
+            })
+            .expect("seed create_key succeeds");
+        assert!(verifier.verify(&base_key.secret).is_some());
+        assert!(!state.has_pending_audit);
+
+        // 2. Make directory read+execute only (0500): `prepare_locked` and `tx.commit()` succeed
+        //    on already-existing files, while `commit_prepared_locked`'s rotation `fs::rename`
+        //    fails with EACCES *after* SQLite commit and cache update.
+        let _restore = RestoreDirMode(dir.path());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+
+        let minted = state
+            .create_key(CreateKeyInput {
+                name: "minted-under-audit-io-err".to_string(),
+                notes: Some("must not lose secret".to_string()),
+            })
+            .expect("create_key must return committed secret even when post-commit audit rotation fails");
+        assert!(
+            verifier.verify(&minted.secret).is_some(),
+            "minted key must verify immediately in cache"
+        );
+        assert!(
+            state.has_pending_audit,
+            "has_pending_audit must remain true for deferred replay"
+        );
+        let staged: Option<String> = state
+            .conn
+            .query_row(
+                "SELECT value_json FROM gateway_settings WHERE key = ?1",
+                [PENDING_AUDIT_SETTING_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert!(
+            staged
+                .as_deref()
+                .is_some_and(|s| s.contains(&minted.key.id)),
+            "expected _pending_audit staged for minted key, got {staged:?}"
+        );
+
+        // While directory remains 0500, a subsequent mutation fails closed BEFORE committing
+        // because `ensure_no_pending_audit` cannot flush the staged record yet.
+        assert!(
+            state.rotate_key(&base_key.key.id).is_err(),
+            "subsequent mutation must block until pending audit can flush"
+        );
+        assert!(
+            verifier.verify(&base_key.secret).is_some(),
+            "blocked rotate_key must not mutate base_key"
+        );
+
+        // 3. Restore directory permissions (0700) so `set_setting` flushes `minted`'s pending audit,
+        //    then induce a post-commit audit rotation failure on `rotate_key` itself to confirm
+        //    newly rotated secrets are likewise preserved.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(state.set_setting("flush.trigger", "true").is_ok());
+        assert!(!state.has_pending_audit);
+        let audit_after_mint_replay = format!(
+            "{}\n{}",
+            fs::read_to_string(dir.path().join("gateway-audit.jsonl.1")).unwrap_or_default(),
+            fs::read_to_string(dir.path().join(AUDIT_LOG_FILENAME)).unwrap_or_default(),
+        );
+        assert!(
+            audit_after_mint_replay.contains(&minted.key.id),
+            "replayed audit must contain minted key id: {audit_after_mint_replay}"
+        );
+
+        // Now gateway-audit.jsonl has the `setting.update` line (>0 bytes); chmod 0500
+        // so `rotate_key` hits post-commit rotation EACCES.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let rotated = state
+            .rotate_key(&base_key.key.id)
+            .expect("rotate_key must return new committed secret on post-commit audit I/O failure");
+        assert!(verifier.verify(&base_key.secret).is_none());
+        assert!(verifier.verify(&rotated.secret).is_some());
+        assert!(state.has_pending_audit);
+
+        // Restore 0700 and confirm subsequent update_key replays `key.rotate` and commits `key.update`.
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let updated = state
+            .update_key(
+                &base_key.key.id,
+                UpdateKeyInput {
+                    name: Some("replayed-and-updated".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("update_key replays pending rotate audit and commits");
+        assert_eq!(updated.name, "replayed-and-updated");
+        assert!(!state.has_pending_audit);
+
+        let all_audit = format!(
+            "{}\n{}",
+            fs::read_to_string(dir.path().join("gateway-audit.jsonl.1")).unwrap_or_default(),
+            fs::read_to_string(dir.path().join(AUDIT_LOG_FILENAME)).unwrap_or_default(),
+        );
+        assert!(all_audit.contains("\"action\":\"key.rotate\""));
+        assert!(all_audit.contains("\"action\":\"key.update\""));
     }
 }

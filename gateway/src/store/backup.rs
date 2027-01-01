@@ -572,25 +572,28 @@ pub fn run_backup(
     let stage_path = staging.path().to_path_buf();
 
     let mut files = Vec::new();
-    files.push(snapshot_sqlite_db(
-        &gw_src,
-        &stage_path.join(GATEWAY_DB_FILENAME),
-        GATEWAY_DB_FILENAME,
-    )?);
-
-    if include_logs {
-        let logs_src = data_dir.join(GATEWAY_LOGS_DB_FILENAME);
-        if reject_symlink(&logs_src)?.is_some() {
-            files.push(snapshot_sqlite_db(
-                &logs_src,
-                &stage_path.join(GATEWAY_LOGS_DB_FILENAME),
-                GATEWAY_LOGS_DB_FILENAME,
-            )?);
-        }
-    }
-
     {
+        // Hold the shared audit lock across SQLite snapshots and audit log copies so
+        // concurrent admin mutations (which hold the exclusive lock across commit +
+        // audit append) never expose a half-applied DB/audit pair in a snapshot.
         let _audit_lock = lock_audit_shared(data_dir)?;
+        files.push(snapshot_sqlite_db(
+            &gw_src,
+            &stage_path.join(GATEWAY_DB_FILENAME),
+            GATEWAY_DB_FILENAME,
+        )?);
+
+        if include_logs {
+            let logs_src = data_dir.join(GATEWAY_LOGS_DB_FILENAME);
+            if reject_symlink(&logs_src)?.is_some() {
+                files.push(snapshot_sqlite_db(
+                    &logs_src,
+                    &stage_path.join(GATEWAY_LOGS_DB_FILENAME),
+                    GATEWAY_LOGS_DB_FILENAME,
+                )?);
+            }
+        }
+
         if let Some(entry) = copy_audit_if_present(data_dir, &stage_path, AUDIT_LOG_FILENAME)? {
             files.push(entry);
         }
@@ -674,6 +677,7 @@ mod tests {
         let store = GatewayStore::open_with_config(GatewayStoreConfig {
             data_dir: data_dir.clone(),
             retention_days: 30,
+            usage_retention_days: 365,
             last_used_flush_interval: Duration::from_secs(10),
             prune_interval: Duration::from_secs(3600),
         })
@@ -1070,5 +1074,82 @@ mod tests {
             both_non_empty_snapshots > 0,
             "expected at least one concurrent snapshot to capture non-empty events from both rotated and active audit logs"
         );
+    }
+
+    #[tokio::test]
+    async fn online_backup_captures_consistent_db_and_audit_pair_under_key_writes() {
+        let root = TempDir::new("db-audit-consistency");
+        let data_dir = root.path().join("data");
+        let store = GatewayStore::open(&data_dir).expect("open gateway store");
+
+        let admin = store.admin().clone();
+        let writer = tokio::spawn(async move {
+            for i in 0..30 {
+                admin
+                    .create_key(CreateKeyInput {
+                        name: format!("k-{i}"),
+                        notes: None,
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        let mut snapshots = Vec::new();
+        for round in 0..6 {
+            let out_dir = root.path().join(format!("snap-{round}"));
+            let data_dir_bkp = data_dir.clone();
+            let out_bkp = out_dir.clone();
+            tokio::task::spawn_blocking(move || run_backup(&data_dir_bkp, &out_bkp, false))
+                .await
+                .unwrap()
+                .expect("online backup must succeed");
+            snapshots.push(out_dir);
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        writer.await.unwrap();
+
+        for snap_dir in snapshots {
+            let conn = Connection::open_with_flags(
+                snap_dir.join(GATEWAY_DB_FILENAME),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let mut stmt = conn.prepare("SELECT id FROM virtual_keys").unwrap();
+            let db_ids: std::collections::BTreeSet<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+
+            let pending: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM gateway_settings WHERE key = '_pending_audit'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                pending, 0,
+                "backed-up gateway.db must not contain an in-flight _pending_audit row"
+            );
+
+            let audit_text = fs::read_to_string(snap_dir.join(AUDIT_LOG_FILENAME)).unwrap();
+            let audit_ids: std::collections::BTreeSet<String> = audit_text
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str::<AuditEvent>(l).unwrap())
+                .filter(|ev| ev.action == "key.create")
+                .filter_map(|ev| ev.target_id)
+                .collect();
+
+            assert_eq!(
+                db_ids, audit_ids,
+                "backed-up virtual_keys and key.create audit events must match identically"
+            );
+        }
+
+        store.shutdown().await.unwrap();
     }
 }

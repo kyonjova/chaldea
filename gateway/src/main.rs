@@ -178,6 +178,7 @@ async fn run_serve(
 
     let mut store_cfg = GatewayStoreConfig::new(&config.data_dir);
     store_cfg.retention_days = config.request_retention_days;
+    store_cfg.usage_retention_days = config.usage_retention_days;
     let store = GatewayStore::open_with_config(store_cfg)
         .map_err(|err| format!("failed to open gateway SQLite store: {err}"))?;
 
@@ -233,6 +234,7 @@ async fn run_serve(
         listen_addr: actual_listen_addr.clone(),
         model_prefix: config.model_prefix.clone(),
         retention_days: config.request_retention_days,
+        usage_retention_days: config.usage_retention_days,
         started_at,
         admin: store.admin().clone(),
         logs: store.logs().clone(),

@@ -16,6 +16,8 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 512;
 pub const MIN_MAX_CONNECTIONS: usize = 1;
 pub const MAX_MAX_CONNECTIONS: usize = 65_536;
 pub const DEFAULT_REQUEST_RETENTION_DAYS: u32 = 30;
+pub const DEFAULT_USAGE_RETENTION_DAYS: u32 = 365;
+pub const MAX_USAGE_RETENTION_DAYS: u32 = 3650;
 pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 25;
 pub const MIN_SHUTDOWN_GRACE_SECS: u64 = 1;
 pub const MAX_SHUTDOWN_GRACE_SECS: u64 = 300;
@@ -214,6 +216,7 @@ pub struct GatewayConfig {
     pub max_buffered_body_bytes: usize,
     pub max_connections: usize,
     pub request_retention_days: u32,
+    pub usage_retention_days: u32,
     pub shutdown_grace_secs: u64,
     pub admin_token: String,
     pub ca_cert: Option<CaCertSource>,
@@ -239,6 +242,7 @@ impl fmt::Debug for GatewayConfig {
             .field("max_buffered_body_bytes", &self.max_buffered_body_bytes)
             .field("max_connections", &self.max_connections)
             .field("request_retention_days", &self.request_retention_days)
+            .field("usage_retention_days", &self.usage_retention_days)
             .field("shutdown_grace_secs", &self.shutdown_grace_secs)
             .field("admin_token", &"[REDACTED]")
             .field("ca_cert", &self.ca_cert)
@@ -434,6 +438,29 @@ impl GatewayConfig {
             None => DEFAULT_REQUEST_RETENTION_DAYS,
         };
 
+        let usage_retention_days = match lookup_trimmed(
+            &get,
+            "CHALDEA_GATEWAY_USAGE_RETENTION_DAYS",
+            None,
+        ) {
+            Some((key, val)) => {
+                let parsed = val.parse::<u32>().map_err(|err| ConfigError::InvalidEnv {
+                    key,
+                    message: format!("invalid usage retention days '{val}': {err}"),
+                })?;
+                if parsed > MAX_USAGE_RETENTION_DAYS {
+                    return Err(ConfigError::InvalidEnv {
+                        key,
+                        message: format!(
+                            "usage retention days ({parsed}) must be in 0..={MAX_USAGE_RETENTION_DAYS}"
+                        ),
+                    });
+                }
+                parsed
+            }
+            None => DEFAULT_USAGE_RETENTION_DAYS,
+        };
+
         let shutdown_grace_secs = match lookup_trimmed(
             &get,
             "CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS",
@@ -477,6 +504,7 @@ impl GatewayConfig {
             max_buffered_body_bytes,
             max_connections,
             request_retention_days,
+            usage_retention_days,
             shutdown_grace_secs,
             admin_token,
             ca_cert,
@@ -795,5 +823,32 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn validates_usage_retention_days_bounds() {
+        let cfg = load(&base_env()).unwrap();
+        assert_eq!(cfg.usage_retention_days, DEFAULT_USAGE_RETENTION_DAYS);
+
+        for (raw, expected) in [("0", 0u32), ("1", 1), ("365", 365), ("3650", 3650)] {
+            let mut env = base_env();
+            env.insert("CHALDEA_GATEWAY_USAGE_RETENTION_DAYS", raw);
+            assert_eq!(load(&env).unwrap().usage_retention_days, expected);
+        }
+
+        for invalid in ["3651", "99999", "-1", "abc"] {
+            let mut env = base_env();
+            env.insert("CHALDEA_GATEWAY_USAGE_RETENTION_DAYS", invalid);
+            assert!(
+                matches!(
+                    load(&env),
+                    Err(ConfigError::InvalidEnv {
+                        key: "CHALDEA_GATEWAY_USAGE_RETENTION_DAYS",
+                        ..
+                    })
+                ),
+                "expected invalid usage retention days for {invalid:?}"
+            );
+        }
     }
 }

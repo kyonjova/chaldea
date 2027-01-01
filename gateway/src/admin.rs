@@ -32,6 +32,7 @@ pub struct AdminApiState {
     pub listen_addr: String,
     pub model_prefix: String,
     pub retention_days: u32,
+    pub usage_retention_days: u32,
     pub started_at: Instant,
     pub admin: AdminHandle,
     pub logs: LogHandle,
@@ -98,6 +99,7 @@ struct StatusResponse {
     store_errors_total: u64,
     parse_fallbacks_total: u64,
     retention_days: u32,
+    usage_retention_days: u32,
     uptime_secs: u64,
 }
 
@@ -125,6 +127,7 @@ async fn handle_status(State(state): State<Arc<AdminApiState>>) -> Response {
             store_errors_total: state.logs.store_errors_total(),
             parse_fallbacks_total: state.metrics.parse_fallbacks_total(),
             retention_days: state.retention_days,
+            usage_retention_days: state.usage_retention_days,
             uptime_secs: state.started_at.elapsed().as_secs(),
         }),
     )

@@ -230,6 +230,7 @@ pub struct PruneReport {
 #[derive(Debug, Clone)]
 pub struct LogWriterConfig {
     pub retention_days: u32,
+    pub usage_retention_days: u32,
     pub last_used_flush_interval: Duration,
     pub prune_interval: Duration,
 }
@@ -237,7 +238,8 @@ pub struct LogWriterConfig {
 impl Default for LogWriterConfig {
     fn default() -> Self {
         Self {
-            retention_days: 30,
+            retention_days: crate::config::DEFAULT_REQUEST_RETENTION_DAYS,
+            usage_retention_days: crate::config::DEFAULT_USAGE_RETENTION_DAYS,
             last_used_flush_interval: Duration::from_secs(10),
             prune_interval: Duration::from_secs(3600),
         }
@@ -250,6 +252,11 @@ enum LogControlCmd {
     },
     Prune {
         cutoff_ms: i64,
+        max_batches: Option<usize>,
+        reply: oneshot::Sender<Result<PruneReport, StoreError>>,
+    },
+    PruneUsage {
+        cutoff_bucket_ms: i64,
         max_batches: Option<usize>,
         reply: oneshot::Sender<Result<PruneReport, StoreError>>,
     },
@@ -315,10 +322,25 @@ fn canonical_cluster_id(raw: &str) -> &str {
     }
 }
 
-fn canonical_model<'a>(served: Option<&'a str>, requested: Option<&'a str>) -> &'a str {
+/// Select the canonical `usage_hourly.model` rollup key for a request event.
+///
+/// Prefers non-empty `served_model`. Falls back to non-empty `requested_model` only
+/// when the request did not fail (`!is_error`); unrouted failures (`served_model`
+/// absent and `is_error == true`) coalesce into `"_unknown"` so client-supplied model
+/// names on failed requests cannot amplify `usage_hourly` cardinality.
+pub fn canonical_rollup_model<'a>(
+    served: Option<&'a str>,
+    requested: Option<&'a str>,
+    is_error: bool,
+) -> &'a str {
     served
         .filter(|s| !s.is_empty())
-        .or_else(|| requested.filter(|s| !s.is_empty()))
+        .or_else(|| {
+            (!is_error)
+                .then_some(requested)
+                .flatten()
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("_unknown")
 }
 
@@ -463,12 +485,9 @@ fn commit_event_batch(
 
             if inserted > 0 {
                 let bucket = hour_bucket_ms(ev.started_at_ms);
-                let model = canonical_model(served_model, requested_model);
-                let is_error: i64 = if ev.status >= 400 || ev.error_code.is_some() {
-                    1
-                } else {
-                    0
-                };
+                let is_error_flag = ev.status >= 400 || ev.error_code.is_some();
+                let is_error: i64 = i64::from(is_error_flag);
+                let model = canonical_rollup_model(served_model, requested_model, is_error_flag);
                 let (ttft_sum, ttft_count) = match ev.ttft_ms {
                     Some(v) => (v.max(0), 1i64),
                     None => (0i64, 0i64),
@@ -502,11 +521,28 @@ fn commit_event_batch(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrunePhase {
+    RequestLogs,
+    UsageHourly,
+}
+
 struct ActivePrune {
-    cutoff_ms: i64,
+    request_cutoff_ms: Option<i64>,
+    usage_cutoff_ms: Option<i64>,
+    phase: PrunePhase,
     remaining_batches: Option<usize>,
     total_deleted: usize,
     reply: Option<oneshot::Sender<Result<PruneReport, StoreError>>>,
+}
+
+impl ActivePrune {
+    fn report_cutoff_ms(&self) -> i64 {
+        match self.phase {
+            PrunePhase::RequestLogs => self.request_cutoff_ms.or(self.usage_cutoff_ms).unwrap_or(0),
+            PrunePhase::UsageHourly => self.usage_cutoff_ms.or(self.request_cutoff_ms).unwrap_or(0),
+        }
+    }
 }
 
 fn prune_one_batch(conn: &mut Connection, cutoff_ms: i64) -> Result<usize, StoreError> {
@@ -519,6 +555,19 @@ fn prune_one_batch(conn: &mut Connection, cutoff_ms: i64) -> Result<usize, Store
     Ok(deleted_rows)
 }
 
+fn prune_one_usage_batch(
+    conn: &mut Connection,
+    cutoff_bucket_ms: i64,
+) -> Result<usize, StoreError> {
+    let deleted_rows = conn.execute(
+        "DELETE FROM usage_hourly WHERE rowid IN (
+            SELECT rowid FROM usage_hourly WHERE hour_bucket_ms < ?1 LIMIT ?2
+         )",
+        params![cutoff_bucket_ms, PRUNE_BATCH_LIMIT as i64],
+    )?;
+    Ok(deleted_rows)
+}
+
 fn has_more_prunable_rows(conn: &Connection, cutoff_ms: i64) -> Result<bool, StoreError> {
     let exists: i64 = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM request_logs WHERE started_at_ms < ?1)",
@@ -526,6 +575,48 @@ fn has_more_prunable_rows(conn: &Connection, cutoff_ms: i64) -> Result<bool, Sto
         |row| row.get(0),
     )?;
     Ok(exists != 0)
+}
+
+fn has_more_prunable_usage_rows(
+    conn: &Connection,
+    cutoff_bucket_ms: i64,
+) -> Result<bool, StoreError> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM usage_hourly WHERE hour_bucket_ms < ?1)",
+        [cutoff_bucket_ms],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+fn has_more_for_prune(conn: &Connection, prune: &ActivePrune) -> bool {
+    let more_req = prune.phase == PrunePhase::RequestLogs
+        && prune
+            .request_cutoff_ms
+            .is_some_and(|c| has_more_prunable_rows(conn, c).unwrap_or(true));
+    let more_usage = prune
+        .usage_cutoff_ms
+        .is_some_and(|c| has_more_prunable_usage_rows(conn, c).unwrap_or(true));
+    more_req || more_usage
+}
+
+fn finish_active_prune(conn: &Connection, prune: ActivePrune, thread_errors: &AtomicU64) {
+    let complete = !has_more_for_prune(conn, &prune);
+    let cutoff_ms = prune.report_cutoff_ms();
+    let maint = finish_prune_maintenance(conn, prune.total_deleted);
+    if let Err(ref err) = maint {
+        thread_errors.fetch_add(1, Ordering::Relaxed);
+        if prune.reply.is_none() {
+            tracing::warn!(error = %err, "periodic retention prune maintenance failed");
+        }
+    }
+    if let Some(reply) = prune.reply {
+        let _ = reply.send(maint.map(|()| PruneReport {
+            deleted_rows: prune.total_deleted,
+            cutoff_ms,
+            complete,
+        }));
+    }
 }
 
 fn finish_prune_maintenance(conn: &Connection, total_deleted: usize) -> Result<(), StoreError> {
@@ -672,22 +763,36 @@ pub fn spawn_log_writer(
                                         &thread_errors,
                                     );
                                     if let Some(prev) = active_prune.take() {
-                                        let complete = !has_more_prunable_rows(&conn, prev.cutoff_ms)
-                                            .unwrap_or(true);
-                                        let maint = finish_prune_maintenance(&conn, prev.total_deleted);
-                                        if let Some(prev_reply) = prev.reply {
-                                            let _ = prev_reply.send(maint.map(|()| PruneReport {
-                                                deleted_rows: prev.total_deleted,
-                                                cutoff_ms: prev.cutoff_ms,
-                                                complete,
-                                            }));
-                                        } else if let Err(err) = maint {
-                                            thread_errors.fetch_add(1, Ordering::Relaxed);
-                                            tracing::warn!(error = %err, "periodic request_logs prune maintenance failed");
-                                        }
+                                        finish_active_prune(&conn, prev, &thread_errors);
                                     }
                                     active_prune = Some(ActivePrune {
-                                        cutoff_ms,
+                                        request_cutoff_ms: Some(cutoff_ms),
+                                        usage_cutoff_ms: None,
+                                        phase: PrunePhase::RequestLogs,
+                                        remaining_batches: max_batches,
+                                        total_deleted: 0,
+                                        reply: Some(reply),
+                                    });
+                                }
+                                Some(LogControlCmd::PruneUsage {
+                                    cutoff_bucket_ms,
+                                    max_batches,
+                                    reply,
+                                }) => {
+                                    drain_queued_events(
+                                        &mut conn,
+                                        &mut event_rx,
+                                        &mut pending_last_used,
+                                        &thread_dropped,
+                                        &thread_errors,
+                                    );
+                                    if let Some(prev) = active_prune.take() {
+                                        finish_active_prune(&conn, prev, &thread_errors);
+                                    }
+                                    active_prune = Some(ActivePrune {
+                                        request_cutoff_ms: None,
+                                        usage_cutoff_ms: Some(cutoff_bucket_ms),
+                                        phase: PrunePhase::UsageHourly,
                                         remaining_batches: max_batches,
                                         total_deleted: 0,
                                         reply: Some(reply),
@@ -712,11 +817,29 @@ pub fn spawn_log_writer(
                             try_flush_last_used(&admin_tx, &mut pending_last_used);
                         }
                         _ = prune_tick.tick() => {
-                            if cfg.retention_days > 0 && active_prune.is_none() {
-                                let retention_ms = i64::from(cfg.retention_days).saturating_mul(86_400_000);
-                                let cutoff_ms = now_unix_ms().saturating_sub(retention_ms);
+                            if (cfg.retention_days > 0 || cfg.usage_retention_days > 0)
+                                && active_prune.is_none()
+                            {
+                                let now = now_unix_ms();
+                                let request_cutoff_ms = (cfg.retention_days > 0).then(|| {
+                                    let retention_ms =
+                                        i64::from(cfg.retention_days).saturating_mul(86_400_000);
+                                    now.saturating_sub(retention_ms)
+                                });
+                                let usage_cutoff_ms = (cfg.usage_retention_days > 0).then(|| {
+                                    let usage_ms = i64::from(cfg.usage_retention_days)
+                                        .saturating_mul(86_400_000);
+                                    hour_bucket_ms(now.saturating_sub(usage_ms))
+                                });
+                                let phase = if request_cutoff_ms.is_some() {
+                                    PrunePhase::RequestLogs
+                                } else {
+                                    PrunePhase::UsageHourly
+                                };
                                 active_prune = Some(ActivePrune {
-                                    cutoff_ms,
+                                    request_cutoff_ms,
+                                    usage_cutoff_ms,
+                                    phase,
                                     remaining_batches: Some(PRUNE_MAX_BATCHES_PER_CYCLE),
                                     total_deleted: 0,
                                     reply: None,
@@ -726,45 +849,59 @@ pub fn spawn_log_writer(
                         _ = tokio::task::yield_now(), if active_prune.is_some() => {
                             if let Some(mut prune) = active_prune.take() {
                                 if prune.remaining_batches == Some(0) {
-                                    let complete = !has_more_prunable_rows(&conn, prune.cutoff_ms)
-                                        .unwrap_or(true);
-                                    let maint = finish_prune_maintenance(&conn, prune.total_deleted);
-                                    if let Some(reply) = prune.reply {
-                                        let _ = reply.send(maint.map(|()| PruneReport {
-                                            deleted_rows: prune.total_deleted,
-                                            cutoff_ms: prune.cutoff_ms,
-                                            complete,
-                                        }));
-                                    }
+                                    finish_active_prune(&conn, prune, &thread_errors);
                                     continue;
                                 }
-                                match prune_one_batch(&mut conn, prune.cutoff_ms) {
+                                let step_result = match prune.phase {
+                                    PrunePhase::RequestLogs => match prune.request_cutoff_ms {
+                                        Some(cutoff) => prune_one_batch(&mut conn, cutoff),
+                                        None => Ok(0),
+                                    },
+                                    PrunePhase::UsageHourly => match prune.usage_cutoff_ms {
+                                        Some(cutoff) => prune_one_usage_batch(&mut conn, cutoff),
+                                        None => Ok(0),
+                                    },
+                                };
+                                match step_result {
                                     Ok(deleted) => {
                                         prune.total_deleted += deleted;
                                         if let Some(rem) = prune.remaining_batches.as_mut() {
                                             *rem = rem.saturating_sub(1);
                                         }
-                                        let budget_left = prune.remaining_batches.is_none_or(|rem| rem > 0);
+                                        let budget_left =
+                                            prune.remaining_batches.is_none_or(|rem| rem > 0);
                                         if deleted == PRUNE_BATCH_LIMIT && budget_left {
                                             active_prune = Some(prune);
+                                        } else if prune.phase == PrunePhase::RequestLogs
+                                            && prune.usage_cutoff_ms.is_some()
+                                            && budget_left
+                                        {
+                                            prune.phase = PrunePhase::UsageHourly;
+                                            active_prune = Some(prune);
                                         } else {
-                                            let complete = if deleted < PRUNE_BATCH_LIMIT {
+                                            let cutoff_ms = prune.report_cutoff_ms();
+                                            let complete = if deleted < PRUNE_BATCH_LIMIT
+                                                && (prune.phase == PrunePhase::UsageHourly
+                                                    || prune.usage_cutoff_ms.is_none())
+                                            {
                                                 true
                                             } else {
-                                                !has_more_prunable_rows(&conn, prune.cutoff_ms)
-                                                    .unwrap_or(true)
+                                                !has_more_for_prune(&conn, &prune)
                                             };
-                                            let maint = finish_prune_maintenance(&conn, prune.total_deleted);
+                                            let maint = finish_prune_maintenance(
+                                                &conn,
+                                                prune.total_deleted,
+                                            );
                                             if let Err(ref err) = maint {
                                                 thread_errors.fetch_add(1, Ordering::Relaxed);
                                                 if prune.reply.is_none() {
-                                                    tracing::warn!(error = %err, "periodic request_logs retention maintenance failed");
+                                                    tracing::warn!(error = %err, "periodic retention maintenance failed");
                                                 }
                                             }
                                             if let Some(reply) = prune.reply {
                                                 let _ = reply.send(maint.map(|()| PruneReport {
                                                     deleted_rows: prune.total_deleted,
-                                                    cutoff_ms: prune.cutoff_ms,
+                                                    cutoff_ms,
                                                     complete,
                                                 }));
                                             }
@@ -775,7 +912,7 @@ pub fn spawn_log_writer(
                                         if let Some(reply) = prune.reply {
                                             let _ = reply.send(Err(err));
                                         } else {
-                                            tracing::warn!(error = %err, "periodic request_logs retention prune failed");
+                                            tracing::warn!(error = %err, "periodic retention prune failed");
                                         }
                                     }
                                 }
@@ -878,6 +1015,36 @@ impl LogHandle {
         self.ctrl_tx
             .send(LogControlCmd::Prune {
                 cutoff_ms,
+                max_batches: Some(max_batches),
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Closed)?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn prune_usage_older_than(&self, cutoff_ms: i64) -> Result<PruneReport, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(LogControlCmd::PruneUsage {
+                cutoff_bucket_ms: hour_bucket_ms(cutoff_ms),
+                max_batches: None,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Closed)?;
+        rx.await.map_err(|_| StoreError::Closed)?
+    }
+
+    pub async fn prune_usage_older_than_bounded(
+        &self,
+        cutoff_ms: i64,
+        max_batches: usize,
+    ) -> Result<PruneReport, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(LogControlCmd::PruneUsage {
+                cutoff_bucket_ms: hour_bucket_ms(cutoff_ms),
                 max_batches: Some(max_batches),
                 reply,
             })
@@ -1042,9 +1209,15 @@ fn query_requests_sync(
     if let Some(ref model) = filter.model {
         values.push(SqlValue::Text(model.clone()));
         let idx = values.len();
-        sql.push_str(&format!(
-            " AND COALESCE(NULLIF(served_model, ''), NULLIF(requested_model, ''), '_unknown') = ?{idx}"
-        ));
+        if model == "_unknown" {
+            sql.push_str(&format!(
+                " AND (COALESCE(NULLIF(served_model, ''), NULLIF(requested_model, ''), '_unknown') = ?{idx} OR (NULLIF(served_model, '') IS NULL AND (status >= 400 OR error_code IS NOT NULL)))"
+            ));
+        } else {
+            sql.push_str(&format!(
+                " AND COALESCE(NULLIF(served_model, ''), NULLIF(requested_model, ''), '_unknown') = ?{idx}"
+            ));
+        }
     }
     if let Some(status) = filter.status {
         values.push(SqlValue::Integer(i64::from(status)));
@@ -1381,6 +1554,7 @@ mod tests {
             admin.sender(),
             LogWriterConfig {
                 retention_days: 30,
+                usage_retention_days: 365,
                 last_used_flush_interval: Duration::from_secs(60),
                 prune_interval: Duration::from_secs(3600),
             },
@@ -1605,6 +1779,7 @@ mod tests {
             admin.sender(),
             LogWriterConfig {
                 retention_days: 30,
+                usage_retention_days: 365,
                 last_used_flush_interval: Duration::from_secs(60),
                 prune_interval: Duration::from_secs(3600),
             },
@@ -1657,6 +1832,7 @@ mod tests {
             admin.sender(),
             LogWriterConfig {
                 retention_days: 30,
+                usage_retention_days: 365,
                 last_used_flush_interval: Duration::from_secs(60),
                 prune_interval: Duration::from_millis(60),
             },
@@ -1711,6 +1887,7 @@ mod tests {
             admin.sender(),
             LogWriterConfig {
                 retention_days: 30,
+                usage_retention_days: 365,
                 last_used_flush_interval: Duration::from_secs(60),
                 prune_interval: Duration::from_secs(3600),
             },
@@ -1738,13 +1915,18 @@ mod tests {
         ev2.served_model = None;
         assert!(logs.record(ev2));
 
+        let mut ev3 = sample_event("req_clamp_ok_req_only", &key_id, ts + 30, 200, None);
+        ev3.requested_model = Some("b".repeat(8192));
+        ev3.served_model = None;
+        assert!(logs.record(ev3));
+
         logs.flush().await.unwrap();
 
         let page = pool
             .query_requests(RequestLogFilter::default())
             .await
             .unwrap();
-        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items.len(), 3);
 
         let r1 = page
             .items
@@ -1785,10 +1967,22 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(usage.top_models.len(), 2);
-        for m in &usage.top_models {
-            assert_eq!(m.model.chars().count(), MAX_LOGGED_MODEL_CHARS);
-        }
+        // Served model (ev1), clamped successful requested_model (ev3), and `_unknown` for the
+        // unrouted 400 error (ev2).
+        assert_eq!(usage.top_models.len(), 3);
+        assert!(
+            usage
+                .top_models
+                .iter()
+                .any(|m| m.model == "é".repeat(MAX_LOGGED_MODEL_CHARS))
+        );
+        assert!(
+            usage
+                .top_models
+                .iter()
+                .any(|m| m.model == "b".repeat(MAX_LOGGED_MODEL_CHARS))
+        );
+        assert!(usage.top_models.iter().any(|m| m.model == "_unknown"));
 
         pool.close_all().await;
         logs.request_shutdown().await;
@@ -1892,6 +2086,7 @@ mod tests {
             admin.sender(),
             LogWriterConfig {
                 retention_days: 30,
+                usage_retention_days: 365,
                 last_used_flush_interval: Duration::from_secs(60),
                 prune_interval: Duration::from_secs(3600),
             },
@@ -2025,6 +2220,7 @@ mod tests {
             admin.sender(),
             LogWriterConfig {
                 retention_days: 30,
+                usage_retention_days: 365,
                 last_used_flush_interval: Duration::from_secs(60),
                 prune_interval: Duration::from_secs(3600),
             },
@@ -2090,5 +2286,311 @@ mod tests {
         assert_eq!(errors.load(Ordering::Relaxed), 1);
         assert_eq!(dropped.load(Ordering::Relaxed), 3);
         assert!(batch.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unrouted_errors_bucket_under_unknown_in_usage_hourly_and_reconcile_in_requests() {
+        assert_eq!(
+            canonical_rollup_model(Some("served-m"), Some("req-m"), true),
+            "served-m"
+        );
+        assert_eq!(canonical_rollup_model(None, Some("req-m"), false), "req-m");
+        assert_eq!(
+            canonical_rollup_model(None, Some("bogus-m"), true),
+            "_unknown"
+        );
+        assert_eq!(
+            canonical_rollup_model(Some(""), Some("bogus-m"), true),
+            "_unknown"
+        );
+
+        let dir = TempDir::new("unrouted-error-rollup");
+        let (admin, admin_thread) = spawn_admin_writer(dir.path()).unwrap();
+        let key = admin
+            .create_key(CreateKeyInput {
+                name: "rollup-key".to_string(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let (logs, log_thread) =
+            spawn_log_writer(dir.path(), admin.sender(), LogWriterConfig::default()).unwrap();
+        let pool = LogsReadPool::open(&dir.path().join(GATEWAY_LOGS_DB_FILENAME)).unwrap();
+
+        let h = 1_700_000_000_000i64 - (1_700_000_000_000i64 % HOUR_MS);
+
+        // 50 distinct client-supplied model strings on unrouted 404/500 errors must collapse
+        // into a single `_unknown` model bucket in usage_hourly while preserving exact raw
+        // requested_model values in request_logs.
+        for i in 0..50 {
+            let mut ev = sample_event(
+                &format!("req_unrouted_{i}"),
+                &key.key.id,
+                h + 1000 + i,
+                if i % 2 == 0 { 404 } else { 502 },
+                Some("upstream_error"),
+            );
+            ev.requested_model = Some(format!("probe-model-{i}"));
+            ev.served_model = None;
+            assert!(logs.record(ev));
+        }
+
+        // Routed error with served_model still buckets under served_model.
+        let mut routed_err = sample_event(
+            "req_routed_err",
+            &key.key.id,
+            h + 2000,
+            500,
+            Some("http_500"),
+        );
+        routed_err.requested_model = Some("qwen3-32b".to_string());
+        routed_err.served_model = Some("qwen3-32b".to_string());
+        assert!(logs.record(routed_err));
+
+        // Null-model success also lands in `_unknown`.
+        let mut null_ok = sample_event("req_null_ok", &key.key.id, h + 3000, 200, None);
+        null_ok.requested_model = None;
+        null_ok.served_model = None;
+        assert!(logs.record(null_ok));
+
+        logs.flush().await.unwrap();
+
+        let usage = pool
+            .query_usage(UsageFilter {
+                from_ms: h,
+                to_ms: h + HOUR_MS - 1,
+                key_id: Some(key.key.id.clone()),
+                model: None,
+                cluster_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(usage.top_models.len(), 2);
+        let unknown_bucket = usage
+            .top_models
+            .iter()
+            .find(|m| m.model == "_unknown")
+            .expect("_unknown bucket");
+        assert_eq!(unknown_bucket.requests, 51);
+        assert_eq!(unknown_bucket.errors, 50);
+
+        let served_bucket = usage
+            .top_models
+            .iter()
+            .find(|m| m.model == "qwen3-32b")
+            .expect("qwen3-32b bucket");
+        assert_eq!(served_bucket.requests, 1);
+        assert_eq!(served_bucket.errors, 1);
+
+        // Filtering request_logs by model="_unknown" reconciles with the 51 requests in `_unknown`.
+        let unknown_reqs = pool
+            .query_requests(RequestLogFilter {
+                model: Some("_unknown".to_string()),
+                limit: 100,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(unknown_reqs.items.len(), 51);
+
+        // Filtering request_logs by an exact client-supplied model name still locates the raw row.
+        let specific_req = pool
+            .query_requests(RequestLogFilter {
+                model: Some("probe-model-17".to_string()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(specific_req.items.len(), 1);
+        assert_eq!(specific_req.items[0].request_id, "req_unrouted_17");
+        assert_eq!(
+            specific_req.items[0].requested_model.as_deref(),
+            Some("probe-model-17")
+        );
+
+        pool.close_all().await;
+        logs.request_shutdown().await;
+        drop(logs);
+        log_thread.join().unwrap().unwrap();
+        admin.request_shutdown().await;
+        drop(admin);
+        admin_thread.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn usage_hourly_retention_prunes_in_batches_and_zero_disables_pruning() {
+        let dir = TempDir::new("usage-retention");
+        let (admin, admin_thread) = spawn_admin_writer(dir.path()).unwrap();
+        let key = admin
+            .create_key(CreateKeyInput {
+                name: "usage-ret-key".to_string(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+
+        let now = now_unix_ms();
+        let old_bucket = hour_bucket_ms(now - 400 * 86_400_000);
+        let fresh_bucket = hour_bucket_ms(now - 2 * 86_400_000);
+
+        // Seed > PRUNE_BATCH_LIMIT distinct expired usage_hourly rows + 3 fresh rows.
+        let expired_usage_rows = PRUNE_BATCH_LIMIT + 40;
+        {
+            let conn = open_and_migrate_logs_db(dir.path()).unwrap();
+            let tx = conn.unchecked_transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO usage_hourly (hour_bucket_ms, cluster_id, key_id, model, endpoint, requests)
+                         VALUES (?1, 'default', ?2, ?3, '/v1/chat/completions', 1)",
+                    )
+                    .unwrap();
+                for i in 0..expired_usage_rows {
+                    stmt.execute(params![
+                        old_bucket - ((i % 24) as i64) * HOUR_MS,
+                        key.key.id,
+                        format!("old-model-{i}")
+                    ])
+                    .unwrap();
+                }
+                for i in 0..3 {
+                    stmt.execute(params![
+                        fresh_bucket,
+                        key.key.id,
+                        format!("fresh-model-{i}")
+                    ])
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        // 1. Bounded explicit prune drains in batches and tracks `complete` accurately.
+        let (logs, log_thread) = spawn_log_writer(
+            dir.path(),
+            admin.sender(),
+            LogWriterConfig {
+                retention_days: 30,
+                usage_retention_days: 365,
+                last_used_flush_interval: Duration::from_secs(60),
+                prune_interval: Duration::from_secs(3600),
+            },
+        )
+        .unwrap();
+        let cutoff = now - 365 * 86_400_000;
+        let first = logs
+            .prune_usage_older_than_bounded(cutoff, 1)
+            .await
+            .unwrap();
+        assert_eq!(first.deleted_rows, PRUNE_BATCH_LIMIT);
+        assert!(!first.complete);
+
+        let second = logs
+            .prune_usage_older_than_bounded(cutoff, 1)
+            .await
+            .unwrap();
+        assert_eq!(second.deleted_rows, 40);
+        assert!(second.complete);
+
+        logs.request_shutdown().await;
+        drop(logs);
+        log_thread.join().unwrap().unwrap();
+
+        // 2. Automatic periodic prune honors usage_retention_days > 0 even when retention_days == 0.
+        {
+            let conn = open_and_migrate_logs_db(dir.path()).unwrap();
+            conn.execute(
+                "INSERT INTO usage_hourly (hour_bucket_ms, cluster_id, key_id, model, endpoint, requests)
+                 VALUES (?1, 'default', ?2, 'periodic-old', '/v1/chat/completions', 1)",
+                params![old_bucket, key.key.id],
+            )
+            .unwrap();
+        }
+        let (logs_auto, thread_auto) = spawn_log_writer(
+            dir.path(),
+            admin.sender(),
+            LogWriterConfig {
+                retention_days: 0,
+                usage_retention_days: 365,
+                last_used_flush_interval: Duration::from_secs(60),
+                prune_interval: Duration::from_millis(60),
+            },
+        )
+        .unwrap();
+        let pool_auto = LogsReadPool::open(&dir.path().join(GATEWAY_LOGS_DB_FILENAME)).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let summary = pool_auto
+                .query_usage(UsageFilter {
+                    from_ms: 0,
+                    to_ms: now + HOUR_MS,
+                    key_id: Some(key.key.id.clone()),
+                    model: None,
+                    cluster_id: None,
+                })
+                .await
+                .unwrap();
+            if summary.totals.requests == 3 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "periodic usage_hourly prune did not delete expired rows (requests={})",
+                summary.totals.requests
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        pool_auto.close_all().await;
+        logs_auto.request_shutdown().await;
+        drop(logs_auto);
+        thread_auto.join().unwrap().unwrap();
+
+        // 3. usage_retention_days == 0 disables usage_hourly pruning completely.
+        {
+            let conn = open_and_migrate_logs_db(dir.path()).unwrap();
+            conn.execute(
+                "INSERT INTO usage_hourly (hour_bucket_ms, cluster_id, key_id, model, endpoint, requests)
+                 VALUES (?1, 'default', ?2, 'unlimited-old', '/v1/chat/completions', 1)",
+                params![old_bucket, key.key.id],
+            )
+            .unwrap();
+        }
+        let (logs_unlim, thread_unlim) = spawn_log_writer(
+            dir.path(),
+            admin.sender(),
+            LogWriterConfig {
+                retention_days: 30,
+                usage_retention_days: 0,
+                last_used_flush_interval: Duration::from_secs(60),
+                prune_interval: Duration::from_millis(60),
+            },
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let pool_unlim = LogsReadPool::open(&dir.path().join(GATEWAY_LOGS_DB_FILENAME)).unwrap();
+        let summary_unlim = pool_unlim
+            .query_usage(UsageFilter {
+                from_ms: 0,
+                to_ms: now + HOUR_MS,
+                key_id: Some(key.key.id),
+                model: None,
+                cluster_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            summary_unlim.totals.requests, 4,
+            "usage_retention_days=0 must preserve historical usage_hourly rows"
+        );
+        pool_unlim.close_all().await;
+        logs_unlim.request_shutdown().await;
+        drop(logs_unlim);
+        thread_unlim.join().unwrap().unwrap();
+
+        admin.request_shutdown().await;
+        drop(admin);
+        admin_thread.join().unwrap().unwrap();
     }
 }

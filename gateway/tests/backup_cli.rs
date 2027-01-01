@@ -43,7 +43,7 @@ async fn backup_cli_creates_verified_snapshot_and_supports_no_logs() {
     let out_no_logs = root.path().join("out-no-logs");
 
     let store = GatewayStore::open(&data_dir).unwrap();
-    store
+    let created = store
         .admin()
         .create_key(CreateKeyInput {
             name: "cli-test".to_string(),
@@ -51,6 +51,8 @@ async fn backup_cli_creates_verified_snapshot_and_supports_no_logs() {
         })
         .await
         .unwrap();
+    let rotated = store.admin().rotate_key(&created.key.id).await.unwrap();
+    assert!(rotated.key.rotated_at_ms.is_some());
 
     let bin = env!("CARGO_BIN_EXE_chaldea-gateway");
 
@@ -81,6 +83,9 @@ async fn backup_cli_creates_verified_snapshot_and_supports_no_logs() {
     assert!(names.contains(&GATEWAY_DB_FILENAME));
     assert!(names.contains(&GATEWAY_LOGS_DB_FILENAME));
     assert!(names.contains(&AUDIT_LOG_FILENAME));
+    let backed_audit = fs::read_to_string(out_full.join(AUDIT_LOG_FILENAME)).unwrap();
+    assert!(backed_audit.contains("\"action\":\"key.create\""));
+    assert!(backed_audit.contains("\"action\":\"key.rotate\""));
     let manifest_mode = fs::symlink_metadata(out_full.join(BACKUP_MANIFEST_FILENAME))
         .unwrap()
         .permissions()

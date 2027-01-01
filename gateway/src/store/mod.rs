@@ -19,7 +19,7 @@ pub use keys::{
 pub use logs::{
     LogHandle, LogWriterConfig, LogsReadPool, PruneReport, RequestCursor, RequestLogEvent,
     RequestLogFilter, RequestLogPage, RequestLogRecord, UsageBucket, UsageByKey, UsageByModel,
-    UsageFilter, UsageSummary, UsageTotals,
+    UsageFilter, UsageSummary, UsageTotals, canonical_rollup_model,
 };
 use migrations::GATEWAY_LOGS_DB_FILENAME;
 
@@ -27,6 +27,7 @@ use migrations::GATEWAY_LOGS_DB_FILENAME;
 pub struct GatewayStoreConfig {
     pub data_dir: PathBuf,
     pub retention_days: u32,
+    pub usage_retention_days: u32,
     pub last_used_flush_interval: Duration,
     pub prune_interval: Duration,
 }
@@ -35,7 +36,8 @@ impl GatewayStoreConfig {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
-            retention_days: 30,
+            retention_days: crate::config::DEFAULT_REQUEST_RETENTION_DAYS,
+            usage_retention_days: crate::config::DEFAULT_USAGE_RETENTION_DAYS,
             last_used_flush_interval: Duration::from_secs(10),
             prune_interval: Duration::from_secs(3600),
         }
@@ -61,6 +63,7 @@ impl GatewayStore {
 
         let log_cfg = LogWriterConfig {
             retention_days: cfg.retention_days,
+            usage_retention_days: cfg.usage_retention_days,
             last_used_flush_interval: cfg.last_used_flush_interval,
             prune_interval: cfg.prune_interval,
         };

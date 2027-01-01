@@ -22,6 +22,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct AuditLockGuard {
     #[cfg(unix)]
     file: File,
+    exclusive: bool,
 }
 
 #[cfg(unix)]
@@ -85,12 +86,12 @@ fn acquire_audit_lock(dir: &Path, exclusive: bool) -> io::Result<AuditLockGuard>
         return Err(err);
     }
 
-    Ok(AuditLockGuard { file })
+    Ok(AuditLockGuard { file, exclusive })
 }
 
 #[cfg(not(unix))]
-fn acquire_audit_lock(_dir: &Path, _exclusive: bool) -> io::Result<AuditLockGuard> {
-    Ok(AuditLockGuard {})
+fn acquire_audit_lock(_dir: &Path, exclusive: bool) -> io::Result<AuditLockGuard> {
+    Ok(AuditLockGuard { exclusive })
 }
 
 /// Acquire a shared cross-process lock on `<dir>/.gateway-audit.lock` (`LOCK_SH`).
@@ -118,6 +119,21 @@ pub struct AuditLog {
     active_path: PathBuf,
     rotated_path: PathBuf,
     max_bytes: u64,
+}
+
+/// Preflighted audit log append ready to be written after a SQLite transaction commits
+/// while the caller still holds an exclusive [`AuditLockGuard`].
+pub struct PreparedAuditWrite {
+    line: String,
+    needs_rotation: bool,
+    file: File,
+}
+
+impl PreparedAuditWrite {
+    /// Serialized JSON object for this audit event (without the trailing newline).
+    pub fn event_json(&self) -> &str {
+        self.line.trim_end_matches('\n')
+    }
 }
 
 /// Checks `symlink_metadata` for `path`, returning an error if it is a symlink.
@@ -360,6 +376,10 @@ impl AuditLog {
         })
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn active_path(&self) -> &Path {
         &self.active_path
     }
@@ -368,10 +388,7 @@ impl AuditLog {
         &self.rotated_path
     }
 
-    /// Appends a single JSONL audit event, rotating `gateway-audit.jsonl` to `.1` before
-    /// writing whenever `current_len + line.len() > max_bytes` so the active file never
-    /// exceeds the configured cap (default 1 MiB, 2 MiB total across active + rotated).
-    pub fn append(&mut self, event: &AuditEvent) -> io::Result<()> {
+    fn format_event_line(&self, event: &AuditEvent) -> io::Result<String> {
         let mut line = serde_json::to_string(event)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         line.push('\n');
@@ -393,8 +410,51 @@ impl AuditLog {
                 ));
             }
         }
+        Ok(line)
+    }
 
-        let _lock = lock_audit_exclusive(&self.dir)?;
+    /// Validates and opens the `0600` regular audit log target under an exclusive lock
+    /// without writing any bytes yet, allowing callers to commit SQLite first and abort
+    /// before commit if the audit target is unwritable, a directory, or a symlink.
+    pub fn prepare_locked(
+        &self,
+        lock: &AuditLockGuard,
+        event: &AuditEvent,
+    ) -> io::Result<PreparedAuditWrite> {
+        let line = self.format_event_line(event)?;
+        self.prepare_formatted_line_locked(lock, line)
+    }
+
+    /// Validates and opens the `0600` regular audit log target for a pre-serialized JSON
+    /// audit line (used when replaying staged recovery records).
+    pub fn prepare_raw_line_locked(
+        &self,
+        lock: &AuditLockGuard,
+        event_json: &str,
+    ) -> io::Result<PreparedAuditWrite> {
+        let trimmed = event_json.trim_end_matches(['\r', '\n']);
+        let mut line = String::with_capacity(trimmed.len() + 1);
+        line.push_str(trimmed);
+        line.push('\n');
+        if (line.len() as u64) > self.max_bytes {
+            let parsed: AuditEvent = serde_json::from_str(trimmed)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            line = self.format_event_line(&parsed)?;
+        }
+        self.prepare_formatted_line_locked(lock, line)
+    }
+
+    fn prepare_formatted_line_locked(
+        &self,
+        lock: &AuditLockGuard,
+        line: String,
+    ) -> io::Result<PreparedAuditWrite> {
+        if !lock.exclusive {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "exclusive audit lock is required for audit log writes",
+            ));
+        }
 
         let current_len = match reject_symlink(&self.active_path)? {
             Some(meta) => {
@@ -415,7 +475,75 @@ impl AuditLog {
             }
         };
 
-        if current_len > 0 && current_len.saturating_add(line.len() as u64) > self.max_bytes {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.active_path)
+            .map_err(|err| {
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to operate on symlink: {}",
+                            self.active_path.display()
+                        ),
+                    )
+                } else {
+                    err
+                }
+            })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "audit log path is not a regular file: {}",
+                    self.active_path.display()
+                ),
+            ));
+        }
+        file.set_permissions(Permissions::from_mode(0o600))?;
+
+        let needs_rotation =
+            current_len > 0 && current_len.saturating_add(line.len() as u64) > self.max_bytes;
+        if needs_rotation
+            && let Some(rot_meta) = reject_symlink(&self.rotated_path)?
+            && !rot_meta.is_file()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "rotated audit log path is not a regular file: {}",
+                    self.rotated_path.display()
+                ),
+            ));
+        }
+
+        Ok(PreparedAuditWrite {
+            line,
+            needs_rotation,
+            file,
+        })
+    }
+
+    /// Writes and `sync_data()`s a preflighted audit event (performing `.1` rotation first
+    /// when required) while the caller holds the exclusive [`AuditLockGuard`].
+    pub fn commit_prepared_locked(
+        &mut self,
+        lock: &AuditLockGuard,
+        mut prepared: PreparedAuditWrite,
+    ) -> io::Result<()> {
+        if !lock.exclusive {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "exclusive audit lock is required for audit log writes",
+            ));
+        }
+
+        if prepared.needs_rotation {
+            drop(prepared.file);
             if let Some(rot_meta) = reject_symlink(&self.rotated_path)?
                 && !rot_meta.is_file()
             {
@@ -435,17 +563,76 @@ impl AuditLog {
             }
             enforce_file_0600(&self.rotated_path)?;
             precreate_file_0600(&self.active_path)?;
+
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&self.active_path)?;
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            file.write_all(prepared.line.as_bytes())?;
+            return file.sync_data();
         }
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
+        prepared.file.write_all(prepared.line.as_bytes())?;
+        prepared.file.sync_data()
+    }
+
+    /// Reads the last non-empty JSONL line from the active audit log under an active lock.
+    pub fn last_line_locked(&self, _lock: &AuditLockGuard) -> io::Result<Option<String>> {
+        let mut file = match OpenOptions::new()
+            .read(true)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.active_path)?;
-        file.set_permissions(Permissions::from_mode(0o600))?;
-        file.write_all(line.as_bytes())?;
-        file.sync_data()
+            .open(&self.active_path)
+        {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to operate on symlink: {}",
+                        self.active_path.display()
+                    ),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "audit log path is not a regular file: {}",
+                    self.active_path.display()
+                ),
+            ));
+        }
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)?;
+        let last = raw
+            .split(|&b| b == b'\n')
+            .rev()
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .find(|line| !line.is_empty());
+        match last {
+            Some(bytes) => {
+                let s = std::str::from_utf8(bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                Ok(Some(s.to_owned()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Appends a single JSONL audit event, rotating `gateway-audit.jsonl` to `.1` before
+    /// writing whenever `current_len + line.len() > max_bytes` so the active file never
+    /// exceeds the configured cap (default 1 MiB, 2 MiB total across active + rotated).
+    pub fn append(&mut self, event: &AuditEvent) -> io::Result<()> {
+        let lock = lock_audit_exclusive(&self.dir)?;
+        let prepared = self.prepare_locked(&lock, event)?;
+        self.commit_prepared_locked(&lock, prepared)
     }
 }
 

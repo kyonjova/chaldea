@@ -16,12 +16,12 @@ use bytes::BytesMut;
 use chaldea_prism::grpc::{
     ContinuationRpc, GRPC_STATUS_DEADLINE_EXCEEDED, GRPC_STATUS_INTERNAL,
     GRPC_STATUS_INVALID_ARGUMENT, GRPC_STATUS_RESOURCE_EXHAUSTED, GRPC_STATUS_UNAVAILABLE,
-    GRPC_STATUS_UNIMPLEMENTED, is_grpc_content_type,
+    GRPC_STATUS_UNIMPLEMENTED, is_grpc_content_type, validate_grpc_identity_encoding,
 };
 use chaldea_prism::headers::{
     HEADER_CHALDEA_GROUP, HEADER_CHALDEA_MODEL, HEADER_CHALDEA_REQUEST_ID,
-    is_blocked_inference_path, is_browser_origin_header, is_hop_by_hop_header,
-    is_request_framing_header, strip_hop_by_hop_headers,
+    HEADER_GRPC_ACCEPT_ENCODING, is_blocked_inference_path, is_browser_origin_header,
+    is_hop_by_hop_header, is_request_framing_header, single_content_type, strip_hop_by_hop_headers,
 };
 use chaldea_prism::multipart::{
     MultipartPrefixRewrite, extract_multipart_boundary, is_multipart_form_data,
@@ -52,11 +52,13 @@ use crate::prefix::{
 use crate::store::{KeyVerifier, LogHandle, now_unix_ms};
 pub use crate::tap::BODY_BUDGET_PERMIT_BYTES;
 use crate::tap::{
-    ActiveStreamGuard, BodyBudget, BodyBudgetPermit, BufferedOrSpilled, GrpcRequestTapBody,
-    GrpcStreamShared, GrpcTapBody, MAX_CATALOG_JSON_BUFFER_BYTES, MAX_GRPC_FRAME_BYTES,
-    MAX_JSON_BUFFER_BYTES, PassthroughTapBody, RequestLogFinalizer, SpillReason, SseProtocol,
-    SseTransformBody, extract_grpc_status, extract_json_usage_and_model,
-    extract_json_usage_and_model_bytes, read_bounded_or_spill,
+    ActiveStreamGuard, BodyBudget, BodyBudgetPermit, BufferedOrSpilled,
+    GRPC_COMPRESSED_NOT_SUPPORTED_MSG, GrpcRequestTapBody, GrpcStreamShared, GrpcTapBody,
+    MAX_CATALOG_JSON_BUFFER_BYTES, MAX_GRPC_FRAME_BYTES, MAX_JSON_BUFFER_BYTES, PassthroughTapBody,
+    RESPONSE_BODY_FRAME_TIMEOUT, RESPONSE_BODY_TOTAL_TIMEOUT, ReadBoundedError,
+    RequestLogFinalizer, RequestTapError, SpillReason, SseProtocol, SseTransformBody,
+    extract_grpc_status, extract_json_usage_and_model, extract_json_usage_and_model_bytes,
+    read_bounded_or_spill_with_timeouts, validate_unary_grpc_frames,
 };
 use crate::upstream::{UPSTREAM_HTTP1_HEADER_TIMEOUT, UpstreamClients};
 
@@ -73,6 +75,8 @@ const BODY_REWRITE_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 const BODY_BUDGET_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum concurrent `spawn_blocking` body-rewrite tasks so SQLite read-pool work is never starved.
 const MAX_CONCURRENT_BODY_REWRITES: usize = 16;
+/// Maximum frame size emitted per `poll_frame` from `PermittedBytesBody` (64 KiB).
+const BUFFERED_RESPONSE_CHUNK_BYTES: usize = 64 * 1024;
 /// Minimum interval between throttled connection-limit warning logs.
 const CONNECTION_LIMIT_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -108,6 +112,8 @@ pub struct ProxyState {
     pub started_at: Instant,
     body_budget: BodyBudget,
     body_budget_timeout: Duration,
+    response_body_frame_timeout: Duration,
+    response_body_total_timeout: Duration,
     rewrite_permits: Arc<Semaphore>,
     rng: Arc<dyn RandomFill>,
 }
@@ -131,6 +137,8 @@ impl ProxyState {
             started_at,
             body_budget,
             body_budget_timeout: BODY_BUDGET_ACQUIRE_TIMEOUT,
+            response_body_frame_timeout: RESPONSE_BODY_FRAME_TIMEOUT,
+            response_body_total_timeout: RESPONSE_BODY_TOTAL_TIMEOUT,
             rewrite_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_BODY_REWRITES)),
             rng: Arc::new(SystemRandom::new()),
         }
@@ -139,6 +147,17 @@ impl ProxyState {
     /// Override the bounded wait timeout for acquiring body-budget permits (useful for fast tests).
     pub fn with_body_budget_timeout(mut self, timeout: Duration) -> Self {
         self.body_budget_timeout = timeout;
+        self
+    }
+
+    /// Override per-frame and total read deadlines when buffering upstream JSON/catalog responses.
+    pub fn with_response_body_timeouts(
+        mut self,
+        frame_timeout: Duration,
+        total_timeout: Duration,
+    ) -> Self {
+        self.response_body_frame_timeout = frame_timeout;
+        self.response_body_total_timeout = total_timeout;
         self
     }
 
@@ -302,7 +321,7 @@ struct HttpRouteMeta {
     protocol: &'static str,
     media_kind: Option<&'static str>,
     catalog_kind: Option<CatalogRewriteKind>,
-    sse_protocol: SseProtocol,
+    sse_protocol: Option<SseProtocol>,
     inject_chat_stream_usage: bool,
     inspect_json_response: bool,
     strip_accept_encoding: bool,
@@ -319,7 +338,7 @@ impl HttpRouteMeta {
             protocol,
             media_kind: None,
             catalog_kind: None,
-            sse_protocol: SseProtocol::Generic,
+            sse_protocol: None,
             inject_chat_stream_usage: false,
             inspect_json_response: true,
             strip_accept_encoding: true,
@@ -339,7 +358,7 @@ impl HttpRouteMeta {
     }
 
     const fn sse(mut self, proto: SseProtocol) -> Self {
-        self.sse_protocol = proto;
+        self.sse_protocol = Some(proto);
         self
     }
 
@@ -470,13 +489,11 @@ impl BufferedBody {
     fn into_http_body(self) -> Body {
         if self.permit.is_some() {
             Body::new(PermittedBytesBody {
-                data: if self.bytes.is_empty() {
-                    None
-                } else {
-                    Some(self.bytes)
-                },
+                data: self.bytes,
                 trailers: None,
                 _permit: self.permit,
+                finalizer: None,
+                stream_guard: None,
             })
         } else {
             Body::from(self.bytes)
@@ -484,12 +501,29 @@ impl BufferedBody {
     }
 }
 
-/// HTTP body wrapper holding [`BodyBudgetPermit`] (and optional trailers) until Hyper
-/// finishes transmitting the buffered payload and drops the body.
+/// HTTP body wrapper holding [`BodyBudgetPermit`], optional trailers, and (for buffered
+/// responses) send-phase finalization state until Hyper finishes transmitting the payload.
+///
+/// Slices buffered data into `64 KiB` frames so `bytes_out` tracks transmitted bytes and
+/// early client disconnects drop the body before end-of-stream, recording `499
+/// client_disconnected` via [`RequestLogFinalizer::drop`].
 struct PermittedBytesBody {
-    data: Option<Bytes>,
+    data: Bytes,
     trailers: Option<HeaderMap>,
     _permit: Option<BodyBudgetPermit>,
+    finalizer: Option<RequestLogFinalizer>,
+    stream_guard: Option<ActiveStreamGuard>,
+}
+
+impl Drop for PermittedBytesBody {
+    fn drop(&mut self) {
+        if self.is_end_stream() {
+            if let Some(fin) = self.finalizer.as_mut() {
+                fin.emit();
+            }
+            self.stream_guard.take();
+        }
+    }
 }
 
 impl HttpBody for PermittedBytesBody {
@@ -497,28 +531,47 @@ impl HttpBody for PermittedBytesBody {
     type Error = std::convert::Infallible;
 
     fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
+        self: std::pin::Pin<&mut Self>,
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        if let Some(bytes) = self.data.take() {
-            return std::task::Poll::Ready(Some(Ok(Frame::data(bytes))));
+        let this = self.get_mut();
+        if !this.data.is_empty() {
+            let take = this.data.len().min(BUFFERED_RESPONSE_CHUNK_BYTES);
+            let chunk = this.data.split_to(take);
+            if let Some(fin) = this.finalizer.as_mut() {
+                fin.bytes_out = fin.bytes_out.saturating_add(chunk.len() as u64);
+            }
+            if this.data.is_empty() && this.trailers.is_none() {
+                if let Some(fin) = this.finalizer.as_mut() {
+                    fin.emit();
+                }
+                this.stream_guard.take();
+            }
+            return std::task::Poll::Ready(Some(Ok(Frame::data(chunk))));
         }
-        if let Some(trailers) = self.trailers.take() {
+        if let Some(trailers) = this.trailers.take() {
+            if let Some(fin) = this.finalizer.as_mut() {
+                fin.emit();
+            }
+            this.stream_guard.take();
             return std::task::Poll::Ready(Some(Ok(Frame::trailers(trailers))));
         }
+        if let Some(fin) = this.finalizer.as_mut() {
+            fin.emit();
+        }
+        this.stream_guard.take();
         std::task::Poll::Ready(None)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.data.is_none() && self.trailers.is_none()
+        self.data.is_empty() && self.trailers.is_none()
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
         if self.trailers.is_some() {
             http_body::SizeHint::default()
         } else {
-            let len = self.data.as_ref().map_or(0, Bytes::len) as u64;
-            http_body::SizeHint::with_exact(len)
+            http_body::SizeHint::with_exact(self.data.len() as u64)
         }
     }
 }
@@ -625,7 +678,9 @@ async fn read_body_limited_with_timeouts(
         first.unwrap_or_default()
     };
     if let Some(permit) = permit_slot.as_mut() {
-        permit.set_reserved_bytes(bytes.len());
+        permit
+            .set_reserved_bytes(bytes.len())
+            .map_err(|_| ReadBodyError::BudgetExhausted)?;
     }
     Ok(BufferedBody {
         bytes,
@@ -717,7 +772,7 @@ fn is_stripped_grpc_request_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("x-api-key")
         || name.eq_ignore_ascii_case("cookie")
-        || name.eq_ignore_ascii_case("grpc-accept-encoding")
+        || name.eq_ignore_ascii_case(HEADER_GRPC_ACCEPT_ENCODING)
 }
 
 fn has_forbidden_path_byte(s: &str) -> bool {
@@ -962,6 +1017,18 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         );
     }
 
+    if let Err(reason) = single_content_type(&parts.headers) {
+        finalizer.fail(StatusCode::BAD_REQUEST.as_u16(), "invalid_content_type");
+        return error_response(
+            err_fmt,
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_content_type",
+            reason,
+            Some(&request_id),
+        );
+    }
+
     let declared_len_u64 = parts
         .headers
         .get(header::CONTENT_LENGTH)
@@ -1150,11 +1217,28 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
                     finalizer.requested_model = Some(rw.rewritten_model);
                     client_sent_prefix |= rw.stripped;
                     if let Some(new_bytes) = rw.rewritten_body {
+                        if state
+                            .body_budget
+                            .update_reserved_bytes(&mut buffered_body.permit, new_bytes.len())
+                            .is_err()
+                        {
+                            state
+                                .metrics
+                                .inc_admission_rejected(AdmissionRejectionReason::BodyBudget);
+                            finalizer.fail(
+                                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                                "body_budget_exhausted",
+                            );
+                            return error_response(
+                                err_fmt,
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "server_error",
+                                "body_budget_exhausted",
+                                "Gateway request body memory budget temporarily exhausted",
+                                Some(&request_id),
+                            );
+                        }
                         buffered_body.bytes = Bytes::from(new_bytes);
-                        state.body_budget.update_reserved_bytes(
-                            &mut buffered_body.permit,
-                            buffered_body.bytes.len(),
-                        );
                     }
                 }
                 Ok(None) => {}
@@ -1215,11 +1299,28 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
                 finalizer.streaming = is_streaming_req;
                 client_requested_include_usage = rw.client_requested_include_usage;
                 if let Some(new_bytes) = rw.rewritten_body {
+                    if state
+                        .body_budget
+                        .update_reserved_bytes(&mut buffered_body.permit, new_bytes.len())
+                        .is_err()
+                    {
+                        state
+                            .metrics
+                            .inc_admission_rejected(AdmissionRejectionReason::BodyBudget);
+                        finalizer.fail(
+                            StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                            "body_budget_exhausted",
+                        );
+                        return error_response(
+                            err_fmt,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "server_error",
+                            "body_budget_exhausted",
+                            "Gateway request body memory budget temporarily exhausted",
+                            Some(&request_id),
+                        );
+                    }
                     buffered_body.bytes = Bytes::from(new_bytes);
-                    state.body_budget.update_reserved_bytes(
-                        &mut buffered_body.permit,
-                        buffered_body.bytes.len(),
-                    );
                 }
             }
             Ok(JsonOffloadOutcome::InvalidJson) => {
@@ -1386,40 +1487,40 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
     // Path A: 200 OK text/event-stream (identity encoding)
     if resp_parts.status == StatusCode::OK && is_event_stream(&resp_parts.headers) && identity {
         finalizer.streaming = true;
-        if route.sse_protocol == SseProtocol::Generic {
-            // Generic SSE routes (e.g. image partial_images, audio transcriptions) do not
-            // extract token usage or rewrite model prefixes and frequently carry >256 KiB
-            // base64 payloads; bypass SseTransformBody's line-length limit and stream
-            // verbatim through PassthroughTapBody with TTFT tracking.
+        if let Some(sse_protocol) = route.sse_protocol {
+            out_headers.remove(header::CONTENT_LENGTH);
             preserve_response_trailers(
                 &mut out_headers,
                 &resp_parts.headers,
                 client_accepts_trailers,
             );
-            let tap = PassthroughTapBody::new(
+            let sse_body = SseTransformBody::new(
                 resp_body,
+                sse_protocol,
+                state.config.model_prefix.clone(),
+                client_sent_prefix,
+                client_requested_include_usage,
                 finalizer,
-                true,
-                Some(ActiveStreamGuard::new(Arc::clone(&state.metrics))),
+                ActiveStreamGuard::new(Arc::clone(&state.metrics)),
             );
-            return build_response(resp_parts.status, out_headers, Body::new(tap));
+            return build_response(resp_parts.status, out_headers, Body::new(sse_body));
         }
-        out_headers.remove(header::CONTENT_LENGTH);
+        // Passthrough SSE routes (e.g. image partial_images, audio transcriptions) do not
+        // extract token usage or rewrite model prefixes and frequently carry >256 KiB
+        // base64 payloads; bypass SseTransformBody's line-length limit and stream verbatim
+        // through PassthroughTapBody with TTFT tracking.
         preserve_response_trailers(
             &mut out_headers,
             &resp_parts.headers,
             client_accepts_trailers,
         );
-        let sse_body = SseTransformBody::new(
+        let tap = PassthroughTapBody::new(
             resp_body,
-            route.sse_protocol,
-            state.config.model_prefix.clone(),
-            client_sent_prefix,
-            client_requested_include_usage,
             finalizer,
-            ActiveStreamGuard::new(Arc::clone(&state.metrics)),
+            true,
+            Some(ActiveStreamGuard::new(Arc::clone(&state.metrics))),
         );
-        return build_response(resp_parts.status, out_headers, Body::new(sse_body));
+        return build_response(resp_parts.status, out_headers, Body::new(tap));
     }
 
     // Path B: 200 OK JSON (identity encoding) on routes requiring usage/catalog/prefix inspection
@@ -1496,10 +1597,12 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
         }
 
         let budget_wait = fail_closed_catalog.then_some(state.body_budget_timeout);
-        match read_bounded_or_spill(
+        match read_bounded_or_spill_with_timeouts(
             resp_body,
             json_buffer_limit,
             Some((&state.body_budget, budget_wait)),
+            state.response_body_frame_timeout,
+            state.response_body_total_timeout,
         )
         .await
         {
@@ -1565,22 +1668,35 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
                         out_headers.insert(header::CONTENT_LENGTH, hv);
                     }
                 }
-                if mutated {
-                    state
+                if mutated
+                    && state
                         .body_budget
-                        .update_reserved_bytes(&mut permit, bytes.len());
+                        .update_reserved_bytes(&mut permit, bytes.len())
+                        .is_err()
+                {
+                    state
+                        .metrics
+                        .inc_admission_rejected(AdmissionRejectionReason::BodyBudget);
+                    finalizer.fail(
+                        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                        "body_budget_exhausted",
+                    );
+                    return error_response(
+                        err_fmt,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "server_error",
+                        "body_budget_exhausted",
+                        "Gateway response body memory budget temporarily exhausted",
+                        Some(&request_id),
+                    );
                 }
-                finalizer.bytes_out = bytes.len() as u64;
-                finalizer.emit();
-                let resp_body = if permit.is_some() || trailers.is_some() {
-                    Body::new(PermittedBytesBody {
-                        data: if bytes.is_empty() { None } else { Some(bytes) },
-                        trailers,
-                        _permit: permit,
-                    })
-                } else {
-                    Body::from(bytes)
-                };
+                let resp_body = Body::new(PermittedBytesBody {
+                    data: bytes,
+                    trailers,
+                    _permit: permit,
+                    finalizer: Some(finalizer),
+                    stream_guard: Some(ActiveStreamGuard::new(Arc::clone(&state.metrics))),
+                });
                 return build_response(resp_parts.status, out_headers, resp_body);
             }
             Ok(BufferedOrSpilled::Spilled {
@@ -1640,7 +1756,18 @@ async fn handle_http_proxy(State(state): State<Arc<ProxyState>>, req: Request) -
                 );
                 return build_response(resp_parts.status, out_headers, Body::new(tap));
             }
-            Err(err) => {
+            Err(ReadBoundedError::Timeout) => {
+                finalizer.fail(StatusCode::GATEWAY_TIMEOUT.as_u16(), "upstream_timeout");
+                return error_response(
+                    err_fmt,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "server_error",
+                    "upstream_timeout",
+                    "Upstream response body read timed out",
+                    Some(&request_id),
+                );
+            }
+            Err(ReadBoundedError::Body(err)) => {
                 finalizer.fail(StatusCode::BAD_GATEWAY.as_u16(), "upstream_read_error");
                 return error_response(
                     err_fmt,
@@ -1721,6 +1848,15 @@ fn preserve_response_trailers(
     }
 }
 
+fn grpc_unimplemented_encoding_response(message: &str, request_id: Option<&str>) -> Response {
+    let mut resp = grpc_error_response(GRPC_STATUS_UNIMPLEMENTED, message, request_id);
+    resp.headers_mut().insert(
+        HEADER_GRPC_ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    resp
+}
+
 async fn handle_grpc_proxy(
     State(state): State<Arc<ProxyState>>,
     axum::extract::Path(method): axum::extract::Path<String>,
@@ -1743,6 +1879,39 @@ async fn handle_grpc_proxy(
         );
     };
 
+    // Authenticate before validating the RPC method name so unauthenticated callers
+    // cannot enumerate supported methods and always receive UNAUTHENTICATED (16).
+    let auth_endpoint = ContinuationRpc::from_method(&method).map_or(
+        "/flare.continuations.v1.ContinuationService/*",
+        ContinuationRpc::full_path,
+    );
+    let Some(token) = extract_virtual_key_token(&parts.headers) else {
+        state
+            .metrics
+            .record_request(auth_endpoint, "continuations", "grpc_err", "auth_rejected");
+        return error_response(
+            ErrorFormat::Grpc,
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "missing_api_key",
+            "Missing or malformed virtual API key",
+            Some(&request_id),
+        );
+    };
+    let Some(verified) = state.verifier.verify(token) else {
+        state
+            .metrics
+            .record_request(auth_endpoint, "continuations", "grpc_err", "auth_rejected");
+        return error_response(
+            ErrorFormat::Grpc,
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid_api_key",
+            "Invalid, disabled, or revoked virtual API key",
+            Some(&request_id),
+        );
+    };
+
     let Some(rpc) = ContinuationRpc::from_method(&method) else {
         state.metrics.record_request(
             "/flare.continuations.v1.ContinuationService/*",
@@ -1757,33 +1926,6 @@ async fn handle_grpc_proxy(
         );
     };
     let endpoint = rpc.full_path();
-
-    let Some(token) = extract_virtual_key_token(&parts.headers) else {
-        state
-            .metrics
-            .record_request(endpoint, "continuations", "grpc_err", "auth_rejected");
-        return error_response(
-            ErrorFormat::Grpc,
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "missing_api_key",
-            "Missing or malformed virtual API key",
-            Some(&request_id),
-        );
-    };
-    let Some(verified) = state.verifier.verify(token) else {
-        state
-            .metrics
-            .record_request(endpoint, "continuations", "grpc_err", "auth_rejected");
-        return error_response(
-            ErrorFormat::Grpc,
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "invalid_api_key",
-            "Invalid, disabled, or revoked virtual API key",
-            Some(&request_id),
-        );
-    };
 
     let mut finalizer = RequestLogFinalizer::new(
         request_id.clone(),
@@ -1812,6 +1954,22 @@ async fn handle_grpc_proxy(
             "gRPC endpoints require HTTP/2",
             Some(&request_id),
         );
+    }
+
+    if let Err(reason) = single_content_type(&parts.headers) {
+        finalizer.fail(
+            StatusCode::OK.as_u16(),
+            format!("grpc_{GRPC_STATUS_INVALID_ARGUMENT}"),
+        );
+        return grpc_error_response(GRPC_STATUS_INVALID_ARGUMENT, reason, Some(&request_id));
+    }
+
+    if let Err(reason) = validate_grpc_identity_encoding(&parts.headers) {
+        finalizer.fail(
+            StatusCode::OK.as_u16(),
+            format!("grpc_{GRPC_STATUS_UNIMPLEMENTED}"),
+        );
+        return grpc_unimplemented_encoding_response(reason, Some(&request_id));
     }
 
     let prefix = &state.config.model_prefix;
@@ -1901,6 +2059,44 @@ async fn handle_grpc_proxy(
                     .bytes_in
                     .store(len, std::sync::atomic::Ordering::Relaxed);
                 finalizer.bytes_in = len;
+                match validate_unary_grpc_frames(&b.bytes) {
+                    Ok(()) => {}
+                    Err(RequestTapError::CompressedNotSupported) => {
+                        finalizer.fail(
+                            StatusCode::OK.as_u16(),
+                            format!("grpc_{GRPC_STATUS_UNIMPLEMENTED}"),
+                        );
+                        return grpc_unimplemented_encoding_response(
+                            GRPC_COMPRESSED_NOT_SUPPORTED_MSG,
+                            Some(&request_id),
+                        );
+                    }
+                    Err(RequestTapError::MalformedCompressionFlag(flag)) => {
+                        state
+                            .metrics
+                            .inc_malformed_requests(MalformedRequestReason::ProtoInvalid);
+                        finalizer.fail(
+                            StatusCode::OK.as_u16(),
+                            format!("grpc_{GRPC_STATUS_INVALID_ARGUMENT}"),
+                        );
+                        return grpc_error_response(
+                            GRPC_STATUS_INVALID_ARGUMENT,
+                            &format!("malformed gRPC compression flag ({flag})"),
+                            Some(&request_id),
+                        );
+                    }
+                    Err(RequestTapError::Oversized { .. }) => {
+                        finalizer.fail(
+                            StatusCode::OK.as_u16(),
+                            format!("grpc_{GRPC_STATUS_RESOURCE_EXHAUSTED}"),
+                        );
+                        return grpc_error_response(
+                            GRPC_STATUS_RESOURCE_EXHAUSTED,
+                            "gRPC request exceeds 64 MiB frame limit",
+                            Some(&request_id),
+                        );
+                    }
+                }
                 b.into_http_body()
             }
             Err(ReadBodyError::TooLarge) => {
@@ -1977,6 +2173,19 @@ async fn handle_grpc_proxy(
     {
         Ok(Ok(resp)) => resp,
         Ok(Err(err)) => {
+            if shared
+                .rejected_compressed
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                finalizer.fail(
+                    StatusCode::OK.as_u16(),
+                    format!("grpc_{GRPC_STATUS_UNIMPLEMENTED}"),
+                );
+                return grpc_unimplemented_encoding_response(
+                    GRPC_COMPRESSED_NOT_SUPPORTED_MSG,
+                    Some(&request_id),
+                );
+            }
             finalizer.fail(
                 StatusCode::OK.as_u16(),
                 format!("grpc_{GRPC_STATUS_UNAVAILABLE}"),
@@ -2428,5 +2637,134 @@ mod tests {
         let rng: Arc<dyn RandomFill> = Arc::new(FailingRng);
         let mut raw = [0u8; 8];
         assert_eq!(rng.fill_bytes(&mut raw), Err(RequestIdError));
+    }
+
+    #[tokio::test]
+    async fn permitted_bytes_body_slices_64kib_finalizes_on_eos_and_logs_499_on_early_drop() {
+        use crate::store::{CreateKeyInput, GatewayStore, RequestLogFilter};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "chaldea-gw-pbb-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = GatewayStore::open(&dir).unwrap();
+        let key = store
+            .admin()
+            .create_key(CreateKeyInput {
+                name: "pbb-key".to_owned(),
+                notes: None,
+            })
+            .await
+            .unwrap();
+        let metrics = Arc::new(GatewayMetrics::new());
+
+        let make_fin = |req_id: &str| {
+            RequestLogFinalizer::new(
+                req_id.to_owned(),
+                now_unix_ms(),
+                Instant::now(),
+                key.key.id.clone(),
+                "pbb-key".to_owned(),
+                "/v1/chat/completions",
+                "openai",
+                None,
+                store.logs().clone(),
+                Arc::clone(&metrics),
+            )
+        };
+
+        // 1. 192 KiB payload slices into 64 KiB chunks; early drop after chunk 1 logs 499.
+        let mut early = PermittedBytesBody {
+            data: Bytes::from(vec![b'a'; 3 * BUFFERED_RESPONSE_CHUNK_BYTES]),
+            trailers: None,
+            _permit: None,
+            finalizer: Some(make_fin("req_pbb_early")),
+            stream_guard: Some(ActiveStreamGuard::new(Arc::clone(&metrics))),
+        };
+        assert_eq!(metrics.active_streams(), 1);
+        let f1 = early.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(f1.len(), BUFFERED_RESPONSE_CHUNK_BYTES);
+        assert!(!early.is_end_stream());
+        assert_eq!(metrics.active_streams(), 1);
+        drop(early);
+        assert_eq!(metrics.active_streams(), 0);
+
+        // 2. 192 KiB payload with trailers does not finalize until trailers frame is yielded.
+        let mut tr = HeaderMap::new();
+        tr.insert("x-digest", HeaderValue::from_static("ok"));
+        let mut with_tr = PermittedBytesBody {
+            data: Bytes::from(vec![b'b'; 3 * BUFFERED_RESPONSE_CHUNK_BYTES]),
+            trailers: Some(tr),
+            _permit: None,
+            finalizer: Some(make_fin("req_pbb_trailers")),
+            stream_guard: Some(ActiveStreamGuard::new(Arc::clone(&metrics))),
+        };
+        assert_eq!(metrics.active_streams(), 1);
+        for _ in 0..3 {
+            let chunk = with_tr.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(chunk.len(), BUFFERED_RESPONSE_CHUNK_BYTES);
+            assert!(!with_tr.is_end_stream());
+            assert_eq!(metrics.active_streams(), 1);
+        }
+        let tr_frame = with_tr.frame().await.unwrap().unwrap();
+        assert!(tr_frame.is_trailers());
+        assert!(with_tr.is_end_stream());
+        assert_eq!(metrics.active_streams(), 0);
+        drop(with_tr);
+
+        // 3. Empty buffered payload dropped without polling finalizes cleanly with 200.
+        let empty = PermittedBytesBody {
+            data: Bytes::new(),
+            trailers: None,
+            _permit: None,
+            finalizer: Some(make_fin("req_pbb_empty")),
+            stream_guard: Some(ActiveStreamGuard::new(Arc::clone(&metrics))),
+        };
+        assert!(empty.is_end_stream());
+        assert_eq!(metrics.active_streams(), 1);
+        drop(empty);
+        assert_eq!(metrics.active_streams(), 0);
+
+        store.logs().flush().await.unwrap();
+        let page = store
+            .read_pool()
+            .query_requests(RequestLogFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 3);
+
+        let r_early = page
+            .items
+            .iter()
+            .find(|r| r.request_id == "req_pbb_early")
+            .unwrap();
+        assert_eq!(r_early.status, 499);
+        assert_eq!(r_early.error_code.as_deref(), Some("client_disconnected"));
+        assert_eq!(r_early.bytes_out, BUFFERED_RESPONSE_CHUNK_BYTES as u64);
+
+        let r_tr = page
+            .items
+            .iter()
+            .find(|r| r.request_id == "req_pbb_trailers")
+            .unwrap();
+        assert_eq!(r_tr.status, 200);
+        assert_eq!(r_tr.error_code, None);
+        assert_eq!(r_tr.bytes_out, (3 * BUFFERED_RESPONSE_CHUNK_BYTES) as u64);
+
+        let r_empty = page
+            .items
+            .iter()
+            .find(|r| r.request_id == "req_pbb_empty")
+            .unwrap();
+        assert_eq!(r_empty.status, 200);
+        assert_eq!(r_empty.error_code, None);
+        assert_eq!(r_empty.bytes_out, 0);
+
+        store.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
