@@ -60,7 +60,12 @@ Flare-update log auto-hide using the mock server.
    cp .env.example .env
    ```
    At minimum, set `UPLINK_URL`, `UPLINK_API_KEY`, and `ORIGIN`.
-4. Build and start locally (or pull the prebuilt multi-arch `linux/arm64` + `linux/amd64` image published to `ghcr.io/<owner>/chaldea-aurora:latest` on GitHub releases):
+4. Pull the prebuilt multi-arch `linux/arm64` + `linux/amd64` image (`ghcr.io/kyonjova/chaldea-aurora:${CHALDEA_AURORA_TAG:-latest}`, setting `CHALDEA_AURORA_TAG` in `.env` or your shell to pin a release tag such as `1.5.0`) and start:
+   ```bash
+   docker compose pull
+   docker compose up -d
+   ```
+   Or build locally from the repository checkout:
    ```bash
    docker compose up -d --build
    ```
@@ -90,6 +95,7 @@ See [`.env.example`](.env.example) for a complete, ready-to-copy template.
 | `UPLINK_URL` | `http://127.0.0.1:7575` | Base URL of Chaldea Uplink |
 | `UPLINK_API_KEY` | *(required)* | Bearer API key (`chaldea key new aurora --scope admin`), server-side only |
 | `AURORA_PORT` | `3000` | Host port mapped to container port `3000` in `docker-compose.yml` |
+| `CHALDEA_AURORA_TAG` | `latest` | Image tag for `ghcr.io/kyonjova/chaldea-aurora:${CHALDEA_AURORA_TAG:-latest}` used by `docker compose pull` |
 | `NODE_EXTRA_CA_CERTS` | `/certs/ca.pem` (in Compose) | Path to Uplink's `ca.pem` for native LAN TLS |
 | `ORIGIN` | *(required in Compose)* | Exact browser-facing origin (`http://<lan-ip>:3000` for direct LAN HTTP or `https://aurora.example.com` behind TLS); never export empty `""` |
 | `PROTOCOL_HEADER` | *(empty)* | Set `x-forwarded-proto` **only** behind a trusted TLS-terminating reverse proxy (also gates `Secure` session cookie detection); leave empty for direct LAN HTTP |
@@ -105,7 +111,8 @@ See [`.env.example`](.env.example) for a complete, ready-to-copy template.
 | `UPLINK_INFERENCE_KEY` | *(empty)* | Dedicated inference-only Bearer key from `uplink.env` (must differ from `UPLINK_API_KEY`) |
 | `CHALDEA_GATEWAY_MODEL_PREFIX` | *(empty)* | Optional model ID prefix exposed by `:3001` (e.g. `spark/`); also accepts legacy `AURORA_GATEWAY_MODEL_PREFIX` |
 | `CHALDEA_GATEWAY_METRICS_TOKEN` | *(empty — disabled)* | Optional Bearer token enabling Prometheus scraping at internal `GET :3001/metrics` |
-| `CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS` | `30` | Request log retention window in days (`0` disables pruning); also accepts legacy `AURORA_GATEWAY_REQUEST_RETENTION_DAYS` |
+| `CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS` | `30` | Detailed `request_logs` retention window in days (`0` disables pruning); also accepts legacy `AURORA_GATEWAY_REQUEST_RETENTION_DAYS` |
+| `CHALDEA_GATEWAY_USAGE_RETENTION_DAYS` | `365` | Hourly usage rollup (`usage_hourly`) retention window in days (`0` = unlimited, max `3650`; unrouted `4xx`/`5xx` failures without a served model are bucketed under `_unknown` in `usage_hourly`) |
 | `CHALDEA_GATEWAY_MAX_BODY_BYTES` | `33554432` | Max HTTP request body size in bytes (`32 MiB`) on `:3001` |
 | `CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES` | *(empty — `max(256 MiB, max_body_bytes)`)* | Optional upper bound in bytes for in-flight buffered bodies (HTTP requests/responses and gRPC frames) on `:3001` (must be `>= max(1 MiB, CHALDEA_GATEWAY_MAX_BODY_BYTES)` when set; leave empty in Compose so raising `CHALDEA_GATEWAY_MAX_BODY_BYTES` works without conflict) |
 | `CHALDEA_GATEWAY_MAX_CONNECTIONS` | *(empty — `512`)* | Optional global concurrent connection limit on `:3001` |

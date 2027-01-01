@@ -95,7 +95,7 @@ test('canStageDirectly enforces disk fit, publisher safety, revision, and TP nod
 	);
 	assert.equal(
 		canStageDirectly({
-			fits_disk: null,
+			fits_disk: true,
 			publisher_warning: null,
 			recommended_revision: 'gb10-tp1',
 			suggested_tp: null,
@@ -104,7 +104,27 @@ test('canStageDirectly enforces disk fit, publisher safety, revision, and TP nod
 		true
 	);
 
-	// Rejects insufficient disk space, publisher warnings, missing revision, or missing/undersized nodes.
+	// Rejects unknown/insufficient disk fit, publisher warnings, missing revision, or missing/undersized nodes.
+	assert.equal(
+		canStageDirectly({
+			fits_disk: null,
+			publisher_warning: null,
+			recommended_revision: 'gb10-tp1',
+			suggested_tp: 1,
+			suggested_nodes: ['spark-0']
+		}),
+		false
+	);
+	assert.equal(
+		canStageDirectly({
+			fits_disk: undefined,
+			publisher_warning: null,
+			recommended_revision: 'gb10-tp1',
+			suggested_tp: 1,
+			suggested_nodes: ['spark-0']
+		}),
+		false
+	);
 	assert.equal(
 		canStageDirectly({
 			fits_disk: false,

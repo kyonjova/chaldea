@@ -334,11 +334,9 @@ export function diffParityTargetIdentity(
 		const vNorm = normalizeVersionForCompare(verified.targetVersion);
 		const cNorm = normalizeVersionForCompare(current.targetVersion);
 		if (vNorm !== cNorm) {
-			const verifiedTarget = verified.targetVersion || 'saved default (latest)';
+			const verifiedTarget = verified.targetVersion || 'latest';
 			const selectedTarget = current.targetVersion || 'latest';
-			return [
-				`target version changed (${verifiedTarget} verified, ${selectedTarget} selected — Check Parity verifies the saved default)`
-			];
+			return [`target version changed (${verifiedTarget} verified, ${selectedTarget} selected)`];
 		}
 		return [];
 	}

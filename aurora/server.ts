@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 export const GATEWAY_BRIDGE_SYMBOL = Symbol.for('chaldea.aurora.gatewayBridge');
 
-export type GatewayBridgeMode = 'running' | 'degraded' | 'standby' | 'external';
+export type GatewayBridgeMode = 'running' | 'degraded' | 'standby' | 'external' | 'shutting_down';
 
 export interface GatewayBridgeState {
 	mode: GatewayBridgeMode;
@@ -72,6 +72,8 @@ const MAX_GATEWAY_SHUTDOWN_GRACE_SECS = 300;
 const GATEWAY_SHUTDOWN_KILL_BUFFER_SECS = 6;
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 
+export const MIN_NODE_VERSION: readonly [number, number, number] = [24, 2, 0];
+
 const GATEWAY_ALLOWED_ENV_KEYS = new Set([
 	'AURORA_DATA_DIR',
 	'AURORA_INFERENCE_BIND',
@@ -81,9 +83,9 @@ const GATEWAY_ALLOWED_ENV_KEYS = new Set([
 	'AURORA_GATEWAY_MODEL_PREFIX',
 	'AURORA_GATEWAY_MAX_BODY_BYTES',
 	'AURORA_GATEWAY_REQUEST_RETENTION_DAYS',
+	'CHALDEA_GATEWAY_USAGE_RETENTION_DAYS',
 	'UPLINK_INFERENCE_URL',
 	'UPLINK_INFERENCE_KEY',
-	'UPLINK_API_KEY',
 	'NODE_EXTRA_CA_CERTS',
 	'SSL_CERT_FILE',
 	'SSL_CERT_DIR',
@@ -98,6 +100,47 @@ const GATEWAY_ALLOWED_ENV_KEYS = new Set([
 	'LC_ALL',
 	'XDG_RUNTIME_DIR'
 ]);
+
+export function validateGatewayCredentials(env: NodeJS.ProcessEnv): void {
+	const inferenceKey = env.UPLINK_INFERENCE_KEY?.trim() ?? '';
+	const apiKey = env.UPLINK_API_KEY?.trim() ?? '';
+	if (inferenceKey && apiKey && inferenceKey === apiKey) {
+		throw new Error(
+			'UPLINK_INFERENCE_KEY must not match UPLINK_API_KEY (inference and control credentials must stay separate)'
+		);
+	}
+}
+
+export function isSupportedNodeVersion(version: string): boolean {
+	const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+	if (!match) return false;
+	const major = Number.parseInt(match[1], 10);
+	const minor = Number.parseInt(match[2], 10);
+	const patch = Number.parseInt(match[3], 10);
+	const [minMajor, minMinor, minPatch] = MIN_NODE_VERSION;
+	if (major !== minMajor) return major > minMajor;
+	if (minor !== minMinor) return minor > minMinor;
+	return patch >= minPatch;
+}
+
+export function isDirectExecution(
+	opts: {
+		metaMain?: boolean;
+		argv1?: string;
+		metaUrl?: string;
+	} = {}
+): boolean {
+	const metaMain = 'metaMain' in opts ? opts.metaMain : import.meta.main;
+	const argv1 = 'argv1' in opts ? opts.argv1 : process.argv[1];
+	const metaUrl = 'metaUrl' in opts ? opts.metaUrl : import.meta.url;
+	if (typeof metaMain === 'boolean') return metaMain;
+	if (!argv1 || !metaUrl) return false;
+	try {
+		return fs.realpathSync(path.resolve(argv1)) === fs.realpathSync(fileURLToPath(metaUrl));
+	} catch {
+		return path.resolve(argv1) === fileURLToPath(metaUrl);
+	}
+}
 
 function isTruthyEnv(value: string | undefined): boolean {
 	const v = (value ?? '').trim().toLowerCase();
@@ -555,14 +598,24 @@ export async function startAuroraServer(
 	let childGeneration = 0;
 	let shuttingDown = false;
 	let shutdownPromise: Promise<void> | null = null;
+	let httpServer: http.Server | null = null;
+	let httpListening = false;
+	let httpDraining = false;
+	let bootSignal: 'SIGINT' | 'SIGTERM' | null = null;
+	let bootCleanupPromise: Promise<void> | null = null;
+	let shutdownImpl: ((reason?: 'SIGINT' | 'SIGTERM') => Promise<void>) | null = null;
+	let signalHandlersRegistered = false;
 
-	const resetBridgeState = (mode: 'standby' | 'degraded', lastError: string | null) => {
+	const resetBridgeState = (
+		mode: 'standby' | 'degraded' | 'shutting_down',
+		lastError: string | null
+	) => {
 		bridgeState.mode = mode;
 		bridgeState.adminUrl = null;
 		bridgeState.adminToken = null;
 		bridgeState.listenAddr = null;
 		bridgeState.lastError = lastError;
-		if (mode === 'standby') {
+		if (mode !== 'degraded') {
 			bridgeState.nextRetryAt = null;
 		}
 	};
@@ -591,6 +644,56 @@ export async function startAuroraServer(
 		}
 		return Promise.all(childrenToStop.map((c) => terminateChild(c, graceMs))).then(() => {});
 	};
+
+	const handleSignal = (reason: 'SIGINT' | 'SIGTERM') => {
+		if (shutdownImpl) {
+			if (shutdownPromise) {
+				logger.warn(
+					`[aurora] received ${reason} while shutdown is already in progress; waiting for drain`
+				);
+				return;
+			}
+			void shutdownImpl(reason);
+			return;
+		}
+		if (bootSignal) {
+			logger.warn(`[aurora] received ${reason} while startup abort is already in progress`);
+			return;
+		}
+		bootSignal = reason;
+		shuttingDown = true;
+		clearSupervisionTimers();
+		resetBridgeState('shutting_down', `Aurora startup interrupted by ${reason}`);
+		logger.warn(`[aurora] received ${reason} during startup; aborting boot`);
+		bootCleanupPromise = stopAllGatewayChildren(2_000);
+		if (httpServer && httpListening) {
+			httpDraining = true;
+			httpServer.closeIdleConnections();
+			httpServer.close();
+		}
+	};
+
+	const onSigTerm = () => {
+		handleSignal('SIGTERM');
+	};
+	const onSigInt = () => {
+		handleSignal('SIGINT');
+	};
+
+	const removeSignalHandlers = () => {
+		if (!signalHandlersRegistered) return;
+		signalHandlersRegistered = false;
+		process.off('SIGTERM', onSigTerm);
+		process.off('SIGINT', onSigInt);
+	};
+
+	// Register signal handlers before spawning chaldea-gateway so SIGTERM/SIGINT arriving
+	// during startup triggers clean child termination and server rollback.
+	if (options.registerSignalHandlers) {
+		signalHandlersRegistered = true;
+		process.on('SIGTERM', onSigTerm);
+		process.on('SIGINT', onSigInt);
+	}
 
 	const gatewayBin = resolveGatewayBin(env, options.gatewayBin);
 
@@ -684,126 +787,173 @@ export async function startAuroraServer(
 		respawnTimer.unref?.();
 	};
 
-	if (mockMode) {
-		bridgeState.mode = 'standby';
-	} else if (externalAdminUrl) {
-		if (!isLoopbackAdminUrl(externalAdminUrl)) {
-			throw new Error('CHALDEA_GATEWAY_ADMIN_URL must be a loopback http:// URL');
-		}
-		const externalAdminToken = env.CHALDEA_GATEWAY_ADMIN_TOKEN?.trim() || null;
-		bridgeState.mode = 'external';
-		bridgeState.adminUrl = externalAdminUrl.replace(/\/+$/, '');
-		bridgeState.adminToken = externalAdminToken;
-		bridgeState.lastError = externalAdminToken
-			? null
-			: 'CHALDEA_GATEWAY_ADMIN_TOKEN is not configured for CHALDEA_GATEWAY_ADMIN_URL';
-	} else if (!inferenceUrl) {
-		bridgeState.mode = 'standby';
-	} else {
-		const generation = ++childGeneration;
-		const { child, ready, adminToken } = await spawnGatewayOnce(
-			gatewayBin,
-			env,
-			readyTimeoutMs,
-			gatewayShutdownGraceSecs
-		);
-		activeChild = child;
-		bridgeState.mode = 'running';
-		bridgeState.adminUrl = ready.admin_url;
-		bridgeState.adminToken = adminToken;
-		bridgeState.listenAddr = ready.listen_addr;
-		bridgeState.lastError = null;
-		bridgeState.nextRetryAt = null;
-		attachPostBootWatcher(child, generation);
-		logger.log(`[aurora] chaldea-gateway ready on ${ready.listen_addr}`);
-	}
-
-	let handler: HttpRequestHandler;
-	try {
-		handler =
-			options.handler ??
-			(await loadDefaultHandler(options.handlerModulePath ?? './build/handler.js'));
-	} catch (err) {
+	const abortBoot = async (err: unknown): Promise<never> => {
 		shuttingDown = true;
 		clearSupervisionTimers();
-		resetBridgeState('degraded', err instanceof Error ? err.message : String(err));
-		await stopAllGatewayChildren(2_000);
-		throw err;
-	}
-
-	const httpServer = http.createServer();
-	const keepAliveSeconds = parseOptionalPositiveSeconds(
-		'KEEP_ALIVE_TIMEOUT',
-		env.KEEP_ALIVE_TIMEOUT,
-		logger
-	);
-	if (keepAliveSeconds !== undefined) {
-		httpServer.keepAliveTimeout = keepAliveSeconds * 1000;
-	}
-	const headersSeconds = parseOptionalPositiveSeconds(
-		'HEADERS_TIMEOUT',
-		env.HEADERS_TIMEOUT,
-		logger
-	);
-	if (headersSeconds !== undefined) {
-		httpServer.headersTimeout = headersSeconds * 1000;
-	} else {
-		httpServer.headersTimeout = Math.max(
-			httpServer.headersTimeout,
-			httpServer.keepAliveTimeout + 1000
-		);
-	}
-
-	let httpDraining = false;
-	httpServer.on('request', (req, res) => {
-		req.on('close', () => {
-			if (httpDraining) {
-				httpServer.closeIdleConnections();
-			}
-		});
-		handler(req, res, () => {
-			res.statusCode = 404;
-			res.end();
-		});
-	});
-
-	if (socketPath) {
-		try {
-			if (fs.lstatSync(socketPath).isSocket()) {
-				await rm(socketPath);
-			}
-		} catch {
-			// Socket path does not exist yet.
+		const abortErr = bootSignal ? new Error(`Aurora startup aborted by ${bootSignal}`) : err;
+		const message = abortErr instanceof Error ? abortErr.message : String(abortErr);
+		resetBridgeState(bootSignal ? 'shutting_down' : 'degraded', message);
+		if (bootCleanupPromise) {
+			await bootCleanupPromise;
 		}
-	}
+		await stopAllGatewayChildren(2_000);
+		if (httpServer && httpListening) {
+			await new Promise<void>((resolve) => {
+				httpServer!.closeIdleConnections();
+				httpServer!.closeAllConnections();
+				httpServer!.close(() => resolve());
+			});
+			httpListening = false;
+		}
+		removeSignalHandlers();
+		throw abortErr;
+	};
 
+	let boundServer: http.Server;
 	try {
+		if (mockMode) {
+			bridgeState.mode = 'standby';
+		} else if (externalAdminUrl) {
+			if (!isLoopbackAdminUrl(externalAdminUrl)) {
+				throw new Error('CHALDEA_GATEWAY_ADMIN_URL must be a loopback http:// URL');
+			}
+			const externalAdminToken = env.CHALDEA_GATEWAY_ADMIN_TOKEN?.trim() || null;
+			bridgeState.mode = 'external';
+			bridgeState.adminUrl = externalAdminUrl.replace(/\/+$/, '');
+			bridgeState.adminToken = externalAdminToken;
+			bridgeState.lastError = externalAdminToken
+				? null
+				: 'CHALDEA_GATEWAY_ADMIN_TOKEN is not configured for CHALDEA_GATEWAY_ADMIN_URL';
+		} else if (!inferenceUrl) {
+			bridgeState.mode = 'standby';
+		} else {
+			validateGatewayCredentials(env);
+			const generation = ++childGeneration;
+			let initialSpawnedChild: ChildProcess | null = null;
+			let spawned: { child: ChildProcess; ready: ReadyPayload; adminToken: string };
+			try {
+				spawned = await spawnGatewayOnce(
+					gatewayBin,
+					env,
+					readyTimeoutMs,
+					gatewayShutdownGraceSecs,
+					(child) => {
+						initialSpawnedChild = child;
+						inFlightChild = child;
+						if (shuttingDown) {
+							void terminateChild(child, 2_000);
+						}
+					}
+				);
+			} finally {
+				if (initialSpawnedChild && inFlightChild === initialSpawnedChild) {
+					inFlightChild = null;
+				}
+			}
+			const { child, ready, adminToken } = spawned;
+			activeChild = child;
+			if (bootSignal) {
+				throw new Error(`Aurora startup aborted by ${bootSignal}`);
+			}
+			bridgeState.mode = 'running';
+			bridgeState.adminUrl = ready.admin_url;
+			bridgeState.adminToken = adminToken;
+			bridgeState.listenAddr = ready.listen_addr;
+			bridgeState.lastError = null;
+			bridgeState.nextRetryAt = null;
+			attachPostBootWatcher(child, generation);
+			logger.log(`[aurora] chaldea-gateway ready on ${ready.listen_addr}`);
+		}
+
+		if (bootSignal) {
+			throw new Error(`Aurora startup aborted by ${bootSignal}`);
+		}
+
+		const handler =
+			options.handler ??
+			(await loadDefaultHandler(options.handlerModulePath ?? './build/handler.js'));
+
+		if (bootSignal) {
+			throw new Error(`Aurora startup aborted by ${bootSignal}`);
+		}
+
+		boundServer = http.createServer();
+		httpServer = boundServer;
+		const keepAliveSeconds = parseOptionalPositiveSeconds(
+			'KEEP_ALIVE_TIMEOUT',
+			env.KEEP_ALIVE_TIMEOUT,
+			logger
+		);
+		if (keepAliveSeconds !== undefined) {
+			boundServer.keepAliveTimeout = keepAliveSeconds * 1000;
+		}
+		const headersSeconds = parseOptionalPositiveSeconds(
+			'HEADERS_TIMEOUT',
+			env.HEADERS_TIMEOUT,
+			logger
+		);
+		if (headersSeconds !== undefined) {
+			boundServer.headersTimeout = headersSeconds * 1000;
+		} else {
+			boundServer.headersTimeout = Math.max(
+				boundServer.headersTimeout,
+				boundServer.keepAliveTimeout + 1000
+			);
+		}
+
+		boundServer.on('request', (req, res) => {
+			req.on('close', () => {
+				if (httpDraining) {
+					boundServer.closeIdleConnections();
+				}
+			});
+			handler(req, res, () => {
+				res.statusCode = 404;
+				res.end();
+			});
+		});
+
+		if (socketPath) {
+			try {
+				if (fs.lstatSync(socketPath).isSocket()) {
+					await rm(socketPath);
+				}
+			} catch {
+				// Socket path does not exist yet.
+			}
+		}
+
+		if (bootSignal) {
+			throw new Error(`Aurora startup aborted by ${bootSignal}`);
+		}
+
 		await new Promise<void>((resolve, reject) => {
 			const onError = (err: Error) => {
-				httpServer.off('listening', onListening);
+				boundServer.off('listening', onListening);
 				reject(err);
 			};
 			const onListening = () => {
-				httpServer.off('error', onError);
+				boundServer.off('error', onError);
 				resolve();
 			};
-			httpServer.once('error', onError);
-			httpServer.once('listening', onListening);
+			boundServer.once('error', onError);
+			boundServer.once('listening', onListening);
 			if (socketPath) {
-				httpServer.listen({ path: socketPath });
+				boundServer.listen({ path: socketPath });
 			} else {
-				httpServer.listen({ host, port: requestedPort });
+				boundServer.listen({ host, port: requestedPort });
 			}
 		});
+		httpListening = true;
+
+		if (bootSignal) {
+			throw new Error(`Aurora startup aborted by ${bootSignal}`);
+		}
 	} catch (err) {
-		shuttingDown = true;
-		clearSupervisionTimers();
-		resetBridgeState('degraded', err instanceof Error ? err.message : String(err));
-		await stopAllGatewayChildren(2_000);
-		throw err;
+		return await abortBoot(err);
 	}
 
-	const addr = httpServer.address();
+	const addr = boundServer.address();
 	const boundPort = addr && typeof addr === 'object' ? (addr as AddressInfo).port : requestedPort;
 
 	if (socketPath) {
@@ -812,33 +962,23 @@ export async function startAuroraServer(
 		logger.log(`Listening on http://${host}:${boundPort}`);
 	}
 
-	const onSigTerm = () => {
-		void shutdown('SIGTERM');
-	};
-	const onSigInt = () => {
-		void shutdown('SIGINT');
-	};
-
 	const shutdown = (reason: 'SIGINT' | 'SIGTERM' = 'SIGTERM'): Promise<void> => {
 		if (shutdownPromise) return shutdownPromise;
 		shuttingDown = true;
 		httpDraining = true;
 		clearSupervisionTimers();
-		resetBridgeState('standby', null);
-		if (options.registerSignalHandlers) {
-			process.off('SIGTERM', onSigTerm);
-			process.off('SIGINT', onSigInt);
-		}
+		resetBridgeState('shutting_down', 'Aurora is shutting down');
 
 		const shutdownHttp = new Promise<void>((resolve) => {
-			httpServer.closeIdleConnections();
+			boundServer.closeIdleConnections();
 			const forceTimer = setTimeout(() => {
-				httpServer.closeAllConnections();
+				boundServer.closeAllConnections();
 			}, shutdownTimeoutMs);
 			forceTimer.unref?.();
 
-			httpServer.close(() => {
+			boundServer.close(() => {
 				clearTimeout(forceTimer);
+				httpListening = false;
 				(process as NodeJS.EventEmitter).emit('sveltekit:shutdown', reason);
 				resolve();
 			});
@@ -848,17 +988,16 @@ export async function startAuroraServer(
 
 		// Drain HTTP and stop chaldea-gateway in parallel so open SSE connections
 		// never stall chaldea-gateway's graceful SQLite WAL truncation.
-		shutdownPromise = Promise.all([shutdownHttp, shutdownGateway]).then(() => {});
+		// Keep signal handlers attached and idempotent until drain completes.
+		shutdownPromise = Promise.all([shutdownHttp, shutdownGateway]).then(() => {
+			removeSignalHandlers();
+		});
 		return shutdownPromise;
 	};
-
-	if (options.registerSignalHandlers) {
-		process.on('SIGTERM', onSigTerm);
-		process.on('SIGINT', onSigInt);
-	}
+	shutdownImpl = shutdown;
 
 	return {
-		server: httpServer,
+		server: boundServer,
 		host,
 		port: boundPort,
 		socketPath,
@@ -867,7 +1006,13 @@ export async function startAuroraServer(
 	};
 }
 
-if (import.meta.main) {
+if (isDirectExecution()) {
+	if (!isSupportedNodeVersion(process.versions.node)) {
+		console.error(
+			`[aurora] Node.js >= ${MIN_NODE_VERSION.join('.')} is required (found v${process.versions.node}). Upgrade Node.js to start Aurora.`
+		);
+		process.exit(1);
+	}
 	void startAuroraServer({ registerSignalHandlers: true }).catch((err) => {
 		const message = err instanceof Error ? err.message : String(err);
 		console.error(`[aurora] startup failed: ${message}`);

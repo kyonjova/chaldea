@@ -4,7 +4,7 @@ import { isMockMode } from './auth.ts';
 
 export const GATEWAY_BRIDGE_SYMBOL = Symbol.for('chaldea.aurora.gatewayBridge');
 
-export type GatewayBridgeMode = 'running' | 'degraded' | 'standby' | 'external';
+export type GatewayBridgeMode = 'running' | 'degraded' | 'standby' | 'external' | 'shutting_down';
 
 export interface GatewayBridgeState {
 	mode: GatewayBridgeMode;
@@ -184,8 +184,20 @@ export function configuredRetentionDays(): number {
 	return 30;
 }
 
+export function configuredUsageRetentionDays(): number {
+	const raw = lookupEnvTrimmed(
+		'CHALDEA_GATEWAY_USAGE_RETENTION_DAYS',
+		'AURORA_GATEWAY_USAGE_RETENTION_DAYS'
+	);
+	if (/^\d+$/.test(raw)) {
+		const parsed = Number.parseInt(raw, 10);
+		if (parsed >= 0 && parsed <= 3650) return parsed;
+	}
+	return 365;
+}
+
 function buildOfflineStatus(
-	state: 'standby' | 'degraded',
+	state: 'standby' | 'degraded' | 'shutting_down',
 	lastError: string | null = null,
 	restartCount = 0,
 	nextRetryAt: number | null = null
@@ -201,6 +213,7 @@ function buildOfflineStatus(
 		store_errors_total: 0,
 		parse_fallbacks_total: 0,
 		retention_days: configuredRetentionDays(),
+		usage_retention_days: configuredUsageRetentionDays(),
 		uptime_secs: 0,
 		...(lastError !== null ? { last_error: lastError } : {}),
 		...(restartCount > 0 ? { restart_count: restartCount } : {}),
@@ -291,6 +304,16 @@ export async function proxyGatewayAdmin(
 	}
 
 	const bridge = readBridgeStatePerRequest();
+	if (bridge.mode === 'shutting_down') {
+		if (options.isStatus) {
+			return jsonResponse(
+				buildOfflineStatus('shutting_down', bridge.lastError ?? 'Aurora is shutting down'),
+				200
+			);
+		}
+		return jsonResponse({ error: 'Aurora is shutting down' }, 503);
+	}
+
 	if (bridge.mode === 'standby') {
 		if (options.isStatus) {
 			return jsonResponse(buildOfflineStatus('standby'), 200);

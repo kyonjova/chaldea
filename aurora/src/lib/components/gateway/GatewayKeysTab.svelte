@@ -551,7 +551,11 @@
 {#if revealedSecret}
 	<ModalShell
 		open={true}
-		onclose={closeSecretModal}
+		backdropClosable={false}
+		escapeClosable={false}
+		onclose={() => {
+			if (copiedSecret) closeSecretModal();
+		}}
 		ariaLabel="Virtual key secret"
 		panelClass="p-5 sm:max-w-lg"
 	>
@@ -566,8 +570,12 @@
 			</div>
 			<button
 				type="button"
-				class="rounded-lg p-1 transition"
+				class="rounded-lg p-1 transition disabled:cursor-not-allowed disabled:opacity-35"
 				style="color: var(--c-muted)"
+				disabled={!copiedSecret}
+				title={copiedSecret
+					? 'Close'
+					: 'Copy this secret or click "I have saved this key" below before closing'}
 				onclick={closeSecretModal}
 				aria-label="Close"
 			>

@@ -6,6 +6,18 @@ import type { Cookies, RequestEvent } from '@sveltejs/kit';
 
 export const SESSION_COOKIE = 'chaldea_aurora_session';
 export const MISSING_ADDRESS_HEADER_IP = 'missing_address_header';
+export const AUTH_CORRUPT_MESSAGE =
+	'Credentials file is unreadable or corrupt; inspect or remove auth.json on the Aurora host';
+
+export class AuthCorruptError extends Error {
+	readonly causeDetail?: string;
+
+	constructor(detail?: string) {
+		super(AUTH_CORRUPT_MESSAGE);
+		this.name = 'AuthCorruptError';
+		this.causeDetail = detail;
+	}
+}
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const SCRYPT_OPTIONS: crypto.ScryptOptions = { N: 16384, r: 8, p: 1 };
 
@@ -35,22 +47,36 @@ export interface SessionPayload {
 	exp: number;
 }
 
-export interface RateLimitDecision {
-	allowed: boolean;
-	retryAfterSeconds?: number;
-	reason?: string;
+export interface AuthRateLimitAttempt {
+	readonly id: number;
+	readonly ip: string;
+	readonly timestamp: number;
+	readonly scope: 'ip' | 'unknown';
+}
+
+export type RateLimitDecision =
+	| { allowed: true; attempt: AuthRateLimitAttempt }
+	| { allowed: false; retryAfterSeconds?: number; reason?: string; attempt?: undefined };
+
+interface AttemptEntry {
+	readonly id: number;
+	readonly timestamp: number;
+	readonly ip: string;
 }
 
 interface IpBucket {
-	attempts: number[];
+	attempts: AttemptEntry[];
 	consecutiveFailures: number;
 	lockedUntil: number;
+	lastFailureAt: number;
+	lastFailureSeq: number;
 	lastSeen: number;
 }
 
 const ipBuckets = new Map<string, IpBucket>();
-let globalAttempts: number[] = [];
-let unknownAttempts: number[] = [];
+let globalAttempts: AttemptEntry[] = [];
+let unknownAttempts: AttemptEntry[] = [];
+let rateLimitSeq = 0;
 
 export function isAuthDisabled(): boolean {
 	const v = (process.env.AURORA_DISABLE_AUTH ?? '').trim().toLowerCase();
@@ -122,28 +148,98 @@ function envBootstrapHash(email: string, password: string, secret: string): stri
 		.digest('hex');
 }
 
+function clearAuthCache(): void {
+	cachedSource = 'none';
+	cachedFileStamp = '';
+	cachedEnvHash = '';
+	cachedAuth = null;
+}
+
+function isValidStoredAuth(value: unknown): value is StoredAuth {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+	const rec = value as Record<string, unknown>;
+	if (rec.version !== 1) return false;
+	if (typeof rec.email !== 'string' || rec.email.trim().length === 0) return false;
+	if (typeof rec.passwordHash !== 'string') return false;
+	const hashParts = rec.passwordHash.split('$');
+	if (
+		hashParts.length !== 3 ||
+		hashParts[0] !== 'scrypt' ||
+		hashParts[1].length === 0 ||
+		hashParts[2].length < 32 ||
+		!/^[0-9a-f]+$/i.test(hashParts[2])
+	) {
+		return false;
+	}
+	if (typeof rec.sessionSecret !== 'string' || rec.sessionSecret.length < 32) return false;
+	return true;
+}
+
 async function readAuthFile(): Promise<StoredAuth | null> {
 	const file = authFilePath();
+	let stat: fs.Stats | null = null;
 	try {
-		const stat = await fsp.stat(file);
+		stat = await fsp.stat(file);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException | null)?.code;
+		if (code !== 'ENOENT') {
+			clearAuthCache();
+			const detail = err instanceof Error ? err.message : String(err);
+			console.error(`[aurora-auth] Unable to stat credentials file ${file}: ${detail}`);
+			throw new AuthCorruptError(detail);
+		}
+	}
+
+	if (stat !== null) {
+		if (!stat.isFile()) {
+			clearAuthCache();
+			console.error(`[aurora-auth] Credentials path ${file} is not a regular file`);
+			throw new AuthCorruptError('credentials path is not a regular file');
+		}
 		const stamp = `${stat.mtimeMs}:${stat.ino}:${stat.size}`;
 		if (cachedSource === 'file' && cachedFileStamp === stamp && cachedAuth) {
 			return cachedAuth;
 		}
-		const raw = await fsp.readFile(file, 'utf8');
-		const parsed = JSON.parse(raw) as StoredAuth;
-		if (parsed?.email && parsed?.passwordHash && parsed?.sessionSecret) {
+		let raw: string;
+		try {
+			raw = await fsp.readFile(file, 'utf8');
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException | null)?.code;
+			if (code === 'ENOENT') {
+				stat = null;
+			} else {
+				clearAuthCache();
+				const detail = err instanceof Error ? err.message : String(err);
+				console.error(`[aurora-auth] Unable to read credentials file ${file}: ${detail}`);
+				throw new AuthCorruptError(detail);
+			}
+		}
+		if (stat !== null) {
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(raw!);
+			} catch (err) {
+				clearAuthCache();
+				const detail = err instanceof Error ? err.message : String(err);
+				console.error(`[aurora-auth] Credentials file ${file} contains invalid JSON: ${detail}`);
+				throw new AuthCorruptError(detail);
+			}
+			if (!isValidStoredAuth(parsed)) {
+				clearAuthCache();
+				console.error(
+					`[aurora-auth] Credentials file ${file} is missing required fields or has an invalid schema`
+				);
+				throw new AuthCorruptError('invalid credentials schema');
+			}
 			cachedSource = 'file';
 			cachedFileStamp = stamp;
 			cachedEnvHash = '';
 			cachedAuth = parsed;
 			return parsed;
 		}
-	} catch {
-		// File absent or unreadable; fall through to optional env bootstrap or null
 	}
 
-	// Optional env bootstrap for non-interactive Docker deployments
+	// Optional env bootstrap for non-interactive Docker deployments when auth.json is absent
 	const envEmail = process.env.AURORA_ADMIN_EMAIL?.trim().toLowerCase() ?? '';
 	const envPassword = process.env.AURORA_ADMIN_PASSWORD ?? '';
 	const envSecret = process.env.AURORA_SESSION_SECRET?.trim() ?? '';
@@ -167,10 +263,7 @@ async function readAuthFile(): Promise<StoredAuth | null> {
 		return bootstrapped;
 	}
 
-	cachedSource = 'none';
-	cachedFileStamp = '';
-	cachedEnvHash = '';
-	cachedAuth = null;
+	clearAuthCache();
 	return null;
 }
 
@@ -271,9 +364,9 @@ export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecis
 	}
 
 	// 1. Global attempt ceiling across all sources
-	globalAttempts = globalAttempts.filter((t) => now - t < GLOBAL_WINDOW_MS);
+	globalAttempts = globalAttempts.filter((e) => now - e.timestamp < GLOBAL_WINDOW_MS);
 	if (globalAttempts.length >= GLOBAL_MAX_ATTEMPTS) {
-		const oldest = globalAttempts[0] ?? now;
+		const oldest = globalAttempts[0]?.timestamp ?? now;
 		const retryAfterSeconds = Math.max(1, Math.ceil((oldest + GLOBAL_WINDOW_MS - now) / 1000));
 		return {
 			allowed: false,
@@ -283,12 +376,12 @@ export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecis
 	}
 
 	// 2. Unidentifiable clients ('unknown') get a dedicated bounded sliding-window cap
-	// (no exponential lockout escalation per P-1, while preventing missing-header clients from
-	// burning the 30/min global ceiling and 429'ing identified operators per Q-7).
+	// without exponential lockout escalation while preventing missing-header clients from
+	// exhausting the global ceiling for identified operators.
 	if (!cleanIp || cleanIp === 'unknown') {
-		unknownAttempts = unknownAttempts.filter((t) => now - t < UNKNOWN_WINDOW_MS);
+		unknownAttempts = unknownAttempts.filter((e) => now - e.timestamp < UNKNOWN_WINDOW_MS);
 		if (unknownAttempts.length >= UNKNOWN_MAX_ATTEMPTS) {
-			const oldest = unknownAttempts[0] ?? now;
+			const oldest = unknownAttempts[0]?.timestamp ?? now;
 			const retryAfterSeconds = Math.max(
 				1,
 				Math.ceil((oldest + UNKNOWN_WINDOW_MS - now) / 1000)
@@ -299,15 +392,27 @@ export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecis
 				reason: 'unknown_ip_rate_limit'
 			};
 		}
-		unknownAttempts.push(now);
-		globalAttempts.push(now);
-		return { allowed: true };
+		const id = ++rateLimitSeq;
+		const entry: AttemptEntry = { id, timestamp: now, ip: 'unknown' };
+		unknownAttempts.push(entry);
+		globalAttempts.push(entry);
+		return {
+			allowed: true,
+			attempt: { id, ip: 'unknown', timestamp: now, scope: 'unknown' }
+		};
 	}
 
 	// 3. Per-IP lockout & sliding window
 	let bucket = ipBuckets.get(cleanIp);
 	if (!bucket) {
-		bucket = { attempts: [], consecutiveFailures: 0, lockedUntil: 0, lastSeen: now };
+		bucket = {
+			attempts: [],
+			consecutiveFailures: 0,
+			lockedUntil: 0,
+			lastFailureAt: 0,
+			lastFailureSeq: 0,
+			lastSeen: now
+		};
 		ipBuckets.set(cleanIp, bucket);
 	}
 	bucket.lastSeen = now;
@@ -318,9 +423,9 @@ export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecis
 			reason: 'ip_locked_out'
 		};
 	}
-	bucket.attempts = bucket.attempts.filter((t) => now - t < IP_WINDOW_MS);
+	bucket.attempts = bucket.attempts.filter((e) => now - e.timestamp < IP_WINDOW_MS);
 	if (bucket.attempts.length >= IP_MAX_ATTEMPTS) {
-		const oldest = bucket.attempts[0] ?? now;
+		const oldest = bucket.attempts[0]?.timestamp ?? now;
 		return {
 			allowed: false,
 			retryAfterSeconds: Math.max(1, Math.ceil((oldest + IP_WINDOW_MS - now) / 1000)),
@@ -328,9 +433,14 @@ export function checkAuthRateLimit(ip: string, now = Date.now()): RateLimitDecis
 		};
 	}
 
-	bucket.attempts.push(now);
-	globalAttempts.push(now);
-	return { allowed: true };
+	const id = ++rateLimitSeq;
+	const entry: AttemptEntry = { id, timestamp: now, ip: cleanIp };
+	bucket.attempts.push(entry);
+	globalAttempts.push(entry);
+	return {
+		allowed: true,
+		attempt: { id, ip: cleanIp, timestamp: now, scope: 'ip' }
+	};
 }
 
 export function recordAuthFailure(ip: string, now = Date.now()): void {
@@ -340,9 +450,14 @@ export function recordAuthFailure(ip: string, now = Date.now()): void {
 		attempts: [],
 		consecutiveFailures: 0,
 		lockedUntil: 0,
+		lastFailureAt: 0,
+		lastFailureSeq: 0,
 		lastSeen: now
 	};
+	const failSeq = ++rateLimitSeq;
 	bucket.consecutiveFailures += 1;
+	bucket.lastFailureAt = Math.max(bucket.lastFailureAt, now);
+	bucket.lastFailureSeq = failSeq;
 	bucket.lastSeen = now;
 	if (bucket.consecutiveFailures >= LOCKOUT_THRESHOLD) {
 		const exp = Math.min(bucket.consecutiveFailures - LOCKOUT_THRESHOLD, MAX_LOCKOUT_EXP);
@@ -351,27 +466,31 @@ export function recordAuthFailure(ip: string, now = Date.now()): void {
 	ipBuckets.set(cleanIp, bucket);
 }
 
-export function recordAuthSuccess(ip: string): void {
+function removeAttemptById(entries: AttemptEntry[], id: number): boolean {
+	const idx = entries.findIndex((entry) => entry.id === id);
+	if (idx === -1) return false;
+	entries.splice(idx, 1);
+	return true;
+}
+
+export function recordAuthSuccess(ip: string, attempt: AuthRateLimitAttempt): void {
 	const cleanIp = ip.trim();
 	if (cleanIp === MISSING_ADDRESS_HEADER_IP) return;
-	// Refund the just-accepted attempt from the global budget (P-4) so legitimate logins
-	// never exhaust the 30/min flood ceiling while pre-scrypt flood protection remains intact.
-	if (globalAttempts.length > 0) {
-		globalAttempts.pop();
-	}
-	if (!cleanIp || cleanIp === 'unknown') {
-		if (unknownAttempts.length > 0) {
-			unknownAttempts.pop();
-		}
+
+	// Refund the exact accepted attempt so concurrent failures from other clients or
+	// overlapping requests on the same IP are never dropped from rate-limit windows.
+	removeAttemptById(globalAttempts, attempt.id);
+	if (attempt.scope === 'unknown') {
+		removeAttemptById(unknownAttempts, attempt.id);
 		return;
 	}
-	const bucket = ipBuckets.get(cleanIp);
+	const bucket = ipBuckets.get(attempt.ip);
 	if (bucket) {
-		if (bucket.attempts.length > 0) {
-			bucket.attempts.pop();
+		removeAttemptById(bucket.attempts, attempt.id);
+		if (bucket.lastFailureSeq < attempt.id && bucket.lastFailureAt <= attempt.timestamp) {
+			bucket.consecutiveFailures = 0;
+			bucket.lockedUntil = 0;
 		}
-		bucket.consecutiveFailures = 0;
-		bucket.lockedUntil = 0;
 	}
 }
 
@@ -379,11 +498,9 @@ export function resetAuthStateForTests(): void {
 	ipBuckets.clear();
 	globalAttempts = [];
 	unknownAttempts = [];
+	rateLimitSeq = 0;
 	missingHeaderAuditTimes = [];
-	cachedSource = 'none';
-	cachedFileStamp = '';
-	cachedEnvHash = '';
-	cachedAuth = null;
+	clearAuthCache();
 }
 
 export async function recordAuthAuditEvent(
@@ -540,7 +657,16 @@ export function isRequestHttps(event: RequestEvent): boolean {
 	const protoHeader = process.env.PROTOCOL_HEADER?.trim().toLowerCase();
 	if (protoHeader) {
 		const proto = event.request.headers.get(protoHeader)?.split(',')[0]?.trim().toLowerCase();
-		return proto === 'https';
+		if (proto) {
+			return proto === 'https';
+		}
+		// When PROTOCOL_HEADER is configured but absent on the request, fall back to
+		// ORIGIN so Secure cookies and HSTS stay aligned with CSRF origin validation.
+		const configuredOrigin = process.env.ORIGIN?.trim().toLowerCase();
+		if (configuredOrigin) {
+			return configuredOrigin.startsWith('https://');
+		}
+		return false;
 	}
 	const configuredOrigin = process.env.ORIGIN?.trim().toLowerCase();
 	if (configuredOrigin) {
@@ -585,7 +711,7 @@ export async function readSessionUser(cookies: Cookies): Promise<{ email: string
 }
 
 export type AuthPostPreludeResult =
-	| { ok: true; ip: string; email: string; password: string }
+	| { ok: true; ip: string; email: string; password: string; attempt: AuthRateLimitAttempt }
 	| { ok: false; response: Response };
 
 /**
@@ -664,6 +790,7 @@ export async function enforceAuthPostPrelude(
 		ok: true,
 		ip,
 		email: typeof body.email === 'string' ? body.email : '',
-		password: typeof body.password === 'string' ? body.password : ''
+		password: typeof body.password === 'string' ? body.password : '',
+		attempt: limit.attempt
 	};
 }

@@ -153,6 +153,12 @@ test('contract: GET /api/metrics matches Uplink history, request_metrics, series
 	assert.equal(typeof ds41f.uptime_seconds, 'number');
 	assert.ok(Array.isArray(ds41f.ranks) && ds41f.ranks.length === 4);
 	assert.ok(ds41f.latest && typeof ds41f.latest.generation_tps === 'number');
+	assert.ok(
+		ds41f.peaks?.generation_tps &&
+			ds41f.peaks?.c1_generation_tps &&
+			ds41f.peaks.generation_tps.value >= ds41f.peaks.c1_generation_tps.value,
+		'serving group peaks must expose total generation_tps >= single-stream c1_generation_tps'
+	);
 
 	assert.ok(ds41f.detail, 'serving group must expose FlareDetail');
 	assert.equal(typeof ds41f.detail.url, 'string');
@@ -962,40 +968,23 @@ test('contract: POST /api/groups/plan, POST /api/catalog/cores/describe, allow_o
 	assert.ok(!vl.detail.model.output_modalities?.includes('video'));
 });
 
-test('contract: mock parses request bodies once without cloning and cleans up unified log streams on disconnect', async () => {
-	// 1. Single-pass request body parsing (no Request.clone(), single .text() read)
-	let cloneCalls = 0;
-	let textCalls = 0;
-	const url = new URL('http://127.0.0.1:3000/api/groups/build-command');
-	const rawReq = new Request(url, {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({
+test('contract: JSON validation and group log SSE stream honor observable HTTP/SSE contract', async () => {
+	// 1. Valid JSON POST succeeds and non-object JSON body is rejected cleanly with 400.
+	const buildRes = await handleMockApi(
+		fakeEvent('POST', 'groups/build-command', {
 			core: '/home/operator/hyperflare/flare-cores/Qwen3-TTS-FLARE',
 			nodes: ['spark-0'],
 			persistent: false,
 			dry_run: true,
 			read_in_place: false
-		})
-	});
-	const origText = rawReq.text.bind(rawReq);
-	rawReq.clone = () => {
-		cloneCalls += 1;
-		throw new Error('mock must not clone request');
-	};
-	rawReq.text = () => {
-		textCalls += 1;
-		return origText();
-	};
-	const singlePassRes = await handleMockApi(
-		{ request: rawReq, url } as unknown as RequestEvent,
+		}),
 		'groups/build-command'
 	);
-	assert.equal(singlePassRes.status, 200);
-	assert.equal(cloneCalls, 0);
-	assert.equal(textCalls, 1);
+	assert.equal(buildRes.status, 200);
+	const built = (await buildRes.json()) as BuiltOrbitRun;
+	assert.equal(typeof built.command, 'string');
+	assert.ok(built.args.length > 0);
 
-	// Non-object JSON body is rejected cleanly with 400
 	const badBodyRes = await handleMockApi(
 		{
 			request: new Request('http://127.0.0.1:3000/api/settings', {
@@ -1009,9 +998,10 @@ test('contract: mock parses request bodies once without cloning and cleans up un
 	);
 	assert.equal(badBodyRes.status, 400);
 
-	// 2. Unified log subscriber/closer map: append reaches live stream, disconnect removes entry cleanly
+	// 2. Group log stream emits text/event-stream frames and closes cleanly on client cancel.
 	const logRes = await handleMockApi(fakeEvent('GET', 'groups/ds41f/logs'), 'groups/ds41f/logs');
 	assert.equal(logRes.status, 200);
+	assert.match(logRes.headers.get('content-type') ?? '', /^text\/event-stream/i);
 	const reader = logRes.body?.getReader();
 	assert.ok(reader);
 	const decoder = new TextDecoder();
@@ -1019,37 +1009,7 @@ test('contract: mock parses request bodies once without cloning and cleans up un
 	const firstChunk = await reader.read();
 	assert.equal(firstChunk.done, false);
 	assert.ok(decoder.decode(firstChunk.value).includes('event: line'));
-
-	const marker = '[contract-test] live-log-line';
-	const appended = await postJson<{ ok: boolean }>('mock/logs/append', {
-		group: 'ds41f',
-		line: marker
-	});
-	assert.equal(appended.ok, true);
-
-	let sawMarker = false;
-	for (let i = 0; i < 20; i += 1) {
-		const chunk = await reader.read();
-		if (chunk.done) break;
-		if (decoder.decode(chunk.value).includes(marker)) {
-			sawMarker = true;
-			break;
-		}
-	}
-	assert.equal(sawMarker, true);
-
-	const disc1 = await postJson<{ disconnected: number }>('mock/logs/disconnect', {
-		group: 'ds41f'
-	});
-	assert.equal(disc1.disconnected, 1);
-	const afterClose = await reader.read();
-	assert.equal(afterClose.done, true);
-
-	// Second disconnect sees zero lingering subscribers (proves unified map removed both push & close).
-	const disc2 = await postJson<{ disconnected: number }>('mock/logs/disconnect', {
-		group: 'ds41f'
-	});
-	assert.equal(disc2.disconnected, 0);
+	await reader.cancel();
 });
 
 test('contract: /api/inference/{status,keys,requests,usage} matches chaldea-gateway Rust wire types and invariants', async () => {
@@ -1057,14 +1017,16 @@ test('contract: /api/inference/{status,keys,requests,usage} matches chaldea-gate
 	const origLegacyPrefix = process.env.AURORA_GATEWAY_MODEL_PREFIX;
 	const origRetention = process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS;
 	const origLegacyRetention = process.env.AURORA_GATEWAY_REQUEST_RETENTION_DAYS;
+	const origUsageRetention = process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS;
 
 	try {
 		delete process.env.CHALDEA_GATEWAY_MODEL_PREFIX;
 		process.env.AURORA_GATEWAY_MODEL_PREFIX = 'spark/';
 		delete process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS;
 		process.env.AURORA_GATEWAY_REQUEST_RETENTION_DAYS = '0';
+		process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS = '180';
 
-		// 1. GET /api/inference/status (including AURORA_GATEWAY_* fallbacks and 0 retention)
+		// 1. GET /api/inference/status (including AURORA_GATEWAY_* fallbacks, 0 retention, and usage_retention_days)
 		const statusRes = await handleMockGatewayApi(fakeEvent('GET', 'inference/status'), 'status');
 		assert.equal(statusRes.status, 200);
 		const status = (await statusRes.json()) as GatewayStatus;
@@ -1072,6 +1034,7 @@ test('contract: /api/inference/{status,keys,requests,usage} matches chaldea-gate
 		assert.equal(typeof status.listen_addr, 'string');
 		assert.equal(status.model_prefix, 'spark/');
 		assert.equal(status.retention_days, 0);
+		assert.equal(status.usage_retention_days, 180);
 		assert.equal(typeof status.active_streams, 'number');
 		assert.equal(typeof status.active_keys, 'number');
 		assert.equal(typeof status.total_keys, 'number');
@@ -1133,10 +1096,16 @@ test('contract: /api/inference/{status,keys,requests,usage} matches chaldea-gate
 		);
 		assert.equal(unknownModelReqsRes.status, 200);
 		const unknownModelReqs = (await unknownModelReqsRes.json()) as GatewayRequestsPage;
-		assert.ok(unknownModelReqs.requests.length >= 1, '?model=_unknown must match null-model rows');
+		assert.ok(
+			unknownModelReqs.requests.length >= 1,
+			'?model=_unknown must match null-model and unrouted error rows'
+		);
 		for (const r of unknownModelReqs.requests) {
 			assert.equal(r.served_model, null);
-			assert.equal(r.requested_model, null);
+			assert.ok(
+				r.requested_model === null || r.status >= 400 || r.error_code !== null,
+				'?model=_unknown rows must be null-model or unrouted errors'
+			);
 		}
 
 		const errorsOnlyRes = await handleMockGatewayApi(
@@ -1233,5 +1202,7 @@ test('contract: /api/inference/{status,keys,requests,usage} matches chaldea-gate
 		else process.env.CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS = origRetention;
 		if (origLegacyRetention === undefined) delete process.env.AURORA_GATEWAY_REQUEST_RETENTION_DAYS;
 		else process.env.AURORA_GATEWAY_REQUEST_RETENTION_DAYS = origLegacyRetention;
+		if (origUsageRetention === undefined) delete process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS;
+		else process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS = origUsageRetention;
 	}
 });

@@ -8,13 +8,16 @@ import { fileURLToPath } from 'node:url';
 import {
 	buildGatewayChildEnv,
 	GATEWAY_BRIDGE_SYMBOL,
+	isDirectExecution,
 	isLoopbackAdminUrl,
+	isSupportedNodeVersion,
 	parsePort,
 	parsePositiveSeconds,
 	resolveGatewayDataDir,
 	resolveGatewayShutdownGraceSecs,
 	resolveGatewayShutdownTimeoutMs,
 	startAuroraServer,
+	validateGatewayCredentials,
 	type GatewayBridge,
 	type HttpRequestHandler
 } from './server.ts';
@@ -736,6 +739,7 @@ process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
 			UPLINK_API_KEY: 'api-key-sep-check',
 			CHALDEA_GATEWAY_BIN: bin,
 			CHALDEA_GATEWAY_MODEL_PREFIX: 'spark/',
+			CHALDEA_GATEWAY_USAGE_RETENTION_DAYS: '180',
 			CHALDEA_GATEWAY_CA_CERT: '/certs/ca.pem',
 			NODE_EXTRA_CA_CERTS: '/certs/node-ca.pem',
 			RUST_LOG: 'info',
@@ -756,14 +760,16 @@ process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
 		assert.equal(childEnv.CHALDEA_GATEWAY_DATA_DIR, path.resolve(process.cwd(), '.data'));
 		assert.equal(childEnv.UPLINK_INFERENCE_URL, 'http://192.0.2.10:7979');
 		assert.equal(childEnv.UPLINK_INFERENCE_KEY, 'inf-key-only');
-		assert.equal(childEnv.UPLINK_API_KEY, 'api-key-sep-check');
+		assert.equal(childEnv.UPLINK_API_KEY, undefined);
 		assert.equal(childEnv.CHALDEA_GATEWAY_MODEL_PREFIX, 'spark/');
+		assert.equal(childEnv.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS, '180');
 		assert.equal(childEnv.CHALDEA_GATEWAY_CA_CERT, '/certs/ca.pem');
 		assert.equal(childEnv.NODE_EXTRA_CA_CERTS, '/certs/node-ca.pem');
 		assert.equal(childEnv.RUST_LOG, 'info');
 		assert.ok((childEnv.CHALDEA_GATEWAY_ADMIN_TOKEN ?? '').length >= 40);
 
 		for (const forbidden of [
+			'UPLINK_API_KEY',
 			'AURORA_NUT_USER',
 			'AURORA_NUT_PASSWORD',
 			'AURORA_SESSION_SECRET',
@@ -1165,16 +1171,17 @@ process.stdin.on('end', () => adminServer.close(() => process.exit(0)));
 		assert.ok(instance.bridge.getState().adminToken);
 
 		const shutdownPromise = instance.shutdown('SIGTERM');
-		// Synchronously cleared before awaiting completion:
+		// Synchronously transitioned to shutting_down with credentials cleared before awaiting completion:
 		const duringShutdown = instance.bridge.getState();
-		assert.equal(duringShutdown.mode, 'standby');
+		assert.equal(duringShutdown.mode, 'shutting_down');
 		assert.equal(duringShutdown.adminUrl, null);
 		assert.equal(duringShutdown.adminToken, null);
 		assert.equal(duringShutdown.listenAddr, null);
 		assert.equal(duringShutdown.nextRetryAt, null);
+		assert.equal(duringShutdown.lastError, 'Aurora is shutting down');
 
 		await shutdownPromise;
-		assert.equal(readGlobalBridge()?.getState().mode, 'standby');
+		assert.equal(readGlobalBridge()?.getState().mode, 'shutting_down');
 		assert.equal(readGlobalBridge()?.getState().adminToken, null);
 	} finally {
 		fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1496,5 +1503,238 @@ test('every CHALDEA_GATEWAY_* variable in .env.example is wired into docker-comp
 	assert.match(
 		composeYml,
 		/CHALDEA_GATEWAY_MAX_CONNECTIONS:\s*"\$\{CHALDEA_GATEWAY_MAX_CONNECTIONS:-\}"/
+	);
+
+	// Compose pulls the published GHCR image with configurable tag and forwards auth bootstrap/session vars.
+	assert.match(
+		composeYml,
+		/image:\s+ghcr\.io\/kyonjova\/chaldea-aurora:\$\{CHALDEA_AURORA_TAG:-latest\}/
+	);
+	for (const authVar of ['AURORA_SESSION_SECRET', 'AURORA_ADMIN_EMAIL', 'AURORA_ADMIN_PASSWORD']) {
+		assert.match(
+			envExample,
+			new RegExp(`^${authVar}=`, 'm'),
+			`${authVar} must be documented in .env.example`
+		);
+		assert.match(
+			composeYml,
+			new RegExp(`^\\s+${authVar}:\\s+"\\$\\{${authVar}:-\\}"`, 'm'),
+			`${authVar} must be passed in docker-compose.yml`
+		);
+	}
+	assert.match(envExample, /^CHALDEA_AURORA_TAG=/m);
+	assert.match(envExample, /^CHALDEA_GATEWAY_USAGE_RETENTION_DAYS=365$/m);
+	assert.match(envExample, /stop_grace_period[\s\S]*CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS/);
+});
+
+test('startup rejects equal UPLINK_INFERENCE_KEY and UPLINK_API_KEY before spawning gateway and marks bridge degraded', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-cred-sep-'));
+	const spawnedMarker = path.join(tmpDir, 'spawned');
+	const bin = writeFakeGatewayScript(
+		tmpDir,
+		'never-spawn-gw.mjs',
+		`import fs from 'node:fs'; fs.writeFileSync(${JSON.stringify(spawnedMarker)}, 'spawned');`
+	);
+
+	try {
+		assert.throws(
+			() =>
+				validateGatewayCredentials({
+					UPLINK_INFERENCE_KEY: '  shared-secret  ',
+					UPLINK_API_KEY: 'shared-secret'
+				}),
+			/UPLINK_INFERENCE_KEY must not match UPLINK_API_KEY/
+		);
+		assert.doesNotThrow(() =>
+			validateGatewayCredentials({
+				UPLINK_INFERENCE_KEY: 'inf-secret',
+				UPLINK_API_KEY: 'ctrl-secret'
+			})
+		);
+
+		await assert.rejects(
+			() =>
+				startAuroraServer({
+					env: {
+						HOST: '127.0.0.1',
+						PORT: '0',
+						UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+						UPLINK_INFERENCE_KEY: 'same-key-value',
+						UPLINK_API_KEY: ' same-key-value ',
+						CHALDEA_GATEWAY_BIN: bin
+					},
+					handler: makeTestHandler(),
+					registerSignalHandlers: false
+				}),
+			/UPLINK_INFERENCE_KEY must not match UPLINK_API_KEY/
+		);
+
+		assert.equal(
+			fs.existsSync(spawnedMarker),
+			false,
+			'gateway binary must not be spawned when credentials match'
+		);
+		const bridgeState = readGlobalBridge()?.getState();
+		assert.equal(bridgeState?.mode, 'degraded');
+		assert.match(
+			bridgeState?.lastError ?? '',
+			/UPLINK_INFERENCE_KEY must not match UPLINK_API_KEY/
+		);
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('SIGTERM during gateway boot aborts cleanly and duplicate SIGTERM during drain stays idempotent', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-server-signals-'));
+	const bootPidFile = path.join(tmpDir, 'boot-pid.txt');
+	const slowBootBin = writeFakeGatewayScript(
+		tmpDir,
+		'slow-boot-gw.mjs',
+		`
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(bootPidFile)}, String(process.pid));
+process.on('SIGTERM', () => process.exit(0));
+process.stdin.resume();
+process.stdin.on('end', () => process.exit(0));
+setInterval(() => {}, 10_000);
+`
+	);
+
+	const slowDrainBin = writeFakeGatewayScript(
+		tmpDir,
+		'slow-drain-gw.mjs',
+		`
+import fs from 'node:fs';
+import http from 'node:http';
+const adminServer = http.createServer((_req, res) => {
+	res.statusCode = 200;
+	res.end('{}');
+});
+adminServer.listen(0, '127.0.0.1', () => {
+	const addr = adminServer.address();
+	const fd3 = fs.createWriteStream(null, { fd: 3 });
+	fd3.end(
+		JSON.stringify({
+			ready: true,
+			admin_url: 'http://127.0.0.1:' + addr.port,
+			listen_addr: '0.0.0.0:3001'
+		}) + '\\n'
+	);
+});
+let stopping = false;
+const stopSoon = () => {
+	if (stopping) return;
+	stopping = true;
+	setTimeout(() => adminServer.close(() => process.exit(0)), 180);
+};
+process.on('SIGTERM', stopSoon);
+process.stdin.resume();
+process.stdin.on('end', stopSoon);
+`
+	);
+
+	const baseSigTermCount = process.listenerCount('SIGTERM');
+	const baseSigIntCount = process.listenerCount('SIGINT');
+	const warnings: string[] = [];
+	const logger = {
+		log: () => {},
+		warn: (msg: string) => warnings.push(msg),
+		error: () => {}
+	};
+
+	try {
+		// 1. Signal arriving while gateway is still booting aborts startup and cleans up child + listeners.
+		const bootPromise = startAuroraServer({
+			env: {
+				HOST: '127.0.0.1',
+				PORT: '0',
+				UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+				UPLINK_INFERENCE_KEY: 'inf-key',
+				CHALDEA_GATEWAY_BIN: slowBootBin
+			},
+			handler: makeTestHandler(),
+			readyTimeoutMs: 10_000,
+			registerSignalHandlers: true,
+			logger
+		});
+
+		await waitForCondition(() => fs.existsSync(bootPidFile), 3_000, 15);
+		const bootPid = Number(fs.readFileSync(bootPidFile, 'utf8'));
+		assert.equal(process.listenerCount('SIGTERM'), baseSigTermCount + 1);
+		assert.equal(process.listenerCount('SIGINT'), baseSigIntCount + 1);
+
+		process.emit('SIGTERM');
+		await assert.rejects(() => bootPromise, /aborted by SIGTERM/i);
+		assert.equal(readGlobalBridge()?.getState().mode, 'shutting_down');
+		assert.throws(() => process.kill(bootPid, 0), 'booting gateway child must be terminated');
+		assert.equal(process.listenerCount('SIGTERM'), baseSigTermCount);
+		assert.equal(process.listenerCount('SIGINT'), baseSigIntCount);
+
+		// 2. Duplicate SIGTERM during active drain stays attached & idempotent until drain completes.
+		const instance = await startAuroraServer({
+			env: {
+				HOST: '127.0.0.1',
+				PORT: '0',
+				UPLINK_INFERENCE_URL: 'http://192.0.2.10:7979',
+				UPLINK_INFERENCE_KEY: 'inf-key',
+				CHALDEA_GATEWAY_BIN: slowDrainBin
+			},
+			handler: makeTestHandler(),
+			registerSignalHandlers: true,
+			logger
+		});
+
+		assert.equal(process.listenerCount('SIGTERM'), baseSigTermCount + 1);
+		process.emit('SIGTERM');
+		// Handlers remain attached while drain is in flight.
+		assert.equal(process.listenerCount('SIGTERM'), baseSigTermCount + 1);
+		assert.equal(instance.bridge.getState().mode, 'shutting_down');
+
+		// Second SIGTERM while draining is absorbed idempotently.
+		process.emit('SIGTERM');
+		assert.ok(
+			warnings.some((w) => w.includes('shutdown is already in progress')),
+			'duplicate signal during drain should log a warning'
+		);
+
+		await instance.shutdown('SIGTERM');
+		assert.equal(process.listenerCount('SIGTERM'), baseSigTermCount);
+		assert.equal(process.listenerCount('SIGINT'), baseSigIntCount);
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test('isSupportedNodeVersion and isDirectExecution guard older Node versions safely', () => {
+	assert.equal(isSupportedNodeVersion('24.2.0'), true);
+	assert.equal(isSupportedNodeVersion('v24.11.1'), true);
+	assert.equal(isSupportedNodeVersion('25.0.0'), true);
+	assert.equal(isSupportedNodeVersion('24.1.9'), false);
+	assert.equal(isSupportedNodeVersion('24.0.0'), false);
+	assert.equal(isSupportedNodeVersion('22.14.0'), false);
+	assert.equal(isSupportedNodeVersion('not-a-version'), false);
+
+	const serverFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'server.ts');
+	const serverUrl = new URL('./server.ts', import.meta.url).href;
+	assert.equal(
+		isDirectExecution({ metaMain: true, argv1: '/tmp/other.ts', metaUrl: serverUrl }),
+		true
+	);
+	assert.equal(
+		isDirectExecution({ metaMain: false, argv1: serverFile, metaUrl: serverUrl }),
+		false
+	);
+	assert.equal(
+		isDirectExecution({ metaMain: undefined, argv1: serverFile, metaUrl: serverUrl }),
+		true
+	);
+	assert.equal(
+		isDirectExecution({ metaMain: undefined, argv1: '/tmp/other.ts', metaUrl: serverUrl }),
+		false
+	);
+	assert.equal(
+		isDirectExecution({ metaMain: undefined, argv1: undefined, metaUrl: serverUrl }),
+		false
 	);
 });

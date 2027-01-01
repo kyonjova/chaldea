@@ -1753,3 +1753,148 @@ test('mock GET /api/catalog/models/search filters by hardware/query and validate
 		assert.equal(res.status, 400, `expected 400 for query '${qs}'`);
 	}
 });
+
+test('mock POST /api/flare-update/verify honors one-run target_version and rejects release node subsets', async () => {
+	// Save a pinned default that differs from the installed release version (0.8.0).
+	const cfgRes = await handleMockApi(
+		fakeEvent('POST', 'flare-update/config', {
+			channel: 'release',
+			target_version: 'v0.7.12'
+		}),
+		'flare-update/config'
+	);
+	assert.equal(cfgRes.status, 200);
+
+	// Matching one-run target_version overrides the saved default and passes parity.
+	const matchRes = await handleMockApi(
+		fakeEvent('POST', 'flare-update/verify', {
+			channel: 'release',
+			target_version: 'v0.8.0'
+		}),
+		'flare-update/verify'
+	);
+	assert.equal(matchRes.status, 200);
+	const matchBody = (await matchRes.json()) as {
+		parity: { channel: string; parity_ok: boolean; mismatches: string[] };
+	};
+	assert.equal(matchBody.parity.channel, 'release');
+	assert.equal(matchBody.parity.parity_ok, true);
+	assert.equal(matchBody.parity.mismatches.length, 0);
+
+	// Mismatching one-run target_version reports per-node drift.
+	const mismatchRes = await handleMockApi(
+		fakeEvent('POST', 'flare-update/verify', {
+			channel: 'release',
+			target_version: 'v0.9.0'
+		}),
+		'flare-update/verify'
+	);
+	assert.equal(mismatchRes.status, 200);
+	const mismatchBody = (await mismatchRes.json()) as {
+		parity: { channel: string; parity_ok: boolean; mismatches: string[] };
+	};
+	assert.equal(mismatchBody.parity.parity_ok, false);
+	assert.ok(mismatchBody.parity.mismatches.length >= 4);
+	assert.match(mismatchBody.parity.mismatches[0], /0\.9\.0/);
+
+	// Invalid target_version returns 400.
+	const badVer = await handleMockApi(
+		fakeEvent('POST', 'flare-update/verify', {
+			channel: 'release',
+			target_version: 'not-semver!'
+		}),
+		'flare-update/verify'
+	);
+	assert.equal(badVer.status, 400);
+
+	// Release channel refuses per-node subsets with 400.
+	const partialVerify = await handleMockApi(
+		fakeEvent('POST', 'flare-update/verify', {
+			channel: 'release',
+			nodes: ['spark-0']
+		}),
+		'flare-update/verify'
+	);
+	assert.equal(partialVerify.status, 400);
+});
+
+test('mock parses request bodies once without cloning and cleans up unified log subscribers on disconnect', async () => {
+	// 1. Single-pass request body parsing (no Request.clone(), single .text() read)
+	let cloneCalls = 0;
+	let textCalls = 0;
+	const url = new URL('http://127.0.0.1:3000/api/groups/build-command');
+	const rawReq = new Request(url, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({
+			core: '/home/operator/hyperflare/flare-cores/Qwen3-TTS-FLARE',
+			nodes: ['spark-0'],
+			persistent: false,
+			dry_run: true,
+			read_in_place: false
+		})
+	});
+	const origText = rawReq.text.bind(rawReq);
+	rawReq.clone = () => {
+		cloneCalls += 1;
+		throw new Error('mock must not clone request');
+	};
+	rawReq.text = () => {
+		textCalls += 1;
+		return origText();
+	};
+	const singlePassRes = await handleMockApi(
+		{ request: rawReq, url } as unknown as RequestEvent,
+		'groups/build-command'
+	);
+	assert.equal(singlePassRes.status, 200);
+	assert.equal(cloneCalls, 0);
+	assert.equal(textCalls, 1);
+
+	// 2. Unified log subscriber/closer map: append reaches live stream, disconnect removes entry cleanly
+	const logRes = await handleMockApi(fakeEvent('GET', 'groups/ds41f/logs'), 'groups/ds41f/logs');
+	assert.equal(logRes.status, 200);
+	const reader = logRes.body?.getReader();
+	assert.ok(reader);
+	const decoder = new TextDecoder();
+
+	const firstChunk = await reader.read();
+	assert.equal(firstChunk.done, false);
+	assert.ok(decoder.decode(firstChunk.value).includes('event: line'));
+
+	const marker = '[mock-unit-test] live-log-line';
+	const appendRes = await handleMockApi(
+		fakeEvent('POST', 'mock/logs/append', { group: 'ds41f', line: marker }),
+		'mock/logs/append'
+	);
+	assert.equal(appendRes.status, 200);
+	const appendBody = (await appendRes.json()) as { ok: boolean };
+	assert.equal(appendBody.ok, true);
+
+	let sawMarker = false;
+	for (let i = 0; i < 20; i += 1) {
+		const chunk = await reader.read();
+		if (chunk.done) break;
+		if (decoder.decode(chunk.value).includes(marker)) {
+			sawMarker = true;
+			break;
+		}
+	}
+	assert.equal(sawMarker, true);
+
+	const disc1Res = await handleMockApi(
+		fakeEvent('POST', 'mock/logs/disconnect', { group: 'ds41f' }),
+		'mock/logs/disconnect'
+	);
+	assert.equal(disc1Res.status, 200);
+	assert.deepEqual(await disc1Res.json(), { disconnected: 1 });
+	const afterClose = await reader.read();
+	assert.equal(afterClose.done, true);
+
+	const disc2Res = await handleMockApi(
+		fakeEvent('POST', 'mock/logs/disconnect', { group: 'ds41f' }),
+		'mock/logs/disconnect'
+	);
+	assert.equal(disc2Res.status, 200);
+	assert.deepEqual(await disc2Res.json(), { disconnected: 0 });
+});

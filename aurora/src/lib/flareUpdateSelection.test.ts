@@ -239,7 +239,8 @@ test('diffParityTargetIdentity flags channel, release target version, repo/branc
 	assert.equal(channelDiff.length, 1);
 	assert.match(channelDiff[0], /channel switched/i);
 
-	// Release verify against saved default (latest) must be flagged stale when a one-run target_version override is entered.
+	// Release verify against latest is flagged stale when a one-run target_version override is entered,
+	// and verifying that target_version clears the mismatch.
 	const releaseVerifiedDefault = buildParityTargetIdentity({
 		channel: 'release',
 		targetVersion: ''
@@ -247,6 +248,7 @@ test('diffParityTargetIdentity flags channel, release target version, repo/branc
 	const versionDiff = diffParityTargetIdentity(releaseVerifiedDefault, releaseSelected, CLUSTER);
 	assert.equal(versionDiff.length, 1);
 	assert.match(versionDiff[0], /target version changed/i);
+	assert.equal(versionDiff[0].includes('saved default'), false);
 
 	// Normalized v-prefix matches (`v0.8.0` vs `0.8.0`).
 	const releaseVerifiedPinned = buildParityTargetIdentity({

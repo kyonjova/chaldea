@@ -11,7 +11,11 @@ import type {
 	GatewayUsageTotals,
 	VirtualKeyRecord
 } from '../types.ts';
-import { configuredModelPrefix, configuredRetentionDays } from './gateway.ts';
+import {
+	configuredModelPrefix,
+	configuredRetentionDays,
+	configuredUsageRetentionDays
+} from './gateway.ts';
 import { jsonRes } from './mock-http.ts';
 
 const VIRTUAL_KEY_PREFIX = 'sk-chaldea-vk_';
@@ -103,6 +107,17 @@ function effectiveModel(row: Pick<GatewayRequestLog, 'served_model' | 'requested
 	return '_unknown';
 }
 
+function canonicalRollupModel(
+	row: Pick<GatewayRequestLog, 'served_model' | 'requested_model' | 'status' | 'error_code'>
+): string {
+	if (row.served_model && row.served_model.length > 0) return row.served_model;
+	const isError = row.status >= 400 || row.error_code !== null;
+	if (!isError && row.requested_model && row.requested_model.length > 0) {
+		return row.requested_model;
+	}
+	return '_unknown';
+}
+
 function compareAscii(a: string, b: string): number {
 	return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -120,17 +135,59 @@ function mintKeySecret(id: string): { secret: string; prefix: string } {
 	};
 }
 
-function parseOptionalInt(
+const I64_MIN = -(1n << 63n);
+const I64_MAX = (1n << 63n) - 1n;
+const USIZE_MAX = (1n << 64n) - 1n;
+const U16_MAX = 65_535n;
+
+function parseOptUnsigned(
 	raw: string | null,
-	name: string
+	name: string,
+	label: string,
+	max: bigint
 ): { ok: true; value: number | null } | { ok: false; error: string } {
-	if (raw === null || raw.trim() === '') return { ok: true, value: null };
-	if (!/^-?\d+$/.test(raw.trim())) {
-		return { ok: false, error: `Invalid numeric query parameter '${name}'` };
+	if (raw === null) return { ok: true, value: null };
+	const trimmed = raw.trim();
+	if (trimmed === '') return { ok: true, value: null };
+	if (!/^\+?\d+$/.test(trimmed)) {
+		return { ok: false, error: `invalid ${label} query parameter '${name}'` };
 	}
-	const parsed = Number.parseInt(raw.trim(), 10);
+	let big: bigint;
+	try {
+		big = BigInt(trimmed);
+	} catch {
+		return { ok: false, error: `invalid ${label} query parameter '${name}'` };
+	}
+	if (big < 0n || big > max) {
+		return { ok: false, error: `invalid ${label} query parameter '${name}'` };
+	}
+	const num = big > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(big);
+	return { ok: true, value: num };
+}
+
+function parseOptI64(
+	raw: string | null,
+	name: string,
+	label = 'integer'
+): { ok: true; value: number | null } | { ok: false; error: string } {
+	if (raw === null) return { ok: true, value: null };
+	const trimmed = raw.trim();
+	if (trimmed === '') return { ok: true, value: null };
+	if (!/^[+-]?\d+$/.test(trimmed)) {
+		return { ok: false, error: `invalid ${label} query parameter '${name}'` };
+	}
+	let big: bigint;
+	try {
+		big = BigInt(trimmed);
+	} catch {
+		return { ok: false, error: `invalid ${label} query parameter '${name}'` };
+	}
+	if (big < I64_MIN || big > I64_MAX) {
+		return { ok: false, error: `invalid ${label} query parameter '${name}'` };
+	}
+	const parsed = Number(big);
 	if (!Number.isSafeInteger(parsed)) {
-		return { ok: false, error: `Numeric query parameter '${name}' out of range` };
+		return { ok: false, error: `invalid ${label} query parameter '${name}'` };
 	}
 	return { ok: true, value: parsed };
 }
@@ -147,22 +204,59 @@ function parseOptionalBool(
 	if (normalized === 'true' || normalized === '1') {
 		return { ok: true, value: true };
 	}
-	return { ok: false, error: `Invalid boolean query parameter '${name}'` };
+	return { ok: false, error: `invalid boolean query parameter '${name}'` };
 }
 
 function parseCursor(
 	raw: string | null
 ):
 	{ ok: true; value: { started_at_ms: number; id: number } | null } | { ok: false; error: string } {
-	if (raw === null || raw.trim() === '') return { ok: true, value: null };
-	const match = /^(\d+):(\d+)$/.exec(raw.trim());
-	if (!match) {
-		return { ok: false, error: "Invalid cursor format; expected '<started_at_ms>:<id>'" };
+	if (raw === null) return { ok: true, value: null };
+	const trimmed = raw.trim();
+	if (trimmed === '') return { ok: true, value: null };
+	const colonIdx = trimmed.indexOf(':');
+	if (colonIdx === -1) {
+		return { ok: false, error: 'invalid cursor format; expected <started_at_ms>:<id>' };
 	}
-	const started_at_ms = Number.parseInt(match[1], 10);
-	const id = Number.parseInt(match[2], 10);
-	if (!Number.isSafeInteger(started_at_ms) || !Number.isSafeInteger(id)) {
-		return { ok: false, error: 'Cursor values out of range' };
+	const tsPart = trimmed.slice(0, colonIdx);
+	const idPart = trimmed.slice(colonIdx + 1);
+	if (idPart.includes(':')) {
+		return { ok: false, error: 'invalid cursor format; expected <started_at_ms>:<id>' };
+	}
+	if (!/^[+-]?\d+$/.test(tsPart)) {
+		return { ok: false, error: 'invalid cursor timestamp' };
+	}
+	let tsBig: bigint;
+	try {
+		tsBig = BigInt(tsPart);
+	} catch {
+		return { ok: false, error: 'invalid cursor timestamp' };
+	}
+	if (tsBig < I64_MIN || tsBig > I64_MAX) {
+		return { ok: false, error: 'invalid cursor timestamp' };
+	}
+	if (!/^[+-]?\d+$/.test(idPart)) {
+		return { ok: false, error: 'invalid cursor id' };
+	}
+	let idBig: bigint;
+	try {
+		idBig = BigInt(idPart);
+	} catch {
+		return { ok: false, error: 'invalid cursor id' };
+	}
+	if (idBig < I64_MIN || idBig > I64_MAX) {
+		return { ok: false, error: 'invalid cursor id' };
+	}
+	if (tsBig < 0n || idBig < 0n) {
+		return { ok: false, error: 'cursor values must be non-negative' };
+	}
+	const started_at_ms = Number(tsBig);
+	const id = Number(idBig);
+	if (!Number.isSafeInteger(started_at_ms)) {
+		return { ok: false, error: 'invalid cursor timestamp' };
+	}
+	if (!Number.isSafeInteger(id)) {
+		return { ok: false, error: 'invalid cursor id' };
 	}
 	return { ok: true, value: { started_at_ms, id } };
 }
@@ -483,6 +577,7 @@ class MockGateway {
 			store_errors_total: 0,
 			parse_fallbacks_total: 0,
 			retention_days: configuredRetentionDays(),
+			usage_retention_days: configuredUsageRetentionDays(),
 			uptime_secs: Math.max(1, Math.floor((Date.now() - this.startedAt) / 1000)),
 			restart_count: 0,
 			next_retry_at: null
@@ -614,9 +709,9 @@ class MockGateway {
 	}
 
 	private queryRequests(searchParams: URLSearchParams): Response {
-		const limitParsed = parseOptionalInt(searchParams.get('limit'), 'limit');
+		const limitParsed = parseOptUnsigned(searchParams.get('limit'), 'limit', 'numeric', USIZE_MAX);
 		if (!limitParsed.ok) return jsonRes({ error: limitParsed.error }, 400);
-		if (limitParsed.value !== null && limitParsed.value < 1) {
+		if (limitParsed.value === 0) {
 			return jsonRes({ error: 'limit must be >= 1' }, 400);
 		}
 		const limit = Math.min(limitParsed.value ?? 50, MAX_REQUEST_LIMIT);
@@ -624,30 +719,41 @@ class MockGateway {
 		const cursorParsed = parseCursor(searchParams.get('cursor'));
 		if (!cursorParsed.ok) return jsonRes({ error: cursorParsed.error }, 400);
 
-		const statusParsed = parseOptionalInt(searchParams.get('status'), 'status');
+		const statusParsed = parseOptUnsigned(searchParams.get('status'), 'status', 'status', U16_MAX);
 		if (!statusParsed.ok) return jsonRes({ error: statusParsed.error }, 400);
 		if (statusParsed.value !== null && (statusParsed.value < 100 || statusParsed.value > 599)) {
 			return jsonRes({ error: 'status must be a valid HTTP status code (100-599)' }, 400);
 		}
 
-		const fromParsed = parseOptionalInt(searchParams.get('from_ms'), 'from_ms');
+		const errorsOnlyParsed = parseOptionalBool(searchParams.get('errors_only'), 'errors_only');
+		if (!errorsOnlyParsed.ok) return jsonRes({ error: errorsOnlyParsed.error }, 400);
+		const errorsOnly = errorsOnlyParsed.value;
+
+		const fromParsed = parseOptI64(searchParams.get('from_ms'), 'from_ms');
 		if (!fromParsed.ok) return jsonRes({ error: fromParsed.error }, 400);
 
-		const toParsed = parseOptionalInt(searchParams.get('to_ms'), 'to_ms');
+		const toParsed = parseOptI64(searchParams.get('to_ms'), 'to_ms');
 		if (!toParsed.ok) return jsonRes({ error: toParsed.error }, 400);
 
 		const keyId = searchParams.get('key_id')?.trim() || null;
 		const model = searchParams.get('model')?.trim() || null;
 		const protocol = searchParams.get('protocol')?.trim() || null;
 		const endpoint = searchParams.get('endpoint')?.trim() || null;
-		const errorsOnlyParsed = parseOptionalBool(searchParams.get('errors_only'), 'errors_only');
-		if (!errorsOnlyParsed.ok) return jsonRes({ error: errorsOnlyParsed.error }, 400);
-		const errorsOnly = errorsOnlyParsed.value;
 
 		const filtered = this.logs
 			.filter((row) => {
 				if (keyId && row.key_id !== keyId) return false;
-				if (model && effectiveModel(row) !== model) return false;
+				if (model) {
+					const rowModel = effectiveModel(row);
+					if (model === '_unknown') {
+						const isUnroutedError =
+							(!row.served_model || row.served_model.length === 0) &&
+							(row.status >= 400 || row.error_code !== null);
+						if (rowModel !== '_unknown' && !isUnroutedError) return false;
+					} else if (rowModel !== model) {
+						return false;
+					}
+				}
 				if (protocol && row.protocol !== protocol) return false;
 				if (endpoint && row.endpoint !== endpoint) return false;
 				if (statusParsed.value !== null && row.status !== statusParsed.value) return false;
@@ -679,15 +785,15 @@ class MockGateway {
 
 	private queryUsage(searchParams: URLSearchParams): Response {
 		const now = Date.now();
-		const fromParsed = parseOptionalInt(searchParams.get('from_ms'), 'from_ms');
-		if (!fromParsed.ok) return jsonRes({ error: fromParsed.error }, 400);
-		const toParsed = parseOptionalInt(searchParams.get('to_ms'), 'to_ms');
+		const toParsed = parseOptI64(searchParams.get('to_ms'), 'to_ms');
 		if (!toParsed.ok) return jsonRes({ error: toParsed.error }, 400);
+		const fromParsed = parseOptI64(searchParams.get('from_ms'), 'from_ms');
+		if (!fromParsed.ok) return jsonRes({ error: fromParsed.error }, 400);
 
 		const toMs = toParsed.value ?? now;
 		const fromMs = fromParsed.value ?? toMs - DAY_MS;
 		if (fromMs > toMs) {
-			return jsonRes({ error: 'from_ms must be less than or equal to to_ms' }, 400);
+			return jsonRes({ error: 'from_ms must be <= to_ms' }, 400);
 		}
 
 		const keyId = searchParams.get('key_id')?.trim() || null;
@@ -710,7 +816,7 @@ class MockGateway {
 			const hourBucketMs = Math.floor(row.started_at_ms / HOUR_MS) * HOUR_MS;
 			if (hourBucketMs < fromBucketMs || hourBucketMs > lastBucketMs) continue;
 			if (keyId && row.key_id !== keyId) continue;
-			const rowModel = effectiveModel(row);
+			const rowModel = canonicalRollupModel(row);
 			if (model && rowModel !== model) continue;
 			if (clusterId && row.cluster_id !== clusterId) continue;
 

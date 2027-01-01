@@ -60,7 +60,20 @@
 	let hubSearchOpen = $state(false);
 
 	let allClusterNodes = $derived(cluster.sortedNodes.map(([n]) => n));
-	let peerClusterNodes = $derived(allClusterNodes.slice(1));
+	let controllerNodeNames = $derived(
+		new Set((ignitionData?.nodes ?? []).filter((n) => n.is_controller).map((n) => n.name))
+	);
+	let peerClusterNodes = $derived.by(() => {
+		const ignNodes = ignitionData?.nodes ?? [];
+		if (ignNodes.length > 0 && controllerNodeNames.size > 0) {
+			if (allClusterNodes.length > 0) {
+				return allClusterNodes.filter((n) => !controllerNodeNames.has(n));
+			}
+			return ignNodes.filter((n) => !n.is_controller).map((n) => n.name);
+		}
+		if (loading && !ignitionData) return [];
+		return allClusterNodes;
+	});
 	let effectiveRelocateNode = $derived(
 		selectedRelocateNode && peerClusterNodes.includes(selectedRelocateNode)
 			? selectedRelocateNode

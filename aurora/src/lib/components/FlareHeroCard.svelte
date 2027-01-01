@@ -583,8 +583,14 @@
 						{fmtTps(latest?.generation_tps)}
 						<span class="text-[11px] font-normal" style="color: var(--c-muted)">tok/s</span>
 					</dd>
-					<dd class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-						peak {fmtTps(group.peaks?.generation_tps?.value)}
+					<dd
+						class="tabular mt-0.5 font-mono text-[11px]"
+						style="color: var(--c-subtext)"
+						title="Peak single-stream (c=1) decode and peak total batched decode for this launch"
+					>
+						peak c1 {fmtTps(group.peaks?.c1_generation_tps?.value)} · total {fmtTps(
+							group.peaks?.generation_tps?.value
+						)}
 					</dd>
 				</div>
 

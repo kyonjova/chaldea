@@ -51,11 +51,11 @@ export interface DirectStageReport {
 }
 
 /**
- * Return true only when an inspect report has a safe, non-warning revision, disk fit,
+ * Return true only when an inspect report has a safe, non-warning revision, confirmed disk fit,
  * and a full suggested node set covering the required tensor-parallel size.
  */
 export function canStageDirectly(report: DirectStageReport): boolean {
-	if (report.fits_disk === false) return false;
+	if (report.fits_disk !== true) return false;
 	if (report.publisher_warning) return false;
 	if (!report.recommended_revision) return false;
 	if (!Array.isArray(report.suggested_nodes) || report.suggested_nodes.length === 0) return false;

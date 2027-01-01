@@ -1,6 +1,7 @@
 import { redirect } from '@sveltejs/kit';
 import type { Handle } from '@sveltejs/kit/hooks';
 import {
+	AuthCorruptError,
 	isAuthDisabled,
 	isMockMode,
 	isRequestHttps,
@@ -78,6 +79,8 @@ function warnProxyMisconfigurationOnce(): void {
 	}
 }
 
+const HEALTH_PROBE_PATHS = new Set(['/api/health', '/api/ready', '/api/aurora/health']);
+
 const PUBLIC_API_PATHS = new Set([
 	'/api/auth/login',
 	'/api/auth/logout',
@@ -93,9 +96,47 @@ const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 export const handle: Handle = async ({ event, resolve }) => {
 	warnProxyMisconfigurationOnce();
 	const disabled = isAuthDisabled();
-	const setupRequired = await isSetupRequired();
-	const user = await readSessionUser(event.cookies);
 	const https = isRequestHttps(event);
+	const { pathname } = event.url;
+
+	let setupRequired = false;
+	let user: { email: string } | null = null;
+	try {
+		setupRequired = await isSetupRequired();
+		user = await readSessionUser(event.cookies);
+	} catch (err) {
+		if (err instanceof AuthCorruptError) {
+			if (HEALTH_PROBE_PATHS.has(pathname)) {
+				event.locals.user = null;
+				event.locals.mockMode = isMockMode();
+				event.locals.authMode = 'login';
+				return applySecurityHeaders(await resolve(event), https);
+			}
+			if (pathname.startsWith('/api/')) {
+				return applySecurityHeaders(
+					new Response(JSON.stringify({ error: err.message }), {
+						status: 503,
+						headers: {
+							'Content-Type': 'application/json',
+							'Cache-Control': 'no-store'
+						}
+					}),
+					https
+				);
+			}
+			return applySecurityHeaders(
+				new Response(err.message, {
+					status: 503,
+					headers: {
+						'Content-Type': 'text/plain; charset=utf-8',
+						'Cache-Control': 'no-store'
+					}
+				}),
+				https
+			);
+		}
+		throw err;
+	}
 
 	event.locals.user = user;
 	event.locals.mockMode = isMockMode();
@@ -106,8 +147,6 @@ export const handle: Handle = async ({ event, resolve }) => {
 			: user
 				? 'authenticated'
 				: 'login';
-
-	const { pathname } = event.url;
 
 	// Enforce same-origin checks on all state-changing requests regardless of Content-Type
 	// (protects empty-body and Blob POSTs against cross-port / same-site CSRF).

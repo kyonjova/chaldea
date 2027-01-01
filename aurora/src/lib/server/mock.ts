@@ -156,6 +156,7 @@ interface RunningLaunch {
 	completed: number;
 	peakPrefill: { value: number; at: number } | null;
 	peakGen: { value: number; at: number } | null;
+	peakC1Gen: { value: number; at: number } | null;
 	logLines: string[];
 	forcedBusy: number;
 }
@@ -267,7 +268,8 @@ class MockCluster {
 			sleepLevel: null,
 			completed: 48,
 			peakPrefill: { value: 2418.4, at: now - 140_000 },
-			peakGen: { value: 84.7, at: now - 95_000 },
+			peakGen: { value: 162.4, at: now - 110_000 },
+			peakC1Gen: { value: 84.7, at: now - 95_000 },
 			forcedBusy: 0,
 			logLines: [
 				`[rank 0 spark-0] Flare Orbit launch ${launchId} (tp=4, --roce-ring)`,
@@ -361,7 +363,13 @@ class MockCluster {
 			const awake = launch.serving && !launch.sleeping;
 			const active = awake ? (launch.forcedBusy > 0 ? launch.forcedBusy : busyWave ? 1 : 0) : 0;
 			const pending = awake ? (launch.forcedBusy > 1 ? launch.forcedBusy - 1 : 0) : 0;
-			const genTps = active > 0 ? def.baseGenTps + wave * 11.4 + jitter(1) * 4.2 : 0;
+			const singleStreamGenTps = def.baseGenTps + wave * 11.4 + jitter(1) * 4.2;
+			const genTps =
+				active > 1
+					? singleStreamGenTps * (1 + 0.52 * Math.min(active - 1, 7))
+					: active === 1
+						? singleStreamGenTps
+						: 0;
 			const prefillTps =
 				active > 0 && prefillSpike
 					? def.basePrefillTps + wave * 420
@@ -378,7 +386,10 @@ class MockCluster {
 				launch.peakPrefill = { value: prefillTps, at };
 			}
 			if (genTps > (launch.peakGen?.value ?? 0)) {
-				launch.peakGen = { value: genTps, at };
+				launch.peakGen = { value: Number(genTps.toFixed(1)), at };
+			}
+			if (active === 1 && pending === 0 && genTps > (launch.peakC1Gen?.value ?? 0)) {
+				launch.peakC1Gen = { value: Number(genTps.toFixed(1)), at };
 			}
 			if (step % 28 === 18 && launch.serving && !launch.sleeping) {
 				launch.completed += 1;
@@ -506,7 +517,8 @@ class MockCluster {
 				latest,
 				peaks: {
 					prefill_tps: launch.peakPrefill,
-					generation_tps: launch.peakGen
+					generation_tps: launch.peakGen,
+					c1_generation_tps: launch.peakC1Gen
 				},
 				detail: launch.serving
 					? {
@@ -4292,6 +4304,7 @@ class MockCluster {
 		if (subpath === 'flare-update/verify' && method === 'POST') {
 			const body = reqBody as {
 				channel?: FlareUpdateChannel | string;
+				target_version?: string | null;
 				nodes?: string[];
 				check_remote?: boolean;
 				core_repo_url?: string;
@@ -4310,16 +4323,31 @@ class MockCluster {
 					400
 				);
 			}
+			if (effectiveChannel === 'release' && Array.isArray(body.nodes) && body.nodes.length > 0) {
+				return jsonRes(
+					{
+						error:
+							'release channel parity inspects the entire cluster; omit `nodes` (or pass an empty list) instead of selecting a subset'
+					},
+					400
+				);
+			}
 			const order =
 				Array.isArray(body.nodes) && body.nodes.length > 0
 					? body.nodes.filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
 					: ['spark-3', 'spark-2', 'spark-1', 'spark-0'];
 			if (effectiveChannel === 'release') {
+				const rawTarget =
+					body.target_version !== undefined
+						? body.target_version
+						: (this.flareUpdateConfig.target_version ?? null);
+				const targetCheck = this.validateMockTargetVersion(rawTarget);
+				if (!targetCheck.ok) {
+					return jsonRes({ error: targetCheck.error }, 400);
+				}
 				const nodes: Record<string, FlareNodeParity> = {};
 				const mismatches: string[] = [];
-				const expectedNorm = this.flareUpdateConfig.target_version
-					? this.flareUpdateConfig.target_version.replace(/^v/i, '')
-					: null;
+				const expectedNorm = targetCheck.value ? targetCheck.value.replace(/^v/i, '') : null;
 				for (const n of order) {
 					nodes[n] = {
 						flare_version: this.flareReleaseVersion,
@@ -4813,6 +4841,7 @@ class MockCluster {
 			completed: 0,
 			peakPrefill: null,
 			peakGen: null,
+			peakC1Gen: null,
 			forcedBusy: 0,
 			logLines: []
 		};

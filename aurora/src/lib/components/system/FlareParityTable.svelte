@@ -65,7 +65,7 @@
 		</span>
 		<span>
 			· Verified target:
-			<strong style="color: var(--c-text)">{targetVersion || 'saved default (latest)'}</strong>
+			<strong style="color: var(--c-text)">{targetVersion || 'latest'}</strong>
 		</span>
 		{#if isStale}
 			<span class="font-semibold" style="color: var(--c-amber)">

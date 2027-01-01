@@ -19,7 +19,7 @@
 	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
 	import AlertBanner from '$lib/components/AlertBanner.svelte';
 	import ModalShell from '$lib/components/ModalShell.svelte';
-	import { fmtBytes, fmtTokens, isClusterCorePath, isValidHfCoreRef } from '$lib/format';
+	import { fmtBytes, fmtTokens, isClusterCorePath, isValidHfCoreRef, stableJson } from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		BuiltOrbitRun,
@@ -116,8 +116,43 @@
 	let allowRemotePlan = $derived(
 		isRemoteCore && isSingleHost && allowRemotePlanFor === core.trim()
 	);
+	let currentPlanKey = $derived(
+		stableJson({
+			core: core.trim(),
+			nodes: selectedNodes,
+			node: selectedNodes.length === 1 ? selectedNodes[0] : null,
+			port: port || null,
+			read_in_place: readInPlace,
+			memory_limit: memoryLimit.trim() || null,
+			lossless_kv_compression: kvCodec || null,
+			embedding_table_storage: engramStorage || null,
+			embedding_table_cache_size: engramStorage ? engramCache.trim() || null : null,
+			embedding_table_resident_scales: engramStorage ? engramResidentScales : null,
+			audio_voices_dir: audioVoicesDir.trim() || null,
+			sleep_on_idle: sleepOnIdle.trim() || null,
+			sleep_on_idle_level: sleepOnIdle.trim() ? sleepOnIdleLevel : null,
+			wake_on_request: wakeOnRequest,
+			allow_origins: parseAllowOrigins(),
+			core_parameters: coreParams.map((row) => ({
+				name: row.name.trim(),
+				value: String(row.value ?? '').trim()
+			})),
+			extra_args: showCustomFlags
+				? customFlagsText
+						.trim()
+						.split(/\s+/)
+						.filter(Boolean)
+				: [],
+			publisher_keys: activeTrust?.publisher_keys_path ?? null,
+			approve_publisher:
+				activeTrust?.needs_approval && approveThirdParty ? (activeTrust.namespace ?? null) : null,
+			approve_key_fingerprint:
+				activeTrust?.needs_approval && approveThirdParty ? (activeTrust.fingerprint ?? null) : null,
+			allow_remote: isRemoteCore ? allowRemotePlan : false
+		})
+	);
 	let activePlanPreview = $derived(
-		planPreview && planPreviewFor === core.trim() ? planPreview : null
+		planPreview && planPreviewFor === currentPlanKey ? planPreview : null
 	);
 	let planDownloadBytes = $derived(extractPlanSourceCount(activePlanPreview, 'download_bytes'));
 	let planDownloadFiles = $derived(extractPlanSourceCount(activePlanPreview, 'download_files'));
@@ -127,6 +162,7 @@
 	let wasOpen = false;
 	let trustSeq = 0;
 	let placementSeq = 0;
+	let planSeq = 0;
 
 	function extractPlanSourceCount(
 		plan: GroupPlanResponse | null,
@@ -195,6 +231,8 @@
 			verifiedNote = null;
 			dryRunOutput = null;
 			preview = null;
+			planSeq++;
+			planning = false;
 			planPreview = null;
 			planPreviewFor = null;
 			allowRemotePlanFor = null;
@@ -279,6 +317,8 @@
 	function selectDownloadedCore(opt: DownloadedCoreOption) {
 		core = opt.value;
 		allowRemotePlanFor = null;
+		planSeq++;
+		planning = false;
 		planPreview = null;
 		planPreviewFor = null;
 		verifiedNote = `${opt.tier}${opt.size ? ` · ${opt.size}` : ''}`;
@@ -288,6 +328,8 @@
 
 	async function verifyAndPullReadme() {
 		const raw = core.trim();
+		planSeq++;
+		planning = false;
 		planPreview = null;
 		planPreviewFor = null;
 		if (!raw) {
@@ -474,6 +516,8 @@
 			error = collected.error;
 			return;
 		}
+		const seq = ++planSeq;
+		const planKey = currentPlanKey;
 		planning = true;
 		try {
 			const spec = buildSpec(true, collected.params);
@@ -485,16 +529,19 @@
 			const res = await apiPost<GroupPlanResponse>('/api/groups/plan', req, {
 				fallbackError: 'Serving plan preview failed'
 			});
+			if (seq !== planSeq) return;
 			if (!res.ok) {
 				error = res.error;
 				return;
 			}
-			if (core.trim() === targetCore) {
+			if (currentPlanKey === planKey) {
 				planPreview = res.data;
-				planPreviewFor = targetCore;
+				planPreviewFor = planKey;
 			}
 		} finally {
-			planning = false;
+			if (seq === planSeq) {
+				planning = false;
+			}
 		}
 	}
 

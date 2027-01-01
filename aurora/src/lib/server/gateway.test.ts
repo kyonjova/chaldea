@@ -1104,3 +1104,116 @@ test('dispatchInferenceRoute enforces exact (method, segments) allowlist, key ID
 		else process.env.AURORA_MOCK = origMock;
 	}
 });
+
+test('gateway bridge reports shutting_down status and 503 Aurora is shutting down instead of standby', async () => {
+	const origMock = process.env.AURORA_MOCK;
+	const origUsageRetention = process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS;
+	try {
+		delete process.env.AURORA_MOCK;
+		process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS = '90';
+		setBridge({
+			mode: 'shutting_down',
+			adminUrl: null,
+			adminToken: null,
+			listenAddr: null,
+			lastError: 'Aurora is shutting down',
+			restartCount: 0,
+			nextRetryAt: null
+		});
+
+		const statusRes = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/status'), 'status', {
+			isStatus: true
+		});
+		assert.equal(statusRes.status, 200);
+		const statusBody = (await statusRes.json()) as GatewayStatus;
+		assert.equal(statusBody.state, 'shutting_down');
+		assert.equal(statusBody.usage_retention_days, 90);
+		assert.equal(statusBody.last_error, 'Aurora is shutting down');
+
+		const keysRes = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/keys'), 'keys');
+		assert.equal(keysRes.status, 503);
+		const keysBody = (await keysRes.json()) as { error: string };
+		assert.equal(keysBody.error, 'Aurora is shutting down');
+		assert.equal(keysBody.error.includes('UPLINK_INFERENCE_URL'), false);
+	} finally {
+		setBridge(undefined);
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+		if (origUsageRetention === undefined) delete process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS;
+		else process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS = origUsageRetention;
+	}
+});
+
+test('mock gateway matches Rust admin query validation error strings and usage_retention_days defaults', async () => {
+	const origMock = process.env.AURORA_MOCK;
+	const origUsageRetention = process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS;
+	try {
+		process.env.AURORA_MOCK = '1';
+		delete process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS;
+		resetMockForTests();
+
+		const statusRes = await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/status'), 'status', {
+			isStatus: true
+		});
+		assert.equal(statusRes.status, 200);
+		const status = (await statusRes.json()) as GatewayStatus;
+		assert.equal(status.usage_retention_days, 365);
+
+		// Invalid values above max 3650 fall back to default 365; 0 means unlimited.
+		process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS = '0';
+		const unlimitedStatus = (await (
+			await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/status'), 'status', {
+				isStatus: true
+			})
+		).json()) as GatewayStatus;
+		assert.equal(unlimitedStatus.usage_retention_days, 0);
+
+		process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS = '9999';
+		const fallbackStatus = (await (
+			await proxyGatewayAdmin(fakeEvent('GET', '/api/inference/status'), 'status', {
+				isStatus: true
+			})
+		).json()) as GatewayStatus;
+		assert.equal(fallbackStatus.usage_retention_days, 365);
+
+		const requestCases: Array<[string, string]> = [
+			['limit=-1', "invalid numeric query parameter 'limit'"],
+			['limit=abc', "invalid numeric query parameter 'limit'"],
+			['limit=0', 'limit must be >= 1'],
+			['cursor=not-a-cursor', 'invalid cursor format; expected <started_at_ms>:<id>'],
+			['cursor=1:2:3', 'invalid cursor format; expected <started_at_ms>:<id>'],
+			['cursor=abc:1', 'invalid cursor timestamp'],
+			['cursor=1:abc', 'invalid cursor id'],
+			['cursor=-1:0', 'cursor values must be non-negative'],
+			['cursor=1:-2', 'cursor values must be non-negative'],
+			['status=-1', "invalid status query parameter 'status'"],
+			['status=999', 'status must be a valid HTTP status code (100-599)'],
+			['errors_only=maybe', "invalid boolean query parameter 'errors_only'"],
+			['from_ms=abc', "invalid integer query parameter 'from_ms'"],
+			['to_ms=abc', "invalid integer query parameter 'to_ms'"]
+		];
+
+		for (const [qs, expectedError] of requestCases) {
+			const res = await proxyGatewayAdmin(
+				fakeEvent('GET', `/api/inference/requests?${qs}`),
+				'requests'
+			);
+			assert.equal(res.status, 400, `expected 400 for requests?${qs}`);
+			const body = (await res.json()) as { error: string };
+			assert.equal(body.error, expectedError, `error message mismatch for requests?${qs}`);
+		}
+
+		const invertedUsage = await proxyGatewayAdmin(
+			fakeEvent('GET', '/api/inference/usage?from_ms=2000&to_ms=1000'),
+			'usage'
+		);
+		assert.equal(invertedUsage.status, 400);
+		assert.deepEqual(await invertedUsage.json(), { error: 'from_ms must be <= to_ms' });
+	} finally {
+		resetMockForTests();
+		if (origMock === undefined) delete process.env.AURORA_MOCK;
+		else process.env.AURORA_MOCK = origMock;
+		if (origUsageRetention === undefined) delete process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS;
+		else process.env.CHALDEA_GATEWAY_USAGE_RETENTION_DAYS = origUsageRetention;
+	}
+});

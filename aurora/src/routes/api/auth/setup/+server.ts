@@ -7,13 +7,13 @@ import {
 	recordAuthSuccess,
 	registerFirstAdmin,
 	setSessionCookie
-} from '$lib/server/auth';
+} from '../../../../lib/server/auth.ts';
 
 export const POST: RequestHandler = async (event) => {
 	const prelude = await enforceAuthPostPrelude(event, 'setup');
 	if (!prelude.ok) return prelude.response;
 
-	const { ip, email, password } = prelude;
+	const { ip, email, password, attempt } = prelude;
 	const res = await registerFirstAdmin(email, password);
 	if (!res.ok) {
 		const status = res.error.includes('already registered') ? 409 : 400;
@@ -31,7 +31,7 @@ export const POST: RequestHandler = async (event) => {
 		return json({ error: res.error }, { status });
 	}
 
-	recordAuthSuccess(ip);
+	recordAuthSuccess(ip, attempt);
 	await setSessionCookie(event, res.email);
 	return json({ ok: true, user: { email: res.email } }, { status: 201 });
 };

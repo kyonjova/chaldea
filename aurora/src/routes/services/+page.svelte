@@ -52,8 +52,19 @@
 
 	let nodeNames = $derived(cluster.sortedNodes.map(([n]) => n));
 	let liveServices = $derived(loaded ? services : (cluster.sample?.services ?? []));
+	let effectiveNodeFilter = $derived(
+		nodeFilter !== 'all' && nodeNames.length > 1 && nodeNames.includes(nodeFilter)
+			? nodeFilter
+			: 'all'
+	);
 	let comfyState = $derived(cluster.sample?.comfy ?? null);
 	let opRunning = $derived(cluster.operation?.state === 'running');
+
+	$effect(() => {
+		if (nodeFilter !== 'all' && effectiveNodeFilter === 'all') {
+			nodeFilter = 'all';
+		}
+	});
 
 	$effect(() => {
 		if (!fullGroup && cluster.groups.length > 0) {
@@ -107,7 +118,7 @@
 			s === 'ready' ? 0 : s === 'starting' || s === 'stopping' ? 1 : 2;
 		return [...map.entries()]
 			.filter(([k, list]) => {
-				if (nodeFilter !== 'all' && k !== nodeFilter) return false;
+				if (effectiveNodeFilter !== 'all' && k !== effectiveNodeFilter) return false;
 				return list.length > 0;
 			})
 			.map(([k, list]) => {
@@ -388,11 +399,11 @@
 				<div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
 					<button
 						type="button"
-						aria-pressed={nodeFilter === 'all'}
+						aria-pressed={effectiveNodeFilter === 'all'}
 						class="inline-flex min-h-8 items-center border-b-2 pb-1 font-medium transition"
 						style="
-							border-color: {nodeFilter === 'all' ? 'var(--c-accent)' : 'transparent'};
-							color: {nodeFilter === 'all' ? 'var(--c-accent)' : 'var(--c-muted)'};
+							border-color: {effectiveNodeFilter === 'all' ? 'var(--c-accent)' : 'transparent'};
+							color: {effectiveNodeFilter === 'all' ? 'var(--c-accent)' : 'var(--c-muted)'};
 						"
 						onclick={() => (nodeFilter = 'all')}
 					>
@@ -402,11 +413,11 @@
 						{@const count = liveServices.filter((s) => (s.node || 'controller') === n).length}
 						<button
 							type="button"
-							aria-pressed={nodeFilter === n}
+							aria-pressed={effectiveNodeFilter === n}
 							class="inline-flex min-h-8 items-center border-b-2 pb-1 font-mono font-medium transition"
 							style="
-								border-color: {nodeFilter === n ? 'var(--c-accent)' : 'transparent'};
-								color: {nodeFilter === n ? 'var(--c-accent)' : 'var(--c-muted)'};
+								border-color: {effectiveNodeFilter === n ? 'var(--c-accent)' : 'transparent'};
+								color: {effectiveNodeFilter === n ? 'var(--c-accent)' : 'var(--c-muted)'};
 							"
 							onclick={() => (nodeFilter = n)}
 						>

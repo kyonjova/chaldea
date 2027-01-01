@@ -309,6 +309,7 @@ export interface GroupMetricsLive {
 	peaks?: {
 		prefill_tps?: Peak | null;
 		generation_tps?: Peak | null;
+		c1_generation_tps?: Peak | null;
 	};
 	detail?: FlareDetail | null;
 	series?: GroupSeries;
@@ -1963,6 +1964,7 @@ export interface StartFlareUpdateRequest {
 
 export interface VerifyFlareRequest {
 	channel?: FlareUpdateChannel;
+	target_version?: string | null;
 	nodes?: string[];
 	check_remote?: boolean;
 	core_repo_url?: string;
@@ -2033,7 +2035,7 @@ export interface FlareUpdateSnapshot {
 }
 
 export interface GatewayStatus {
-	state: 'running' | 'standby' | 'degraded';
+	state: 'running' | 'standby' | 'degraded' | 'shutting_down';
 	listen_addr: string | null;
 	model_prefix: string;
 	active_streams: number;
@@ -2043,6 +2045,7 @@ export interface GatewayStatus {
 	store_errors_total: number;
 	parse_fallbacks_total: number;
 	retention_days: number;
+	usage_retention_days: number;
 	uptime_secs: number;
 	last_error?: string | null;
 	restart_count?: number;

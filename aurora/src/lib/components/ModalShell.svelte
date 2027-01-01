@@ -29,6 +29,8 @@
 	let {
 		open = true,
 		busy = false,
+		backdropClosable = true,
+		escapeClosable = true,
 		onclose,
 		ariaLabel,
 		panelClass = 'p-5 sm:max-w-md',
@@ -37,6 +39,8 @@
 	}: {
 		open?: boolean;
 		busy?: boolean;
+		backdropClosable?: boolean;
+		escapeClosable?: boolean;
 		onclose: () => void;
 		ariaLabel: string;
 		panelClass?: string;
@@ -72,14 +76,14 @@
 		};
 	});
 
-	function requestClose() {
-		if (!busy) onclose();
+	function requestBackdropClose() {
+		if (!busy && backdropClosable) onclose();
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
 		if (!open || openStack.at(-1) !== modalId) return;
 		if (e.key === 'Escape') {
-			if (busy) return;
+			if (busy || !escapeClosable) return;
 			e.preventDefault();
 			onclose();
 			return;
@@ -118,13 +122,17 @@
 		aria-modal="true"
 		aria-label={ariaLabel}
 	>
-		<button
-			type="button"
-			tabindex="-1"
-			class="fixed inset-0 cursor-default"
-			aria-label="Close"
-			onclick={requestClose}
-		></button>
+		{#if backdropClosable}
+			<button
+				type="button"
+				tabindex="-1"
+				class="fixed inset-0 cursor-default"
+				aria-label="Close"
+				onclick={requestBackdropClose}
+			></button>
+		{:else}
+			<div class="fixed inset-0" aria-hidden="true"></div>
+		{/if}
 
 		<div
 			bind:this={panelEl}

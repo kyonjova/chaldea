@@ -482,16 +482,13 @@
 		flareUpdateVerifying = true;
 		const epoch = ++parityEpoch;
 		const verifyingRelease = isReleaseChannel;
-		// Release-channel verify validates against saved settings.target_version, never a one-run override.
-		const verifiedIdentity = verifyingRelease
-			? buildParityTargetIdentity({
-					channel: 'release',
-					targetVersion: flareUpdateActiveSettings.target_version ?? ''
-				})
-			: currentParityTargetIdentity;
+		const verifiedIdentity = currentParityTargetIdentity;
 		try {
 			const verifyBody: Record<string, unknown> = verifyingRelease
-				? { channel: 'release' }
+				? {
+						channel: 'release',
+						...(effectiveTargetVersion ? { target_version: effectiveTargetVersion } : {})
+					}
 				: buildOverridePayload({
 						channel: 'source',
 						check_remote: true,

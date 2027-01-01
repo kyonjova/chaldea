@@ -3,7 +3,7 @@ services:
     build:
       context: ..
       dockerfile: aurora/Dockerfile
-    image: chaldea-aurora:latest
+    image: ghcr.io/kyonjova/chaldea-aurora:${CHALDEA_AURORA_TAG:-latest}
     container_name: chaldea-aurora
     restart: unless-stopped
     stop_grace_period: 40s
@@ -35,6 +35,9 @@ services:
       # Set AURORA_DISABLE_AUTH=true only if Aurora is strictly gated by external SSO/Tailscale.
       AURORA_DATA_DIR: "/data"
       AURORA_DISABLE_AUTH: "${AURORA_DISABLE_AUTH:-false}"
+      AURORA_SESSION_SECRET: "${AURORA_SESSION_SECRET:-}"
+      AURORA_ADMIN_EMAIL: "${AURORA_ADMIN_EMAIL:-}"
+      AURORA_ADMIN_PASSWORD: "${AURORA_ADMIN_PASSWORD:-}"
       AURORA_MOCK: "${AURORA_MOCK:-}"
       # Optional: Inference gateway (:3001) backed by chaldea-gateway (leave UPLINK_INFERENCE_URL blank for standby)
       UPLINK_INFERENCE_URL: "${UPLINK_INFERENCE_URL:-}"
@@ -42,6 +45,7 @@ services:
       CHALDEA_GATEWAY_MODEL_PREFIX: "${CHALDEA_GATEWAY_MODEL_PREFIX:-}"
       CHALDEA_GATEWAY_METRICS_TOKEN: "${CHALDEA_GATEWAY_METRICS_TOKEN:-}"
       CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS: "${CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS:-30}"
+      CHALDEA_GATEWAY_USAGE_RETENTION_DAYS: "${CHALDEA_GATEWAY_USAGE_RETENTION_DAYS:-365}"
       CHALDEA_GATEWAY_MAX_BODY_BYTES: "${CHALDEA_GATEWAY_MAX_BODY_BYTES:-33554432}"
       CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES: "${CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES:-}"
       CHALDEA_GATEWAY_MAX_CONNECTIONS: "${CHALDEA_GATEWAY_MAX_CONNECTIONS:-}"

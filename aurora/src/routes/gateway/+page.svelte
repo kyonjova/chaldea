@@ -30,7 +30,9 @@
 	let status = $state<GatewayStatus | null>(null);
 	let statusError = $state<string | null>(null);
 	let initialLoading = $state(true);
-	let refreshing = $state(false);
+	let refreshInFlight = $state(0);
+	let refreshing = $derived(refreshInFlight > 0);
+	let statusSeq = 0;
 
 	// Degraded banner dismissal keyed on (state, last_error, restart_count)
 	let dismissedDegradedSig = $state<string | null>(null);
@@ -77,18 +79,20 @@
 		return buildRequestsQueryParams(requestFilters, cursor);
 	}
 
-	async function fetchStatus(): Promise<GatewayStatus | null> {
+	async function fetchStatus(): Promise<{ seq: number; status: GatewayStatus } | null> {
+		const seq = ++statusSeq;
 		const res = await apiGet<GatewayStatus>('/api/inference/status', {
 			cache: 'no-store',
 			fallbackError: 'Failed to load inference gateway status'
 		});
+		if (seq !== statusSeq) return null;
 		if (!res.ok) {
 			statusError = res.error;
 			return null;
 		}
 		statusError = null;
 		status = res.data;
-		return res.data;
+		return { seq, status: res.data };
 	}
 
 	async function fetchKeys(silentOn503 = false) {
@@ -202,11 +206,12 @@
 	}
 
 	async function refreshAll() {
-		refreshing = true;
+		refreshInFlight += 1;
 		try {
 			const current = await fetchStatus();
-			// Never fire sibling fetches in standby or degraded states (avoids noisy 503 cascades).
-			if (!current || current.state !== 'running') {
+			// Never fire sibling fetches in standby, degraded, or shutting_down states,
+			// and abort if a newer status fetch superseded this one.
+			if (!current || current.seq !== statusSeq || current.status.state !== 'running') {
 				return;
 			}
 			await Promise.all([
@@ -216,7 +221,7 @@
 			]);
 		} finally {
 			initialLoading = false;
-			refreshing = false;
+			refreshInFlight = Math.max(0, refreshInFlight - 1);
 		}
 	}
 
@@ -236,7 +241,7 @@
 
 	async function handleKeysChanged() {
 		const current = await fetchStatus();
-		if (current?.state === 'running') {
+		if (current && current.seq === statusSeq && current.status.state === 'running') {
 			await Promise.all([fetchKeys(true), fetchUsage(usageWindow, true)]);
 		}
 	}
@@ -279,7 +284,9 @@
 							? 'Running'
 							: status.state === 'degraded'
 								? 'Degraded'
-								: 'Standby'}
+								: status.state === 'shutting_down'
+									? 'Shutting down'
+									: 'Standby'}
 					</span>
 
 					{#if status.listen_addr}
@@ -299,9 +306,18 @@
 					<span aria-hidden="true">·</span>
 					<span>
 						{status.retention_days === 0
-							? 'Retention: disabled'
-							: `Retention: ${status.retention_days}d`}
+							? 'Log retention: unlimited'
+							: `Log retention: ${status.retention_days}d`}
 					</span>
+
+					{#if typeof status.usage_retention_days === 'number'}
+						<span aria-hidden="true">·</span>
+						<span>
+							{status.usage_retention_days === 0
+								? 'Usage retention: unlimited'
+								: `Usage retention: ${status.usage_retention_days}d`}
+						</span>
+					{/if}
 
 					{#if status.state === 'running' && status.uptime_secs > 0}
 						<span aria-hidden="true">·</span>
@@ -337,8 +353,9 @@
 			{#snippet actions()}
 				<button
 					type="button"
-					class="text-xs font-semibold underline"
+					class="text-xs font-semibold underline disabled:opacity-45"
 					style="color: var(--c-text)"
+					disabled={refreshing}
 					onclick={refreshAll}
 				>
 					Retry
@@ -362,8 +379,9 @@
 			{#snippet actions()}
 				<button
 					type="button"
-					class="text-xs font-semibold underline"
+					class="text-xs font-semibold underline disabled:opacity-45"
 					style="color: var(--c-text)"
+					disabled={refreshing}
 					onclick={refreshAll}
 				>
 					Check status
@@ -426,6 +444,16 @@
 						page to mint per-client <code class="font-mono">sk-chaldea-vk_…</code> virtual keys.
 					</li>
 				</ol>
+			</div>
+		</section>
+	{:else if status?.state === 'shutting_down'}
+		<section class="cockpit-card p-5 sm:p-6">
+			<div class="max-w-2xl space-y-2">
+				<h2 class="text-sm font-semibold" style="color: var(--c-text)">Aurora Is Shutting Down</h2>
+				<p class="text-xs leading-relaxed" style="color: var(--c-subtext)">
+					The inference gateway is draining active streams and shutting down. Refresh this page once
+					Aurora finishes restarting.
+				</p>
 			</div>
 		</section>
 	{:else if status?.state === 'degraded'}
