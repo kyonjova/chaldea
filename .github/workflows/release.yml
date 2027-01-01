@@ -114,6 +114,8 @@ jobs:
           if [ "$REF_TYPE" != "tag" ]; then
             VERSION="dev-$(git rev-parse --short HEAD)"
           fi
+          ./target/release/chaldea --version
+          ./target/release/chaldea-gateway --version
           mkdir -p dist/out
 
           for bin in chaldea chaldea-gateway; do
@@ -124,9 +126,16 @@ jobs:
             install -m 0644 README.md "$stage/README.md"
             install -m 0644 THIRD_PARTY_LICENSES/README.md "$stage/THIRD_PARTY_LICENSES.md"
             install -m 0644 THIRD_PARTY_LICENSES/APACHE-2.0.txt "$stage/APACHE-2.0.txt"
+            install -m 0644 THIRD_PARTY_LICENSES/RING-BORINGSSL-ISC.txt "$stage/RING-BORINGSSL-ISC.txt"
+            install -m 0644 THIRD_PARTY_LICENSES/CDLA-PERMISSIVE-2.0.txt "$stage/CDLA-PERMISSIVE-2.0.txt"
             tarball="${bin}-${VERSION}-${ARCH}.tar.gz"
             tar -C "$stage" -czf "dist/out/${tarball}" \
-              "${bin}" LICENSE README.md THIRD_PARTY_LICENSES.md APACHE-2.0.txt
+              "${bin}" LICENSE README.md THIRD_PARTY_LICENSES.md \
+              APACHE-2.0.txt RING-BORINGSSL-ISC.txt CDLA-PERMISSIVE-2.0.txt
+            verify_dir="$(mktemp -d)"
+            tar -C "$verify_dir" -xzf "dist/out/${tarball}"
+            "${verify_dir}/${bin}" --version
+            rm -rf "$verify_dir"
             (
               cd dist/out
               sha256sum "${tarball}" > "${tarball}.sha256"
@@ -143,7 +152,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-uplink]
+    needs: [build-uplink, docker-aurora]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:

@@ -196,7 +196,7 @@ API while Uplink stays the stateless Spark-side router (no Uplink gateway
 database or key store), paired with advisory placement previews and HyperFlare
 `v0.8.0` integrations.
 
-- [ ] **Root Cargo workspace, `crates/chaldea-prism`, and `rusqlite` gateway store**
+- [x] **Root Cargo workspace, `crates/chaldea-prism`, and `rusqlite` gateway store**
       (`/Cargo.toml`, `crates/chaldea-prism/`, `gateway/`, `aurora/package.json`):
       establish a root virtual Cargo workspace (`crates/chaldea-prism`, `uplink`,
       `gateway`) moving `[profile.release]` (`panic = "unwind"`) to root
@@ -219,7 +219,7 @@ database or key store), paired with advisory placement previews and HyperFlare
       SHA-256 manifest; remove obsolete `aurora/gateway/runtime.ts`
       `node:sqlite` probe and rename `tsconfig.gateway.json` to
       `tsconfig.server.json`.
-- [ ] **Dedicated Rust HTTP/1.1 + HTTP/2 `h2c` gRPC listener (`:3001`), model-ID prefixing, and Aurora supervision**
+- [x] **Dedicated Rust HTTP/1.1 + HTTP/2 `h2c` gRPC listener (`:3001`), model-ID prefixing, and Aurora supervision**
       (`gateway/`, `aurora/server.ts`, `aurora/Dockerfile`,
       `aurora/docker-compose.yml`, `aurora/.env.example`, `/.dockerignore`):
       run `chaldea-gateway` on `:3001` (`hyper-util` `server-auto` with HTTP/2
@@ -244,7 +244,7 @@ database or key store), paired with advisory placement previews and HyperFlare
       orchestration, coordinated `SIGTERM` drain, and `CHALDEA_GATEWAY_ADMIN_URL`
       escape hatch for `vite dev`), bridged by session-authenticated SvelteKit
       `/api/inference/*` routes.
-- [ ] **Per-client virtual key minting and lifecycle** (`gateway/`,
+- [x] **Per-client virtual key minting and lifecycle** (`gateway/`,
       `aurora/src/routes/api/inference/keys/`): mint inference-only virtual keys
       (`sk-chaldea-vk_<id>_<secret>`) storing only a 32-byte SHA-256 secret
       digest verified in constant time (`ring::constant_time`) against an
@@ -259,7 +259,7 @@ database or key store), paired with advisory placement previews and HyperFlare
       displayed once)/update/
       rotate/enable-disable/revoke, batch `last_used` updates in memory, and
       append every mutation to `gateway-audit.jsonl`.
-- [ ] **Two-body zero-delay request/gRPC KV-reuse logging, Prometheus `/metrics`, and core Gateway UI**
+- [x] **Two-body zero-delay request/gRPC KV-reuse logging, Prometheus `/metrics`, and core Gateway UI**
       (`gateway/`, `aurora/src/routes/gateway/`, `aurora/src/lib/types.ts`,
       `aurora/src/lib/server/mock.ts`): strip `Accept-Encoding` (JSON/SSE/
       catalog) and `grpc-accept-encoding` (`ContinuationService`) upstream,
@@ -281,7 +281,7 @@ database or key store), paired with advisory placement previews and HyperFlare
       initial **Gateway** UI pages (**Keys**, **Requests** with filters and
       keyset pagination, and **Overview / Usage** uPlot charts) in `v1.4.0`'s
       decluttered visual style with `AURORA_MOCK=1` parity and tests.
-- [ ] **Gateway cutover, remote `flare code` validation, and Uplink `:7979` isolation**
+- [x] **Gateway cutover, remote `flare code` validation, and Uplink `:7979` isolation**
       (`docs/gateways.md`, `docs/operations.md`, `aurora/README.md`): document
       reverse-proxy routing (`/v1/*` and gRPC `h2c`
       `/flare.continuations.v1.ContinuationService/*` to `:3001` with
@@ -319,18 +319,18 @@ database or key store), paired with advisory placement previews and HyperFlare
       would be affected and how much memory could be reclaimed, and what is
       blocking or delaying a queued/rejected request (always rechecked
       atomically against fresh `ls` under `FleetLease` at execution time).
-- [ ] **Orbit `Hello` version & identity telemetry (HyperFlare `#1398`)**
+- [x] **Orbit `Hello` version & identity telemetry (HyperFlare `#1398`)**
       (`uplink/src/orbit.rs`): parse optional `cli_version`, `self_update`,
       `roce_transport`, `os`, `arch`, and `instance_id` fields in `OrbitHello`
       for zero-SSH live per-node HyperFlare version parity, RoCE build checks,
       and agent restart detection.
-- [ ] **Fast binary upgrades via `flare orbit update` (HyperFlare `#1398`, `#1409`)**
+- [x] **Fast binary upgrades via `flare orbit update` (HyperFlare `#1398`, `#1409`)**
       (`uplink/src/flare_update/`): add an optional Release-binary channel
       alongside source builds so routine `flare` upgrades pull signed
       `flare-linux-arm64.tgz` + `SHA256SUMS` in seconds (`flare selene` is
       built into `flare` on `v0.8.0+`) while keeping source builds for
       `hyperflare-recipes` and `main`.
-- [ ] **Published core discovery via `flare models search --json` (HyperFlare `v0.8.0`, `#1383`)**
+- [x] **Published core discovery via `flare models search --json` (HyperFlare `v0.8.0`, `#1383`)**
       (`uplink/src/catalog/`, `aurora/src/routes/catalog/`): add hardware- and
       TP-aware Hugging Face core search in Catalog backed by
       `flare models search --json`.
@@ -365,6 +365,40 @@ multi-model Spark coexistence and prepared core rebuilds.
       reads behind the admin session on `/api/inference/requests/{id}/content`,
       audit every content view in `gateway-audit.jsonl`, and surface a content
       tab in the Request detail drawer (optional FTS5 search later).
+- [ ] **Three-tier log retention and daily per-model/service speed heuristics**
+      (`gateway/src/store/`, `gateway/src/admin.rs`,
+      `aurora/src/routes/gateway/`, `aurora/src/lib/types.ts`,
+      `aurora/src/lib/server/mock-gateway.ts`, `docs/api.md`): decouple
+      `gateway-logs.db` (`PRAGMA auto_vacuum = INCREMENTAL`) into three
+      independently pruned retention tiers—opt-in saved message payloads
+      (`request_content`, shortest retention such as `3–7` days or per-key
+      `zero-retention`), per-request trace metadata (`request_logs`, medium
+      retention via `CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS`, default `30` days,
+      without prompt/response bodies), and compact long-horizon rollups
+      (`usage_hourly` + `usage_daily`, multi-year or unlimited retention via
+      `CHALDEA_GATEWAY_USAGE_RETENTION_DAYS` at a few megabytes per year).
+      Extend rollups with `chaldea_group` (from Uplink's `x-chaldea-group`,
+      covering both Orbit groups/cores and proxied `[[service]]` backends,
+      coalescing unrouted failures into `_unknown`) and dedicated ingest-time
+      throughput accumulators so daily per-model and per-service token-speed
+      statistics remain exact after raw `request_logs` rows age out:
+      - **Streaming decode speed (`tok/s`):** accumulate `decode_tokens_sum`
+        (`completion_tokens - 1` on streamed responses with valid `ttft_ms` and
+        `duration_ms > ttft_ms`), `decode_duration_sum_ms`
+        (`duration_ms - ttft_ms`), `peak_decode_tps`, and bounded speed/latency
+        quantile buckets (`p50`/`p95`) separately from total `duration_ms`.
+      - **Single-stream (`c=1`) vs. concurrent (`c > 1`) attribution:** bucket
+        or tag gateway-observed stream throughput by active in-flight
+        concurrency on the target `(cluster_id, chaldea_group)` window so
+        concurrent batched streams neither depress isolated `c=1` per-stream
+        `tok/s` trends nor get conflated with aggregate engine batch `tok/s`.
+      - **Prefill, non-streaming, and reasoning heuristics:** track
+        `ttft_sum_ms`, `ttft_count`, `ttft_min_ms`, `ttft_max_ms`, and uncached
+        prompt tokens (`MAX(prompt_tokens - cached_tokens, 0)`) alongside KV
+        prefix-cache reuse, separate `e2e_tokens_sum` / `e2e_duration_sum_ms`
+        for non-streaming calls (`ttft_ms IS NULL`), and `reasoning_tokens`
+        share per model, surfaced in daily/model/service views on
+        `GET /api/inference/usage` and Aurora `/gateway`.
 - [ ] **Model metadata overrides and provenance** (`gateway/`,
       `aurora/src/routes/models/`, `aurora/src/routes/api/inference/model-overrides/`):
       merge model metadata in strict precedence (`manual override` ->

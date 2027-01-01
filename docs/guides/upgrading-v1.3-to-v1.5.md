@@ -165,13 +165,15 @@ Restart Uplink if you added or rotated `CHALDEA_OPENAI_API_KEY`.
 
 ### Docker Compose (Recommended)
 1. Pull the updated repository (including `aurora/docker-compose.yml` and
-   `aurora/.env.example`) or pull the new GHCR image
-   (`ghcr.io/kyonjova/chaldea-aurora:1.5.0`).
-2. Start or rebuild Aurora:
+   `aurora/.env.example`). `aurora/docker-compose.yml` references
+   `ghcr.io/kyonjova/chaldea-aurora:${CHALDEA_AURORA_TAG:-latest}`, so set
+   `CHALDEA_AURORA_TAG=1.5.0` in `aurora/.env` (or export it in your shell) to
+   pin the release tag, or leave it unset to follow `latest`.
+2. Pull and start (or build locally):
 
 ```sh
 cd aurora
-docker compose pull   # or: docker compose up -d --build
+CHALDEA_AURORA_TAG=1.5.0 docker compose pull   # or: docker compose up -d --build
 docker compose up -d
 ```
 
@@ -223,7 +225,8 @@ AURORA_INFERENCE_PORT=3001
 |---|---|---|
 | `CHALDEA_GATEWAY_MODEL_PREFIX` | *(empty)* | Prefix added to published model IDs (e.g. `spark/`) and transparently stripped/echoed on requests |
 | `CHALDEA_GATEWAY_METRICS_TOKEN` | *(disabled)* | Bearer token enabling `GET :3001/metrics` Prometheus scraping |
-| `CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS` | `30` | Days to retain detailed `request_logs` rows (`0` disables pruning; `usage_hourly` is retained) |
+| `CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS` | `30` | Days to retain detailed `request_logs` rows (`0` disables pruning; `usage_hourly` is retained separately per `CHALDEA_GATEWAY_USAGE_RETENTION_DAYS`) |
+| `CHALDEA_GATEWAY_USAGE_RETENTION_DAYS` | `365` | Days to retain `usage_hourly` rollup rows (`0` = unlimited, max `3650`). Unrouted `4xx`/`5xx` failures without a served model are bucketed under `_unknown` in `usage_hourly` (while `request_logs` retains the clamped `requested_model` for inspection) |
 | `CHALDEA_GATEWAY_MAX_BODY_BYTES` | `33554432` (32 MiB) | Maximum HTTP request body size on `:3001` |
 | `CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES` | *(empty — `max(256 MiB, max_body_bytes)`)* | Optional upper bound in bytes for in-flight buffered bodies (HTTP requests/responses and gRPC frames) on `:3001` (must be `>= max(1 MiB, CHALDEA_GATEWAY_MAX_BODY_BYTES)` when set; leave empty unless tightening explicitly) |
 | `CHALDEA_GATEWAY_MAX_CONNECTIONS` | *(empty — `512`)* | Optional global concurrent connection limit on `:3001` |
