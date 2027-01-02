@@ -78,6 +78,7 @@ async fn tokenize_routes_active_models_aliases_and_preserves_prompt_options() {
                 make_sample_group("llm-grp", "llm-1", "Text-Chat", 0, 0),
                 make_sample_group("tts-grp", "tts-1", "Qwen3-TTS", 0, 0),
             ],
+            agent: None,
         }],
     };
     app.store.ingest(&sample);
@@ -262,6 +263,7 @@ async fn tokenize_omitted_model_requires_a_unique_active_text_model() {
             error: None,
             gpus: vec![],
             groups: vec![make_sample_group("tts-grp", "tts-1", "Qwen3-TTS", 0, 0)],
+            agent: None,
         }],
     };
     app.store.ingest(&tts_only);
@@ -302,6 +304,7 @@ async fn tokenize_omitted_model_requires_a_unique_active_text_model() {
                 make_sample_group("llm-a", "a-1", "Text-A", 0, 0),
                 make_sample_group("llm-b", "b-1", "Text-B", 0, 0),
             ],
+            agent: None,
         }],
     };
     app.store.ingest(&two_text);
@@ -409,5 +412,134 @@ async fn tokenize_does_not_cold_start_dormant_hotswap_models() {
     .unwrap();
     assert_eq!(omitted_json["error"]["code"], "missing_model");
 
+    // `/v1/tokenize` applies the exact same no-cold-hotswap policy as `/tokenize`.
+    let v1_dormant = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/tokenize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"dormant-grp","prompt":"hi"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v1_dormant.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let v1_dormant_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(v1_dormant.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v1_dormant_json["error"]["code"], "model_not_loaded");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn v1_tokenize_rewrites_upstream_path_to_root_tokenize_and_matches_tokenize_routing() {
+    use tokio::net::TcpListener;
+
+    // Verify path-rewriting helper across plain, /v1, and reverse-proxy base paths.
+    assert_eq!(upstream_request_target("", "/v1/tokenize"), "/tokenize");
+    assert_eq!(upstream_request_target("", "/v1/tokenize/"), "/tokenize");
+    assert_eq!(
+        upstream_request_target("", "/v1/tokenize?foo=1"),
+        "/tokenize?foo=1"
+    );
+    assert_eq!(upstream_request_target("/v1", "/v1/tokenize"), "/tokenize");
+    assert_eq!(
+        upstream_request_target("/openai/v1", "/v1/tokenize?x=2"),
+        "/openai/tokenize?x=2"
+    );
+    assert_eq!(
+        upstream_request_target("/openai", "/v1/tokenize"),
+        "/openai/tokenize"
+    );
+
+    let seen_paths: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = seen_paths.clone();
+    let mock = Router::new().route(
+        "/tokenize",
+        post(move |uri: axum::http::Uri, body: Bytes| {
+            let seen = seen_bg.clone();
+            async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                seen.lock().unwrap().push((uri.to_string(), parsed));
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"tokens": [4, 5], "count": 2}).to_string(),
+                    ))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock).await;
+    });
+
+    let (app, dir) = make_test_app(
+        "v1-tokenize",
+        OpenAiRouterConfig {
+            enabled: true,
+            require_auth: false,
+            active_model_alias: Some("active".into()),
+            ..OpenAiRouterConfig::default()
+        },
+    );
+    seed_serving_group(
+        &app.store,
+        "llm-grp",
+        "Text-Chat",
+        &format!("http://{addr}"),
+        0,
+        0,
+    );
+    let r = router(app.clone());
+
+    // Omitted model on `/v1/tokenize` routes to sole active text model and rewrites path to `/tokenize`.
+    let resp = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/tokenize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"prompt":"hello"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("x-chaldea-group").unwrap(), "llm-grp");
+
+    // Trailing slash + query string + active alias also rewrite cleanly to `/tokenize?...`.
+    let resp2 = r
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/tokenize/?raw=1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"model":"active","prompt":"world"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+
+    let hits = seen_paths.lock().unwrap().clone();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].0, "/tokenize");
+    assert_eq!(hits[0].1["model"], "Text-Chat");
+    assert_eq!(hits[1].0, "/tokenize?raw=1");
+    assert_eq!(hits[1].1["model"], "Text-Chat");
+
+    srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

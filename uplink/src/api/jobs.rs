@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::io::AsyncReadExt;
 
 use crate::bench::{self, BenchError, BenchmarkRequest};
-use crate::flare_update::{self, FlareUpdateSettings, StartFlareUpdateRequest, VerifyFlareRequest};
+use crate::flare_update::{self, StartFlareUpdateRequest, VerifyFlareRequest};
 use crate::maint::{self, MaintError, RebootRequest, UpdateRequest};
 
 use super::{ApiError, App, Json, KeyName, body, sse_job_stream};
@@ -273,11 +273,9 @@ pub(super) async fn update_flare_update_config(
     Extension(KeyName(key)): Extension<KeyName>,
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
-    let req = FlareUpdateSettings::from_strict_json(&bytes)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
     let saved = app
         .flare_update
-        .update_settings(req)
+        .update_settings_from_json(&bytes)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
     let saved_redacted = saved.redacted();
     app.record_audit(
@@ -285,6 +283,8 @@ pub(super) async fn update_flare_update_config(
         json!({
             "event": "flare_update_config_updated",
             "key": key,
+            "channel": saved_redacted.channel.as_str(),
+            "target_version": saved_redacted.target_version,
             "core_repo_url": saved_redacted.core_repo_url,
             "core_branch": saved_redacted.core_branch,
             "update_recipes": saved_redacted.update_recipes,

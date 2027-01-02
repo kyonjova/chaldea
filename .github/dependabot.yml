@@ -1,12 +1,12 @@
 version: 2
 updates:
   - package-ecosystem: "cargo"
-    directory: "/uplink"
+    directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 3
     groups:
-      uplink-minor-and-patch:
+      rust-minor-and-patch:
         update-types:
           - "minor"
           - "patch"

@@ -25,7 +25,9 @@ use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, get};
+use axum::routing::MethodRouter;
+#[cfg(test)]
+use axum::routing::get;
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -69,6 +71,7 @@ pub(crate) const ADMIN_SSE_RESERVE: usize = 8;
 pub(crate) const MAX_ATTACH_STREAMS: usize = 8;
 pub(crate) const MAX_ATTACH_STREAMS_PER_KEY: usize = 4;
 pub(crate) const ADMIN_ATTACH_RESERVE: usize = 2;
+pub(super) const MAX_MODELS_SEARCH_CONCURRENCY: usize = 4;
 
 /// Single authoritative fleet-wide exclusion lease shared across all mutating subsystems
 /// (`control`, `maintenance`, `flare_update`, `benchmark`, `download`, `relocate`, `delete`)
@@ -358,6 +361,7 @@ pub struct App {
     pub fleet_lease: Arc<FleetLease>,
     pub(crate) sse_limiter: Arc<StreamLimiter>,
     pub(crate) attach_limiter: Arc<StreamLimiter>,
+    pub(super) models_search_slots: Arc<tokio::sync::Semaphore>,
     /// Tracks `core` path for unsaved (`persistent: false`) groups launched through Chaldea.
     ephemeral_cores: Mutex<HashMap<String, String>>,
     pub control: Control,
@@ -432,6 +436,9 @@ impl App {
                 MAX_ATTACH_STREAMS,
                 MAX_ATTACH_STREAMS_PER_KEY,
                 ADMIN_ATTACH_RESERVE,
+            )),
+            models_search_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_MODELS_SEARCH_CONCURRENCY,
             )),
             ephemeral_cores: Mutex::new(HashMap::new()),
             control: Control::open(&state_directory),
@@ -637,6 +644,16 @@ impl App {
         probed
     }
 
+    /// Clear cached `flare --version` and immediately re-probe so `/api/health`, `/api/ready`,
+    /// and `/api/tools` observe a freshly upgraded binary right after an install completes.
+    pub async fn invalidate_flare_version(&self) {
+        {
+            let mut guard = self.flare_version.lock().await;
+            *guard = (None, None);
+        }
+        let _ = self.resolve_flare_version().await;
+    }
+
     #[cfg(test)]
     pub async fn reset_flare_version_probe_cooldown(&self) {
         self.flare_version.lock().await.1 = None;
@@ -687,8 +704,10 @@ impl App {
             *cached = Some((Instant::now(), ls.clone()));
             ls
         };
-        // Update Store saved-group snapshot & persisted models strictly outside the `self.ls` mutex.
+        // Update Store saved-group snapshot, persisted models, and Orbit agent telemetry strictly
+        // outside the `self.ls` mutex.
         self.store.set_saved_groups(&ls.saved);
+        self.store.sync_node_agents_from_ls(&ls.nodes);
         Ok(ls)
     }
 
@@ -775,15 +794,25 @@ async fn refresh_keys(app: &App) {
     keys.apply_text(text.as_deref(), stamp);
 }
 
-/// Single-source table for every protected Uplink API route and its required [`KeyScope`].
+/// Explicit access classification for every route mounted on the Uplink API router.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteScope {
+    Public,
+    Required(KeyScope),
+}
+
+/// Single-source table for every Uplink API route and its explicit [`RouteScope`] (`Public`,
+/// `Read`, `Control`, or `Admin`).
 ///
 /// Generates:
-/// - `build_protected_router()` for [`router`]
-/// - `required_scope_explicit(method, path)` for [`required_scope`] (mapping `HEAD` → `GET`)
-/// - `PROTECTED_ROUTES` under `#[cfg(test)]` for scope-inventory assertions
+/// - `build_public_router()` and `build_protected_router()` for [`router`] (so zero `/api/*`
+///   routes are mounted outside this table)
+/// - `route_scope_explicit(method, path)` and `required_scope_explicit(method, path)` for
+///   [`required_scope`] (mapping `HEAD` → `GET`)
+/// - `REGISTERED_ROUTES` under `#[cfg(test)]` for dynamic scope & unauthenticated-401 verification
 ///
 /// Duplicate `(method, path)` entries fail compilation via `#[deny(unreachable_patterns)]`,
-/// and it is structurally impossible for a registered route to lack a scope.
+/// and it is structurally impossible for a registered route to lack an explicit classification.
 macro_rules! define_protected_routes {
     (@add_method $mr:expr, GET, $handler:path) => {
         $mr.get($handler)
@@ -794,6 +823,26 @@ macro_rules! define_protected_routes {
     (@add_method $mr:expr, DELETE, $handler:path) => {
         $mr.delete($handler)
     };
+    (@route_scope Public) => {
+        RouteScope::Public
+    };
+    (@route_scope $scope:ident) => {
+        RouteScope::Required(KeyScope::$scope)
+    };
+    (@add_public_only $mr:expr, $method:ident, $handler:path, Public) => {{
+        let mr: MethodRouter<Arc<App>> = $mr.unwrap_or_default();
+        Some(define_protected_routes!(@add_method mr, $method, $handler))
+    }};
+    (@add_public_only $mr:expr, $method:ident, $handler:path, $scope:ident) => {
+        $mr
+    };
+    (@add_protected_only $mr:expr, $method:ident, $handler:path, Public) => {
+        $mr
+    };
+    (@add_protected_only $mr:expr, $method:ident, $handler:path, $scope:ident) => {{
+        let mr: MethodRouter<Arc<App>> = $mr.unwrap_or_default();
+        Some(define_protected_routes!(@add_method mr, $method, $handler))
+    }};
     (
         $(
             $path:literal => {
@@ -801,23 +850,41 @@ macro_rules! define_protected_routes {
             }
         ),* $(,)?
     ) => {
+        fn build_public_router() -> Router<Arc<App>> {
+            let public = Router::new();
+            $(
+                let mr: Option<MethodRouter<Arc<App>>> = None;
+                $(
+                    let mr = define_protected_routes!(@add_public_only mr, $method, $handler, $scope);
+                )+
+                let public = if let Some(mr) = mr {
+                    public.route($path, mr)
+                } else {
+                    public
+                };
+            )*
+            public
+        }
+
         fn build_protected_router() -> Router<Arc<App>> {
             let protected = Router::new();
             $(
-                let mr = MethodRouter::new();
+                let mr: Option<MethodRouter<Arc<App>>> = None;
                 $(
-                    let mr = define_protected_routes!(@add_method mr, $method, $handler);
+                    let mr = define_protected_routes!(@add_protected_only mr, $method, $handler, $scope);
                 )+
-                let protected = protected.route($path, mr);
+                let protected = if let Some(mr) = mr {
+                    protected.route($path, mr)
+                } else {
+                    protected
+                };
             )*
             protected
         }
 
-        /// Explicit scope classification for every protected Uplink API `(method, path)` pair.
-        /// Returns `None` for any unregistered route so [`required_scope`] fails closed to
-        /// [`KeyScope::Admin`].
+        /// Explicit classification for every registered Uplink API `(method, path)` pair.
         #[deny(unreachable_patterns)]
-        fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
+        fn route_scope_explicit(method: &Method, path: &str) -> Option<RouteScope> {
             let effective = if *method == Method::HEAD {
                 &Method::GET
             } else {
@@ -826,18 +893,28 @@ macro_rules! define_protected_routes {
             match (effective, path) {
                 $(
                     $(
-                        (&Method::$method, $path) => Some(KeyScope::$scope),
+                        (&Method::$method, $path) => Some(define_protected_routes!(@route_scope $scope)),
                     )+
                 )*
                 _ => None,
             }
         }
 
+        /// Explicit privilege tier for every protected Uplink API `(method, path)` pair.
+        /// Returns `None` for public or unregistered routes so [`required_scope`] fails closed
+        /// to [`KeyScope::Admin`].
+        fn required_scope_explicit(method: &Method, path: &str) -> Option<KeyScope> {
+            match route_scope_explicit(method, path) {
+                Some(RouteScope::Required(scope)) => Some(scope),
+                Some(RouteScope::Public) | None => None,
+            }
+        }
+
         #[cfg(test)]
-        const PROTECTED_ROUTES: &[(&Method, &str, KeyScope)] = &[
+        const REGISTERED_ROUTES: &[(&Method, &str, RouteScope)] = &[
             $(
                 $(
-                    (&Method::$method, $path, KeyScope::$scope),
+                    (&Method::$method, $path, define_protected_routes!(@route_scope $scope)),
                 )+
             )*
         ];
@@ -845,6 +922,8 @@ macro_rules! define_protected_routes {
 }
 
 define_protected_routes! {
+    "/api/health" => { GET: system::health => Public },
+    "/api/ready" => { GET: system::ready => Public },
     "/api/cluster" => { GET: groups::cluster => Read },
     "/api/cluster/placements" => { GET: groups::cluster_placements => Read },
     "/api/cluster/purge" => { POST: groups::purge_cluster => Control },
@@ -917,6 +996,7 @@ define_protected_routes! {
     "/api/catalog/cores" => { GET: cores::get_catalog_cores => Read },
     "/api/catalog/cores/inspect" => { GET: cores::inspect_catalog_core => Read },
     "/api/catalog/cores/describe" => { POST: cores::describe_catalog_core => Read },
+    "/api/catalog/models/search" => { GET: cores::search_catalog_models => Read },
     "/api/catalog/ignition" => { GET: cores::get_ignition => Read },
     "/api/catalog/ignition/validate" => { POST: cores::validate_ignition => Read },
     "/api/catalog/ignition/help" => { GET: cores::get_ignition_help => Read },
@@ -975,17 +1055,7 @@ fn required_scope(method: &Method, path: &str) -> KeyScope {
 struct LogKeyName(String);
 
 async fn authorize(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
-    let presented = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| {
-            let (scheme, token) = value.trim().split_once(|c: char| c.is_ascii_whitespace())?;
-            scheme
-                .eq_ignore_ascii_case("bearer")
-                .then_some(token.trim())
-                .filter(|t| !t.is_empty())
-        });
+    let presented = chaldea_prism::headers::extract_consistent_bearer_token(request.headers());
     let verified = if let Some(key) = presented {
         refresh_keys(&app).await;
         let keys = app.keys.lock().unwrap_or_else(|e| e.into_inner());
@@ -1392,9 +1462,7 @@ where
 pub fn router(app: Arc<App>) -> Router {
     let protected = build_protected_router()
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
-    Router::new()
-        .route("/api/health", get(system::health))
-        .route("/api/ready", get(system::ready))
+    build_public_router()
         .merge(protected)
         .route_layer(middleware::from_fn_with_state(app.clone(), observe_http))
         .fallback(not_found)

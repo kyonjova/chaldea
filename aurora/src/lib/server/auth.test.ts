@@ -3,13 +3,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { RequestEvent } from '@sveltejs/kit';
+import { handle } from '../../hooks.server.ts';
+import { POST as loginPost } from '../../routes/api/auth/login/+server.ts';
+import { POST as setupPost } from '../../routes/api/auth/setup/+server.ts';
 import {
+	AuthCorruptError,
 	MISSING_ADDRESS_HEADER_IP,
 	checkAuthRateLimit,
 	enforceAuthPostPrelude,
 	getClientIp,
 	isRequestHttps,
 	isSetupRequired,
+	readSessionUser,
 	recordAuthAuditEvent,
 	recordAuthFailure,
 	recordAuthSuccess,
@@ -86,9 +92,15 @@ test('per-IP lockout, global rate cap, and failed-auth audit persistence', async
 		assert.equal(blocked.reason, 'ip_locked_out');
 		assert.ok((blocked.retryAfterSeconds ?? 0) >= 59);
 
-		// Success clears consecutive failure lockout.
-		recordAuthSuccess(ip);
-		assert.equal(checkAuthRateLimit(ip, baseNow + 1000).allowed, true);
+		// Once lockout expires, a clean success resets consecutive failures to 0.
+		const recovered = checkAuthRateLimit(ip, baseNow + 61_000);
+		assert.equal(recovered.allowed, true);
+		if (recovered.allowed) {
+			recordAuthSuccess(ip, recovered.attempt);
+		}
+		assert.equal(checkAuthRateLimit(ip, baseNow + 61_100).allowed, true);
+		recordAuthFailure(ip, baseNow + 61_100);
+		assert.equal(checkAuthRateLimit(ip, baseNow + 61_200).allowed, true);
 
 		// Global ceiling stops rotating-IP floods.
 		resetAuthStateForTests();
@@ -131,12 +143,18 @@ test('per-IP lockout, global rate cap, and failed-auth audit persistence', async
 		// Identified operator still has headroom in the global 30/min budget (Q-7).
 		assert.equal(checkAuthRateLimit('192.0.2.99', baseNow + 5000).allowed, true);
 		// No exponential lockout persisted on 'unknown': after the 60s window passes, it resumes (P-1).
-		assert.equal(checkAuthRateLimit('unknown', baseNow + 61_000).allowed, true);
+		const resumedUnknown = checkAuthRateLimit('unknown', baseNow + 61_000);
+		assert.equal(resumedUnknown.allowed, true);
 		// Successful 'unknown' logins refund their slot so legitimate traffic is unaffected.
-		recordAuthSuccess('unknown');
+		if (resumedUnknown.allowed) {
+			recordAuthSuccess('unknown', resumedUnknown.attempt);
+		}
 		for (let i = 0; i < 10; i++) {
-			assert.equal(checkAuthRateLimit('unknown', baseNow + 61_500 + i * 50).allowed, true);
-			recordAuthSuccess('unknown');
+			const unkDec = checkAuthRateLimit('unknown', baseNow + 61_500 + i * 50);
+			assert.equal(unkDec.allowed, true);
+			if (unkDec.allowed) {
+				recordAuthSuccess('unknown', unkDec.attempt);
+			}
 		}
 
 		// S-3: when ADDRESS_HEADER is configured and the header is absent, getClientIp returns
@@ -169,8 +187,11 @@ test('per-IP lockout, global rate cap, and failed-auth audit persistence', async
 		// P-4: legitimate successful logins refund the global 30/min budget.
 		resetAuthStateForTests();
 		for (let i = 0; i < 35; i++) {
-			assert.equal(checkAuthRateLimit('192.0.2.5', baseNow + i * 100).allowed, true);
-			recordAuthSuccess('192.0.2.5');
+			const dec = checkAuthRateLimit('192.0.2.5', baseNow + i * 100);
+			assert.equal(dec.allowed, true);
+			if (dec.allowed) {
+				recordAuthSuccess('192.0.2.5', dec.attempt);
+			}
 		}
 
 		// P-3: auth-audit.jsonl rotates to .1 when reaching maxBytes cap.
@@ -451,10 +472,363 @@ test('isRequestHttps ignores x-forwarded-proto unless PROTOCOL_HEADER is explici
 			isRequestHttps(mkEvent('http://aurora.local/login', { 'x-forwarded-proto': 'http' })),
 			false
 		);
+
+		// When PROTOCOL_HEADER is configured but absent on the request, fall back to ORIGIN
+		// so Secure cookies and HSTS stay aligned with hooks.server.ts CSRF origin checks.
+		process.env.ORIGIN = 'https://aurora.example.com';
+		assert.equal(isRequestHttps(mkEvent('http://aurora.local/login')), true);
+		// An explicit x-forwarded-proto: http header still overrides ORIGIN.
+		assert.equal(
+			isRequestHttps(mkEvent('http://aurora.local/login', { 'x-forwarded-proto': 'http' })),
+			false
+		);
+		process.env.ORIGIN = 'http://192.0.2.20:3000';
+		assert.equal(isRequestHttps(mkEvent('http://aurora.local/login')), false);
+		delete process.env.ORIGIN;
+		assert.equal(isRequestHttps(mkEvent('http://aurora.local/login')), false);
 	} finally {
 		if (prevProtoHeader === undefined) delete process.env.PROTOCOL_HEADER;
 		else process.env.PROTOCOL_HEADER = prevProtoHeader;
 		if (prevOrigin === undefined) delete process.env.ORIGIN;
 		else process.env.ORIGIN = prevOrigin;
+	}
+});
+
+test('corrupt or schema-invalid auth.json fails closed with AuthCorruptError and 503 via hooks without env fallback or /setup', async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-auth-corrupt-'));
+	const prevDataDir = process.env.AURORA_DATA_DIR;
+	const prevDisable = process.env.AURORA_DISABLE_AUTH;
+	const prevEmail = process.env.AURORA_ADMIN_EMAIL;
+	const prevPass = process.env.AURORA_ADMIN_PASSWORD;
+
+	const makeHookEvent = (urlStr: string, method = 'GET'): RequestEvent => {
+		const url = new URL(urlStr);
+		return {
+			url,
+			request: new Request(urlStr, { method }),
+			locals: {} as App.Locals,
+			cookies: {
+				get: () => undefined,
+				getAll: () => [],
+				set: () => {},
+				delete: () => {},
+				serialize: () => ''
+			}
+		} as unknown as RequestEvent;
+	};
+
+	const emptyCookies = {
+		get: () => undefined,
+		getAll: () => [],
+		set: () => {},
+		delete: () => {},
+		serialize: () => ''
+	} as unknown as Parameters<typeof readSessionUser>[0];
+
+	try {
+		process.env.AURORA_DATA_DIR = dir;
+		delete process.env.AURORA_DISABLE_AUTH;
+		// Even with env bootstrap configured, a corrupt auth.json must fail closed instead of switching accounts.
+		process.env.AURORA_ADMIN_EMAIL = 'env-admin@chaldea.local';
+		process.env.AURORA_ADMIN_PASSWORD = 'env-admin-password-123';
+		resetAuthStateForTests();
+
+		const authPath = path.join(dir, 'auth.json');
+		fs.writeFileSync(authPath, '{"version": 1, "email": "truncated', { mode: 0o600 });
+
+		await assert.rejects(() => isSetupRequired(), AuthCorruptError);
+		await assert.rejects(() => readSessionUser(emptyCookies), AuthCorruptError);
+		await assert.rejects(
+			() => verifyLogin('env-admin@chaldea.local', 'env-admin-password-123'),
+			AuthCorruptError
+		);
+		await assert.rejects(
+			() => registerFirstAdmin('new@chaldea.local', 'new-password-12345'),
+			AuthCorruptError
+		);
+
+		// Valid JSON missing required fields also fails closed.
+		fs.writeFileSync(
+			authPath,
+			JSON.stringify({ version: 1, email: 'ops@chaldea.local' }),
+			{ mode: 0o600 }
+		);
+		await assert.rejects(() => isSetupRequired(), AuthCorruptError);
+
+		// hooks.server.ts returns 503 on auth endpoints, protected APIs, and pages (never opening /setup).
+		for (const [method, route] of [
+			['GET', '/api/auth/status'],
+			['POST', '/api/auth/login'],
+			['POST', '/api/auth/setup'],
+			['GET', '/api/metrics']
+		] as const) {
+			let resolved = false;
+			const res = await handle({
+				event: makeHookEvent(`http://aurora.local${route}`, method),
+				resolve: async () => {
+					resolved = true;
+					return new Response('ok', { status: 200 });
+				}
+			});
+			assert.equal(res.status, 503, `expected 503 for ${method} ${route}`);
+			assert.equal(resolved, false);
+			const body = (await res.json()) as { error: string };
+			assert.match(body.error, /Credentials file is unreadable or corrupt/i);
+		}
+
+		for (const pagePath of ['/', '/login', '/setup']) {
+			const res = await handle({
+				event: makeHookEvent(`http://aurora.local${pagePath}`),
+				resolve: async () => new Response('ok', { status: 200 })
+			});
+			assert.equal(res.status, 503, `expected 503 for page ${pagePath}`);
+			assert.match(await res.text(), /Credentials file is unreadable or corrupt/i);
+		}
+
+		// Liveness probe continues responding while credentials are repaired.
+		const healthRes = await handle({
+			event: makeHookEvent('http://aurora.local/api/aurora/health'),
+			resolve: async () => new Response(JSON.stringify({ ok: true }), { status: 200 })
+		});
+		assert.equal(healthRes.status, 200);
+
+		// Removing the corrupt file immediately allows env bootstrap / setup without restart.
+		fs.unlinkSync(authPath);
+		assert.equal(await isSetupRequired(), false);
+		assert.deepEqual(
+			await verifyLogin('env-admin@chaldea.local', 'env-admin-password-123'),
+			{ ok: true, email: 'env-admin@chaldea.local' }
+		);
+	} finally {
+		resetAuthStateForTests();
+		if (prevDataDir === undefined) delete process.env.AURORA_DATA_DIR;
+		else process.env.AURORA_DATA_DIR = prevDataDir;
+		if (prevDisable === undefined) delete process.env.AURORA_DISABLE_AUTH;
+		else process.env.AURORA_DISABLE_AUTH = prevDisable;
+		if (prevEmail === undefined) delete process.env.AURORA_ADMIN_EMAIL;
+		else process.env.AURORA_ADMIN_EMAIL = prevEmail;
+		if (prevPass === undefined) delete process.env.AURORA_ADMIN_PASSWORD;
+		else process.env.AURORA_ADMIN_PASSWORD = prevPass;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test('recordAuthSuccess refunds only the exact attempt token and preserves concurrent failures', () => {
+	resetAuthStateForTests();
+	const baseNow = 1_950_000_000_000;
+
+	try {
+		// 1. Interleaved global attempts: refunding operator's attempt token must not refund attacker's newer slot,
+		//    and double-refunding the same token must be a no-op.
+		for (let i = 0; i < 28; i++) {
+			assert.equal(checkAuthRateLimit(`192.0.2.${100 + i}`, baseNow + i * 10).allowed, true);
+		}
+		const opDecision = checkAuthRateLimit('192.0.2.1', baseNow + 300);
+		assert.equal(opDecision.allowed, true);
+		assert.ok(opDecision.attempt);
+		const attackerDecision = checkAuthRateLimit('192.0.2.200', baseNow + 310);
+		assert.equal(attackerDecision.allowed, true);
+		assert.ok(attackerDecision.attempt);
+
+		// Global cap (30) is now full.
+		assert.equal(checkAuthRateLimit('192.0.2.201', baseNow + 320).allowed, false);
+
+		// Refund operator's exact token twice -> opens strictly 1 slot (not 2!).
+		recordAuthSuccess('192.0.2.1', opDecision.attempt);
+		recordAuthSuccess('192.0.2.1', opDecision.attempt);
+		assert.equal(checkAuthRateLimit('192.0.2.202', baseNow + 330).allowed, true);
+		assert.equal(checkAuthRateLimit('192.0.2.203', baseNow + 340).allowed, false);
+
+		// 2. Concurrent failure on the same IP after a valid attempt was admitted must NOT have its
+		//    lockout or failure counter cleared when the earlier attempt succeeds.
+		resetAuthStateForTests();
+		const sharedIp = '192.0.2.50';
+		for (let i = 0; i < 4; i++) {
+			assert.equal(checkAuthRateLimit(sharedIp, baseNow + i * 10).allowed, true);
+			recordAuthFailure(sharedIp, baseNow + i * 10);
+		}
+		const goodAttempt = checkAuthRateLimit(sharedIp, baseNow + 100);
+		assert.equal(goodAttempt.allowed, true);
+		assert.ok(goodAttempt.attempt);
+		const concurrentBad = checkAuthRateLimit(sharedIp, baseNow + 110);
+		assert.equal(concurrentBad.allowed, true);
+		recordAuthFailure(sharedIp, baseNow + 120); // 5th failure -> IP is now locked out!
+
+		// Earlier good login finishes and refunds its token -> lockout from newer failure MUST remain active.
+		recordAuthSuccess(sharedIp, goodAttempt.attempt);
+		const afterRace = checkAuthRateLimit(sharedIp, baseNow + 150);
+		assert.equal(afterRace.allowed, false);
+		assert.equal(afterRace.reason, 'ip_locked_out');
+
+		// 3. Clean success with no newer failure clears consecutive failure count properly.
+		resetAuthStateForTests();
+		for (let i = 0; i < 4; i++) {
+			assert.equal(checkAuthRateLimit(sharedIp, baseNow + i * 10).allowed, true);
+			recordAuthFailure(sharedIp, baseNow + i * 10);
+		}
+		const cleanGood = checkAuthRateLimit(sharedIp, baseNow + 200);
+		assert.equal(cleanGood.allowed, true);
+		assert.ok(cleanGood.attempt);
+		recordAuthSuccess(sharedIp, cleanGood.attempt);
+		// Subsequent single failure should NOT trigger lockout (consecutiveFailures was reset to 0).
+		assert.equal(checkAuthRateLimit(sharedIp, baseNow + 210).allowed, true);
+		recordAuthFailure(sharedIp, baseNow + 210);
+		assert.equal(checkAuthRateLimit(sharedIp, baseNow + 220).allowed, true);
+
+		// 4. Unknown-IP token refund removes only the specific attempt.
+		resetAuthStateForTests();
+		const unknownTokens = [];
+		for (let i = 0; i < 5; i++) {
+			const dec = checkAuthRateLimit('unknown', baseNow + i * 10);
+			assert.equal(dec.allowed, true);
+			unknownTokens.push(dec.attempt!);
+		}
+		assert.equal(checkAuthRateLimit('unknown', baseNow + 60).allowed, false);
+		recordAuthSuccess('unknown', unknownTokens[1]);
+		recordAuthSuccess('unknown', unknownTokens[1]);
+		assert.equal(checkAuthRateLimit('unknown', baseNow + 70).allowed, true);
+		assert.equal(checkAuthRateLimit('unknown', baseNow + 80).allowed, false);
+	} finally {
+		resetAuthStateForTests();
+	}
+});
+
+test('POST /api/auth/login and /api/auth/setup pass exact attempt tokens so concurrent failures stay locked out', async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aurora-route-attempt-test-'));
+	const prevDataDir = process.env.AURORA_DATA_DIR;
+	const prevDisable = process.env.AURORA_DISABLE_AUTH;
+	const prevEmail = process.env.AURORA_ADMIN_EMAIL;
+	const prevPass = process.env.AURORA_ADMIN_PASSWORD;
+
+	const makeAuthRouteEvent = (
+		urlStr: string,
+		ip: string,
+		delayedBody: Promise<unknown>
+	): RequestEvent => {
+		const url = new URL(urlStr);
+		return {
+			url,
+			getClientAddress: () => ip,
+			request: {
+				method: 'POST',
+				headers: new Headers({ 'Content-Type': 'application/json' }),
+				json: () => delayedBody
+			} as unknown as Request,
+			locals: {} as App.Locals,
+			cookies: {
+				get: () => undefined,
+				getAll: () => [],
+				set: () => {},
+				delete: () => {},
+				serialize: () => ''
+			}
+		} as unknown as RequestEvent;
+	};
+
+	try {
+		process.env.AURORA_DATA_DIR = dir;
+		delete process.env.AURORA_DISABLE_AUTH;
+		delete process.env.AURORA_ADMIN_EMAIL;
+		delete process.env.AURORA_ADMIN_PASSWORD;
+		resetAuthStateForTests();
+
+		const sharedIp = '192.0.2.77';
+
+		// 1. Setup route: admit a valid setup request while 4 prior failures exist, then record a
+		//    5th concurrent failure (locking out the IP) before the valid setup finishes parsing body.
+		for (let i = 0; i < 4; i++) {
+			const badSetup = await setupPost(
+				makeAuthRouteEvent(
+					'http://aurora.local/api/auth/setup',
+					sharedIp,
+					Promise.resolve({ email: 'bad', password: 'short' })
+				) as Parameters<typeof setupPost>[0]
+			);
+			assert.equal(badSetup.status, 400);
+		}
+
+		let releaseSetupBody!: (val: unknown) => void;
+		const setupBodyPromise = new Promise((resolve) => {
+			releaseSetupBody = resolve;
+		});
+		const inFlightSetup = setupPost(
+			makeAuthRouteEvent(
+				'http://aurora.local/api/auth/setup',
+				sharedIp,
+				setupBodyPromise
+			) as Parameters<typeof setupPost>[0]
+		);
+
+		// Concurrent 5th failure arrives while inFlightSetup already passed checkAuthRateLimit.
+		const fifthSetupFail = await setupPost(
+			makeAuthRouteEvent(
+				'http://aurora.local/api/auth/setup',
+				sharedIp,
+				Promise.resolve({ email: 'bad', password: 'short' })
+			) as Parameters<typeof setupPost>[0]
+		);
+		assert.equal(fifthSetupFail.status, 400);
+
+		releaseSetupBody({ email: 'ops@chaldea.local', password: 'correct-horse-battery' });
+		const setupRes = await inFlightSetup;
+		assert.equal(setupRes.status, 201);
+
+		// The lockout triggered by the newer 5th failure MUST still block subsequent attempts.
+		const postSetupCheck = checkAuthRateLimit(sharedIp);
+		assert.equal(postSetupCheck.allowed, false);
+		assert.equal(postSetupCheck.reason, 'ip_locked_out');
+
+		// 2. Login route: same race between an earlier valid login and a newer 5th failed login.
+		resetAuthStateForTests();
+		for (let i = 0; i < 4; i++) {
+			const badLogin = await loginPost(
+				makeAuthRouteEvent(
+					'http://aurora.local/api/auth/login',
+					sharedIp,
+					Promise.resolve({ email: 'ops@chaldea.local', password: 'wrong-password' })
+				) as Parameters<typeof loginPost>[0]
+			);
+			assert.equal(badLogin.status, 401);
+		}
+
+		let releaseLoginBody!: (val: unknown) => void;
+		const loginBodyPromise = new Promise((resolve) => {
+			releaseLoginBody = resolve;
+		});
+		const inFlightLogin = loginPost(
+			makeAuthRouteEvent(
+				'http://aurora.local/api/auth/login',
+				sharedIp,
+				loginBodyPromise
+			) as Parameters<typeof loginPost>[0]
+		);
+
+		const fifthLoginFail = await loginPost(
+			makeAuthRouteEvent(
+				'http://aurora.local/api/auth/login',
+				sharedIp,
+				Promise.resolve({ email: 'ops@chaldea.local', password: 'wrong-password' })
+			) as Parameters<typeof loginPost>[0]
+		);
+		assert.equal(fifthLoginFail.status, 401);
+
+		releaseLoginBody({ email: 'ops@chaldea.local', password: 'correct-horse-battery' });
+		const loginRes = await inFlightLogin;
+		assert.equal(loginRes.status, 200);
+
+		const postLoginCheck = checkAuthRateLimit(sharedIp);
+		assert.equal(postLoginCheck.allowed, false);
+		assert.equal(postLoginCheck.reason, 'ip_locked_out');
+	} finally {
+		resetAuthStateForTests();
+		if (prevDataDir === undefined) delete process.env.AURORA_DATA_DIR;
+		else process.env.AURORA_DATA_DIR = prevDataDir;
+		if (prevDisable === undefined) delete process.env.AURORA_DISABLE_AUTH;
+		else process.env.AURORA_DISABLE_AUTH = prevDisable;
+		if (prevEmail === undefined) delete process.env.AURORA_ADMIN_EMAIL;
+		else process.env.AURORA_ADMIN_EMAIL = prevEmail;
+		if (prevPass === undefined) delete process.env.AURORA_ADMIN_PASSWORD;
+		else process.env.AURORA_ADMIN_PASSWORD = prevPass;
+		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });

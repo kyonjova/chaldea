@@ -518,7 +518,7 @@ pub fn temp_color(theme: &Theme, temp_c: f32) -> Rgb {
 
 use crate::util::home_dir_opt as home_dir;
 
-fn read_pref(key: &str) -> Option<String> {
+fn read_pref_value(key: &str) -> Option<serde_json::Value> {
     let home = home_dir()?;
     let candidates = [
         home.join(".config/chaldea/top_prefs.json"),
@@ -527,12 +527,43 @@ fn read_pref(key: &str) -> Option<String> {
     for path in candidates {
         if let Ok(text) = fs::read_to_string(path)
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
-            && let Some(s) = val.get(key).and_then(|v| v.as_str())
+            && let Some(v) = val.get(key)
         {
-            return Some(s.to_owned());
+            return Some(v.clone());
         }
     }
     None
+}
+
+fn read_pref(key: &str) -> Option<String> {
+    read_pref_value(key).and_then(|v| v.as_str().map(str::to_owned))
+}
+
+fn parse_bool_pref(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn resolve_logs_wrap() -> bool {
+    if let Ok(v) = env::var("CHALDEA_LOGS_WRAP")
+        && let Some(b) = parse_bool_pref(&v)
+    {
+        return b;
+    }
+    if let Some(val) = read_pref_value("logs_wrap") {
+        if let Some(b) = val.as_bool() {
+            return b;
+        }
+        if let Some(s) = val.as_str()
+            && let Some(b) = parse_bool_pref(s)
+        {
+            return b;
+        }
+    }
+    true
 }
 
 pub fn resolve_theme(explicit: Option<&str>) -> &'static Theme {
@@ -577,11 +608,14 @@ pub fn resolve_caps(explicit: Option<&str>) -> CapStyle {
     CapStyle::Round
 }
 
-pub fn persist_prefs(theme_name: &str, caps: CapStyle) {
+pub fn persist_prefs(theme_name: &str, caps: CapStyle, logs_wrap: bool) {
+    if cfg!(test) {
+        return;
+    }
     if let Some(home) = home_dir() {
         let dir = home.join(".config/chaldea");
         let body = format!(
-            "{{\n  \"theme\": \"{theme_name}\",\n  \"caps\": \"{}\"\n}}\n",
+            "{{\n  \"theme\": \"{theme_name}\",\n  \"caps\": \"{}\",\n  \"logs_wrap\": {logs_wrap}\n}}\n",
             caps.name()
         );
         let _ =
@@ -603,6 +637,13 @@ mod tests {
         assert_eq!(CapStyle::Round.name(), "round");
         assert_eq!(CapStyle::Block.name(), "block");
         assert_ne!(CapStyle::Round.caps(), CapStyle::Block.caps());
+        assert_eq!(parse_bool_pref("true"), Some(true));
+        assert_eq!(parse_bool_pref("1"), Some(true));
+        assert_eq!(parse_bool_pref("on"), Some(true));
+        assert_eq!(parse_bool_pref("false"), Some(false));
+        assert_eq!(parse_bool_pref("0"), Some(false));
+        assert_eq!(parse_bool_pref("off"), Some(false));
+        assert_eq!(parse_bool_pref("maybe"), None);
 
         assert_eq!(THEMES.len(), 9);
         for theme in THEMES {

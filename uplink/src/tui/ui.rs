@@ -127,12 +127,8 @@ pub fn pad_ansi(text: &str, width: usize) -> String {
     out
 }
 
-/// Sanitize untrusted plain text (stripping ANSI escape sequences and replacing tabs/control
-/// chars) and clip to at most `max_w` display columns.
-pub fn clip_plain(text: &str, max_w: usize) -> String {
-    if max_w == 0 {
-        return String::new();
-    }
+/// Strip ANSI CSI/OSC escape sequences and replace tabs/control characters from untrusted text.
+fn sanitize_plain(text: &str) -> String {
     let mut clean = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -178,6 +174,16 @@ pub fn clip_plain(text: &str, max_w: usize) -> String {
             break;
         }
     }
+    clean
+}
+
+/// Sanitize untrusted plain text (stripping ANSI escape sequences and replacing tabs/control
+/// chars) and clip to at most `max_w` display columns.
+pub fn clip_plain(text: &str, max_w: usize) -> String {
+    if max_w == 0 {
+        return String::new();
+    }
+    let clean = sanitize_plain(text);
     let total_w: usize = clean.chars().map(char_width).sum();
     if total_w <= max_w {
         return clean;
@@ -197,6 +203,101 @@ pub fn clip_plain(text: &str, max_w: usize) -> String {
     }
     out.push('…');
     out
+}
+
+/// Sanitize untrusted plain text and soft-wrap it to at most `max_w` display columns per row,
+/// preferring word boundaries (`' '`) and falling back to hard character breaks for long tokens.
+///
+/// Leading indentation on the first row is budgeted to at most half the viewport width (and
+/// strictly less than `max_w`), and consecutive spaces across wrap boundaries are collapsed so
+/// long leading or mid-line whitespace runs never emit blank wrapped rows.
+pub fn wrap_plain(text: &str, max_w: usize) -> Vec<String> {
+    if max_w == 0 {
+        return vec![String::new()];
+    }
+    let clean = sanitize_plain(text);
+    if clean.trim().is_empty() {
+        return vec![String::new()];
+    }
+    let leading_spaces = clean.bytes().take_while(|&b| b == b' ').count();
+    let max_indent = (max_w / 2).min(max_w.saturating_sub(1));
+    let kept_indent = leading_spaces.min(max_indent);
+    let body = &clean[leading_spaces..];
+
+    let mut rows = Vec::new();
+    let mut cur = " ".repeat(kept_indent);
+    let mut cur_w = kept_indent;
+    // Byte offset in `cur` right after the last non-leading breakable space on the current row.
+    let mut last_space_byte: Option<usize> = None;
+    let mut skip_continuation_spaces = false;
+
+    for ch in body.chars() {
+        if skip_continuation_spaces {
+            if ch == ' ' {
+                continue;
+            }
+            skip_continuation_spaces = false;
+        }
+        let cw = char_width(ch);
+        if cur_w + cw > max_w && !cur.is_empty() {
+            if ch == ' ' {
+                let trimmed = cur.trim_end_matches(' ');
+                if !trimmed.is_empty() {
+                    rows.push(trimmed.to_owned());
+                }
+                cur.clear();
+                cur_w = 0;
+                last_space_byte = None;
+                skip_continuation_spaces = true;
+                continue;
+            }
+            if let Some(split_idx) = last_space_byte {
+                let prefix = cur[..split_idx].trim_end_matches(' ');
+                let tail = cur[split_idx..].to_owned();
+                if !prefix.is_empty() {
+                    rows.push(prefix.to_owned());
+                }
+                cur = tail;
+                cur_w = cur.chars().map(char_width).sum();
+                last_space_byte = cur.rfind(' ').and_then(|pos| (pos > 0).then_some(pos + 1));
+            } else {
+                let trimmed = cur.trim_end_matches(' ');
+                if !trimmed.is_empty() {
+                    rows.push(trimmed.to_owned());
+                }
+                cur.clear();
+                cur_w = 0;
+                last_space_byte = None;
+            }
+        }
+        if cw > max_w && cur.is_empty() {
+            // Single wide glyph wider than `max_w` (e.g. CJK on 1-col viewport): emit '?' so
+            // every returned row obeys `visible_len(row) <= max_w`.
+            rows.push("?".to_owned());
+            continue;
+        }
+        if ch == ' ' && cur_w > 0 && cur.bytes().any(|b| b != b' ') {
+            cur.push(ch);
+            cur_w += cw;
+            last_space_byte = Some(cur.len());
+        } else {
+            cur.push(ch);
+            cur_w += cw;
+        }
+    }
+    let tail_trimmed = cur.trim_end_matches(' ');
+    if !tail_trimmed.is_empty() || rows.is_empty() {
+        rows.push(tail_trimmed.to_owned());
+    }
+    rows
+}
+
+/// Total number of rendered visual rows for `lines` inside a log card of width `inner_w`.
+pub fn visual_log_row_count(lines: &[String], wrap: bool, inner_w: usize) -> usize {
+    if !wrap {
+        return lines.len();
+    }
+    lines.iter().map(|ln| wrap_plain(ln, inner_w).len()).sum()
 }
 
 fn sample_loop(stops: &[Rgb], phase: f32) -> Rgb {

@@ -143,7 +143,7 @@ fn active_text_targets(targets: &[RouteTarget]) -> Vec<RouteTarget> {
         .filter(|t| {
             t.model_meta
                 .as_ref()
-                .is_none_or(ModelMetadata::produces_text)
+                .is_none_or(ModelMetadata::serves_chat_text)
         })
         .cloned()
         .collect()
@@ -352,6 +352,16 @@ pub(super) async fn create_response(
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
 
+    if let Err(msg) = chaldea_prism::headers::single_content_type(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_content_type",
+            msg,
+        );
+    }
+
     let body = match body_res {
         Ok(b) => b,
         Err(rej) => {
@@ -425,8 +435,8 @@ pub(super) async fn create_response(
             .is_some_and(|alias| alias == m)
     });
 
-    let mut targets = collect_targets(&app);
     let policy = resolve_policy_warm(&app).await;
+    let mut targets = collect_targets(&app);
 
     let ranked_owned: Vec<RouteTarget> = if let Some(prev_id) = previous_response_id {
         if let Some(entry) = app.openai.responses.lookup(&prev_id) {
@@ -688,9 +698,10 @@ pub(super) async fn create_response(
         ranked.into_iter().cloned().collect()
     };
 
+    let initial_guard = app.openai.acquire_inflight(&ranked_owned[0].group);
     let ranked_refs: Vec<&RouteTarget> = ranked_owned.iter().collect();
-    let (target, stream, host, port, base_path, inflight_guard) =
-        match connect_first_target(&app, &ranked_refs).await {
+    let (target, stream, logical_host, port, base_path, inflight_guard) =
+        match connect_first_target(&app, &ranked_refs, initial_guard).await {
             Ok(conn) => conn,
             Err(err_resp) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -716,10 +727,11 @@ pub(super) async fn create_response(
         .map(|pq| pq.as_str())
         .unwrap_or("/v1/responses");
     let forward_headers = strip_headers_for_json_inspect(&headers);
+    let header_timeout = app.openai.effective_response_header_timeout(&app);
 
     let upstream = match write_and_read_upstream_head(
         stream,
-        &host,
+        &logical_host,
         port,
         &base_path,
         &Method::POST,
@@ -727,6 +739,7 @@ pub(super) async fn create_response(
         &forward_headers,
         &forward_body,
         true,
+        header_timeout,
     )
     .await
     {
@@ -835,6 +848,16 @@ async fn forward_response_by_id(
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
 
+    if let Err(msg) = chaldea_prism::headers::single_content_type(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_content_type",
+            msg,
+        );
+    }
+
     let id = match extract_valid_response_id_path(&app, path_res) {
         Ok(id) => id,
         Err(resp) => return *resp,
@@ -869,6 +892,7 @@ async fn forward_response_by_id(
         };
     }
 
+    let inflight_guard = app.openai.acquire_inflight(&target.group);
     let pq = match uri.query() {
         Some(q) if !q.is_empty() => format!("/v1/responses/{id}?{q}"),
         _ => format!("/v1/responses/{id}"),
@@ -883,6 +907,7 @@ async fn forward_response_by_id(
         &headers,
         &[],
         false,
+        inflight_guard,
     )
     .await
     {

@@ -198,7 +198,7 @@ pub(super) fn build_buffered_response(
     }
     builder = builder.header(header::CONTENT_LENGTH, body.len().to_string());
     if let Ok(hv) = HeaderValue::from_str(group) {
-        builder = builder.header("x-chaldea-group", hv);
+        builder = builder.header(chaldea_prism::headers::HEADER_CHALDEA_GROUP, hv);
     }
     builder.body(Body::from(body)).unwrap_or_else(|_| {
         openai_error(
@@ -216,10 +216,19 @@ async fn fetch_json_from_target(
     method: &Method,
     path_and_query: &str,
     req_headers: &HeaderMap,
-) -> Result<(StatusCode, Vec<(HeaderName, HeaderValue)>, Vec<u8>), StatusCode> {
+    inflight_guard: InflightGuard,
+) -> Result<
+    (
+        StatusCode,
+        Vec<(HeaderName, HeaderValue)>,
+        Vec<u8>,
+        InflightGuard,
+    ),
+    StatusCode,
+> {
     let clean_headers = strip_headers_for_json_inspect(req_headers);
     let fut = async {
-        let (upstream, _inflight) = match send_upstream_http(
+        let (upstream, inflight_guard) = match send_upstream_http(
             app,
             &target.url,
             &target.group,
@@ -228,6 +237,7 @@ async fn fetch_json_from_target(
             &clean_headers,
             &[],
             false,
+            inflight_guard,
         )
         .await
         {
@@ -237,7 +247,7 @@ async fn fetch_json_from_target(
         let status = upstream.status;
         let headers = upstream.headers.clone();
         match read_upstream_body_bounded(upstream, MAX_VIDEO_JSON_BYTES).await {
-            Ok(bytes) => Ok((status, headers, bytes)),
+            Ok(bytes) => Ok((status, headers, bytes, inflight_guard)),
             Err(_) => Err(StatusCode::BAD_GATEWAY),
         }
     };
@@ -322,11 +332,22 @@ async fn probe_video_json_by_id(
     if candidates.is_empty() {
         return VideoProbeOutcome::NotFound { sticky };
     }
+    let mut active_guard: Option<InflightGuard> =
+        Some(app.openai.acquire_inflight(&candidates[0].group));
     let path = format!("/v1/videos/{id}");
     let mut had_upstream_error = false;
-    for target in candidates {
-        match fetch_json_from_target(app, &target, method, &path, headers).await {
-            Ok((status, resp_headers, bytes)) if status.is_success() => {
+    for (idx, target) in candidates.into_iter().enumerate() {
+        let candidate_guard = if idx == 0 {
+            active_guard
+                .take()
+                .unwrap_or_else(|| app.openai.acquire_inflight(&target.group))
+        } else {
+            let next_guard = app.openai.acquire_inflight(&target.group);
+            drop(active_guard.take());
+            next_guard
+        };
+        match fetch_json_from_target(app, &target, method, &path, headers, candidate_guard).await {
+            Ok((status, resp_headers, bytes, _guard)) if status.is_success() => {
                 return VideoProbeOutcome::Found {
                     target,
                     status,
@@ -334,8 +355,11 @@ async fn probe_video_json_by_id(
                     bytes,
                 };
             }
-            Ok((StatusCode::NOT_FOUND, _, _)) => continue,
-            Ok((status, resp_headers, bytes)) => {
+            Ok((StatusCode::NOT_FOUND, _, _, guard)) => {
+                active_guard = Some(guard);
+                continue;
+            }
+            Ok((status, resp_headers, bytes, _guard)) => {
                 return VideoProbeOutcome::OtherStatus {
                     target,
                     status,
@@ -385,10 +409,21 @@ pub(super) struct VideoListQuery {
 /// supporting OpenAI `order` (`asc`|`desc`), `after` cursor, and `limit` pagination.
 pub(super) async fn list_videos(
     State(app): State<Arc<App>>,
+    headers: HeaderMap,
     query_res: Result<Query<VideoListQuery>, QueryRejection>,
 ) -> Response {
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
+
+    if let Err(msg) = chaldea_prism::headers::single_content_type(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_content_type",
+            msg,
+        );
+    }
 
     let Query(query) = match query_res {
         Ok(q) => q,
@@ -480,6 +515,7 @@ pub(super) async fn list_videos(
     // deep histories (> default page size) and `has_more` are honored verbatim.
     if targets.len() == 1 {
         let target = &targets[0];
+        let inflight_guard = app.openai.acquire_inflight(&target.group);
         let mut qparts: Vec<String> = Vec::new();
         if let Some(lim) = cap {
             qparts.push(format!("limit={lim}"));
@@ -495,8 +531,15 @@ pub(super) async fn list_videos(
         } else {
             format!("/v1/videos?{}", qparts.join("&"))
         };
-        let Ok((status, _, bytes)) =
-            fetch_json_from_target(&app, target, &Method::GET, &pq, &empty_headers).await
+        let Ok((status, _, bytes, _guard)) = fetch_json_from_target(
+            &app,
+            target,
+            &Method::GET,
+            &pq,
+            &empty_headers,
+            inflight_guard,
+        )
+        .await
         else {
             app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
             return openai_error(
@@ -599,7 +642,14 @@ pub(super) async fn list_videos(
     // MAX_UPSTREAM_VIDEO_PAGES per replica when walking deeper cursors, capping memory & latency.
     const MAX_UPSTREAM_VIDEO_PAGES: usize = 5;
     let effective_cap = cap.unwrap_or(100);
-    let futs = targets.iter().map(|target| {
+    let guarded_targets: Vec<(RouteTarget, InflightGuard)> = targets
+        .into_iter()
+        .map(|target| {
+            let guard = app.openai.acquire_inflight(&target.group);
+            (target, guard)
+        })
+        .collect();
+    let futs = guarded_targets.into_iter().map(|(target, initial_guard)| {
         let app_ref = &app;
         let hdrs = &empty_headers;
         let want_cursor = after_cursor.map(str::to_owned);
@@ -611,17 +661,23 @@ pub(super) async fn list_videos(
             let mut replica_has_more = false;
             let mut found_after = false;
             let mut collected_after = 0usize;
+            let mut guard = Some(initial_guard);
 
             for _page in 0..MAX_UPSTREAM_VIDEO_PAGES {
                 let pq = match cursor.as_deref() {
                     Some(c) => format!("/v1/videos?limit=100&order={order_str}&after={c}"),
                     None => format!("/v1/videos?limit=100&order={order_str}"),
                 };
-                let Ok((status, _, bytes)) =
-                    fetch_json_from_target(app_ref, target, &Method::GET, &pq, hdrs).await
+                let page_guard = guard
+                    .take()
+                    .unwrap_or_else(|| app_ref.openai.acquire_inflight(&target.group));
+                let Ok((status, _, bytes, returned_guard)) =
+                    fetch_json_from_target(app_ref, &target, &Method::GET, &pq, hdrs, page_guard)
+                        .await
                 else {
                     break;
                 };
+                guard = Some(returned_guard);
                 if !status.is_success() {
                     break;
                 }
@@ -771,6 +827,16 @@ pub(super) async fn retrieve_video(
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
 
+    if let Err(msg) = chaldea_prism::headers::single_content_type(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_content_type",
+            msg,
+        );
+    }
+
     let id = match extract_valid_video_id(&app, path_res) {
         Ok(id) => id,
         Err(resp) => return *resp,
@@ -823,6 +889,16 @@ pub(super) async fn stream_video_content(
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
 
+    if let Err(msg) = chaldea_prism::headers::single_content_type(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_content_type",
+            msg,
+        );
+    }
+
     let id = match extract_valid_video_id(&app, path_res) {
         Ok(id) => id,
         Err(resp) => return *resp,
@@ -872,11 +948,20 @@ pub(super) async fn stream_video_content(
     };
 
     let content_path = format!("/v1/videos/{id}/content");
-    let header_timeout = VIDEO_JSON_TIMEOUT.max(Duration::from_secs(
-        app.config.openai.connect_timeout_seconds.clamp(1, 60),
-    ));
+    let header_timeout = VIDEO_JSON_TIMEOUT.max(app.openai.effective_connect_timeout(&app));
+    let mut active_guard: Option<InflightGuard> =
+        Some(app.openai.acquire_inflight(&target_list[0].group));
     let mut last_err: Option<Response> = None;
-    for target in &target_list {
+    for (idx, target) in target_list.iter().enumerate() {
+        let candidate_guard = if idx == 0 {
+            active_guard
+                .take()
+                .unwrap_or_else(|| app.openai.acquire_inflight(&target.group))
+        } else {
+            let next_guard = app.openai.acquire_inflight(&target.group);
+            drop(active_guard.take());
+            next_guard
+        };
         let send_res = tokio::time::timeout(
             header_timeout,
             send_upstream_http(
@@ -888,12 +973,14 @@ pub(super) async fn stream_video_content(
                 &headers,
                 &[],
                 false,
+                candidate_guard,
             ),
         )
         .await;
         match send_res {
             Ok(Ok((upstream, inflight_guard))) => {
                 if upstream.status == StatusCode::NOT_FOUND && target_list.len() > 1 {
+                    active_guard = Some(inflight_guard);
                     continue;
                 }
                 if upstream.status.is_success() || upstream.status == StatusCode::NOT_MODIFIED {
@@ -935,6 +1022,16 @@ pub(super) async fn delete_video(
 ) -> Response {
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
+
+    if let Err(msg) = chaldea_prism::headers::single_content_type(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_content_type",
+            msg,
+        );
+    }
 
     let id = match extract_valid_video_id(&app, path_res) {
         Ok(id) => id,

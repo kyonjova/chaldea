@@ -1,4 +1,8 @@
+use super::multipart::{MultipartScan, rewrite_multipart_model_ranges};
 use super::*;
+
+const MAX_CHUNK_TRAILER_BYTES: usize = 16 * 1024;
+const MAX_INFORMATIONAL_RESPONSES: usize = 16;
 
 fn order_by_load<'a>(matches: Vec<&'a RouteTarget>, rr: &AtomicUsize) -> Vec<&'a RouteTarget> {
     if matches.len() <= 1 {
@@ -58,34 +62,55 @@ pub(super) enum RouteKind {
     Image,
     VideoCreate,
     AudioSpeech,
+    AudioTranscription,
+    Embeddings,
+    Rerank,
     Tokenize,
 }
 
 impl RouteKind {
     fn from_path(path: &str) -> Self {
-        if path.starts_with("/v1/images/") {
+        let clean = path.trim_end_matches('/');
+        if clean.starts_with("/v1/images/") {
             Self::Image
-        } else if matches!(path, "/v1/videos" | "/v1/videos/") {
+        } else if clean == "/v1/videos" {
             Self::VideoCreate
-        } else if path == "/v1/audio/speech" {
+        } else if clean == "/v1/audio/speech" {
             Self::AudioSpeech
-        } else if path == "/tokenize" {
+        } else if matches!(clean, "/v1/audio/transcriptions" | "/v1/audio/translations") {
+            Self::AudioTranscription
+        } else if clean == "/v1/embeddings" {
+            Self::Embeddings
+        } else if matches!(clean, "/v1/rerank" | "/rerank") {
+            Self::Rerank
+        } else if matches!(clean, "/tokenize" | "/v1/tokenize") {
             Self::Tokenize
         } else {
             Self::Chat
         }
     }
 
-    fn is_media_route(self) -> bool {
-        matches!(self, Self::Image | Self::VideoCreate | Self::AudioSpeech)
+    fn supports_capability_omitted_model(self) -> bool {
+        matches!(
+            self,
+            Self::Image
+                | Self::VideoCreate
+                | Self::AudioSpeech
+                | Self::AudioTranscription
+                | Self::Embeddings
+                | Self::Rerank
+        )
     }
 
-    fn label(self) -> &'static str {
+    fn capability_phrase(self) -> &'static str {
         match self {
-            Self::Image => "image",
-            Self::VideoCreate => "video",
-            Self::AudioSpeech => "audio-speech",
-            Self::Chat | Self::Tokenize => "text",
+            Self::Image => "image-producing",
+            Self::VideoCreate => "video-producing",
+            Self::AudioSpeech => "audio-speech-producing",
+            Self::AudioTranscription => "audio-transcription-capable",
+            Self::Embeddings => "embedding-capable",
+            Self::Rerank => "rerank-capable",
+            Self::Chat | Self::Tokenize => "text-capable",
         }
     }
 
@@ -94,14 +119,22 @@ impl RouteKind {
             Self::Image => meta.produces_image(),
             Self::VideoCreate => meta.produces_video(),
             Self::AudioSpeech => meta.produces_audio_speech(),
-            Self::Chat | Self::Tokenize => meta.produces_text(),
+            Self::AudioTranscription => meta.serves_audio_transcription(),
+            Self::Embeddings => meta.serves_embeddings(),
+            Self::Rerank => meta.serves_rerank(),
+            Self::Chat | Self::Tokenize => meta.serves_chat_text(),
         }
     }
 
     fn matches_active_alias(self, meta: Option<&ModelMetadata>) -> bool {
         match self {
-            Self::Chat | Self::Tokenize => meta.is_none_or(ModelMetadata::produces_text),
-            _ => meta.is_some_and(|meta| self.matches_meta(meta)),
+            Self::Chat | Self::Tokenize => meta.is_none_or(ModelMetadata::serves_chat_text),
+            Self::Image
+            | Self::VideoCreate
+            | Self::AudioSpeech
+            | Self::AudioTranscription
+            | Self::Embeddings
+            | Self::Rerank => meta.is_some_and(|meta| self.matches_meta(meta)),
         }
     }
 }
@@ -139,7 +172,8 @@ pub(super) fn rank_post_wake_targets<'a>(
 }
 
 /// Rank currently serving targets for `active_model_alias`, preferring targets matching the
-/// requested endpoint modality (image/video/text) when mixed models are loaded simultaneously.
+/// requested endpoint modality (image/video/audio-speech/embedding/rerank/text) when mixed models
+/// are loaded simultaneously.
 pub(super) fn rank_active_alias_targets<'a>(
     targets: &'a [RouteTarget],
     route_kind: RouteKind,
@@ -195,28 +229,13 @@ pub(super) fn extract_hotswap_caller(
     }
 }
 
-fn is_hop_by_hop_or_stripped(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-            | "content-length"
-            | "expect"
-            | "authorization"
-            | "x-api-key"
-            | "x-chaldea-model"
-            | "origin"
-            | "sec-fetch-site"
-            | "sec-fetch-mode"
-            | "sec-fetch-dest"
-    )
+pub(super) fn is_hop_by_hop_or_stripped(name: &str) -> bool {
+    chaldea_prism::headers::is_hop_by_hop_header(name)
+        || chaldea_prism::headers::is_request_framing_header(name)
+        || chaldea_prism::headers::is_browser_origin_header(name)
+        || name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("x-api-key")
+        || name.eq_ignore_ascii_case(chaldea_prism::headers::HEADER_CHALDEA_MODEL)
 }
 
 /// Strip encoding and conditional-cache headers when Chaldea needs to parse an upstream JSON
@@ -234,21 +253,6 @@ pub(super) fn strip_headers_for_json_inspect(headers: &HeaderMap) -> HeaderMap {
         out.append(k.clone(), v.clone());
     }
     out
-}
-
-fn is_hop_by_hop_response_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailers"
-            | "transfer-encoding"
-            | "upgrade"
-            | "content-length"
-    )
 }
 
 /// Parse an upstream `http://` base URL into `(host, port, base_path)`.
@@ -291,8 +295,7 @@ enum ParsedRequestBody {
     Json(Value),
     Multipart {
         boundary: String,
-        model_ranges: Vec<std::ops::Range<usize>>,
-        first_boundary_offset: Option<usize>,
+        scan: MultipartScan,
     },
 }
 
@@ -306,6 +309,16 @@ pub(super) async fn proxy_v1_post(
 ) -> Response {
     app.openai.requests_total.fetch_add(1, Ordering::Relaxed);
     app.openai.touch_activity();
+
+    if let Err(msg) = chaldea_prism::headers::single_content_type(&headers) {
+        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_content_type",
+            msg,
+        );
+    }
 
     let body = match body_res {
         Ok(b) => b,
@@ -322,10 +335,8 @@ pub(super) async fn proxy_v1_post(
 
     let (parsed_body, explicit_model): (ParsedRequestBody, Option<String>) =
         if is_multipart_form_data(&headers) {
-            let Some(boundary) = headers
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(extract_multipart_boundary)
+            let Some(boundary) =
+                chaldea_prism::multipart::extract_multipart_boundary_from_headers(&headers)
             else {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
                 return openai_error(
@@ -362,15 +373,8 @@ pub(super) async fn proxy_v1_post(
                     );
                 }
             };
-            let model = scan.model;
-            (
-                ParsedRequestBody::Multipart {
-                    boundary,
-                    model_ranges: scan.model_ranges,
-                    first_boundary_offset: scan.first_boundary_offset,
-                },
-                model,
-            )
+            let model = scan.model.clone();
+            (ParsedRequestBody::Multipart { boundary, scan }, model)
         } else {
             let parsed: Value = match serde_json::from_slice::<Value>(&body) {
                 Ok(v) if v.is_object() => v,
@@ -402,32 +406,32 @@ pub(super) async fn proxy_v1_post(
             (ParsedRequestBody::Json(parsed), model)
         };
 
-    let mut targets = collect_targets(&app);
     let policy = resolve_policy_warm(&app).await;
+    let mut targets = collect_targets(&app);
     let model_was_explicit = explicit_model.is_some();
     let route_kind = RouteKind::from_path(uri.path());
     let is_video_create = route_kind == RouteKind::VideoCreate;
     let is_tokenize = route_kind == RouteKind::Tokenize;
     let requested_model = match explicit_model {
         Some(m) => m,
-        None if route_kind.is_media_route() => {
-            let kind_label = route_kind.label();
+        None if route_kind.supports_capability_omitted_model() => {
+            let capability = route_kind.capability_phrase();
             let matches_route = |target: &RouteTarget| {
                 target
                     .model_meta
                     .as_ref()
                     .is_some_and(|meta| route_kind.matches_meta(meta))
             };
-            let media_models: Vec<String> = targets
+            let matched_models: Vec<String> = targets
                 .iter()
                 .filter(|target| matches_route(target))
                 .map(|t| t.model.clone())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            if media_models.len() == 1 {
-                media_models.into_iter().next().unwrap()
-            } else if media_models.is_empty()
+            if matched_models.len() == 1 {
+                matched_models.into_iter().next().unwrap()
+            } else if matched_models.is_empty()
                 && let Some(ref policy) = policy
             {
                 let live_ids: BTreeSet<String> = targets.iter().map(|t| t.model.clone()).collect();
@@ -449,20 +453,20 @@ pub(super) async fn proxy_v1_post(
                         "invalid_request_error",
                         "missing_model",
                         format!(
-                            "Request omitted 'model' and no unambiguous active or dormant {kind_label}-producing model is configured; specify 'model' explicitly"
+                            "Request omitted 'model' and no unambiguous active or dormant {capability} model is configured; specify 'model' explicitly"
                         ),
                     );
                 }
             } else {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
-                let msg = if media_models.is_empty() {
+                let msg = if matched_models.is_empty() {
                     format!(
-                        "Request omitted 'model' and no active {kind_label}-producing model is currently served"
+                        "Request omitted 'model' and no active {capability} model is currently served"
                     )
                 } else {
                     format!(
-                        "Request omitted 'model' and multiple {kind_label}-producing models are active ({}); specify 'model' explicitly",
-                        media_models.join(", ")
+                        "Request omitted 'model' and multiple {capability} models are active ({}); specify 'model' explicitly",
+                        matched_models.join(", ")
                     )
                 };
                 return openai_error(
@@ -480,7 +484,7 @@ pub(super) async fn proxy_v1_post(
                     target
                         .model_meta
                         .as_ref()
-                        .is_none_or(ModelMetadata::produces_text)
+                        .is_none_or(ModelMetadata::serves_chat_text)
                 })
                 .map(|target| target.model.clone())
                 .collect();
@@ -641,8 +645,11 @@ pub(super) async fn proxy_v1_post(
         }
     }
 
-    let (target, stream, host, port, base_path, inflight_guard) =
-        match connect_first_target(&app, &ranked).await {
+    // Reserve the top-ranked target synchronously before any connect or Orbit host resolution
+    // `.await` so idle-unload ticks cannot stop it while the connection is being established.
+    let initial_guard = app.openai.acquire_inflight(&ranked[0].group);
+    let (target, stream, logical_host, port, base_path, inflight_guard) =
+        match connect_first_target(&app, &ranked, initial_guard).await {
             Ok(conn) => conn,
             Err(err_resp) => {
                 app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -652,8 +659,10 @@ pub(super) async fn proxy_v1_post(
     app.store.touch_group_activity(&target.group);
 
     // Rewrite `"model"` when routed via group-name alias OR when omitted on `/v1/images/*`,
-    // `POST /v1/videos`, `POST /v1/audio/speech`, or `POST /tokenize` and auto-routed, so strict
-    // OpenAI/Helios upstreams always receive the exact served model ID.
+    // `POST /v1/videos`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`,
+    // `POST /v1/audio/translations`, `POST /v1/embeddings`, `POST /v1/rerank`, `POST /rerank`,
+    // or `POST /tokenize` and auto-routed, so strict OpenAI/Helios upstreams always receive the
+    // exact served model ID.
     let needs_model_write = !model_was_explicit || requested_model != target.model;
     let forward_body: Bytes = if needs_model_write {
         match parsed_body {
@@ -670,37 +679,18 @@ pub(super) async fn proxy_v1_post(
                 obj.insert("model".into(), json!(target.model));
                 Bytes::from(parsed.to_string())
             }
-            ParsedRequestBody::Multipart {
-                boundary,
-                model_ranges,
-                first_boundary_offset,
-            } => {
-                let clean_model: String = target
-                    .model
-                    .chars()
-                    .filter(|&c| c != '\r' && c != '\n')
-                    .collect();
-                if !model_ranges.is_empty() {
-                    let mut rebuilt = Vec::with_capacity(body.len() + clean_model.len());
-                    let mut cursor = 0usize;
-                    for range in model_ranges {
-                        rebuilt.extend_from_slice(&body[cursor..range.start]);
-                        rebuilt.extend_from_slice(clean_model.as_bytes());
-                        cursor = range.end;
+            ParsedRequestBody::Multipart { boundary, scan } => {
+                match rewrite_multipart_model_ranges(&body, &boundary, &scan, &target.model, true) {
+                    Some(rebuilt) => Bytes::from(rebuilt),
+                    None => {
+                        app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
+                        return openai_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            "invalid_multipart",
+                            "invalid multipart/form-data payload",
+                        );
                     }
-                    rebuilt.extend_from_slice(&body[cursor..]);
-                    Bytes::from(rebuilt)
-                } else if let Some(offset) = first_boundary_offset {
-                    let injected = format!(
-                        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{clean_model}\r\n"
-                    );
-                    let mut rebuilt = Vec::with_capacity(body.len() + injected.len());
-                    rebuilt.extend_from_slice(&body[..offset]);
-                    rebuilt.extend_from_slice(injected.as_bytes());
-                    rebuilt.extend_from_slice(&body[offset..]);
-                    Bytes::from(rebuilt)
-                } else {
-                    body
                 }
             }
         }
@@ -727,9 +717,10 @@ pub(super) async fn proxy_v1_post(
     } else {
         None
     };
+    let header_timeout = app.openai.effective_response_header_timeout(&app);
     let upstream = match write_and_read_upstream_head(
         stream,
-        &host,
+        &logical_host,
         port,
         &base_path,
         &method,
@@ -737,6 +728,7 @@ pub(super) async fn proxy_v1_post(
         forward_headers.as_ref().unwrap_or(&headers),
         &forward_body,
         true,
+        header_timeout,
     )
     .await
     {
@@ -780,8 +772,9 @@ pub(super) async fn send_upstream_http(
     headers: &HeaderMap,
     body: &[u8],
     default_json_ct: bool,
+    inflight_guard: InflightGuard,
 ) -> Result<(UpstreamHttpResponse, InflightGuard), Box<Response>> {
-    let (raw_host, port, base_path) = match parse_upstream_http_url(url) {
+    let (logical_host, port, base_path) = match parse_upstream_http_url(url) {
         Ok(parts) => parts,
         Err(msg) => {
             return Err(Box::new(openai_error(
@@ -792,13 +785,11 @@ pub(super) async fn send_upstream_http(
             )));
         }
     };
-    let host = app.openai.resolve_orbit_host(app, &raw_host).await;
-    let connect_timeout =
-        Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
-    let inflight_guard = app.openai.acquire_inflight(group);
+    let connect_host = app.openai.resolve_orbit_host(app, &logical_host).await;
+    let connect_timeout = app.openai.effective_connect_timeout(app);
     let stream = match tokio::time::timeout(
         connect_timeout,
-        TcpStream::connect((host.as_str(), port)),
+        TcpStream::connect((connect_host.as_str(), port)),
     )
     .await
     {
@@ -808,7 +799,7 @@ pub(super) async fn send_upstream_http(
                 StatusCode::BAD_GATEWAY,
                 "server_error",
                 "upstream_unreachable",
-                format!("Cannot connect to upstream {group} ({host}:{port}): {err}"),
+                format!("Cannot connect to upstream {group} ({connect_host}:{port}): {err}"),
             )));
         }
         Err(_) => {
@@ -816,14 +807,15 @@ pub(super) async fn send_upstream_http(
                 StatusCode::GATEWAY_TIMEOUT,
                 "server_error",
                 "upstream_timeout",
-                format!("Timed out connecting to upstream {group} ({host}:{port})"),
+                format!("Timed out connecting to upstream {group} ({connect_host}:{port})"),
             )));
         }
     };
     let _ = stream.set_nodelay(true);
+    let header_timeout = app.openai.effective_response_header_timeout(app);
     let upstream = write_and_read_upstream_head(
         stream,
-        &host,
+        &logical_host,
         port,
         &base_path,
         method,
@@ -831,6 +823,7 @@ pub(super) async fn send_upstream_http(
         headers,
         body,
         default_json_ct,
+        header_timeout,
     )
     .await?;
     Ok((upstream, inflight_guard))
@@ -839,6 +832,7 @@ pub(super) async fn send_upstream_http(
 pub(super) async fn connect_first_target<'a>(
     app: &App,
     ranked: &[&'a RouteTarget],
+    initial_guard: InflightGuard,
 ) -> Result<
     (
         &'a RouteTarget,
@@ -850,45 +844,67 @@ pub(super) async fn connect_first_target<'a>(
     ),
     Box<Response>,
 > {
-    let connect_timeout =
-        Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60));
+    let connect_timeout = app.openai.effective_connect_timeout(app);
     let mut last_connect_err: Option<(StatusCode, &'static str, String)> = None;
+    let mut active_guard: Option<InflightGuard> = Some(initial_guard);
 
-    for candidate in ranked {
-        let (raw_host, port, base_path) = match parse_upstream_http_url(&candidate.url) {
+    for (idx, candidate) in ranked.iter().enumerate() {
+        let candidate_guard = if idx == 0 {
+            active_guard
+                .take()
+                .unwrap_or_else(|| app.openai.acquire_inflight(&candidate.group))
+        } else {
+            let next_guard = app.openai.acquire_inflight(&candidate.group);
+            drop(active_guard.take());
+            next_guard
+        };
+        let (logical_host, port, base_path) = match parse_upstream_http_url(&candidate.url) {
             Ok(parts) => parts,
             Err(msg) => {
                 last_connect_err = Some((StatusCode::BAD_GATEWAY, "bad_upstream_url", msg));
+                active_guard = Some(candidate_guard);
                 continue;
             }
         };
-        let host = app.openai.resolve_orbit_host(app, &raw_host).await;
-        let inflight_guard = app.openai.acquire_inflight(&candidate.group);
-        match tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await
+        let connect_host = app.openai.resolve_orbit_host(app, &logical_host).await;
+        match tokio::time::timeout(
+            connect_timeout,
+            TcpStream::connect((connect_host.as_str(), port)),
+        )
+        .await
         {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
-                return Ok((*candidate, stream, host, port, base_path, inflight_guard));
+                return Ok((
+                    *candidate,
+                    stream,
+                    logical_host,
+                    port,
+                    base_path,
+                    candidate_guard,
+                ));
             }
             Ok(Err(err)) => {
                 last_connect_err = Some((
                     StatusCode::BAD_GATEWAY,
                     "upstream_unreachable",
                     format!(
-                        "Cannot connect to upstream {} ({host}:{port}): {err}",
+                        "Cannot connect to upstream {} ({connect_host}:{port}): {err}",
                         candidate.group
                     ),
                 ));
+                active_guard = Some(candidate_guard);
             }
             Err(_) => {
                 last_connect_err = Some((
                     StatusCode::GATEWAY_TIMEOUT,
                     "upstream_timeout",
                     format!(
-                        "Timed out connecting to upstream {} ({host}:{port})",
+                        "Timed out connecting to upstream {} ({connect_host}:{port})",
                         candidate.group
                     ),
                 ));
+                active_guard = Some(candidate_guard);
             }
         }
     }
@@ -903,8 +919,73 @@ pub(super) async fn connect_first_target<'a>(
     Err(Box::new(openai_error(status, "server_error", code, msg)))
 }
 
+fn parse_http1_status_line(line: &str) -> Result<StatusCode, &'static str> {
+    if line.contains('\r') || line.contains('\n') {
+        return Err("Upstream returned malformed HTTP/1.x status line");
+    }
+    let rest = line
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| line.strip_prefix("HTTP/1.0 "))
+        .ok_or("Upstream returned invalid HTTP/1.x version in status line")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3 || !bytes[..3].iter().all(u8::is_ascii_digit) {
+        return Err("Upstream returned malformed HTTP/1.x status code");
+    }
+    if bytes.len() > 3 && bytes[3] != b' ' {
+        return Err("Upstream returned malformed HTTP/1.x status line");
+    }
+    let code = rest[..3]
+        .parse::<u16>()
+        .map_err(|_| "Upstream returned malformed HTTP/1.x status code")?;
+    let status = StatusCode::from_u16(code)
+        .map_err(|_| "Upstream returned out-of-range HTTP status code")?;
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        return Err("Upstream attempted forbidden 101 Switching Protocols upgrade");
+    }
+    Ok(status)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn write_and_read_upstream_head(
+    stream: TcpStream,
+    host: &str,
+    port: u16,
+    base_path: &str,
+    method: &Method,
+    incoming_pq: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    default_json_ct: bool,
+    header_timeout: Duration,
+) -> Result<UpstreamHttpResponse, Box<Response>> {
+    match tokio::time::timeout(
+        header_timeout,
+        write_and_read_upstream_head_inner(
+            stream,
+            host,
+            port,
+            base_path,
+            method,
+            incoming_pq,
+            headers,
+            body,
+            default_json_ct,
+        ),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(Box::new(openai_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "server_error",
+            "upstream_timeout",
+            format!("Timed out waiting for response headers from upstream ({host}:{port})"),
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_and_read_upstream_head_inner(
     mut stream: TcpStream,
     host: &str,
     port: u16,
@@ -924,8 +1005,10 @@ pub(super) async fn write_and_read_upstream_head(
         path_and_query,
         host_hdr
     );
+    let mut req_headers = headers.clone();
+    chaldea_prism::headers::strip_hop_by_hop_headers(&mut req_headers);
     let mut has_ct = false;
-    for (k, v) in headers {
+    for (k, v) in &req_headers {
         let name = k.as_str();
         if is_hop_by_hop_or_stripped(name) {
             continue;
@@ -965,9 +1048,11 @@ pub(super) async fn write_and_read_upstream_head(
     }
 
     // Read only the final upstream response header block before returning so streaming SSE/MP4
-    // begins immediately. Per RFC 9110 §15.2, loop past any 1xx informational headers (except 101).
+    // begins immediately. Per RFC 9110 §15.2, loop past any 1xx informational headers while
+    // rejecting 101 Switching Protocols and malformed HTTP/1.x status lines.
     let mut header_buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 4096];
+    let mut informational_count = 0usize;
     let (status, is_chunked, content_length, resp_headers) = loop {
         let header_end = loop {
             if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1003,22 +1088,37 @@ pub(super) async fn write_and_read_upstream_head(
         };
 
         let header_str = String::from_utf8_lossy(&header_buf[..header_end]);
-        let mut lines = header_str.lines();
-        let status = lines
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|c| c.parse::<u16>().ok())
-            .and_then(|c| StatusCode::from_u16(c).ok())
-            .unwrap_or(StatusCode::BAD_GATEWAY);
+        let mut lines = header_str.split("\r\n");
+        let first_line = lines.next().unwrap_or("");
+        let status = match parse_http1_status_line(first_line) {
+            Ok(status) => status,
+            Err(reason) => {
+                return Err(Box::new(openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "server_error",
+                    "upstream_protocol_error",
+                    reason,
+                )));
+            }
+        };
 
-        if status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS {
+        if status.is_informational() {
+            informational_count += 1;
+            if informational_count > MAX_INFORMATIONAL_RESPONSES {
+                return Err(Box::new(openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "server_error",
+                    "upstream_protocol_error",
+                    "Upstream sent too many 1xx informational responses",
+                )));
+            }
             header_buf.drain(..header_end + 4);
             continue;
         }
 
         let mut is_chunked = false;
         let mut content_length: Option<u64> = None;
-        let mut resp_headers = Vec::new();
+        let mut resp_header_map = HeaderMap::new();
         for line in lines {
             let Some((k, v)) = line.split_once(':') else {
                 continue;
@@ -1037,16 +1137,18 @@ pub(super) async fn write_and_read_upstream_head(
                 }
                 continue;
             }
-            if is_hop_by_hop_response_header(k_trim) {
-                continue;
-            }
             if let (Ok(hn), Ok(hv)) = (
                 HeaderName::from_bytes(k_trim.as_bytes()),
                 HeaderValue::from_str(v_trim),
             ) {
-                resp_headers.push((hn, hv));
+                resp_header_map.append(hn, hv);
             }
         }
+        chaldea_prism::headers::strip_hop_by_hop_headers(&mut resp_header_map);
+        let resp_headers: Vec<(HeaderName, HeaderValue)> = resp_header_map
+            .iter()
+            .map(|(hn, hv)| (hn.clone(), hv.clone()))
+            .collect();
         header_buf.drain(..header_end + 4);
         break (status, is_chunked, content_length, resp_headers);
     };
@@ -1061,17 +1163,40 @@ pub(super) async fn write_and_read_upstream_head(
     })
 }
 
-/// Build the upstream request target for an incoming path. Root-level `/tokenize` keeps any
-/// reverse-proxy prefix but drops a trailing `/v1` from the base path, because vLLM/Helios serve
-/// it beside `/v1`, not under it.
+/// Build the upstream request target for an incoming path. Root-level `/tokenize` (including
+/// `/v1/tokenize`, which rewrites to `/tokenize`) and `/rerank` keep any reverse-proxy prefix
+/// but drop a trailing `/v1` from the base path, because vLLM/Helios serve them beside `/v1`,
+/// not under it. Likewise, when `base_path` ends with `/v1` and `incoming_pq` already starts
+/// with `/v1`, strip the shared `/v1` once so `/proxy/v1` + `/v1/rerank` maps to
+/// `/proxy/v1/rerank` instead of `/proxy/v1/v1/rerank`.
 pub(super) fn upstream_request_target(base_path: &str, incoming_pq: &str) -> String {
-    let root_tokenize = incoming_pq == "/tokenize" || incoming_pq.starts_with("/tokenize?");
-    if root_tokenize {
-        let root = base_path.strip_suffix("/v1").unwrap_or(base_path);
+    let base_norm = base_path.trim_end_matches('/');
+    let (incoming_path, incoming_query) = match incoming_pq.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (incoming_pq, None),
+    };
+    let clean_path = incoming_path.trim_end_matches('/');
+    if matches!(clean_path, "/tokenize" | "/v1/tokenize") {
+        let root = base_norm.strip_suffix("/v1").unwrap_or(base_norm);
+        return match incoming_query {
+            Some(q) => format!("{root}/tokenize?{q}"),
+            None => format!("{root}/tokenize"),
+        };
+    }
+    if clean_path == "/rerank" {
+        let root = base_norm.strip_suffix("/v1").unwrap_or(base_norm);
         return format!("{root}{incoming_pq}");
     }
-    if !base_path.is_empty() && !incoming_pq.starts_with(base_path) {
-        format!("{base_path}{incoming_pq}")
+    let is_v1_prefixed = incoming_path == "/v1" || incoming_path.starts_with("/v1/");
+    if is_v1_prefixed && let Some(root) = base_norm.strip_suffix("/v1") {
+        return format!("{root}{incoming_pq}");
+    }
+    let already_prefixed = incoming_path == base_norm
+        || incoming_path
+            .strip_prefix(base_norm)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if !base_norm.is_empty() && !already_prefixed {
+        format!("{base_norm}{incoming_pq}")
     } else {
         incoming_pq.to_owned()
     }
@@ -1132,7 +1257,7 @@ where
         resp_builder = resp_builder.header(header::CONTENT_LENGTH, len.to_string());
     }
     if let Ok(hv) = HeaderValue::from_str(&group) {
-        resp_builder = resp_builder.header("x-chaldea-group", hv);
+        resp_builder = resp_builder.header(chaldea_prism::headers::HEADER_CHALDEA_GROUP, hv);
     }
     if upstream.status.is_server_error() {
         app.openai.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -1244,6 +1369,71 @@ pub(super) async fn try_buffer_upstream_body(
         })?
 }
 
+fn is_valid_trailer_line(line: &[u8]) -> bool {
+    let Some(colon) = line.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    if colon == 0 {
+        return false;
+    }
+    let name_ok = line[..colon].iter().all(|&b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    });
+    let val_ok = !line[colon + 1..]
+        .iter()
+        .any(|&b| b == b'\r' || b == b'\n' || b == 0);
+    name_ok && val_ok
+}
+
+async fn consume_chunked_trailers(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(), String> {
+    let mut bytes_read = 0usize;
+    let mut scratch = [0u8; 4096];
+    loop {
+        while let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            bytes_read = bytes_read.saturating_add(pos + 2);
+            if bytes_read > MAX_CHUNK_TRAILER_BYTES {
+                return Err("upstream chunked trailers exceeded 16 KiB".into());
+            }
+            if pos == 0 {
+                buf.drain(..2);
+                return Ok(());
+            }
+            if !is_valid_trailer_line(&buf[..pos]) {
+                return Err("malformed upstream chunked trailer header".into());
+            }
+            buf.drain(..pos + 2);
+        }
+        if bytes_read.saturating_add(buf.len()) > MAX_CHUNK_TRAILER_BYTES {
+            return Err("upstream chunked trailers exceeded 16 KiB".into());
+        }
+        let n = stream
+            .read(&mut scratch)
+            .await
+            .map_err(|e| format!("upstream read error: {e}"))?;
+        if n == 0 {
+            return Err("upstream closed before chunked trailer terminator".into());
+        }
+        buf.extend_from_slice(&scratch[..n]);
+    }
+}
+
 async fn try_buffer_upstream_body_inner(
     mut upstream: UpstreamHttpResponse,
     max_bytes: usize,
@@ -1285,6 +1475,8 @@ async fn try_buffer_upstream_body_inner(
             let size = usize::from_str_radix(&hex, 16)
                 .map_err(|_| "malformed upstream chunk size".to_owned())?;
             if size == 0 {
+                buf.drain(..line_end + 2);
+                consume_chunked_trailers(&mut upstream.stream, &mut buf).await?;
                 return Ok(BufferedOrSpilled::Buffered(out));
             }
             if out.len().saturating_add(size) > max_bytes {
@@ -1377,115 +1569,14 @@ async fn try_buffer_upstream_body_inner(
 /// Read a bounded upstream JSON body (supporting `Content-Length`, `Transfer-Encoding: chunked`,
 /// and close-delimited responses) without risking unbounded memory allocation.
 pub(super) async fn read_upstream_body_bounded(
-    mut upstream: UpstreamHttpResponse,
+    upstream: UpstreamHttpResponse,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    if matches!(
-        upstream.status,
-        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
-    ) {
-        return Ok(Vec::new());
-    }
-    if upstream.is_chunked {
-        let mut buf = upstream.leftover;
-        let mut out = Vec::new();
-        let mut scratch = [0u8; 4096];
-        loop {
-            let line_end = loop {
-                if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
-                    break pos;
-                }
-                if buf.len() > MAX_CHUNK_LINE_BYTES {
-                    return Err("upstream chunk size line exceeded 4 KiB".into());
-                }
-                let n = upstream
-                    .stream
-                    .read(&mut scratch)
-                    .await
-                    .map_err(|e| format!("upstream read error: {e}"))?;
-                if n == 0 {
-                    return Err("upstream closed before chunked body completed".into());
-                }
-                buf.extend_from_slice(&scratch[..n]);
-            };
-            let hex = String::from_utf8_lossy(&buf[..line_end])
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            let size = usize::from_str_radix(&hex, 16)
-                .map_err(|_| "malformed upstream chunk size".to_owned())?;
-            buf.drain(..line_end + 2);
-            if size == 0 {
-                return Ok(out);
-            }
-            if out.len().saturating_add(size) > max_bytes {
-                return Err(format!("upstream body exceeded {max_bytes} bytes"));
-            }
-            while buf.len() < size + 2 {
-                let n = upstream
-                    .stream
-                    .read(&mut scratch)
-                    .await
-                    .map_err(|e| format!("upstream read error: {e}"))?;
-                if n == 0 {
-                    return Err("upstream closed mid-chunk".into());
-                }
-                buf.extend_from_slice(&scratch[..n]);
-            }
-            if &buf[size..size + 2] != b"\r\n" {
-                return Err("malformed chunk terminator".into());
-            }
-            out.extend_from_slice(&buf[..size]);
-            buf.drain(..size + 2);
+    match try_buffer_upstream_body_inner(upstream, max_bytes).await? {
+        BufferedOrSpilled::Buffered(bytes) => Ok(bytes),
+        BufferedOrSpilled::Spilled { .. } => {
+            Err(format!("upstream body exceeded {max_bytes} bytes"))
         }
-    }
-
-    if let Some(expected) = upstream.content_length {
-        if expected > max_bytes as u64 {
-            return Err(format!("upstream body exceeded {max_bytes} bytes"));
-        }
-        let target = expected as usize;
-        let mut out = upstream.leftover;
-        if out.len() > target {
-            out.truncate(target);
-            return Ok(out);
-        }
-        let mut scratch = [0u8; 4096];
-        while out.len() < target {
-            let need = (target - out.len()).min(scratch.len());
-            let n = upstream
-                .stream
-                .read(&mut scratch[..need])
-                .await
-                .map_err(|e| format!("upstream read error: {e}"))?;
-            if n == 0 {
-                return Err("upstream closed before Content-Length completed".into());
-            }
-            out.extend_from_slice(&scratch[..n]);
-        }
-        return Ok(out);
-    }
-
-    let mut out = upstream.leftover;
-    if out.len() > max_bytes {
-        return Err(format!("upstream body exceeded {max_bytes} bytes"));
-    }
-    let mut scratch = [0u8; 4096];
-    loop {
-        let n = upstream
-            .stream
-            .read(&mut scratch)
-            .await
-            .map_err(|e| format!("upstream read error: {e}"))?;
-        if n == 0 {
-            return Ok(out);
-        }
-        if out.len().saturating_add(n) > max_bytes {
-            return Err(format!("upstream body exceeded {max_bytes} bytes"));
-        }
-        out.extend_from_slice(&scratch[..n]);
     }
 }
 
@@ -1576,6 +1667,7 @@ fn chunked_body_stream(
         SizeLine,
         Data(usize),
         TrailingCrlf,
+        Trailers { bytes_read: usize },
         Done,
     }
     struct State {
@@ -1614,7 +1706,8 @@ fn chunked_body_stream(
                         };
                         st.buf.drain(..pos + 2);
                         if size == 0 {
-                            return None;
+                            st.phase = Phase::Trailers { bytes_read: 0 };
+                            continue;
                         }
                         st.phase = Phase::Data(size);
                         continue;
@@ -1660,6 +1753,49 @@ fn chunked_body_stream(
                         st.buf.drain(..2);
                         st.phase = Phase::SizeLine;
                         continue;
+                    }
+                }
+                Phase::Trailers { ref mut bytes_read } => {
+                    while let Some(pos) = st.buf.windows(2).position(|w| w == b"\r\n") {
+                        *bytes_read = bytes_read.saturating_add(pos + 2);
+                        if *bytes_read > MAX_CHUNK_TRAILER_BYTES {
+                            st.phase = Phase::Done;
+                            st.errors_total.fetch_add(1, Ordering::Relaxed);
+                            return Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "upstream chunked trailers exceeded 16 KiB",
+                                )),
+                                st,
+                            ));
+                        }
+                        if pos == 0 {
+                            st.buf.drain(..2);
+                            return None;
+                        }
+                        if !is_valid_trailer_line(&st.buf[..pos]) {
+                            st.phase = Phase::Done;
+                            st.errors_total.fetch_add(1, Ordering::Relaxed);
+                            return Some((
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "malformed upstream chunked trailer header",
+                                )),
+                                st,
+                            ));
+                        }
+                        st.buf.drain(..pos + 2);
+                    }
+                    if bytes_read.saturating_add(st.buf.len()) > MAX_CHUNK_TRAILER_BYTES {
+                        st.phase = Phase::Done;
+                        st.errors_total.fetch_add(1, Ordering::Relaxed);
+                        return Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "upstream chunked trailers exceeded 16 KiB",
+                            )),
+                            st,
+                        ));
                     }
                 }
             }

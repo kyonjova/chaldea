@@ -75,10 +75,8 @@ use self::models::{
     authorize_openai, health, list_model_info, list_models, openai_error, retrieve_model,
 };
 #[cfg(test)]
-use self::multipart::MAX_MULTIPART_PARTS;
-use self::multipart::{
-    extract_multipart_boundary, is_multipart_form_data, scan_multipart_model_fields,
-};
+use self::multipart::{MAX_MULTIPART_PARTS, extract_multipart_boundary};
+use self::multipart::{is_multipart_form_data, scan_multipart_model_fields};
 use self::proxy::proxy_v1_post;
 #[cfg(test)]
 use self::proxy::{parse_upstream_http_url, rank_targets, upstream_request_target};
@@ -94,6 +92,10 @@ const MAX_UPSTREAM_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 const ORBIT_ADDR_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Global buffered initial-payload budget across concurrent gRPC requests (128 MiB in 64 KiB quanta).
+pub(super) const GRPC_BUFFER_QUANTUM_BYTES: usize = 64 * 1024;
+pub(super) const GRPC_BUFFER_BUDGET_PERMITS: usize =
+    (128 * 1024 * 1024) / GRPC_BUFFER_QUANTUM_BYTES;
 /// Readiness wait after `control::switch` succeeds for URL propagation into `app.store` (exceeds
 /// `prom::supervise`'s 10s `flare ls` refresh cadence plus one scrape when `orbit run` omits a URL).
 const HOTSWAP_READY_GRACE: Duration = Duration::from_secs(15);
@@ -159,6 +161,15 @@ pub struct OpenAiRouterState {
     /// Per-group in-flight request counters so bursts between 1–2s metrics ticks spread evenly
     /// across replicated `TP2 + TP2` or `4× TP1` launches.
     inflight_by_group: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    /// Router-level count of gRPC requests currently reading their initial payload prior to
+    /// target selection and per-group `InflightGuard` reservation.
+    grpc_reading_inflight: Arc<AtomicU64>,
+    /// Global semaphore capping buffered initial gRPC request payloads at 128 MiB (`64 KiB` quanta).
+    pub(super) grpc_buffer_budget: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    connect_timeout_override_ms: AtomicU64,
+    #[cfg(test)]
+    response_header_timeout_override_ms: AtomicU64,
     /// Sticky mapping from async `/v1/videos` job IDs to owning rank-0 endpoints.
     video_jobs: VideoJobRegistry,
     /// Bounded affinity map from stateful `/v1/responses` IDs to owning rank-0 endpoints.
@@ -199,6 +210,12 @@ impl Default for OpenAiRouterState {
                 addrs: HashMap::new(),
             }),
             inflight_by_group: Mutex::new(HashMap::new()),
+            grpc_reading_inflight: Arc::new(AtomicU64::new(0)),
+            grpc_buffer_budget: Arc::new(tokio::sync::Semaphore::new(GRPC_BUFFER_BUDGET_PERMITS)),
+            #[cfg(test)]
+            connect_timeout_override_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            response_header_timeout_override_ms: AtomicU64::new(0),
             video_jobs: VideoJobRegistry::default(),
             responses: Arc::new(ResponseAffinityRegistry::default()),
             continuations: Arc::new(ContinuationRegistry::default()),
@@ -251,10 +268,11 @@ impl OpenAiRouterState {
     }
 
     /// Snapshot `(in_flight_requests, swap_in_flight)` across pre-header per-group counters,
-    /// active streaming responses, and any in-flight hotswap. Uses `per_group.max(streams)` rather
-    /// than a sum because a streaming request holds its `InflightGuard` across the entire body and
-    /// is therefore counted in both counters, whereas pre-header/non-streaming requests appear in
-    /// only one. Used by `fleet_down` to refuse unloading while proxied requests or hotswaps run.
+    /// active streaming responses, in-flight gRPC initial body reads, and any in-flight hotswap.
+    /// Uses `per_group.max(streams)` rather than a sum because a streaming request holds its
+    /// `InflightGuard` across the entire body and is therefore counted in both counters, whereas
+    /// pre-header/non-streaming requests appear in only one. Used by `fleet_down` to refuse
+    /// unloading while proxied requests or hotswaps run.
     pub fn in_flight_activity(&self) -> (u64, bool) {
         let streams = self.active_streams.load(Ordering::Relaxed);
         let per_group: u64 = self
@@ -264,6 +282,7 @@ impl OpenAiRouterState {
             .values()
             .map(|c| c.load(Ordering::Relaxed))
             .sum();
+        let grpc_reading = self.grpc_reading_inflight.load(Ordering::Relaxed);
         let swap_active = self
             .in_flight_swap
             .lock()
@@ -273,9 +292,57 @@ impl OpenAiRouterState {
         (
             per_group
                 .max(streams)
+                .saturating_add(grpc_reading)
                 .saturating_add(self.active_video_jobs_total()),
             swap_active,
         )
+    }
+
+    pub(super) fn effective_connect_timeout(&self, app: &App) -> Duration {
+        #[cfg(test)]
+        {
+            let override_ms = self.connect_timeout_override_ms.load(Ordering::Relaxed);
+            if override_ms > 0 {
+                return Duration::from_millis(override_ms);
+            }
+        }
+        Duration::from_secs(app.config.openai.connect_timeout_seconds.clamp(1, 60))
+    }
+
+    pub(super) fn effective_response_header_timeout(&self, app: &App) -> Duration {
+        #[cfg(test)]
+        {
+            let override_ms = self
+                .response_header_timeout_override_ms
+                .load(Ordering::Relaxed);
+            if override_ms > 0 {
+                return Duration::from_millis(override_ms);
+            }
+        }
+        app.config.openai.effective_response_header_timeout()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_connect_timeout_override_for_test(&self, timeout: Option<Duration>) {
+        let ms = timeout.map_or(0, |d| d.as_millis().clamp(1, u64::MAX as u128) as u64);
+        self.connect_timeout_override_ms
+            .store(ms, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_response_header_timeout_override_for_test(&self, timeout: Option<Duration>) {
+        let ms = timeout.map_or(0, |d| d.as_millis().clamp(1, u64::MAX as u128) as u64);
+        self.response_header_timeout_override_ms
+            .store(ms, Ordering::Relaxed);
+    }
+
+    pub(super) fn acquire_grpc_reading(&self) -> GrpcReadingGuard {
+        self.grpc_reading_inflight.fetch_add(1, Ordering::Relaxed);
+        GrpcReadingGuard(self.grpc_reading_inflight.clone())
+    }
+
+    pub(super) fn grpc_reading_inflight(&self) -> u64 {
+        self.grpc_reading_inflight.load(Ordering::Relaxed)
     }
 
     fn touch_activity(&self) {
@@ -334,6 +401,13 @@ impl Drop for InFlightSwapGuard {
 
 pub(crate) struct InflightGuard(Arc<AtomicU64>);
 impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(super) struct GrpcReadingGuard(Arc<AtomicU64>);
+impl Drop for GrpcReadingGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
@@ -583,6 +657,83 @@ impl OpenAiRouterState {
     }
 }
 
+fn has_forbidden_path_byte(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7F)
+}
+
+fn percent_decode_path_segment(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            let hi = hex(bytes[i + 1])?;
+            let lo = hex(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Validate that neither raw path segments nor percent-decoded path segments contain
+/// `.`, `..`, `\`, or ASCII control bytes (`< 0x20` or `0x7F`).
+pub(crate) fn validate_inference_request_path(path: &str) -> Result<(), &'static str> {
+    if has_forbidden_path_byte(path) {
+        return Err("Request path contains forbidden backslash or control characters");
+    }
+    for raw_seg in path.split('/') {
+        if raw_seg == "." || raw_seg == ".." {
+            return Err("Request path contains dot-segment traversal");
+        }
+        let Some(decoded_seg) = percent_decode_path_segment(raw_seg) else {
+            return Err("Request path contains invalid percent-encoding");
+        };
+        if has_forbidden_path_byte(&decoded_seg) {
+            return Err("Request path contains forbidden encoded characters");
+        }
+        for sub_seg in decoded_seg.split('/') {
+            if sub_seg == "." || sub_seg == ".." {
+                return Err("Request path contains encoded dot-segment traversal");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn reject_blocked_inference_paths(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if chaldea_prism::headers::is_blocked_inference_path(path) {
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "not_found",
+            "No such route on Chaldea OpenAI router",
+        );
+    }
+    if let Err(reason) = validate_inference_request_path(path) {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_path",
+            reason,
+        );
+    }
+    next.run(request).await
+}
+
 /// Build the dedicated OpenAI-only Axum router (zero `/api/*` control routes).
 pub fn router(app: Arc<App>) -> Router {
     let max_body = app.config.openai.max_body_bytes.max(64 * 1024);
@@ -598,6 +749,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/chat/completions", post(proxy_v1_post))
         .route("/v1/completions", post(proxy_v1_post))
         .route("/v1/embeddings", post(proxy_v1_post))
+        .route("/v1/rerank", post(proxy_v1_post))
+        .route("/rerank", post(proxy_v1_post))
+        .route("/rerank/", post(proxy_v1_post))
         .route("/v1/responses", post(create_response))
         .route(
             "/v1/responses/{id}",
@@ -607,6 +761,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/images/generations", post(proxy_v1_post))
         .route("/v1/images/edits", post(proxy_v1_post))
         .route("/v1/audio/speech", post(proxy_v1_post))
+        .route("/v1/audio/transcriptions", post(proxy_v1_post))
+        .route("/v1/audio/translations", post(proxy_v1_post))
         .route(
             "/v1/audio/voices",
             get(list_audio_voices).post(create_audio_voice),
@@ -621,6 +777,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/videos/{id}", get(retrieve_video).delete(delete_video))
         .route("/v1/videos/{id}/content", get(stream_video_content))
         .route("/tokenize", post(proxy_v1_post))
+        .route("/tokenize/", post(proxy_v1_post))
+        .route("/v1/tokenize", post(proxy_v1_post))
+        .route("/v1/tokenize/", post(proxy_v1_post))
         .route("/v1/{*path}", post(proxy_v1_post))
         .route(
             "/flare.continuations.v1.ContinuationService/{method}",
@@ -649,5 +808,6 @@ pub fn router(app: Arc<App>) -> Router {
             )
         })
         .layer(DefaultBodyLimit::max(max_body))
+        .layer(middleware::from_fn(reject_blocked_inference_paths))
         .with_state(app)
 }

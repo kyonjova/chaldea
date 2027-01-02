@@ -4,6 +4,7 @@
 	import { cluster } from '$lib/stores/cluster.svelte';
 
 	let followTail = $state(true);
+	let logViewport = $state<HTMLDivElement | null>(null);
 
 	// Dynamic resizable height (mobile bottom sheet, in dvh %) and width (desktop right drawer, in px)
 	let mobileHeightPct = $state(52);
@@ -15,6 +16,12 @@
 			? cluster.operationLogLines()
 			: cluster.groupLogLines
 	);
+
+	$effect(() => {
+		if (cluster.logsWordWrap && logViewport) {
+			logViewport.scrollLeft = 0;
+		}
+	});
 
 	function startMobileDrag(e: PointerEvent) {
 		draggingMobile = true;
@@ -189,7 +196,7 @@
 			<div class="flex items-center gap-1">
 				<button
 					type="button"
-					class="rounded-lg p-1.5 transition hover:bg-white/10"
+					class="rounded-lg p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 					style="color: var(--c-subtext)"
 					onclick={copyLogs}
 					title="Copy logs"
@@ -199,7 +206,7 @@
 				</button>
 				<button
 					type="button"
-					class="rounded-lg p-1.5 transition hover:bg-white/10"
+					class="rounded-lg p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 					style="color: var(--c-subtext)"
 					onclick={() => cluster.closeLogs()}
 					aria-label="Close logs"
@@ -290,7 +297,7 @@
 				{#if cluster.operation?.state === 'running'}
 					<button
 						type="button"
-						class="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition hover:bg-white/10"
+						class="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
 						style="border-color: var(--c-crimson); color: var(--c-crimson)"
 						onclick={() => cluster.cancelOperation()}
 					>
@@ -299,14 +306,28 @@
 				{/if}
 			{/if}
 
-			<div class="flex items-center gap-1">
+			<div class="flex items-center gap-2.5">
+				<label
+					class="flex cursor-pointer items-center gap-1.5 select-none"
+					style="color: var(--c-muted)"
+					title="Wrap long log lines (uncheck for horizontal scroll)"
+				>
+					<input
+						type="checkbox"
+						checked={cluster.logsWordWrap}
+						onchange={(e) => cluster.setLogsWordWrap((e.currentTarget as HTMLInputElement).checked)}
+						aria-label="Word wrap"
+						class="accent-[var(--c-accent)]"
+					/>
+					<span>Wrap</span>
+				</label>
 				<label class="flex cursor-pointer items-center gap-1.5 select-none" style="color: var(--c-muted)">
 					<input type="checkbox" bind:checked={followTail} class="accent-[var(--c-accent)]" />
 					<span>Follow</span>
 				</label>
 				<button
 					type="button"
-					class="rounded-lg p-1.5 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+					class="rounded-lg p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
 					style="color: var(--c-subtext)"
 					disabled={activeLines.length === 0}
 					onclick={() => cluster.clearLogBuffer()}
@@ -320,20 +341,38 @@
 
 		<!-- Log Output -->
 		<div
-			use:autoScroll={{ watch: activeLines.length, enabled: followTail }}
-			class="flex-1 overflow-y-auto p-3 font-mono text-[11.5px] leading-relaxed"
+			bind:this={logViewport}
+			use:autoScroll={{
+				watch: `${activeLines.length}:${cluster.logsWordWrap ? 1 : 0}`,
+				enabled: followTail,
+				hasContent: activeLines.length > 0
+			}}
+			class="pb-safe flex-1 p-3 font-mono text-[11.5px] leading-relaxed {cluster.logsWordWrap
+				? 'overflow-x-hidden overflow-y-auto'
+				: 'overflow-auto'}"
 			style="background: var(--c-bg); color: var(--c-subtext)"
+			data-word-wrap={cluster.logsWordWrap ? 'on' : 'off'}
 		>
 			{#if activeLines.length === 0}
 				<p class="py-8 text-center text-xs" style="color: var(--c-muted)">
 					Waiting for log lines…
 				</p>
-			{:else}
+			{:else if cluster.logsWordWrap}
 				{#each activeLines as line, i (i)}
-					<div class="break-all whitespace-pre-wrap py-0.5">
-						<span class="mr-2 select-none opacity-40">{String(i + 1).padStart(3, ' ')}</span>{line}
+					<div class="grid grid-cols-[2.75rem_minmax(0,1fr)] py-0.5">
+						<span class="pr-2 text-right select-none opacity-40">{i + 1}</span>
+						<span class="whitespace-pre-wrap wrap-anywhere">{line}</span>
 					</div>
 				{/each}
+			{:else}
+				<div class="w-max min-w-full">
+					{#each activeLines as line, i (i)}
+						<div class="flex py-0.5 whitespace-pre">
+							<span class="w-[2.75rem] shrink-0 pr-2 text-right select-none opacity-40">{i + 1}</span>
+							<span>{line}</span>
+						</div>
+					{/each}
+				</div>
 			{/if}
 		</div>
 	</aside>
@@ -341,7 +380,7 @@
 
 <style>
 	.logs-drawer {
-		height: var(--drawer-h);
+		height: min(var(--drawer-h), calc(100dvh - env(safe-area-inset-top, 0px)));
 	}
 	@media (min-width: 768px) {
 		.logs-drawer {

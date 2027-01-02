@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": ">=24.2.0"
   },
   "packageManager": "pnpm@12.26.0",
   "scripts": {
@@ -12,30 +12,30 @@
     "dev:mock": "AURORA_MOCK=1 vite dev --host 0.0.0.0",
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0",
-    "start": "node build",
-    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && tsc -p ./tsconfig.gateway.json",
-    "test": "node --test src/lib/*.test.ts src/lib/server/*.test.ts gateway/*.test.ts",
+    "start": "node --env-file-if-exists=.env server.ts",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && tsc -p ./tsconfig.server.json",
+    "test": "node --test src/lib/*.test.ts src/lib/server/*.test.ts server.test.ts",
     "test:e2e": "node e2e/smoke.mjs",
-    "format": "prettier --write src e2e gateway",
-    "format:check": "prettier --check src e2e gateway"
+    "format": "prettier --write src e2e server.ts server.test.ts",
+    "format:check": "prettier --check src e2e server.ts server.test.ts"
   },
   "dependencies": {
-    "@lucide/svelte": "^1.94.0",
+    "@lucide/svelte": "^1.96.0",
     "uplot": "^1.6.32"
   },
   "devDependencies": {
-    "@sveltejs/adapter-node": "^6.0.7",
-    "@sveltejs/kit": "^3.5.3",
-    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@sveltejs/adapter-node": "^6.0.8",
+    "@sveltejs/kit": "^3.7.0",
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
     "@tailwindcss/vite": "^4.3.5",
     "@types/node": "^24.0.0",
     "playwright": "1.66.1",
-    "prettier": "3.6.2",
+    "prettier": "3.10.3",
     "prettier-plugin-svelte": "4.2.0",
-    "svelte": "~5.61.1",
-    "svelte-check": "^4.8.1",
+    "svelte": "~5.63.0",
+    "svelte-check": "^4.8.2",
     "tailwindcss": "^4.3.5",
     "typescript": "^6.0.3",
-    "vite": "^8.4.4"
+    "vite": "^8.4.6"
   }
 }

@@ -1466,10 +1466,7 @@ pub(crate) async fn idle_return_tick(app: &Arc<App>, now_ms: u64) -> IdleReturnT
         return IdleReturnTickOutcome::AlreadyServing;
     }
 
-    if app.openai.active_streams.load(Ordering::Relaxed) > 0
-        || app.openai.active_video_jobs_total() > 0
-        || app.store.total_active_requests() > 0
-    {
+    if app.openai.in_flight_activity().0 > 0 || app.store.total_active_requests() > 0 {
         app.openai.last_activity_ms.store(now_ms, Ordering::Relaxed);
         return IdleReturnTickOutcome::ActiveTraffic;
     }
@@ -1771,6 +1768,9 @@ pub(crate) async fn idle_unload_tick(app: &Arc<App>) -> IdleUnloadTickOutcome {
         .collect();
     if running.is_empty() {
         return IdleUnloadTickOutcome::NoRunningGroups;
+    }
+    if app.openai.grpc_reading_inflight() > 0 {
+        return IdleUnloadTickOutcome::ActiveTraffic;
     }
 
     let idle_threshold = Duration::from_secs(idle_unload_minutes.saturating_mul(60));

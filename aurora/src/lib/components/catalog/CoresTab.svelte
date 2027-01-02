@@ -53,6 +53,18 @@
 			.join(' · ');
 	}
 
+	function formatDraftDepths(
+		depths: NonNullable<CoreDescribeResponse['captured_draft_depths']>
+	): string {
+		return depths
+			.map((d) =>
+				d.batch_capacities.length > 0
+					? `d=${d.draft_tokens} (batch ${d.batch_capacities.join(', ')})`
+					: `d=${d.draft_tokens}`
+			)
+			.join(' · ');
+	}
+
 	async function describeVariant(repository: string, v: CoreBranchVariant, deployment?: string) {
 		const key = variantKey(repository, v.revision);
 		if (!deployment && described[key] && !described[key].loading) {
@@ -256,7 +268,7 @@
 										class="inline-flex min-h-8 items-center gap-1 font-medium transition hover:underline disabled:opacity-50"
 										style="color: {descState ? 'var(--c-accent)' : 'var(--c-cyan)'}"
 										disabled={descState?.loading}
-										title="Run offline flare inspect --frontend --json to inspect reasoning_effort, deployments, and speech metadata"
+										title="Run offline flare inspect --frontend --json to inspect reasoning_effort, MTP draft depths, deployments, and speech metadata"
 										onclick={() => void describeVariant(repo.repository, v)}
 									>
 										{#if descState && !descState.loading}
@@ -366,6 +378,13 @@
 										<div class="font-mono" style="color: var(--c-subtext)">
 											<span style="color: var(--c-muted)">Speech:</span>
 											{formatMetadataRecord(info.speech)}
+										</div>
+									{/if}
+
+									{#if info.captured_draft_depths && info.captured_draft_depths.length > 0}
+										<div class="tabular font-mono" style="color: var(--c-subtext)">
+											<span style="color: var(--c-muted)">MTP Draft Depths:</span>
+											{formatDraftDepths(info.captured_draft_depths)}
 										</div>
 									{/if}
 								{/if}

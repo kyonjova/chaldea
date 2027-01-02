@@ -97,6 +97,71 @@ async fn health_is_open_and_everything_else_needs_a_key() {
 }
 
 #[tokio::test]
+async fn control_api_fails_closed_on_conflicting_or_malformed_authorization_headers() {
+    let ta = app("auth-dup", None);
+    let (router, key) = (ta.router.clone(), ta.key.clone());
+
+    // Identical duplicate Authorization: Bearer headers succeed.
+    let dup_same = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/groups")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_same.status(), StatusCode::OK);
+
+    // Conflicting duplicate Authorization: Bearer headers fail closed with 401.
+    let dup_conflict = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/groups")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .header(header::AUTHORIZATION, "Bearer chu_wrong_second")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_conflict.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid Bearer paired with a malformed second Authorization header fails closed with 401.
+    let dup_malformed = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/groups")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_malformed.status(), StatusCode::UNAUTHORIZED);
+
+    // Control plane :7575 remains strictly Bearer-only: x-api-key alone must return 401.
+    let x_api_key_only = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/groups")
+                .header("x-api-key", key)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(x_api_key_only.status(), StatusCode::UNAUTHORIZED);
+    ta.cleanup();
+}
+
+#[tokio::test]
 async fn key_revocation_takes_effect_asynchronously() {
     let ta = TestApp::builder("api-revoke")
         .scoped_key("test", KeyScope::Admin)
@@ -457,39 +522,104 @@ async fn api_key_scopes_and_expiry_enforce_least_privilege() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn every_registered_route_has_explicit_scope_classification() {
-    assert_eq!(
-        PROTECTED_ROUTES.len(),
-        105,
-        "expected 105 protected (method, path) pairs in api::PROTECTED_ROUTES, got {}",
-        PROTECTED_ROUTES.len()
+#[tokio::test]
+async fn every_registered_route_has_explicit_scope_classification() {
+    assert!(
+        !REGISTERED_ROUTES.is_empty(),
+        "REGISTERED_ROUTES must not be empty"
     );
+
+    let ta = TestApp::builder("route-scope-inventory")
+        .recorded_metrics()
+        .flare(Flare::cli(PathBuf::from("flare"), None, vec![]))
+        .flare_version("0.8.0")
+        .build();
+    let router = ta.router.clone();
+
     let mut seen = std::collections::HashSet::new();
-    let (mut read_n, mut ctrl_n, mut admin_n) = (0usize, 0usize, 0usize);
-    for &(method, path, expected_scope) in PROTECTED_ROUTES {
+    let mut public_routes = std::collections::BTreeSet::new();
+    let mut protected_count = 0usize;
+
+    for &(method, path, expected_scope) in REGISTERED_ROUTES {
         assert!(
             seen.insert((method.clone(), path)),
-            "duplicate protected route entry: {method} {path}"
+            "duplicate registered route entry: {method} {path}"
         );
-        let scope = required_scope_explicit(method, path).unwrap_or_else(|| {
-            panic!("route {method} {path} is missing from required_scope_explicit")
-        });
-        assert_eq!(scope, expected_scope, "scope mismatch for {method} {path}");
+        assert_eq!(
+            route_scope_explicit(method, path),
+            Some(expected_scope),
+            "route_scope_explicit mismatch for {method} {path}"
+        );
         if *method == Method::GET {
             assert_eq!(
-                required_scope_explicit(&Method::HEAD, path),
+                route_scope_explicit(&Method::HEAD, path),
                 Some(expected_scope),
                 "HEAD scope mismatch for {path}"
             );
         }
-        match scope {
-            KeyScope::Read => read_n += 1,
-            KeyScope::Control => ctrl_n += 1,
-            KeyScope::Admin => admin_n += 1,
+
+        // Substitute path templates (`{name}`, `{id}`) with concrete values to exercise live routing.
+        let concrete_uri = path
+            .replace("{name}", "test-group")
+            .replace("{id}", "test-id");
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(method.clone())
+                    .uri(&concrete_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        match expected_scope {
+            RouteScope::Public => {
+                public_routes.insert((method.as_str(), path));
+                assert_eq!(
+                    required_scope_explicit(method, path),
+                    None,
+                    "public route {method} {path} must not have a KeyScope"
+                );
+                assert_ne!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "public route {method} {path} must allow unauthenticated requests"
+                );
+                assert_ne!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND,
+                    "public route {method} {path} must be mounted on api::router()"
+                );
+            }
+            RouteScope::Required(key_scope) => {
+                protected_count += 1;
+                assert_eq!(
+                    required_scope_explicit(method, path),
+                    Some(key_scope),
+                    "protected scope mismatch for {method} {path}"
+                );
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "protected route {method} {path} ({concrete_uri}) must reject unauthenticated calls with 401"
+                );
+            }
         }
     }
-    assert_eq!((read_n, ctrl_n, admin_n), (47, 25, 33));
+
+    let expected_public =
+        std::collections::BTreeSet::from([("GET", "/api/health"), ("GET", "/api/ready")]);
+    assert_eq!(
+        public_routes, expected_public,
+        "public route allowlist must stay strictly {{/api/health, /api/ready}}"
+    );
+    assert!(
+        protected_count > 0,
+        "expected protected routes in REGISTERED_ROUTES"
+    );
+
     // Unclassified routes and mismatched methods fail closed to Admin.
     assert_eq!(
         required_scope_explicit(&Method::POST, "/api/future-unclassified"),
@@ -507,6 +637,7 @@ fn every_registered_route_has_explicit_scope_classification() {
         required_scope(&Method::HEAD, "/api/groups/build-command"),
         KeyScope::Admin
     );
+    let _ = std::fs::remove_dir_all(&ta.dir);
 }
 
 #[tokio::test]
@@ -928,4 +1059,65 @@ async fn state_directory_and_persisted_state_files_enforce_private_0700_0600_mod
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cluster_and_metrics_endpoints_surface_and_clear_node_agent_info() {
+    let store = Arc::new(crate::metrics::Store::new());
+    store.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 10_000,
+        nodes: vec![crate::flare::SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: vec![],
+            groups: vec![],
+            agent: Some(crate::flare::NodeAgentInfo {
+                cli_version: Some("0.7.11".into()),
+                os: Some("linux".into()),
+                arch: Some("aarch64".into()),
+                instance_id: Some("inst-xyz".into()),
+                self_update: true,
+                roce_transport: true,
+            }),
+        }],
+    });
+    let ta = TestApp::builder("agent-endpoints")
+        .store(store.clone())
+        .build();
+
+    let (st, cluster) = get_json(&ta.router, "/api/cluster", Some(&ta.key)).await;
+    assert_eq!(st, StatusCode::OK, "{cluster}");
+    assert_eq!(cluster["nodes"][0]["agent"]["cli_version"], "0.7.11");
+    assert_eq!(cluster["nodes"][0]["agent"]["roce_transport"], true);
+
+    let (st, metrics) = get_json(&ta.router, "/api/metrics?window=60", Some(&ta.key)).await;
+    assert_eq!(st, StatusCode::OK, "{metrics}");
+    assert_eq!(
+        metrics["nodes"]["spark-0"]["agent"]["instance_id"],
+        "inst-xyz"
+    );
+
+    // Node becomes unreachable -> agent disappears from both endpoints.
+    store.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 11_000,
+        nodes: vec![crate::flare::SampleNode {
+            name: "spark-0".into(),
+            reachable: false,
+            error: Some("timeout".into()),
+            gpus: vec![],
+            groups: vec![],
+            agent: None,
+        }],
+    });
+    let (_, cluster2) = get_json(&ta.router, "/api/cluster", Some(&ta.key)).await;
+    assert!(cluster2["nodes"][0].get("agent").is_none(), "{cluster2}");
+    let (_, metrics2) = get_json(&ta.router, "/api/metrics?window=60", Some(&ta.key)).await;
+    assert!(
+        metrics2["nodes"]["spark-0"].get("agent").is_none(),
+        "{metrics2}"
+    );
+    ta.cleanup();
 }

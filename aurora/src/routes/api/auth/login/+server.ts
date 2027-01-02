@@ -7,13 +7,13 @@ import {
 	recordAuthSuccess,
 	setSessionCookie,
 	verifyLogin
-} from '$lib/server/auth';
+} from '../../../../lib/server/auth.ts';
 
 export const POST: RequestHandler = async (event) => {
 	const prelude = await enforceAuthPostPrelude(event, 'login');
 	if (!prelude.ok) return prelude.response;
 
-	const { ip, email, password } = prelude;
+	const { ip, email, password, attempt } = prelude;
 	const res = await verifyLogin(email, password);
 	if (!res.ok) {
 		recordAuthFailure(ip);
@@ -26,7 +26,7 @@ export const POST: RequestHandler = async (event) => {
 		return json({ error: res.error }, { status: 401 });
 	}
 
-	recordAuthSuccess(ip);
+	recordAuthSuccess(ip, attempt);
 	await setSessionCookie(event, res.email);
 	return json({ ok: true, user: { email: res.email } });
 };

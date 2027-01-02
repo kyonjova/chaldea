@@ -16,11 +16,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
       - name: Verify version, changelog, and tag notes
         run: ./.github/scripts/check-release-metadata.sh
 
   uplink:
-    name: Uplink (Rust fmt, clippy, test)
+    name: Rust workspace (fmt, clippy, test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -31,16 +37,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: uplink
+          workspaces: .
 
       - name: Check formatting
-        run: cargo fmt --manifest-path uplink/Cargo.toml --check
+        run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --manifest-path uplink/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --manifest-path uplink/Cargo.toml
+        run: cargo test --workspace --locked
 
   aurora:
     name: Aurora (test, check, build)
@@ -81,3 +87,47 @@ jobs:
 
       - name: Browser smoke test
         run: pnpm test:e2e
+
+  aurora-docker:
+    name: Aurora Docker build & smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build Aurora image (linux/amd64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: aurora/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: chaldea-aurora:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test bundled chaldea-gateway binary
+        run: docker run --rm --entrypoint /usr/local/bin/chaldea-gateway chaldea-aurora:ci --version
+
+      - name: Smoke-test Aurora container health
+        run: |
+          docker run -d --name aurora-smoke \
+            -p 127.0.0.1:3000:3000 \
+            -e ORIGIN=http://127.0.0.1:3000 \
+            -e AURORA_MOCK=1 \
+            chaldea-aurora:ci
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/aurora/health; then
+              echo ""
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Aurora container did not become healthy within 30s" >&2
+          docker logs aurora-smoke >&2 || true
+          exit 1
+
+      - name: Clean up smoke container
+        if: always()
+        run: docker rm -f aurora-smoke >/dev/null 2>&1 || true

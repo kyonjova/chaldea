@@ -34,8 +34,9 @@
 		coresData,
 		recipesData,
 		inventoryData,
-		allClusterNodes,
-		relocateNode = $bindable(''),
+		peerClusterNodes,
+		relocateNode,
+		onSelectRelocateNode,
 		relocateDeleteSrc = $bindable(true),
 		relocatingDir,
 		currentDl,
@@ -47,8 +48,9 @@
 		coresData: CoreCatalogResponse | null;
 		recipesData: RecipeCatalogResponse | null;
 		inventoryData: StorageInventoryResponse | null;
-		allClusterNodes: string[];
-		relocateNode?: string;
+		peerClusterNodes: string[];
+		relocateNode: string;
+		onSelectRelocateNode: (node: string) => void;
 		relocateDeleteSrc?: boolean;
 		relocatingDir: string | null;
 		currentDl: DownloadJob | null;
@@ -304,16 +306,23 @@
 				Controller NVMe Cores — Move / Offload off Rank 0
 			</div>
 			<div class="flex flex-wrap items-center gap-3">
-				<select
-					bind:value={relocateNode}
-					class="min-h-8 rounded-md border px-2 font-mono text-xs outline-none"
-					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-					aria-label="Target Spark node"
-				>
-					{#each allClusterNodes as n (n)}
-						<option value={n}>{n}</option>
-					{/each}
-				</select>
+				{#if peerClusterNodes.length > 0}
+					<select
+						value={relocateNode}
+						onchange={(e) => onSelectRelocateNode(e.currentTarget.value)}
+						class="min-h-8 rounded-md border px-2 font-mono text-xs outline-none"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+						aria-label="Target Spark node"
+					>
+						{#each peerClusterNodes as n (n)}
+							<option value={n}>{n}</option>
+						{/each}
+					</select>
+				{:else}
+					<span class="font-mono text-[11px]" style="color: var(--c-muted)">
+						No peer nodes
+					</span>
+				{/if}
 				<label class="flex cursor-pointer items-center gap-1.5 select-none" style="color: var(--c-muted)">
 					<input type="checkbox" bind:checked={relocateDeleteSrc} class="accent-[var(--c-accent)]" />
 					<span>Free rank-0 copy after move</span>
@@ -368,6 +377,7 @@
 						<button
 							type="button"
 							disabled={relocatingDir === item.dir_name || !relocateNode}
+							title={!relocateNode ? 'Requires at least one peer Spark node' : undefined}
 							class="inline-flex min-h-8 items-center gap-1 font-semibold transition hover:underline disabled:opacity-45"
 							style="color: var(--c-cyan)"
 							onclick={() => onRelocate(item.dir_name, 'node')}

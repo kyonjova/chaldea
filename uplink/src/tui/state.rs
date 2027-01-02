@@ -120,6 +120,10 @@ pub struct GroupPointView {
     #[serde(default)]
     pub acceptance: Option<f64>,
     #[serde(default)]
+    pub mean_toks_per_step: Option<f64>,
+    #[serde(default)]
+    pub accept_rate: Option<f64>,
+    #[serde(default)]
     pub depth: Option<f64>,
     #[serde(default)]
     pub active: u64,
@@ -276,6 +280,7 @@ pub struct LogsPane {
     pub lines: Vec<String>,
     pub scroll: usize,
     pub follow: bool,
+    pub wrap: bool,
     pub ended: bool,
 }
 
@@ -809,6 +814,8 @@ pub fn demo_state() -> ClusterState {
                 verify_per_second: 31.6,
                 reused_tps: 1240.0,
                 acceptance: Some(1.48),
+                mean_toks_per_step: Some(2.48),
+                accept_rate: Some(0.716),
                 depth: Some(2.06),
                 active: 2,
                 pending: 0,
@@ -885,6 +892,7 @@ pub fn demo_state() -> ClusterState {
                 engram: None,
                 kv_codec: None,
                 diffusion: None,
+                encode: None,
                 request_metrics: None,
             }),
         },

@@ -1,7 +1,7 @@
 # Chaldea TODO
 
 Design and the reasons behind it: [docs/design.md](docs/design.md). Uplink usage:
-[uplink/README.md](uplink/README.md). Updated 2026-12-26.
+[uplink/README.md](uplink/README.md). Updated 2026-12-30.
 
 ## State
 
@@ -42,11 +42,15 @@ browser cockpit; `chaldea top` is the terminal cockpit.
   `[[gateway_hook]]` editor, draft/saved `ntfy` test, and Save & Restart
   Uplink), de-boxed single-border UI hierarchy across Overview/Models/Services/
   Catalog/System/Benchmarks, dismissible/auto-expiring alert banners &
-  `last_crash` dismissal, mobile view, mock mode, and Docker Compose.
-- **Verification:** **397 Rust tests** and **108 Aurora Node tests** pass
-  (`cargo fmt`, `cargo clippy -D warnings`, `svelte-check`,
-  `tsc -p tsconfig.gateway.json`, Vite build, Prettier, release-metadata
-  checks, and the Playwright smoke test).
+  `last_crash` dismissal, mock mode, and Docker Compose.
+- **Verification:** automated suites cover the Rust workspace (`chaldea-prism`,
+  `gateway`, `uplink`) and Aurora (unit, mock-contract, server supervision, and
+  Playwright smoke) via `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+  `cargo test --workspace --locked`, `pnpm --dir aurora check`,
+  `pnpm --dir aurora test`, `pnpm --dir aurora format:check`,
+  `pnpm --dir aurora build`, `./.github/scripts/check-release-metadata.sh`, and
+  `pnpm --dir aurora test:e2e`.
 - **Hardware status:** core Uplink control/telemetry/TLS/cache/benchmark paths
   are verified on a 4-Spark GB10 cluster. The hardware paths still awaiting a
   physical Spark pass are listed in [Testing](#testing).
@@ -190,9 +194,9 @@ model-ID prefixing, request/KV-reuse logging, and Prometheus observability —
 supervised alongside SvelteKit/Node 24 Aurora (`:3000`) over a loopback admin
 API while Uplink stays the stateless Spark-side router (no Uplink gateway
 database or key store), paired with advisory placement previews and HyperFlare
-`v0.7.11`/main integrations.
+`v0.8.0` integrations.
 
-- [ ] **Root Cargo workspace, `crates/chaldea-prism`, and `rusqlite` gateway store**
+- [x] **Root Cargo workspace, `crates/chaldea-prism`, and `rusqlite` gateway store**
       (`/Cargo.toml`, `crates/chaldea-prism/`, `gateway/`, `aurora/package.json`):
       establish a root virtual Cargo workspace (`crates/chaldea-prism`, `uplink`,
       `gateway`) moving `[profile.release]` (`panic = "unwind"`) to root
@@ -215,12 +219,12 @@ database or key store), paired with advisory placement previews and HyperFlare
       SHA-256 manifest; remove obsolete `aurora/gateway/runtime.ts`
       `node:sqlite` probe and rename `tsconfig.gateway.json` to
       `tsconfig.server.json`.
-- [ ] **Dedicated Rust HTTP/1.1 + HTTP/2 `h2c` gRPC listener (`:3001`), model-ID prefixing, and Aurora supervision**
+- [x] **Dedicated Rust HTTP/1.1 + HTTP/2 `h2c` gRPC listener (`:3001`), model-ID prefixing, and Aurora supervision**
       (`gateway/`, `aurora/server.ts`, `aurora/Dockerfile`,
       `aurora/docker-compose.yml`, `aurora/.env.example`, `/.dockerignore`):
       run `chaldea-gateway` on `:3001` (`hyper-util` `server-auto` with HTTP/2
       stream/header/read bounds, serving only `/health`, `/v1/*`, `/models*`,
-      `/model/info`, `/tokenize`, `/v1/tokenize`,
+      `/model/info`, `/tokenize`, `/v1/tokenize`, `/rerank`,
       `/flare.continuations.v1.ContinuationService/*`, and `/metrics` when
       enabled; `/api/*` returns `404`; Axum `{*id}` wildcards for slash model
       IDs; server-authoritative `x-chaldea-request-id`; separate HTTP/1.1 and
@@ -240,20 +244,22 @@ database or key store), paired with advisory placement previews and HyperFlare
       orchestration, coordinated `SIGTERM` drain, and `CHALDEA_GATEWAY_ADMIN_URL`
       escape hatch for `vite dev`), bridged by session-authenticated SvelteKit
       `/api/inference/*` routes.
-- [ ] **Per-client virtual key minting and lifecycle** (`gateway/`,
+- [x] **Per-client virtual key minting and lifecycle** (`gateway/`,
       `aurora/src/routes/api/inference/keys/`): mint inference-only virtual keys
       (`sk-chaldea-vk_<id>_<secret>`) storing only a 32-byte SHA-256 secret
       digest verified in constant time (`ring::constant_time`) against an
       in-memory `RwLock<Arc<KeyMap>>` cache (zero SQL on the inference request
       path, zero locks held across `.await`) across both HTTP `/v1/*` and gRPC
       `flare.continuations.v1`. Accept `Authorization: Bearer` or `x-api-key`
-      (Bearer takes precedence; gRPC returns `grpc-status: 16`
-      `UNAUTHENTICATED`; `401`/`404` probes counted in Prometheus only and
-      never queued to SQLite), reject Uplink static inference keys and control
-      keys on `:3001`, support list/create (secret displayed once)/update/
+      with fail-closed multi-header consistency (rejecting duplicate or
+      conflicting `Authorization` and `x-api-key` headers with `401` /
+      `grpc-status: 16` `UNAUTHENTICATED`; `401`/`404` probes counted in
+      Prometheus only and never queued to SQLite), reject Uplink static
+      inference keys and control keys on `:3001`, support list/create (secret
+      displayed once)/update/
       rotate/enable-disable/revoke, batch `last_used` updates in memory, and
       append every mutation to `gateway-audit.jsonl`.
-- [ ] **Two-body zero-delay request/gRPC KV-reuse logging, Prometheus `/metrics`, and core Gateway UI**
+- [x] **Two-body zero-delay request/gRPC KV-reuse logging, Prometheus `/metrics`, and core Gateway UI**
       (`gateway/`, `aurora/src/routes/gateway/`, `aurora/src/lib/types.ts`,
       `aurora/src/lib/server/mock.ts`): strip `Accept-Encoding` (JSON/SSE/
       catalog) and `grpc-accept-encoding` (`ContinuationService`) upstream,
@@ -275,7 +281,7 @@ database or key store), paired with advisory placement previews and HyperFlare
       initial **Gateway** UI pages (**Keys**, **Requests** with filters and
       keyset pagination, and **Overview / Usage** uPlot charts) in `v1.4.0`'s
       decluttered visual style with `AURORA_MOCK=1` parity and tests.
-- [ ] **Gateway cutover, remote `flare code` validation, and Uplink `:7979` isolation**
+- [x] **Gateway cutover, remote `flare code` validation, and Uplink `:7979` isolation**
       (`docs/gateways.md`, `docs/operations.md`, `aurora/README.md`): document
       reverse-proxy routing (`/v1/*` and gRPC `h2c`
       `/flare.continuations.v1.ContinuationService/*` to `:3001` with
@@ -313,17 +319,18 @@ database or key store), paired with advisory placement previews and HyperFlare
       would be affected and how much memory could be reclaimed, and what is
       blocking or delaying a queued/rejected request (always rechecked
       atomically against fresh `ls` under `FleetLease` at execution time).
-- [ ] **Orbit `Hello` version & identity telemetry (HyperFlare `#1398`)**
+- [x] **Orbit `Hello` version & identity telemetry (HyperFlare `#1398`)**
       (`uplink/src/orbit.rs`): parse optional `cli_version`, `self_update`,
       `roce_transport`, `os`, `arch`, and `instance_id` fields in `OrbitHello`
       for zero-SSH live per-node HyperFlare version parity, RoCE build checks,
       and agent restart detection.
-- [ ] **Fast binary upgrades via `flare orbit update` (HyperFlare `#1398`, `#1409`)**
+- [x] **Fast binary upgrades via `flare orbit update` (HyperFlare `#1398`, `#1409`)**
       (`uplink/src/flare_update/`): add an optional Release-binary channel
       alongside source builds so routine `flare` upgrades pull signed
-      `flare-linux-arm64.tgz` + `SHA256SUMS` in seconds while keeping source
-      builds for `selene`, `hyperflare-recipes`, and `main`.
-- [ ] **Published core discovery via `flare models search --json` (HyperFlare `v0.7.11`, `#1383`)**
+      `flare-linux-arm64.tgz` + `SHA256SUMS` in seconds (`flare selene` is
+      built into `flare` on `v0.8.0+`) while keeping source builds for
+      `hyperflare-recipes` and `main`.
+- [x] **Published core discovery via `flare models search --json` (HyperFlare `v0.8.0`, `#1383`)**
       (`uplink/src/catalog/`, `aurora/src/routes/catalog/`): add hardware- and
       TP-aware Hugging Face core search in Catalog backed by
       `flare models search --json`.
@@ -331,7 +338,8 @@ database or key store), paired with advisory placement previews and HyperFlare
 ### v1.6.0
 
 Harden the Aurora gateway with per-key governance, opt-in content capture,
-catalog overrides, and Prometheus observability while evaluating hardware-proven
+catalog overrides, and Prometheus observability while integrating the
+machine-readable Hyperflare Core Catalogue and evaluating hardware-proven
 multi-model Spark coexistence and prepared core rebuilds.
 
 - [ ] **Per-key governance, allowlists, and quotas** (`gateway/`,
@@ -357,13 +365,48 @@ multi-model Spark coexistence and prepared core rebuilds.
       reads behind the admin session on `/api/inference/requests/{id}/content`,
       audit every content view in `gateway-audit.jsonl`, and surface a content
       tab in the Request detail drawer (optional FTS5 search later).
+- [ ] **Three-tier log retention and daily per-model/service speed heuristics**
+      (`gateway/src/store/`, `gateway/src/admin.rs`,
+      `aurora/src/routes/gateway/`, `aurora/src/lib/types.ts`,
+      `aurora/src/lib/server/mock-gateway.ts`, `docs/api.md`): decouple
+      `gateway-logs.db` (`PRAGMA auto_vacuum = INCREMENTAL`) into three
+      independently pruned retention tiers—opt-in saved message payloads
+      (`request_content`, shortest retention such as `3–7` days or per-key
+      `zero-retention`), per-request trace metadata (`request_logs`, medium
+      retention via `CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS`, default `30` days,
+      without prompt/response bodies), and compact long-horizon rollups
+      (`usage_hourly` + `usage_daily`, multi-year or unlimited retention via
+      `CHALDEA_GATEWAY_USAGE_RETENTION_DAYS` at a few megabytes per year).
+      Extend rollups with `chaldea_group` (from Uplink's `x-chaldea-group`,
+      covering both Orbit groups/cores and proxied `[[service]]` backends,
+      coalescing unrouted failures into `_unknown`) and dedicated ingest-time
+      throughput accumulators so daily per-model and per-service token-speed
+      statistics remain exact after raw `request_logs` rows age out:
+      - **Streaming decode speed (`tok/s`):** accumulate `decode_tokens_sum`
+        (`completion_tokens - 1` on streamed responses with valid `ttft_ms` and
+        `duration_ms > ttft_ms`), `decode_duration_sum_ms`
+        (`duration_ms - ttft_ms`), `peak_decode_tps`, and bounded speed/latency
+        quantile buckets (`p50`/`p95`) separately from total `duration_ms`.
+      - **Single-stream (`c=1`) vs. concurrent (`c > 1`) attribution:** bucket
+        or tag gateway-observed stream throughput by active in-flight
+        concurrency on the target `(cluster_id, chaldea_group)` window so
+        concurrent batched streams neither depress isolated `c=1` per-stream
+        `tok/s` trends nor get conflated with aggregate engine batch `tok/s`.
+      - **Prefill, non-streaming, and reasoning heuristics:** track
+        `ttft_sum_ms`, `ttft_count`, `ttft_min_ms`, `ttft_max_ms`, and uncached
+        prompt tokens (`MAX(prompt_tokens - cached_tokens, 0)`) alongside KV
+        prefix-cache reuse, separate `e2e_tokens_sum` / `e2e_duration_sum_ms`
+        for non-streaming calls (`ttft_ms IS NULL`), and `reasoning_tokens`
+        share per model, surfaced in daily/model/service views on
+        `GET /api/inference/usage` and Aurora `/gateway`.
 - [ ] **Model metadata overrides and provenance** (`gateway/`,
       `aurora/src/routes/models/`, `aurora/src/routes/api/inference/model-overrides/`):
       merge model metadata in strict precedence (`manual override` ->
       `observed/remembered` from Uplink `/v1/models` and `state/group-models.json`
-      with `core` persisted since `v1.4.0` -> `recipe-inferred` -> `unknown`,
-      never inventing context limits) and add override editing with provenance
-      indicators on the Models page.
+      with `core` persisted since `v1.4.0` -> `catalogue` from Hyperflare Core
+      Catalogue -> `recipe-inferred` -> `unknown`, never inventing context
+      limits) and add override editing with provenance indicators on the Models
+      page.
 - [ ] **Pi and DeepSeek Harness (`dsh`) client extensions** (`extensions/pi/`,
       `extensions/dsh/`, `gateway/`, `docs/guides/`): ship lightweight Chaldea
       provider/extension packages for **Pi** and **DeepSeek Harness (`dsh`)**
@@ -383,19 +426,111 @@ multi-model Spark coexistence and prepared core rebuilds.
       auto-provisioned internal virtual key and dormant-model hotswap
       confirmation (kept as an operator test console rather than a full
       multi-branch chat client).
+- [ ] **End-to-end request correlation across Gateway and Uplink** (`gateway/`,
+      `uplink/src/openai/`, `uplink/src/audit.rs`): propagate the
+      server-authoritative `x-chaldea-request-id` generated by
+      `chaldea-gateway` through Uplink `:7979` request handling and hotswap
+      audit log entries so operators can trace a single client call across
+      gateway logs, hotswap events, and backend errors.
+- [ ] **Read-only gateway routing and policy explain endpoint** (`gateway/`,
+      `aurora/src/lib/server/gateway.ts`, `aurora/src/routes/gateway/`): add a
+      session-authenticated `GET /api/inference/explain?model=...&path=...`
+      endpoint paired with per-key allowlists and quotas that reports prefix
+      stripping, upstream route resolution, and policy verdict without
+      forwarding traffic or triggering hotswaps.
+- [ ] **Gateway manual restart control and boot-mode exit classification**
+      (`aurora/server.ts`, `aurora/src/lib/server/gateway.ts`,
+      `aurora/src/routes/gateway/`, `gateway/`): add a cooldown-gated manual
+      **Restart Gateway Now** action on `/gateway` and distinguish fatal
+      configuration exit codes from transient runtime crashes in Aurora's
+      supervision loop so broken configuration stops backoff churn and surfaces
+      an actionable configuration error.
+- [ ] **Differential mock-vs-backend CI contract test harness** (`aurora/`,
+      `gateway/`, `uplink/`): replay a shared HTTP/SSE request matrix against
+      both `AURORA_MOCK=1` and live `FAKE_FLARE_STATE` Uplink plus
+      `chaldea-gateway` in CI to catch response-schema, status-code, and
+      error-shape drift automatically.
 - [ ] **MCP gateway evaluation spike (off critical path)** (`docs/`): prototype
       either a single remote Streamable-HTTP MCP server proxied behind Aurora
       `/mcp` with per-key tool allowlists and audit logging, or a narrow
       admin-authorized Chaldea operations MCP server, to measure protocol,
       session, and SSRF scope before committing MCP to a release.
-- [ ] **Prepared core rebuild (`ignition rebuild`, Flare `v0.7.10` / `#1278`)**
+- [ ] **Hyperflare Core Catalogue integration** (`uplink/src/catalog/`,
+      `uplink/src/config.rs`, `uplink/src/settings.rs`, `gateway/`,
+      `aurora/src/routes/catalog/`, `aurora/src/lib/components/catalog/`):
+      ingest the machine-readable `hyperflare-core-catalogue` `/catalogue.json`
+      index under `[catalog.catalogue]` (HTTPS with conditional `ETag` +
+      `0600` offline disk cache, `16 MiB` response cap, SSRF guards, and
+      config-file-only `local_path` for air-gapped clusters; non-HF hosts marked
+      `downloadable: false` and zero shell scraping from catalogue prose).
+      Expose `GET /api/catalog/catalogue` (`Read`) evaluating every core against
+      live cluster GPU die (`gb10`/`gb10b` equivalence), TP/CX-7 fabric
+      placement, advisory `staticVramBytes`/`packageBytes` memory and NVMe disk
+      fit (marking absent manifest footprints `unknown_memory`), `protected_groups`
+      conflicts, and Orbit local cache/saved-group state; `POST /api/catalog/catalogue/plan`
+      (`Read`) producing a validated `DownloadRequest` + `OrbitRunSpec` (plus
+      optional single-host `flare plan` preview); and `POST /api/catalog/catalogue/stage`
+      (`Control`) delegating to the existing single-flight download slot while
+      reusing `POST /api/groups/launch` (`Admin`) so inference traffic on
+      `:7979`/`:3001` never auto-provisions untrusted weights. Add a de-boxed
+      Aurora **Core Catalogue** view with specialist type tabs
+      (`All | LLM | OCR | Diffusion | TTS`), compatibility/quant/capability
+      filters, and a **Plan & Deploy** modal handing off to Downloads and Models
+      Command Builder; propagate matched catalogue metadata into Gateway's
+      model-metadata provenance chain so dormant specialists advertise task
+      type, capabilities, context window, and static footprint to agents, Pi/
+      `dsh` extensions, and future MCP clients; and optionally expose
+      `/recommendations.json` + a zero-auth Benchmarks metrics-export payload.
+- [ ] **Per-node swap usage telemetry** (`uplink/src/sys.rs`,
+      `uplink/src/ssh.rs`, `uplink/src/tui/render/nodes.rs`,
+      `aurora/src/lib/components/NodeCard.svelte`, `aurora/src/lib/types.ts`,
+      `aurora/src/lib/server/mock.ts`, `docs/api.md`): parse `SwapTotal` and
+      `SwapFree` from `/proc/meminfo` on the local controller and SSH peers into
+      `host.swap_used_bytes` / `host.swap_total_bytes`, and surface swap usage
+      (highlighting active swapping/pressure) on Aurora node cards and in
+      `chaldea top` node cards when swap is configured.
+- [ ] **Prepared core rebuild (`ignition rebuild`, Flare `v0.7.10` / `#1278` + `v0.8.1` / `#1350`, `#833`, `#1561`)**
       (`uplink/src/catalog/`, `aurora/src/lib/components/catalog/CoresTab.svelte`):
-      expose a single-host **Rebuild Core** action for signed payload cores
-      carrying `PreparedWeightCatalog` so operators can re-target serving-profile
-      parameters (`--max-concurrency`, `--prefill-chunk-size`, etc.) directly
-      from the signed core without retaining the original HF source checkpoint,
-      gated on upstream `hyperflare-recipes` implementing `Recipe.rebuild`
-      callbacks.
+      expose single-host and multi-host/multi-TP **Rebuild Core** actions for
+      signed payload cores carrying `PreparedWeightCatalog` (reusing verified
+      peer checkpoints and streaming tuned artifacts across hosts) so operators
+      can re-target serving-profile parameters (`--max-concurrency`,
+      `--prefill-chunk-size`, etc.) directly from the signed core without
+      retaining the original HF source checkpoint, gated on upstream
+      `hyperflare-recipes` implementing `Recipe.rebuild` callbacks.
+- [ ] **HyperFlare `v0.8.0` / `v0.8.1` follow-ons** (`uplink/src/openai/responses.rs`,
+      `uplink/src/services.rs`, `uplink/src/prom.rs`, `uplink/src/catalog/`,
+      `uplink/src/api/groups.rs`, `uplink/src/init/doctor.rs`, `aurora/`):
+      - **Multi-replica Codex Remote Compaction V2 affinity (`#1518`):** pin
+        `cmp_<hex>` compaction item IDs alongside `resp_*` IDs in Uplink's
+        `/v1/responses` affinity map so stateless turns replaying
+        `flare-compaction-v1:` envelopes land on the replica holding the
+        matching process-local HMAC key.
+      - **Managed `flare selene` service auth (`#1422`, `#1515`):** add
+        first-class `flare selene` (`flare cache-server`) service template
+        support with `0600`-staged `--auth-token-file` and mTLS
+        (`--tls-client-ca` / `--tls-cert` / `--tls-key`) flags.
+      - **Same-host disaggregated prefill/decode (`#1513`):** add optional
+        multi-GPU P/D launch templates and scrape `selene_handoff_*` /
+        `selene_ephemeral_*` Prometheus metrics.
+      - **Ignition `--compile-gpus` (`#1390`):** expose optional local
+        multi-GPU compile shard list in the Ignition advanced options panel
+        (single-host multi-GPU only).
+      - **Live KV cache resizing (`#1130`, `#1610`):** expose Control/Admin
+        `GET`/`POST /api/groups/{name}/cache-capacity` on `:7575` (never on
+        `:7979`/`:3001`) plus an Aurora control to shrink or grow live VMM KV
+        cache capacity while keeping warm prefixes and active decoding across
+        single- and multi-host deployments (failing closed cleanly on
+        unsupported topologies).
+      - **Opt-in progressive Host-VMM wake (`#971`):** expose optional sleep
+        `backing` (`host_vmm`) and wake `mode` (`progressive`) controls for
+        single-host discrete GPUs supporting CUDA Host-VMM while preserving the
+        safe default `host_ram`/`blocking` path for Spark unified memory and
+        multi-host groups.
+      - **Orbit RDMA `FABRIC_CHECK` (`#1184`) and `flare doctor` THP preflight
+        (`#1433`):** surface one-shot RC queue-pair RDMA checks in
+        `chaldea doctor --fabric` and Transparent HugePages preflight checks
+        alongside `chaldea-drop-caches` compaction.
 - [ ] **Empirical 2-Spark TP2 coexistence hardware report** (`docs/`): measure
       an always-on TP2 background LLM across `spark-0`/`spark-1` alongside
       on-demand single-Spark specialists (e.g., OCR, TTS, diffusion) launched

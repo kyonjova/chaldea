@@ -3,7 +3,7 @@
 	import { page } from '$app/state';
 	import { afterNavigate } from '$app/navigation';
 	import { Flame, RefreshCw, Search } from '@lucide/svelte';
-	import { apiPost, fetchJsonOrNull } from '$lib/api';
+	import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
 	import ModalShell from '$lib/components/ModalShell.svelte';
 	import PaginationBar from '$lib/components/PaginationBar.svelte';
 	import CoreInspectorCard, {
@@ -11,14 +11,17 @@
 	} from '$lib/components/catalog/CoreInspectorCard.svelte';
 	import CoresTab from '$lib/components/catalog/CoresTab.svelte';
 	import DownloadsStorageTab from '$lib/components/catalog/DownloadsStorageTab.svelte';
+	import HubSearchDrawer from '$lib/components/catalog/HubSearchDrawer.svelte';
 	import IgniteCoreModal from '$lib/components/catalog/IgniteCoreModal.svelte';
 	import IgnitionValidatorCard from '$lib/components/catalog/IgnitionValidatorCard.svelte';
 	import RecipesTab from '$lib/components/catalog/RecipesTab.svelte';
+	import { canStageDirectly } from '$lib/coreStatus';
 	import { fmtBytes } from '$lib/format';
 	import { subscribeMultiJobStream, type SseHandle } from '$lib/sse';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
 		CoreCatalogResponse,
+		CoreInspectResponse,
 		DeleteDryRunPreview,
 		DownloadJob,
 		IgnitionJob,
@@ -49,12 +52,33 @@
 	let igniteOpen = $state(false);
 	let igniteRecipe = $state<RecipeCatalogItem | null>(null);
 	let igniteValidated = $state<IgnitionValidateResponse | null>(null);
-	let relocateNode = $state<string>('');
+	let selectedRelocateNode = $state<string>('');
 	let relocateDeleteSrc = $state<boolean>(true);
 	let relocatingDir = $state<string | null>(null);
 	let inspector = $state<ReturnType<typeof CoreInspectorCard> | null>(null);
+	let inspectorEl = $state<HTMLDivElement | null>(null);
+	let hubSearchOpen = $state(false);
 
 	let allClusterNodes = $derived(cluster.sortedNodes.map(([n]) => n));
+	let controllerNodeNames = $derived(
+		new Set((ignitionData?.nodes ?? []).filter((n) => n.is_controller).map((n) => n.name))
+	);
+	let peerClusterNodes = $derived.by(() => {
+		const ignNodes = ignitionData?.nodes ?? [];
+		if (ignNodes.length > 0 && controllerNodeNames.size > 0) {
+			if (allClusterNodes.length > 0) {
+				return allClusterNodes.filter((n) => !controllerNodeNames.has(n));
+			}
+			return ignNodes.filter((n) => !n.is_controller).map((n) => n.name);
+		}
+		if (loading && !ignitionData) return [];
+		return allClusterNodes;
+	});
+	let effectiveRelocateNode = $derived(
+		selectedRelocateNode && peerClusterNodes.includes(selectedRelocateNode)
+			? selectedRelocateNode
+			: (peerClusterNodes[0] ?? '')
+	);
 
 	// Confirm delete modal (with live dry-run preview)
 	let deleteTarget = $state<{ dir_name: string; target: 'models' | 'cores'; label: string } | null>(null);
@@ -270,18 +294,17 @@
 			if (rData) recipesData = rData;
 			if (iData) inventoryData = iData;
 			if (ignData && ignSeq === ignRefreshSeq) applyIgnitionSnapshot(ignData);
-			const peers = cluster.sortedNodes.map(([n]) => n).slice(1);
-			if (!relocateNode && peers.length > 0) relocateNode = peers[0];
 		} finally {
 			loading = false;
 		}
 	}
 
 	async function openRelocateModal(dirName: string, destination: 'node' | 'cold_storage') {
+		if (destination === 'node' && !effectiveRelocateNode) return;
 		const target = {
 			dir_name: dirName,
 			destination,
-			target_node: destination === 'node' ? relocateNode : undefined,
+			target_node: destination === 'node' ? effectiveRelocateNode : undefined,
 			delete_source: relocateDeleteSrc
 		};
 		relocateTarget = target;
@@ -469,6 +492,36 @@
 		}
 	}
 
+	function handleHubInspect(repoId: string) {
+		hubSearchOpen = false;
+		inspectorEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+		void inspector?.inspect(repoId);
+	}
+
+	async function handleHubDownload(repoId: string) {
+		hubSearchOpen = false;
+		const res = await apiGet<CoreInspectResponse>(
+			`/api/catalog/cores/inspect?url=${encodeURIComponent(repoId)}`,
+			{ fallbackError: 'Inspect failed' }
+		);
+		if (!res.ok) {
+			handleHubInspect(repoId);
+			return;
+		}
+		const report = res.data.report;
+		if (!canStageDirectly(report) || !report.recommended_revision) {
+			handleHubInspect(repoId);
+			return;
+		}
+		await startDownload({
+			repository: res.data.repo.repository || repoId,
+			revision: report.recommended_revision,
+			mode: 'flare',
+			target: 'cores',
+			nodes: report.suggested_nodes
+		});
+	}
+
 	async function startDownload(payload: DownloadRequest) {
 		const res = await apiPost<{ job?: DownloadJob }>('/api/downloads', payload, {
 			fallbackError: 'Download failed'
@@ -558,18 +611,31 @@
 			</p>
 		</div>
 
-		<button
-			type="button"
-			class="inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs font-medium transition hover:underline"
-			style="color: var(--c-subtext)"
-			onclick={() => loadAll(true)}
-		>
-			<RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
-			Refresh
-		</button>
+		<div class="flex items-center gap-2">
+			<button
+				type="button"
+				class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+				style="border-color: var(--c-border); color: var(--c-text)"
+				onclick={() => (hubSearchOpen = true)}
+			>
+				<Search class="h-3.5 w-3.5" style="color: var(--c-cyan)" />
+				Search Hub
+			</button>
+			<button
+				type="button"
+				class="inline-flex min-h-9 items-center gap-1.5 px-2.5 text-xs font-medium transition hover:underline"
+				style="color: var(--c-subtext)"
+				onclick={() => loadAll(true)}
+			>
+				<RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />
+				Refresh
+			</button>
+		</div>
 	</div>
 
-	<CoreInspectorCard bind:this={inspector} {allClusterNodes} onDownload={startDownload} />
+	<div bind:this={inspectorEl}>
+		<CoreInspectorCard bind:this={inspector} {allClusterNodes} onDownload={startDownload} />
+	</div>
 
 	<!-- Canvas-first Underline Tabs + Search -->
 	<div
@@ -651,7 +717,8 @@
 				] as chip (chip.id)}
 					<button
 						type="button"
-						class="border-b pb-0.5 transition"
+						aria-pressed={coreFilter === chip.id}
+						class="inline-flex min-h-8 items-center border-b pb-0.5 transition"
 						style="
 							border-color: {coreFilter === chip.id ? 'var(--c-accent)' : 'transparent'};
 							color: {coreFilter === chip.id ? 'var(--c-accent)' : 'var(--c-muted)'};
@@ -738,6 +805,7 @@
 				] as chip (chip.id)}
 					<button
 						type="button"
+						aria-pressed={recipeFilter === chip.id}
 						class="border-b pb-0.5 transition"
 						style="
 							border-color: {recipeFilter === chip.id ? 'var(--c-accent)' : 'transparent'};
@@ -786,8 +854,9 @@
 			{coresData}
 			{recipesData}
 			{inventoryData}
-			{allClusterNodes}
-			bind:relocateNode
+			{peerClusterNodes}
+			relocateNode={effectiveRelocateNode}
+			onSelectRelocateNode={(node) => (selectedRelocateNode = node)}
 			bind:relocateDeleteSrc
 			{relocatingDir}
 			{currentDl}
@@ -995,6 +1064,14 @@
 		</div>
 	</ModalShell>
 {/if}
+
+<HubSearchDrawer
+	bind:open={hubSearchOpen}
+	clusterPlatform={coresData?.cluster_platform ?? null}
+	clusterGpus={coresData?.cluster_gpus ?? null}
+	onInspect={handleHubInspect}
+	onDownload={handleHubDownload}
+/>
 
 <IgniteCoreModal
 	bind:open={igniteOpen}

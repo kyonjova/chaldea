@@ -42,7 +42,7 @@ mod tests;
 mod trust;
 mod types;
 
-pub use self::cores::{get_core_catalog, inspect_hf_core_repo};
+pub use self::cores::{get_core_catalog, inspect_hf_core_repo, search_flare_models};
 pub use self::downloads::{
     delete_local_model, download_event_to_json, start_core_push, start_download,
 };
@@ -63,8 +63,9 @@ pub use self::recipes::get_recipe_catalog;
 pub use self::relocate::{RelocateCoreRequest, RelocateOutcome, relocate_local_core};
 pub use self::trust::inspect_core_trust;
 pub use self::types::{
-    CatalogError, CatalogState, CoreDescribeRequest, CoreDescribeResponse, CorePushRequest,
-    DeleteModelRequest, DownloadMode, DownloadRequest, DownloadState, ReasoningEffortSpec,
+    CapturedDraftDepthSpec, CatalogError, CatalogModelsSearchResponse, CatalogState,
+    CoreDescribeRequest, CoreDescribeResponse, CorePushRequest, DeleteModelRequest, DownloadMode,
+    DownloadRequest, DownloadState, ReasoningEffortSpec,
 };
 
 use self::cores::{classify_core_branch, core_dir_name, format_diffusion_export_command};
@@ -80,15 +81,15 @@ use self::types::{
     CachedCoreCatalog, CachedFetch, CatalogResponse, CoreBranchVariant, CoreCatalogResponse,
     CoreRepoEntry, CoreSourceStatus, DiffedEntry, DownloadEvent, DownloadJob, DownloadSidecar,
     DownloadTarget, DraftCheckpoint, JobSlotEvent, LocalModelDir, PersistedJobSlot, RawRecipeEntry,
-    RecipeCatalogItem, SourceStatus, job_slot_event_to_json,
+    RecipeCatalogItem, SourceStatus, UpstreamModelsSearchOutput, job_slot_event_to_json,
 };
 
 #[cfg(test)]
 use self::cores::{
     apply_recipe_modality, classify_core_local_status, core_variant_local_status,
-    detect_cluster_hardware, evaluate_branch_compat, extract_per_node_mem_bytes,
-    extract_readme_run_recommendations, infer_core_repo_modality, infer_recommended_tp,
-    parse_hf_link,
+    detect_cluster_hardware, detect_cluster_hardware_detail, evaluate_branch_compat,
+    extract_per_node_mem_bytes, extract_readme_run_recommendations, infer_core_repo_modality,
+    infer_recommended_tp, parse_hf_link, search_flare_models_with_timeout,
 };
 #[cfg(test)]
 use self::inventory::{OrbitMatrixRow, analyze_orbit_consistency, compute_orbit_shard_fingerprint};
@@ -157,6 +158,34 @@ pub(crate) fn remote_core_inspection_roots(app: &App) -> Vec<PathBuf> {
     roots
 }
 
+/// Return `true` when `raw` is a valid Hugging Face core reference `owner/repo[@revision]`
+/// (`<= 256` bytes, no `..`, no control characters, valid repo and optional revision).
+pub(crate) fn is_valid_hf_core_ref(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw.starts_with('-')
+        || raw.starts_with('/')
+        || raw.contains("..")
+        || raw.contains('\\')
+        || raw.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let (repo, rev_opt) = match raw.split_once('@') {
+        Some((r, rev)) => (r, Some(rev)),
+        None => (raw, None),
+    };
+    if !is_valid_hf_repo(repo) {
+        return false;
+    }
+    if let Some(rev) = rev_opt
+        && !is_valid_revision(rev)
+    {
+        return false;
+    }
+    true
+}
+
 /// Validate a core reference for read-scoped offline inspection (`flare inspect`, `flare plan`).
 /// Accepts `ORG/MODEL[@REV]` or an absolute path contained under `[catalog].cores_dir`,
 /// `~/.cache/flare/cores`, or `[topology].shared_models_mount` (verifying canonical symlink
@@ -172,6 +201,7 @@ pub(crate) async fn validate_contained_core_ref(
     if strip_node_prefix
         && let Some((prefix, rest)) = trimmed.split_once(':')
         && rest.starts_with('/')
+        && !rest.starts_with("//")
         && crate::control::is_safe_token(prefix, false)
     {
         trimmed = rest;
@@ -428,6 +458,48 @@ fn parse_reasoning_effort(
     })
 }
 
+fn parse_captured_draft_depths(raw: &Value, frontend: &Value) -> Vec<CapturedDraftDepthSpec> {
+    let Some(arr) = raw
+        .get("speculation")
+        .and_then(|s| s.get("captured_draft_depths"))
+        .and_then(Value::as_array)
+        .or_else(|| {
+            frontend
+                .get("speculation")
+                .and_then(|s| s.get("captured_draft_depths"))
+                .and_then(Value::as_array)
+        })
+    else {
+        return Vec::new();
+    };
+    let mut merged: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
+    for item in arr {
+        let Some(draft_tokens) = item
+            .get("draft_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+        else {
+            continue;
+        };
+        let caps = merged.entry(draft_tokens).or_default();
+        if let Some(arr_caps) = item.get("batch_capacities").and_then(Value::as_array) {
+            for cap in arr_caps {
+                if let Some(b) = cap.as_u64().filter(|&b| b > 0) {
+                    caps.insert(b);
+                }
+            }
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(draft_tokens, caps)| CapturedDraftDepthSpec {
+            draft_tokens,
+            batch_capacities: caps.into_iter().collect(),
+        })
+        .collect()
+}
+
 /// Inspect a local/cached core offline via `flare inspect <CORE> --frontend --json` (and optional
 /// `--deployment <ID>`), surfacing declared `reasoning_effort`, reasoning parser, and speech
 /// frontend metadata without touching GPU/CUDA or trust stores.
@@ -592,6 +664,7 @@ pub async fn describe_local_core(
         .or_else(|| raw.get("speech"))
         .filter(|v| !v.is_null())
         .cloned();
+    let captured_draft_depths = parse_captured_draft_depths(&raw, frontend);
 
     Ok(CoreDescribeResponse {
         core,
@@ -601,6 +674,7 @@ pub async fn describe_local_core(
         reasoning,
         reasoning_effort,
         speech,
+        captured_draft_depths,
         raw,
     })
 }

@@ -98,6 +98,14 @@ impl ToolCache {
             .contains(name)
     }
 
+    /// Drop cached upstream version entries for `name` so the next `/api/tools` probe reflects
+    /// a freshly installed binary immediately.
+    pub async fn invalidate(&self, name: &str) {
+        let prefix = format!("{name}:");
+        let mut guard = self.upstream.lock().await;
+        guard.retain(|k, _| !k.starts_with(&prefix));
+    }
+
     #[cfg(test)]
     pub(crate) fn set_tool_upgrading_for_test(&self, name: &str, active: bool) {
         let mut set = self

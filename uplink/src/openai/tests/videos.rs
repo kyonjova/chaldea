@@ -250,6 +250,7 @@ async fn videos_sticky_routing_range_streaming_multipart_and_idle_guard() {
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group("vid-a", "la", "LTX-2-Video", 0, 0)],
+                agent: None,
             },
             SampleNode {
                 name: "spark-2".into(),
@@ -257,6 +258,7 @@ async fn videos_sticky_routing_range_streaming_multipart_and_idle_guard() {
                 error: None,
                 gpus: vec![],
                 groups: vec![make_sample_group("vid-b", "lb", "LTX-2-Video", 0, 0)],
+                agent: None,
             },
         ],
     });
@@ -536,6 +538,11 @@ async fn videos_sticky_routing_range_streaming_multipart_and_idle_guard() {
         partial.headers().get(header::CONTENT_RANGE).unwrap(),
         &format!("bytes 0-9/{}", expected_mp4.len())
     );
+    assert_eq!(
+        partial.headers().get(header::CONTENT_LENGTH).unwrap(),
+        "10",
+        "206 Partial Content Range passthrough must preserve Content-Length"
+    );
     let partial_bytes = axum::body::to_bytes(partial.into_body(), 1024 * 1024)
         .await
         .unwrap();
@@ -806,6 +813,7 @@ async fn videos_r1_fixes_100_continue_304_meta_fallback_pagination_and_eviction(
                 0,
                 0,
             )],
+            agent: None,
         }],
     });
     app.store.set_group_detail(
@@ -837,6 +845,7 @@ async fn videos_r1_fixes_100_continue_304_meta_fallback_pagination_and_eviction(
                 0,
                 0,
             )],
+            agent: None,
         }],
     });
 

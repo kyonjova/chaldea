@@ -13,7 +13,14 @@
 		Zap
 	} from '@lucide/svelte';
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
-	import { fmtBytes, fmtRateBps, fmtTokens, fmtTps, fmtUptime } from '$lib/format';
+	import {
+		classifyModelModalities,
+		fmtBytes,
+		fmtRateBps,
+		fmtTokens,
+		fmtTps,
+		fmtUptime
+	} from '$lib/format';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type { PingResult } from '$lib/types';
 
@@ -56,49 +63,10 @@
 	let sleeping = $derived(Boolean(group?.sleeping));
 	let busyRequests = $derived((latest?.active ?? 0) + (latest?.pending ?? 0));
 	let sleepLevel = $derived(group?.sleep_level ?? null);
-	let inputModalities = $derived.by(() => {
-		const raw = detail?.model?.input_modalities ?? [];
-		if (raw.length > 0) return raw.map((m) => m.trim().toLowerCase()).filter(Boolean);
-		const arrow = detail?.model?.modality ?? '';
-		const arrowIdx = arrow.indexOf('->');
-		if (arrowIdx <= 0) return [];
-		return arrow
-			.slice(0, arrowIdx)
-			.split('+')
-			.map((m) => m.trim().toLowerCase())
-			.filter(Boolean);
-	});
-	let acceptsImage = $derived(inputModalities.includes('image'));
-	let acceptsVideo = $derived(inputModalities.includes('video'));
-	let outputModalities = $derived.by(() => {
-		const raw = detail?.model?.output_modalities ?? [];
-		if (raw.length > 0) return raw.map((m) => m.trim().toLowerCase()).filter(Boolean);
-		const arrow = detail?.model?.modality ?? '';
-		const arrowIdx = arrow.indexOf('->');
-		if (arrowIdx < 0) return [];
-		return arrow
-			.slice(arrowIdx + 2)
-			.split('+')
-			.map((m) => m.trim().toLowerCase())
-			.filter(Boolean);
-	});
-	let producesImage = $derived(outputModalities.includes('image'));
-	let producesVideo = $derived(
-		outputModalities.includes('video') || (detail?.model?.video_variants?.length ?? 0) > 0
-	);
-	let producesAudio = $derived(
-		outputModalities.includes('audio') ||
-			Boolean(detail?.model?.video_variants?.some((v) => v.has_audio))
-	);
-	let producesMedia = $derived(producesImage || producesVideo);
-	let producesAudioSpeech = $derived(producesAudio && !producesMedia);
-	let producesText = $derived(
-		(outputModalities.length === 0 && !producesVideo) || outputModalities.includes('text')
-	);
-	let isPureVideo = $derived(producesVideo && !producesText && !producesImage);
-	let isPureDiffusion = $derived(producesMedia && !producesText);
-	let isOmni = $derived(producesMedia && producesText);
+	let mod = $derived(classifyModelModalities(detail?.model));
+	let isZeroKv = $derived(mod.isPureDiffusion || mod.isAudioDiffusion || mod.isEncode);
 	let diffusion = $derived(detail?.diffusion ?? null);
+	let encodeDetail = $derived(detail?.encode ?? null);
 	let videoTotal = $derived(Math.max(diffusion?.videos_total ?? 0, latest?.completed ?? 0));
 
 	let kvTotal = $derived(latest?.kv_total_tokens ?? 0);
@@ -110,6 +78,18 @@
 		kvTotal > 0 ? Math.min(100 - kvActivePct, (kvCached / kvTotal) * 100) : 0
 	);
 	let kvUsedPct = $derived(kvTotal > 0 ? Math.round(((kvActive + kvCached) / kvTotal) * 100) : 0);
+	let mtpTau = $derived(
+		latest?.mean_toks_per_step ??
+			detail?.mean_toks_per_step ??
+			(latest?.acceptance != null ? 1 + latest.acceptance : null)
+	);
+	let mtpAcceptRate = $derived(latest?.accept_rate ?? detail?.mtp_accept_rate ?? null);
+	let mtpActive = $derived(
+		(latest?.verify_per_second ?? 0) > 0 ||
+			mtpTau != null ||
+			mtpAcceptRate != null ||
+			(detail?.draft_rounds ?? 0) > 0
+	);
 
 	function fmtLatencySec(sec?: number | null): string {
 		if (sec == null || !Number.isFinite(sec) || sec < 0) return '—';
@@ -143,7 +123,7 @@
 
 <section class="cockpit-card p-4 sm:p-5">
 	<!-- Header -->
-	<div class="flex flex-wrap items-start justify-between gap-3">
+	<div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
 		<div class="min-w-0 flex-1 space-y-1">
 			<div class="flex flex-wrap items-center gap-2">
 				<span class="text-xs font-bold tracking-wider uppercase" style="color: var(--c-accent)">
@@ -171,7 +151,11 @@
 				{/if}
 			</div>
 
-			<h2 class="truncate text-base font-bold sm:text-lg" style="color: var(--c-text)">
+			<h2
+				class="break-words text-base font-bold sm:truncate sm:text-lg"
+				style="color: var(--c-text)"
+				title={group ? group.model || activeName || undefined : undefined}
+			>
 				{#if group}
 					{group.model || activeName}
 					{#if activeName && group.model && group.model !== activeName}
@@ -192,42 +176,95 @@
 					style="color: var(--c-subtext)"
 				>
 					<span>TP{group.ranks?.length || 1}</span>
-					{#if isPureVideo}
+					{#if mod.isPureVideo}
 						<span style="color: var(--c-muted)">·</span>
 						<span style="color: var(--c-violet)">Video</span>
-					{:else if isPureDiffusion}
+					{:else if mod.isPureDiffusion}
 						<span style="color: var(--c-muted)">·</span>
 						<span style="color: var(--c-violet)">Diffusion</span>
-					{:else if isOmni}
+					{:else if mod.isAudioDiffusion}
+						<span style="color: var(--c-muted)">·</span>
+						<span style="color: var(--c-violet)" title="Standalone zero-KV audio diffusion core">
+							Audio Diff
+						</span>
+					{:else if mod.isDedicatedAsr}
+						<span style="color: var(--c-muted)">·</span>
+						<span
+							style="color: var(--c-cyan)"
+							title="Dedicated audio transcription core (/v1/audio/transcriptions, /v1/audio/translations)"
+						>
+							ASR
+						</span>
+					{:else if mod.isOmni}
 						<span style="color: var(--c-muted)">·</span>
 						<span style="color: var(--c-cyan)">Omni</span>
+					{:else if mod.isEncode}
+						<span style="color: var(--c-muted)">·</span>
+						<span style="color: var(--c-cyan)">
+							{#if mod.servesEmbeddings && mod.servesRerank}
+								Embed + Rerank
+							{:else if mod.servesEmbeddings}
+								Embeddings{#if detail?.model?.embedding_dim}
+									({detail.model.embedding_dim}d){/if}
+							{:else}
+								Rerank{#if detail?.model?.score_dim}
+									({detail.model.score_dim}d){/if}
+							{/if}
+						</span>
+					{/if}
+					{#if encodeDetail && (encodeDetail.embeddings_total > 0 || encodeDetail.rerank_total > 0 || encodeDetail.encode_launches > 0)}
+						<span style="color: var(--c-muted)">·</span>
+						<span style="color: var(--c-subtext)">
+							{#if encodeDetail.embeddings_total > 0}{encodeDetail.embeddings_total} embed{/if}{#if encodeDetail.embeddings_total > 0 && encodeDetail.rerank_total > 0}
+								/
+							{/if}{#if encodeDetail.rerank_total > 0}{encodeDetail.rerank_total} rerank{/if}{#if encodeDetail.encode_launches > 0}
+								({encodeDetail.encode_launches} encode){/if}
+						</span>
 					{/if}
 					{#if detail?.model?.video_i2v}
 						<span style="color: var(--c-muted)">·</span>
 						<span style="color: var(--c-ok)">I2V</span>
 					{/if}
-					{#if producesAudioSpeech}
+					{#if mod.producesAudioSpeech && !mod.isAudioDiffusion}
 						<span style="color: var(--c-muted)">·</span>
 						<span style="color: var(--c-cyan)">TTS</span>
-					{:else if producesAudio}
+					{:else if mod.producesAudio && !mod.isAudioDiffusion}
 						<span style="color: var(--c-muted)">·</span>
 						<span style="color: var(--c-cyan)">Audio</span>
 					{/if}
-					{#if detail?.model?.image_editing && !isPureVideo}
+					{#if detail?.model?.image_editing && !mod.isPureVideo}
 						<span style="color: var(--c-muted)">·</span>
 						<span style="color: var(--c-ok)">Edit</span>
 					{/if}
-					{#if !isPureDiffusion && acceptsImage}
+					{#if detail?.model?.preview_images === true && !mod.isPureVideo}
+						<span style="color: var(--c-muted)">·</span>
+						<span
+							style="color: var(--c-cyan)"
+							title="Streams intermediate diffusion preview images during generation"
+						>
+							Previews
+						</span>
+					{/if}
+					{#if !mod.isPureDiffusion && mod.acceptsImage}
 						<span style="color: var(--c-muted)">·</span>
 						<span title="Accepts image inputs (Vision)">Vision</span>
 					{/if}
-					{#if acceptsVideo}
+					{#if mod.acceptsVideo}
 						<span style="color: var(--c-muted)">·</span>
 						<span
 							style="color: var(--c-cyan)"
 							title="Accepts video_url inputs in multimodal chat requests"
 						>
 							Video-In
+						</span>
+					{/if}
+					{#if mod.acceptsAudio && !mod.isDedicatedAsr}
+						<span style="color: var(--c-muted)">·</span>
+						<span
+							style="color: var(--c-cyan)"
+							title="Accepts audio inputs in multimodal chat and transcription requests"
+						>
+							Audio-In
 						</span>
 					{/if}
 					{#if detail?.mtp_depths && detail.mtp_depths.length > 0}
@@ -264,7 +301,7 @@
 		</div>
 
 		<!-- Multi-group selector + quick actions -->
-		<div class="flex flex-wrap items-center gap-1">
+		<div class="flex shrink-0 flex-wrap items-center gap-1">
 			{#if liveGroupNames.length > 1}
 				<div
 					class="mr-1.5 flex items-center gap-0.5 border-b"
@@ -371,12 +408,12 @@
 	{#if group}
 		<!-- Borderless Typographic KPI Band -->
 		<dl
-			class="mt-4 grid grid-cols-2 gap-x-5 gap-y-3 border-t pt-3.5 {isPureDiffusion
+			class="mt-4 grid grid-cols-2 gap-x-5 gap-y-3 border-t pt-3.5 {isZeroKv
 				? 'sm:grid-cols-4'
 				: 'sm:grid-cols-3 lg:grid-cols-5'}"
 			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 		>
-			{#if isPureVideo}
+			{#if mod.isPureVideo}
 				<div>
 					<dt class="text-[11px] font-medium tracking-wide uppercase" style="color: var(--c-muted)">
 						Videos
@@ -407,12 +444,12 @@
 						<span class="text-[11px] font-normal" style="color: var(--c-muted)">variants</span>
 					</dd>
 					<dd class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-						{detail?.model?.video_i2v ? 'T2V + I2V' : 'T2V'}{producesAudio
+						{detail?.model?.video_i2v ? 'T2V + I2V' : 'T2V'}{mod.producesAudio
 							? ' · FLAC audio'
 							: ' · H.264'}
 					</dd>
 				</div>
-			{:else if isPureDiffusion}
+			{:else if mod.isPureDiffusion}
 				<div>
 					<dt class="text-[11px] font-medium tracking-wide uppercase" style="color: var(--c-muted)">
 						Generations
@@ -444,6 +481,96 @@
 						{detail?.model?.image_editing ? 'editing enabled' : 'generate only'}
 					</dd>
 				</div>
+			{:else if mod.isAudioDiffusion}
+				<div>
+					<dt class="text-[11px] font-medium tracking-wide uppercase" style="color: var(--c-muted)">
+						Audio Clips
+					</dt>
+					<dd
+						class="tabular mt-0.5 flex items-baseline gap-1 font-mono text-xl font-bold"
+						style="color: var(--c-violet)"
+					>
+						{latest?.completed ?? 0}
+						<span class="text-[11px] font-normal" style="color: var(--c-muted)">clips</span>
+					</dd>
+					<dd class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+						{detail?.model?.modality ?? 'audio diffusion'}
+					</dd>
+				</div>
+
+				<div>
+					<dt class="text-[11px] font-medium tracking-wide uppercase" style="color: var(--c-muted)">
+						Denoise
+					</dt>
+					<dd
+						class="tabular mt-0.5 flex items-baseline gap-1 font-mono text-xl font-bold"
+						style="color: var(--c-cyan)"
+					>
+						{diffusion?.denoise_launches ?? 0}
+						<span class="text-[11px] font-normal" style="color: var(--c-muted)">runs</span>
+					</dd>
+					<dd class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+						zero-KV audio diffusion
+					</dd>
+				</div>
+			{:else if mod.isEncode}
+				{@const encodeDimSummary = [
+					detail?.model?.embedding_dim ? `${detail.model.embedding_dim}d` : null,
+					detail?.model?.score_dim ? `${detail.model.score_dim}d` : null
+				].filter(Boolean)}
+				<div>
+					<dt class="text-[11px] font-medium tracking-wide uppercase" style="color: var(--c-muted)">
+						{#if mod.servesEmbeddings && mod.servesRerank}
+							Embed / Rerank
+						{:else if mod.servesEmbeddings}
+							Embeddings
+						{:else}
+							Rerank
+						{/if}
+					</dt>
+					<dd
+						class="tabular mt-0.5 flex items-baseline gap-1 font-mono text-xl font-bold"
+						style="color: var(--c-cyan)"
+					>
+						{#if mod.servesEmbeddings && mod.servesRerank}
+							{encodeDetail?.embeddings_total ?? 0} / {encodeDetail?.rerank_total ?? 0}
+						{:else if mod.servesEmbeddings}
+							{encodeDetail?.embeddings_total ?? 0}
+						{:else}
+							{encodeDetail?.rerank_total ?? 0}
+						{/if}
+						<span class="text-[11px] font-normal" style="color: var(--c-muted)">req</span>
+					</dd>
+					<dd class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+						{encodeDimSummary.length > 0
+							? encodeDimSummary.join(' · ')
+							: mod.servesEmbeddings && mod.servesRerank
+								? 'embeddings · rerank'
+								: mod.servesEmbeddings
+									? 'embeddings'
+									: 'rerank'}
+					</dd>
+				</div>
+
+				<div>
+					<dt class="text-[11px] font-medium tracking-wide uppercase" style="color: var(--c-muted)">
+						Encode Launches
+					</dt>
+					<dd
+						class="tabular mt-0.5 flex items-baseline gap-1 font-mono text-xl font-bold"
+						style="color: var(--c-violet)"
+					>
+						{encodeDetail?.encode_launches ?? 0}
+						<span class="text-[11px] font-normal" style="color: var(--c-muted)">runs</span>
+					</dd>
+					<dd class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
+						{#if detail?.model?.max_model_len}
+							max ctx {fmtTokens(detail.model.max_model_len)}
+						{:else}
+							stateless encode
+						{/if}
+					</dd>
+				</div>
 			{:else}
 				<div>
 					<dt class="text-[11px] font-medium tracking-wide uppercase" style="color: var(--c-muted)">
@@ -456,8 +583,14 @@
 						{fmtTps(latest?.generation_tps)}
 						<span class="text-[11px] font-normal" style="color: var(--c-muted)">tok/s</span>
 					</dd>
-					<dd class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-						peak {fmtTps(group.peaks?.generation_tps?.value)}
+					<dd
+						class="tabular mt-0.5 font-mono text-[11px]"
+						style="color: var(--c-subtext)"
+						title="Peak single-stream (c=1) decode and peak total batched decode for this launch"
+					>
+						peak c1 {fmtTps(group.peaks?.c1_generation_tps?.value)} · total {fmtTps(
+							group.peaks?.generation_tps?.value
+						)}
 					</dd>
 				</div>
 
@@ -498,7 +631,7 @@
 				</dd>
 			</div>
 
-			{#if !isPureDiffusion}
+			{#if !isZeroKv}
 				<div>
 					<dt class="text-[11px] font-medium tracking-wide uppercase" style="color: var(--c-muted)">
 						KV Cache
@@ -518,7 +651,7 @@
 
 			<div>
 				<dt class="text-[11px] font-medium tracking-wide uppercase" style="color: var(--c-muted)">
-					{isPureDiffusion ? 'Step Latency' : 'Latency / MTP'}
+					{isZeroKv ? 'Step Latency' : 'Latency / MTP'}
 				</dt>
 				<dd
 					class="tabular mt-0.5 flex items-baseline gap-1.5 font-mono text-xl font-bold"
@@ -528,10 +661,22 @@
 					<span class="text-[11px] font-normal" style="color: var(--c-muted)">ms/step</span>
 				</dd>
 				<dd class="tabular mt-0.5 font-mono text-[11px]" style="color: var(--c-subtext)">
-					{#if isPureDiffusion && detail?.model?.steps}
+					{#if (mod.isPureDiffusion || mod.isAudioDiffusion) && detail?.model?.steps}
 						{detail.model.steps.default} steps ({detail.model.steps.min}–{detail.model.steps.max})
+					{:else if mod.isEncode}
+						{#if latest?.first_response_median_seconds != null}
+							median {(latest.first_response_median_seconds * 1000).toFixed(0)}ms
+						{:else}
+							zero-KV encode
+						{/if}
+					{:else if mtpTau != null}
+						τ={mtpTau.toFixed(2)}{#if mtpAcceptRate != null}
+							· acc {(Math.min(1, Math.max(0, mtpAcceptRate)) * 100).toFixed(
+								0
+							)}%{:else if latest?.depth != null}
+							· d={latest.depth.toFixed(2)}{/if}
 					{:else if latest?.depth != null}
-						τ={latest.depth.toFixed(2)} · acc {((latest.acceptance ?? 0) * 100).toFixed(0)}%
+						depth {latest.depth.toFixed(2)}
 					{:else if latest?.first_response_median_seconds != null}
 						TTFT {(latest.first_response_median_seconds * 1000).toFixed(0)}ms
 					{:else}
@@ -541,7 +686,7 @@
 			</div>
 		</dl>
 
-		{#if isPureDiffusion}
+		{#if mod.isPureDiffusion}
 			<!-- Pure-Diffusion Engine Band (Zero-KV) -->
 			<div
 				class="mt-4 space-y-2 border-t pt-3.5"
@@ -552,7 +697,7 @@
 						class="flex flex-wrap items-center gap-1.5 font-semibold"
 						style="color: var(--c-text)"
 					>
-						{#if isPureVideo}
+						{#if mod.isPureVideo}
 							<Video class="h-3.5 w-3.5" style="color: var(--c-violet)" />
 							<span>Video Diffusion Engine</span>
 						{:else}
@@ -566,7 +711,7 @@
 						{/if}
 					</div>
 					<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
-						{isPureVideo ? 'Zero-KV NVENC H.264/MP4 runtime' : 'Zero-KV iterative runtime'}
+						{mod.isPureVideo ? 'Zero-KV NVENC H.264/MP4 runtime' : 'Zero-KV iterative runtime'}
 					</span>
 				</div>
 
@@ -622,6 +767,121 @@
 							{diffusion?.decode_launches ?? 0}
 						</strong>
 					</span>
+				</div>
+			</div>
+		{:else if mod.isAudioDiffusion}
+			<!-- Zero-KV Audio Diffusion Engine Band -->
+			<div
+				class="mt-4 space-y-2 border-t pt-3.5"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+			>
+				<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+					<div
+						class="flex flex-wrap items-center gap-1.5 font-semibold"
+						style="color: var(--c-text)"
+					>
+						<Activity class="h-3.5 w-3.5" style="color: var(--c-violet)" />
+						<span>Audio Diffusion Engine</span>
+						{#if detail?.model?.modality}
+							<span class="font-mono text-[11px] font-normal" style="color: var(--c-violet)">
+								· {detail.model.modality}
+							</span>
+						{/if}
+					</div>
+					<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
+						Zero-KV iterative audio runtime
+					</span>
+				</div>
+
+				<div
+					class="tabular flex flex-wrap items-center gap-x-5 gap-y-1 font-mono text-[11px]"
+					style="color: var(--c-subtext)"
+				>
+					<span>
+						Encode launches <strong style="color: var(--c-text)">
+							{diffusion?.encode_launches ?? 0}
+						</strong>
+					</span>
+					<span>
+						Denoise launches <strong style="color: var(--c-violet)">
+							{diffusion?.denoise_launches ?? 0}
+						</strong>
+					</span>
+					<span>
+						Decode launches <strong style="color: var(--c-cyan)">
+							{diffusion?.decode_launches ?? 0}
+						</strong>
+					</span>
+					{#if detail?.model?.steps}
+						<span>
+							Steps <strong style="color: var(--c-text)">
+								{detail.model.steps.default}
+							</strong>
+							({detail.model.steps.min}–{detail.model.steps.max})
+						</span>
+					{/if}
+				</div>
+			</div>
+		{:else if mod.isEncode}
+			<!-- Zero-KV Encoder Engine Band -->
+			<div
+				class="mt-4 space-y-2 border-t pt-3.5"
+				style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+			>
+				<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+					<div
+						class="flex flex-wrap items-center gap-1.5 font-semibold"
+						style="color: var(--c-text)"
+					>
+						<Layers class="h-3.5 w-3.5" style="color: var(--c-cyan)" />
+						<span>Zero-KV Encoder Engine</span>
+						{#if detail?.model?.modality}
+							<span class="font-mono text-[11px] font-normal" style="color: var(--c-cyan)">
+								· {detail.model.modality}
+							</span>
+						{/if}
+					</div>
+					<span class="tabular font-mono text-[11px]" style="color: var(--c-muted)">
+						Stateless encoder runtime (no KV cache)
+					</span>
+				</div>
+
+				<div
+					class="tabular flex flex-wrap items-center gap-x-5 gap-y-1 font-mono text-[11px]"
+					style="color: var(--c-subtext)"
+				>
+					<span>
+						Embeddings <strong style="color: var(--c-text)">
+							{encodeDetail?.embeddings_total ?? 0}
+						</strong>
+					</span>
+					<span>
+						Rerank <strong style="color: var(--c-cyan)">
+							{encodeDetail?.rerank_total ?? 0}
+						</strong>
+					</span>
+					<span>
+						Encode launches <strong style="color: var(--c-violet)">
+							{encodeDetail?.encode_launches ?? 0}
+						</strong>
+					</span>
+					{#if detail?.model?.embedding_dim}
+						<span>
+							Embed dim <strong style="color: var(--c-text)">{detail.model.embedding_dim}d</strong>
+						</span>
+					{/if}
+					{#if detail?.model?.score_dim}
+						<span>
+							Score dim <strong style="color: var(--c-text)">{detail.model.score_dim}d</strong>
+						</span>
+					{/if}
+					{#if detail?.model?.max_model_len}
+						<span>
+							Max context <strong style="color: var(--c-text)">
+								{fmtTokens(detail.model.max_model_len)}
+							</strong>
+						</span>
+					{/if}
 				</div>
 			</div>
 		{:else}
@@ -733,6 +993,39 @@
 									</div>
 								</div>
 							{/each}
+						</div>
+					{:else if mtpActive}
+						<div class="mt-2 space-y-1">
+							<div
+								class="tabular flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs"
+								style="color: var(--c-subtext)"
+							>
+								{#if mtpTau != null}
+									<span>
+										τ=<strong style="color: var(--c-text)">{mtpTau.toFixed(2)}</strong> tok/step
+									</span>
+								{/if}
+								{#if mtpAcceptRate != null}
+									<span style="color: var(--c-muted)">·</span>
+									<span>
+										accept
+										<strong style="color: var(--c-ok)">
+											{(Math.min(1, Math.max(0, mtpAcceptRate)) * 100).toFixed(1)}%
+										</strong>
+									</span>
+								{/if}
+								{#if latest?.depth != null}
+									<span style="color: var(--c-muted)">·</span>
+									<span>planned depth {latest.depth.toFixed(2)}</span>
+								{/if}
+							</div>
+							<p class="text-[11px]" style="color: var(--c-muted)">
+								{#if detail == null}
+									Per-depth breakdown (d1–dN) and ms/step require rank-0 Prometheus /metrics.
+								{:else}
+									Per-depth breakdown appears once depth-labeled draft counters advance.
+								{/if}
+							</p>
 						</div>
 					{:else}
 						<p class="mt-2 text-xs" style="color: var(--c-muted)">
@@ -846,14 +1139,14 @@
 				</div>
 			{/if}
 
-			{#if isOmni}
+			{#if mod.isOmni}
 				<!-- Omni Diffusion Telemetry Strip -->
 				<div
 					class="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 border-t pt-2.5 font-mono text-[11.5px]"
 					style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 				>
 					<span class="inline-flex items-center gap-1.5 font-semibold" style="color: var(--c-cyan)">
-						{#if producesVideo && !producesImage}
+						{#if mod.producesVideo && !mod.producesImage}
 							<Video class="h-3.5 w-3.5" />
 						{:else}
 							<Image class="h-3.5 w-3.5" />
@@ -861,7 +1154,7 @@
 						Omni Diffusion{#if detail?.model?.modality}
 							· {detail.model.modality}{/if}
 					</span>
-					{#if producesImage}
+					{#if mod.producesImage}
 						<span style="color: var(--c-subtext)">
 							gen <strong style="color: var(--c-text)">
 								{diffusion?.images_generations_total ?? 0}
@@ -870,7 +1163,7 @@
 							<strong style="color: var(--c-text)">{diffusion?.images_edits_total ?? 0}</strong>
 						</span>
 					{/if}
-					{#if producesVideo}
+					{#if mod.producesVideo}
 						<span style="color: var(--c-subtext)">
 							vid <strong style="color: var(--c-text)">
 								{diffusion?.videos_total ?? 0}
@@ -897,6 +1190,9 @@
 			{@const rm = detail.request_metrics}
 			{@const prefixHitRate = rm.prefix_cache_live_token_hit_rate ?? rm.prefix_cache_token_hit_rate}
 			{@const prefixHitLive = rm.prefix_cache_live_token_hit_rate != null}
+			{@const hostHitRate = rm.host_cache_live_token_hit_rate ?? rm.host_cache_token_hit_rate}
+			{@const hostHitLive = rm.host_cache_live_token_hit_rate != null}
+			{@const hasHostHit = hostHitRate != null}
 			{@const rejectionTooltip = fmtRejectionTooltip(rm.admission_rejections)}
 			{@const preemptionTotal = rm.preemptions ? Math.round(rm.preemptions.sum) : 0}
 			<div
@@ -915,7 +1211,11 @@
 					{/if}
 				</div>
 
-				<dl class="mt-2.5 grid grid-cols-2 gap-x-5 gap-y-2.5 sm:grid-cols-4">
+				<dl
+					class="mt-2.5 grid grid-cols-2 gap-x-5 gap-y-2.5 {hasHostHit
+						? 'sm:grid-cols-3 lg:grid-cols-5'
+						: 'sm:grid-cols-4'}"
+				>
 					<div
 						title={rm.ttft_seconds
 							? `TTFT mean ${fmtLatencySec(rm.ttft_seconds.mean)} · p99 ${fmtLatencySec(rm.ttft_seconds.p99)}`
@@ -990,6 +1290,31 @@
 							{fmtTokens(rm.cache_reused_tokens_total)} / {fmtTokens(rm.cache_lookup_tokens_total)} tok
 						</dd>
 					</div>
+
+					{#if hasHostHit}
+						<div
+							title={`Host-tier prefix cache tokens reused: ${fmtTokens(rm.host_cache_reused_tokens_total ?? 0)} / ${fmtTokens(rm.host_cache_lookup_tokens_total ?? 0)} looked up${hostHitLive && rm.host_cache_token_hit_rate != null ? ` (cumulative ${(rm.host_cache_token_hit_rate * 100).toFixed(1)}%)` : ''}`}
+						>
+							<dt
+								class="text-[10px] font-medium tracking-wide uppercase"
+								style="color: var(--c-muted)"
+							>
+								Host Hit
+							</dt>
+							<dd class="tabular mt-0.5 font-mono text-sm font-bold" style="color: var(--c-cyan)">
+								{(hostHitRate * 100).toFixed(1)}%
+							</dd>
+							<dd class="tabular font-mono text-[10.5px]" style="color: var(--c-subtext)">
+								{#if rm.host_cache_lookup_tokens_total != null || rm.host_cache_reused_tokens_total != null}
+									{fmtTokens(rm.host_cache_reused_tokens_total ?? 0)} / {fmtTokens(
+										rm.host_cache_lookup_tokens_total ?? 0
+									)} tok
+								{:else}
+									{hostHitLive ? 'live' : 'cumulative'}
+								{/if}
+							</dd>
+						</div>
+					{/if}
 				</dl>
 
 				<div

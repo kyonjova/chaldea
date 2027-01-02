@@ -66,7 +66,7 @@
 
 	<!-- Canvas-first Underline Tab Bar -->
 	<nav
-		class="flex items-center gap-5 overflow-x-auto border-b text-xs"
+		class="flex flex-wrap items-center gap-x-4 gap-y-1 border-b text-xs sm:flex-nowrap sm:gap-5 sm:overflow-x-auto"
 		style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
 		aria-label="System sections"
 	>
@@ -142,7 +142,7 @@
 	<!-- Live Fleet Node Liveness Strip (Flat Canvas Bar, operational tabs only) -->
 	{#if fleetStripNodes.length > 0 && (tab === 'maintenance' || tab === 'quiet-hours' || tab === 'doctor')}
 		<div
-			class="grid grid-cols-2 gap-x-4 gap-y-2 border-b pb-3 sm:grid-cols-4"
+			class="grid grid-cols-1 gap-x-4 gap-y-2 border-b pb-3 sm:grid-cols-2 lg:grid-cols-4"
 			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 		>
 			{#each fleetStripNodes as node (node.name)}
@@ -175,16 +175,26 @@
 						</div>
 					</div>
 					{#if node.reachable}
-						<div class="tabular shrink-0 text-right font-mono text-[10px]" style="color: var(--c-muted)">
-							{#if node.memUsedPct != null}
-								<div>{node.memUsedPct}% RAM{#if node.util != null} · {Math.round(node.util)}% GPU{/if}</div>
-							{:else if node.util != null}
-								<div>{Math.round(node.util)}% GPU</div>
-							{/if}
-							{#if node.temp != null}
-								<div>{Math.round(node.temp)}°C</div>
-							{/if}
-						</div>
+						{@const primaryStats = [
+							node.memUsedPct != null ? `${node.memUsedPct}% RAM` : null,
+							node.util != null ? `${Math.round(node.util)}% GPU` : null
+						].filter(Boolean)}
+						{#if primaryStats.length > 0 || node.temp != null}
+							<div
+								class="tabular flex shrink-0 items-center justify-end gap-x-1.5 font-mono text-[10px] sm:flex-col sm:items-end"
+								style="color: var(--c-muted)"
+							>
+								{#if primaryStats.length > 0}
+									<span>{primaryStats.join(' · ')}</span>
+								{/if}
+								{#if node.temp != null}
+									{#if primaryStats.length > 0}
+										<span class="sm:hidden" aria-hidden="true">·</span>
+									{/if}
+									<span>{Math.round(node.temp)}°C</span>
+								{/if}
+							</div>
+						{/if}
 					{/if}
 				</div>
 			{/each}

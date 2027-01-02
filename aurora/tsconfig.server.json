@@ -1,0 +1,15 @@
+{
+	"include": ["server.ts", "server.test.ts"],
+	"compilerOptions": {
+		"strict": true,
+		"noEmit": true,
+		"erasableSyntaxOnly": true,
+		"verbatimModuleSyntax": true,
+		"allowImportingTsExtensions": true,
+		"module": "NodeNext",
+		"moduleResolution": "NodeNext",
+		"target": "ES2024",
+		"types": ["node"],
+		"skipLibCheck": true
+	}
+}

@@ -544,7 +544,7 @@
 	busy={anySubmitting}
 	onclose={() => (open = false)}
 	ariaLabel="Ignition Core Builder Workspace"
-	panelClass="p-5 sm:max-w-4xl max-h-[92vh] overflow-y-auto"
+	panelClass="p-5 sm:max-w-4xl max-h-[92dvh] overflow-y-auto"
 >
 	<!-- Modal Header -->
 	<div class="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -576,8 +576,8 @@
 			{#if activeJobs.length >= 2}
 				<button
 					type="button"
-					class="inline-flex min-h-8 items-center gap-1 rounded-xl border px-2.5 text-xs font-semibold transition hover:bg-white/5"
-					style="border-color: color-mix(in srgb, var(--c-crimson) 50%, transparent); color: var(--c-crimson)"
+					class="inline-flex min-h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-crimson)_12%,transparent)]"
+					style="color: var(--c-crimson)"
 					onclick={() => void onCancelJob(undefined)}
 				>
 					<Square class="h-3 w-3" /> Cancel All ({activeJobs.length})
@@ -586,7 +586,7 @@
 			<button
 				type="button"
 				disabled={anySubmitting}
-				class="rounded-lg p-1.5 transition hover:bg-white/5 disabled:opacity-45"
+				class="rounded-lg p-1.5 transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] disabled:opacity-45"
 				style="color: var(--c-muted)"
 				aria-label="Close modal"
 				onclick={() => {
@@ -598,65 +598,55 @@
 		</div>
 	</div>
 
-	<!-- Cluster Spark Allocation Strip (scales to 4, 8, 16+ Sparks) -->
+	<!-- Cluster Spark Allocation Strip (flat hairline, scales to 4, 8, 16+ Sparks) -->
 	<div
-		class="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-[11px]"
-		style="background: var(--c-bg); border-color: var(--c-border)"
+		class="mb-4 flex flex-wrap items-center justify-between gap-2 border-y py-2 text-[11px]"
+		style="border-color: color-mix(in srgb, var(--c-border) 40%, transparent)"
 	>
-		<div class="flex flex-wrap items-center gap-1.5">
-			<span class="mr-1 inline-flex items-center gap-1 font-semibold" style="color: var(--c-subtext)">
-				<Server class="h-3.5 w-3.5" /> Cluster Sparks:
+		<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+			<span class="inline-flex items-center gap-1 font-semibold" style="color: var(--c-subtext)">
+				<Server class="h-3.5 w-3.5" /> Cluster Sparks
 			</span>
 			{#each nodes as n (n.name)}
 				{@const isIgn = runningIgnSparks.has(n.name)}
 				{@const draftSlotNo = draftAssignedMap.get(n.name)}
 				{@const hasGroup = (n.busy_groups?.length ?? 0) > 0}
+				{@const statusColor = isIgn
+					? 'var(--c-amber)'
+					: draftSlotNo
+						? 'var(--c-cyan)'
+						: !n.reachable || hasGroup
+							? 'var(--c-muted)'
+							: 'var(--c-ok)'}
 				<span
-					class="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 font-mono text-[10px]"
-					style="
-						border-color: {isIgn
-							? 'color-mix(in srgb, var(--c-amber) 55%, transparent)'
-							: draftSlotNo
-								? 'color-mix(in srgb, var(--c-cyan) 55%, transparent)'
-								: !n.reachable || hasGroup
-									? 'var(--c-border)'
-									: 'color-mix(in srgb, var(--c-ok) 45%, transparent)'};
-						background: {isIgn
-							? 'color-mix(in srgb, var(--c-amber) 12%, transparent)'
-							: draftSlotNo
-								? 'color-mix(in srgb, var(--c-cyan) 12%, transparent)'
-								: 'var(--c-surface)'};
-						color: {isIgn
-							? 'var(--c-amber)'
-							: draftSlotNo
-								? 'var(--c-cyan)'
-								: !n.reachable || hasGroup
-									? 'var(--c-muted)'
-									: 'var(--c-ok)'};
-					"
+					class="inline-flex items-center gap-1.5 font-mono text-[11px]"
+					style="color: {statusColor}"
 				>
-					{n.name}
-					{#if isIgn}
-						· igniting{n.active_job_id ? ` #${n.active_job_id}` : ''}
-					{:else if draftSlotNo}
-						· Slot #{draftSlotNo}
-					{:else if !n.reachable}
-						· offline
-					{:else if hasGroup}
-						· {(n.busy_groups ?? []).join(',')}
-					{:else}
-						· idle
-					{/if}
+					<span class="h-1.5 w-1.5 shrink-0 rounded-full" style="background: {statusColor}"></span>
+					<span>
+						{n.name}
+						{#if isIgn}
+							· igniting{n.active_job_id ? ` #${n.active_job_id}` : ''}
+						{:else if draftSlotNo}
+							· Slot #{draftSlotNo}
+						{:else if !n.reachable}
+							· offline
+						{:else if hasGroup}
+							· {(n.busy_groups ?? []).join(',')}
+						{:else}
+							· idle
+						{/if}
+					</span>
 				</span>
 			{/each}
 		</div>
-		<span class="font-mono text-[10px]" style="color: var(--c-muted)">
+		<span class="tabular font-mono text-[10px]" style="color: var(--c-muted)">
 			{nodes.length - remainingIdleCount}/{nodes.length} allocated · {remainingIdleCount} idle free
 		</span>
 	</div>
 
 	<!-- Stacked Ignition Slot Cards -->
-	<div class="space-y-3">
+	<div class="pb-safe space-y-3">
 		{#each unboundActiveJobs as job (job.id)}
 			{@const roSlot = createSlotFromJob(job)}
 			<IgniteSlotCard
@@ -701,21 +691,16 @@
 			/>
 		{/each}
 
-		<!-- Dashed Gray `+` Card: Appears Automatically Whenever Idle Sparks Remain -->
+		<!-- Dashed `+` Action: Appears Automatically Whenever Idle Sparks Remain -->
 		{#if remainingIdleCount >= 1}
 			<button
 				type="button"
 				disabled={anySubmitting}
-				class="flex w-full items-center justify-center gap-2 rounded-2xl border-2 border-dashed px-4 py-4 text-xs font-semibold transition hover:bg-white/5 disabled:opacity-45"
+				class="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-3.5 text-xs font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_6%,transparent)] disabled:opacity-45"
 				style="border-color: color-mix(in srgb, var(--c-muted) 45%, transparent); color: var(--c-subtext)"
 				onclick={addParallelSlot}
 			>
-				<span
-					class="inline-flex h-6 w-6 items-center justify-center rounded-full border"
-					style="border-color: var(--c-border); background: var(--c-surface)"
-				>
-					<Plus class="h-3.5 w-3.5" />
-				</span>
+				<Plus class="h-4 w-4 shrink-0" style="color: var(--c-accent)" />
 				<span>Add Parallel Ignition Build</span>
 				<span class="font-mono text-[11px] font-normal" style="color: var(--c-muted)">
 					({addHintText})

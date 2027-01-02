@@ -39,6 +39,7 @@ async fn hotswap_advertises_dormant_models_and_keeps_aliases_stable_when_live() 
                 0,
                 0,
             )],
+            agent: None,
         }],
     };
     app.store.ingest(&running_z);
@@ -70,6 +71,7 @@ async fn hotswap_advertises_dormant_models_and_keeps_aliases_stable_when_live() 
             error: None,
             gpus: vec![],
             groups: vec![make_sample_group("llm-grp", "llm-1", "DeepSeek-V4.1", 0, 0)],
+            agent: None,
         }],
     };
     app.store.ingest(&running_llm);
@@ -373,6 +375,7 @@ exit 0
                     0,
                     0,
                 )],
+                agent: None,
             }],
         });
     });
@@ -527,6 +530,7 @@ exit 0
             error: None,
             gpus: vec![],
             groups: vec![],
+            agent: None,
         }],
     });
     let full_resp = r.clone().oneshot(mk_req()).await.unwrap();
@@ -698,6 +702,7 @@ z-image = "z-image-grp"
             error: None,
             gpus: vec![],
             groups: vec![make_sample_group("llm-grp", "llm-1", "DeepSeek-V4.1", 0, 0)],
+            agent: None,
         }],
     });
     disabled_app
@@ -881,6 +886,7 @@ exit 0
                     0,
                     0,
                 )],
+                agent: None,
             }],
         });
     });
@@ -962,6 +968,7 @@ exit 0
                 0,
                 0,
             )],
+            agent: None,
         }],
     });
     let allowed = app.config.openai.hotswap.normalized_allowed_groups();
@@ -1324,6 +1331,7 @@ async fn late_hotswap_completion_records_lru_evictions_and_swap_dwell_retry_afte
                 uptime_seconds: 75,
                 model: None,
             }],
+            agent: None,
         }],
     };
     let activity = vec![RunningGroupActivity {
@@ -1430,6 +1438,7 @@ fn seed_sleeping_group(
             error: None,
             gpus: vec![],
             groups: vec![sg],
+            agent: None,
         }],
     };
     store.ingest(&sample);
@@ -1797,6 +1806,7 @@ async fn wake_prefers_awake_replica_and_enforces_quiet_hours_ups_lease_and_max_w
                 error: None,
                 gpus: vec![],
                 groups: vec![sg_sleep],
+                agent: None,
             },
             SampleNode {
                 name: "spark-1".into(),
@@ -1804,6 +1814,7 @@ async fn wake_prefers_awake_replica_and_enforces_quiet_hours_ups_lease_and_max_w
                 error: None,
                 gpus: vec![],
                 groups: vec![sg_awake],
+                agent: None,
             },
         ],
     });
@@ -1869,6 +1880,7 @@ async fn wake_prefers_awake_replica_and_enforces_quiet_hours_ups_lease_and_max_w
                 error: None,
                 gpus: vec![],
                 groups: vec![sg_sleep_only],
+                agent: None,
             },
             SampleNode {
                 name: "spark-1".into(),
@@ -1876,6 +1888,7 @@ async fn wake_prefers_awake_replica_and_enforces_quiet_hours_ups_lease_and_max_w
                 error: None,
                 gpus: vec![],
                 groups: vec![],
+                agent: None,
             },
         ],
     });
@@ -2204,6 +2217,7 @@ esac
                     error: None,
                     gpus: vec![],
                     groups: vec![sg_a],
+                    agent: None,
                 },
                 SampleNode {
                     name: "spark-1".into(),
@@ -2211,6 +2225,7 @@ esac
                     error: None,
                     gpus: vec![],
                     groups: vec![sg_b],
+                    agent: None,
                 },
             ],
         });

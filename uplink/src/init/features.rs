@@ -907,7 +907,7 @@ fn configure_flare_update(
             "core {} @ {} in {}",
             base.core_repo_url, base.core_branch, base.core_dir
         ),
-        "selene-manager and flare-agent install = true".to_owned(),
+        "flare selene verification and flare-agent install = true".to_owned(),
         format!(
             "recipes {} @ {} in {} (nodes={}); diffusion recipes = disabled",
             base.recipes_repo_url,
@@ -931,7 +931,10 @@ fn configure_flare_update(
             "  Core checkout directory on Sparks",
             crate::flare_update::DEFAULT_CORE_DIR,
         )?;
-        let build_selene = prompt_yes_no("  Also build & install selene-manager?", true)?;
+        let build_selene = prompt_yes_no(
+            "  Verify/build Selene (built into `flare selene` on v0.8.0+; standalone on older checkouts)?",
+            true,
+        )?;
         let install_agent = prompt_yes_no(
             "  Run `flare agent install` after all builds succeed?",
             true,
@@ -996,6 +999,8 @@ fn configure_flare_update(
         );
         let settings = crate::flare_update::FlareUpdateSettings {
             enabled: true,
+            channel: crate::flare_update::FlareUpdateChannel::Source,
+            target_version: None,
             core_dir,
             core_repo_url: core_url,
             core_branch,

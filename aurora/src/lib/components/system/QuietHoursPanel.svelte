@@ -331,10 +331,10 @@
 				<div class="space-y-2">
 					<div class="flex flex-wrap items-center justify-between gap-2 text-xs">
 						<span class="font-medium" style="color: var(--c-subtext)">Active Days (window start day)</span>
-						<div class="flex gap-3 text-[11px]">
+						<div class="flex gap-2 text-[11px]">
 							<button
 								type="button"
-								class="transition hover:underline"
+								class="inline-flex min-h-8 items-center px-1 transition hover:underline"
 								style="color: var(--c-muted)"
 								onclick={() => setQhDayPreset('everyday')}
 							>
@@ -342,7 +342,7 @@
 							</button>
 							<button
 								type="button"
-								class="transition hover:underline"
+								class="inline-flex min-h-8 items-center px-1 transition hover:underline"
 								style="color: var(--c-muted)"
 								onclick={() => setQhDayPreset('weekdays')}
 							>
@@ -350,7 +350,7 @@
 							</button>
 							<button
 								type="button"
-								class="transition hover:underline"
+								class="inline-flex min-h-8 items-center px-1 transition hover:underline"
 								style="color: var(--c-muted)"
 								onclick={() => setQhDayPreset('weekends')}
 							>

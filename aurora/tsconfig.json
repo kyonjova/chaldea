@@ -6,7 +6,9 @@
 		"*"
 	],
 	"exclude": [
-		"src/service-worker"
+		"src/service-worker",
+		"server.ts",
+		"server.test.ts"
 	],
 	"compilerOptions": {
 		"allowJs": true,

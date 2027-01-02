@@ -20,7 +20,9 @@
 		specs,
 		height = 210,
 		yMin,
-		yMax
+		yMax,
+		timeFormat = fmtTs,
+		emptyLabel = 'Waiting for telemetry samples…'
 	}: {
 		title: string;
 		subtitle?: string;
@@ -30,6 +32,8 @@
 		height?: number;
 		yMin?: number;
 		yMax?: number;
+		timeFormat?: (ms: number) => string;
+		emptyLabel?: string;
 	} = $props();
 
 	let container = $state<HTMLDivElement | null>(null);
@@ -75,7 +79,7 @@
 		hover = {
 			leftPx: boxLeft,
 			topPx: clampTop,
-			time: fmtTs(timestamps[idx]),
+			time: timeFormat(timestamps[idx]),
 			rows
 		};
 	}
@@ -230,12 +234,14 @@
 </script>
 
 <div class="cockpit-card p-3.5 sm:p-4">
-	<div class="mb-2 flex items-baseline justify-between gap-2">
-		<h3 class="text-xs font-bold tracking-wider uppercase" style="color: var(--c-subtext)">
+	<div class="mb-2 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+		<h3 class="shrink-0 text-xs font-bold tracking-wider uppercase" style="color: var(--c-subtext)">
 			{title}
 		</h3>
 		{#if subtitle}
-			<span class="font-mono text-[11px]" style="color: var(--c-muted)">{subtitle}</span>
+			<span class="min-w-0 break-words font-mono text-[11px] sm:truncate" style="color: var(--c-muted)" title={subtitle}>
+				{subtitle}
+			</span>
 		{/if}
 	</div>
 	<div class="relative w-full">
@@ -250,7 +256,7 @@
 				class="absolute inset-0 flex items-center justify-center text-xs"
 				style="color: var(--c-muted)"
 			>
-				Waiting for telemetry samples…
+				{emptyLabel}
 			</div>
 		{/if}
 		{#if hasData && hover}

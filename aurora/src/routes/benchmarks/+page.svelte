@@ -328,7 +328,7 @@
 				<span class="font-semibold uppercase" style="color: var(--c-muted)">Presets:</span>
 				<button
 					type="button"
-					class="font-medium transition hover:underline"
+					class="inline-flex min-h-8 items-center font-medium transition hover:underline"
 					style="color: var(--c-text)"
 					onclick={() => applyPreset('smoke')}
 				>
@@ -337,7 +337,7 @@
 				<span style="color: var(--c-border)" aria-hidden="true">·</span>
 				<button
 					type="button"
-					class="inline-flex items-center gap-1 font-medium transition hover:underline"
+					class="inline-flex min-h-8 items-center gap-1 font-medium transition hover:underline"
 					style="color: var(--c-accent)"
 					onclick={() => applyPreset('speed')}
 				>
@@ -347,7 +347,7 @@
 				<span style="color: var(--c-border)" aria-hidden="true">·</span>
 				<button
 					type="button"
-					class="font-medium transition hover:underline"
+					class="inline-flex min-h-8 items-center font-medium transition hover:underline"
 					style="color: var(--c-cyan)"
 					onclick={() => applyPreset('perf')}
 				>
@@ -473,7 +473,7 @@
 							{@const active = selectedSuites.includes(s.id)}
 							<button
 								type="button"
-								class="border-b-2 py-1 font-mono text-xs transition"
+								class="inline-flex min-h-8 items-center border-b-2 py-1 font-mono text-xs transition"
 								style="
 									border-color: {active ? 'var(--c-accent)' : 'transparent'};
 									color: {active ? 'var(--c-accent)' : 'var(--c-subtext)'};

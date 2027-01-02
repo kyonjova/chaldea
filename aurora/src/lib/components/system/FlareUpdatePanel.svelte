@@ -7,12 +7,28 @@
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { stableJson } from '$lib/format';
 	import { finishedLogsAutoHideRemaining } from '$lib/flareUpdateLogs';
+	import {
+		buildParityTargetIdentity,
+		deriveParityIdentityFromSnapshot,
+		didFlareJobTransition,
+		diffParityTargetIdentity,
+		effectiveSubsetNodes,
+		isActiveFlareJob,
+		isNodeSelected,
+		pruneExcludedNodes,
+		selectedNodes,
+		shouldAcceptJobSnapshot,
+		shouldAcceptSnapshotParity,
+		toggleNodeSelection,
+		type FlareParityTargetIdentity
+	} from '$lib/flareUpdateSelection';
 	import { subscribeNodeLogs, type SseHandle } from '$lib/sse';
 	import { ChevronDown, Package, Play, Save, ShieldCheck, Square, Trash2, X } from '@lucide/svelte';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import FlareParityTable from './FlareParityTable.svelte';
 	import { statusColor } from './helpers';
 	import type {
+		FlareUpdateChannel,
 		FlareUpdateClearResponse,
 		FlareParityReport,
 		FlareUpdateJob,
@@ -32,6 +48,8 @@
 	let dismissedJobErrorSig = $state<string | null>(null);
 	let flareUpdateDraft = $state<FlareUpdateSettings>({
 		enabled: false,
+		channel: 'source',
+		target_version: null,
 		core_dir: '~/hyperflare/repos/hyperflare-inference',
 		core_repo_url: UPSTREAM_FLARE_REPO_URL,
 		core_branch: 'main',
@@ -56,6 +74,11 @@
 	);
 	let flareUpdateJob = $state<FlareUpdateJob | null>(null);
 	let flareParity = $state<FlareParityReport | null>(null);
+	let flareParityIdentity = $state<FlareParityTargetIdentity | null>(null);
+	let loadSeq = 0;
+	let sseJobEpoch = 0;
+	let lastSseJobId: number | null = null;
+	let parityEpoch = 0;
 	let flareUpdateShowSettings = $state(false);
 	let flareUpdateSaving = $state(false);
 	let flareUpdateBusy = $state(false);
@@ -64,86 +87,178 @@
 	let flareLogsAutoHidden = $state(false);
 	let flareLogsChoice = $state<{ key: string; expanded: boolean } | null>(null);
 	let trackedLogsKey = '';
-	let flareRepoUrlOverride = $state('');
-	let flareBranchOverride = $state('');
-	let flareRecipesRepoUrlOverride = $state('');
-	let flareRecipesBranchOverride = $state('');
-	let flareDiffusionRepoUrlOverride = $state('');
-	let flareDiffusionBranchOverride = $state('');
+	let flareChannelOverride = $state<FlareUpdateChannel | null>(null);
+	let flareTargetVersionOverride = $state('');
+	let flareExcludedNodes = $state<string[]>([]);
+	type OverrideKey = 'core' | 'recipes' | 'diffusion';
+	let repoOverrides = $state<Record<OverrideKey, { repo: string; branch: string }>>({
+		core: { repo: '', branch: '' },
+		recipes: { repo: '', branch: '' },
+		diffusion: { repo: '', branch: '' }
+	});
 	let flareCleanDirty = $state(false);
 	let flareForce = $state(false);
 	let flareActiveNodeTab = $state('');
 
+	let effectiveChannel = $derived<FlareUpdateChannel>(
+		flareChannelOverride ?? flareUpdateActiveSettings.channel ?? 'source'
+	);
+	let isReleaseChannel = $derived(effectiveChannel === 'release');
+	let effectiveTargetVersion = $derived(
+		flareTargetVersionOverride.trim() || (flareUpdateActiveSettings.target_version ?? '').trim()
+	);
+	let allClusterNodeNames = $derived(cluster.sortedNodes.map(([n]) => n));
+	let activeExcludedNodes = $derived(pruneExcludedNodes(flareExcludedNodes, allClusterNodeNames));
+	let selectedClusterNodes = $derived(selectedNodes(activeExcludedNodes, allClusterNodeNames));
+	let effectiveNodeSubset = $derived(
+		effectiveSubsetNodes(activeExcludedNodes, allClusterNodeNames, isReleaseChannel)
+	);
+	let targetNodeOptions = $derived(
+		allClusterNodeNames.map((name) => {
+			const checked = isReleaseChannel || isNodeSelected(activeExcludedNodes, name);
+			const isLastSelected = !isReleaseChannel && checked && selectedClusterNodes.length <= 1;
+			return { name, checked, isLastSelected };
+		})
+	);
+
+	function selectChannel(ch: FlareUpdateChannel) {
+		const savedCh = flareUpdateActiveSettings.channel ?? 'source';
+		flareChannelOverride = ch === savedCh ? null : ch;
+	}
+
+	function toggleSubsetNode(nodeName: string) {
+		if (isReleaseChannel) return;
+		flareExcludedNodes = toggleNodeSelection(flareExcludedNodes, allClusterNodeNames, nodeName);
+	}
+
+	function normalizeSettings(cfg: FlareUpdateSettings): FlareUpdateSettings {
+		return {
+			...cfg,
+			channel: cfg.channel ?? 'source',
+			target_version: cfg.target_version ?? null
+		};
+	}
+
+	let repoOverrideTargets = $derived.by(() => {
+		const s = flareUpdateActiveSettings;
+		const rem = flareParity?.remote;
+		const specs: Array<{
+			key: OverrideKey;
+			label: string;
+			enabled: boolean;
+			repoField: string;
+			branchField: string;
+			defaultRepo: string;
+			defaultBranch: string;
+			remoteChecked: boolean;
+			remoteRepo: string;
+			remoteBranch: string;
+		}> = [
+			{
+				key: 'core',
+				label: 'core',
+				enabled: true,
+				repoField: 'core_repo_url',
+				branchField: 'core_branch',
+				defaultRepo: s.core_repo_url,
+				defaultBranch: s.core_branch,
+				remoteChecked: Boolean(rem),
+				remoteRepo: rem?.core_repo_url ?? '',
+				remoteBranch: rem?.core_branch ?? ''
+			},
+			{
+				key: 'recipes',
+				label: 'recipes',
+				enabled: s.update_recipes,
+				repoField: 'recipes_repo_url',
+				branchField: 'recipes_branch',
+				defaultRepo: s.recipes_repo_url,
+				defaultBranch: s.recipes_branch,
+				remoteChecked: Boolean(rem?.recipes_checked),
+				remoteRepo: rem?.recipes_repo_url ?? '',
+				remoteBranch: rem?.recipes_branch ?? ''
+			},
+			{
+				key: 'diffusion',
+				label: 'diffusion',
+				enabled: s.update_diffusion_recipes,
+				repoField: 'diffusion_recipes_repo_url',
+				branchField: 'diffusion_recipes_branch',
+				defaultRepo: s.diffusion_recipes_repo_url,
+				defaultBranch: s.diffusion_recipes_branch,
+				remoteChecked: Boolean(rem?.diffusion_recipes_checked),
+				remoteRepo: rem?.diffusion_recipes_repo_url ?? '',
+				remoteBranch: rem?.diffusion_recipes_branch ?? ''
+			}
+		];
+		return specs.map((spec) => {
+			const overrideRepo = spec.enabled ? repoOverrides[spec.key].repo.trim() : '';
+			const overrideBranch = spec.enabled ? repoOverrides[spec.key].branch.trim() : '';
+			return {
+				...spec,
+				overrideRepo,
+				overrideBranch,
+				effectiveRepo: overrideRepo || spec.defaultRepo.trim(),
+				effectiveBranch: overrideBranch || spec.defaultBranch.trim()
+			};
+		});
+	});
+
 	let hasFlareOneRunOverride = $derived(
-		flareRepoUrlOverride.trim().length > 0 ||
-			flareBranchOverride.trim().length > 0 ||
-			(flareUpdateActiveSettings.update_recipes &&
-				(flareRecipesRepoUrlOverride.trim().length > 0 ||
-					flareRecipesBranchOverride.trim().length > 0)) ||
-			(flareUpdateActiveSettings.update_diffusion_recipes &&
-				(flareDiffusionRepoUrlOverride.trim().length > 0 ||
-					flareDiffusionBranchOverride.trim().length > 0))
-	);
-	let effectiveFlareCoreRepo = $derived(
-		flareRepoUrlOverride.trim() || flareUpdateActiveSettings.core_repo_url.trim()
-	);
-	let effectiveFlareCoreBranch = $derived(
-		flareBranchOverride.trim() || flareUpdateActiveSettings.core_branch.trim()
-	);
-	let effectiveFlareRecipesRepo = $derived(
-		(flareUpdateActiveSettings.update_recipes ? flareRecipesRepoUrlOverride.trim() : '') ||
-			flareUpdateActiveSettings.recipes_repo_url.trim()
-	);
-	let effectiveFlareRecipesBranch = $derived(
-		(flareUpdateActiveSettings.update_recipes ? flareRecipesBranchOverride.trim() : '') ||
-			flareUpdateActiveSettings.recipes_branch.trim()
-	);
-	let effectiveFlareDiffusionRepo = $derived(
-		(flareUpdateActiveSettings.update_diffusion_recipes
-			? flareDiffusionRepoUrlOverride.trim()
-			: '') || flareUpdateActiveSettings.diffusion_recipes_repo_url.trim()
-	);
-	let effectiveFlareDiffusionBranch = $derived(
-		(flareUpdateActiveSettings.update_diffusion_recipes
-			? flareDiffusionBranchOverride.trim()
-			: '') || flareUpdateActiveSettings.diffusion_recipes_branch.trim()
-	);
-	let flareCoreTargetMatches = $derived(
-		Boolean(
-			flareParity?.remote &&
-				flareParity.remote.core_repo_url === effectiveFlareCoreRepo &&
-				flareParity.remote.core_branch === effectiveFlareCoreBranch
+		repoOverrideTargets.some(
+			(t) => t.enabled && (t.overrideRepo.length > 0 || t.overrideBranch.length > 0)
 		)
 	);
-	let flareRecipesTargetMatches = $derived(
-		Boolean(
-			!flareParity?.remote?.recipes_checked ||
-				!flareUpdateActiveSettings.update_recipes ||
-				((flareParity.remote.recipes_repo_url ?? '') === effectiveFlareRecipesRepo &&
-					(flareParity.remote.recipes_branch ?? '') === effectiveFlareRecipesBranch)
-		)
+
+	let currentParityTargetIdentity = $derived.by(() => {
+		const coreTarget = repoOverrideTargets.find((t) => t.key === 'core');
+		const recipesTarget = repoOverrideTargets.find((t) => t.key === 'recipes');
+		const diffusionTarget = repoOverrideTargets.find((t) => t.key === 'diffusion');
+		return buildParityTargetIdentity({
+			channel: effectiveChannel,
+			targetVersion: effectiveTargetVersion,
+			coreRepoUrl: coreTarget?.effectiveRepo ?? flareUpdateActiveSettings.core_repo_url,
+			coreBranch: coreTarget?.effectiveBranch ?? flareUpdateActiveSettings.core_branch,
+			recipesEnabled: flareUpdateActiveSettings.update_recipes,
+			recipesRepoUrl: recipesTarget?.effectiveRepo ?? flareUpdateActiveSettings.recipes_repo_url,
+			recipesBranch: recipesTarget?.effectiveBranch ?? flareUpdateActiveSettings.recipes_branch,
+			diffusionEnabled: flareUpdateActiveSettings.update_diffusion_recipes,
+			diffusionRepoUrl:
+				diffusionTarget?.effectiveRepo ?? flareUpdateActiveSettings.diffusion_recipes_repo_url,
+			diffusionBranch:
+				diffusionTarget?.effectiveBranch ?? flareUpdateActiveSettings.diffusion_recipes_branch,
+			nodes: effectiveNodeSubset,
+			allNodes: allClusterNodeNames
+		});
+	});
+
+	let parityStaleReasons = $derived(
+		flareParity && flareParityIdentity
+			? diffParityTargetIdentity(
+					flareParityIdentity,
+					currentParityTargetIdentity,
+					allClusterNodeNames
+				)
+			: []
 	);
-	let flareDiffusionTargetMatches = $derived(
-		Boolean(
-			!flareParity?.remote?.diffusion_recipes_checked ||
-				!flareUpdateActiveSettings.update_diffusion_recipes ||
-				((flareParity.remote.diffusion_recipes_repo_url ?? '') === effectiveFlareDiffusionRepo &&
-					(flareParity.remote.diffusion_recipes_branch ?? '') === effectiveFlareDiffusionBranch)
-		)
+	let isParityStale = $derived(parityStaleReasons.length > 0);
+	let parityStaleSummary = $derived(parityStaleReasons.join(' · '));
+	let verifiedReleaseTargetVersion = $derived(
+		flareParity?.channel === 'release' && flareParityIdentity?.channel === 'release'
+			? flareParityIdentity.targetVersion || null
+			: null
 	);
 
 	function applyUpstreamMainOneRun() {
-		flareRepoUrlOverride = UPSTREAM_FLARE_REPO_URL;
-		flareBranchOverride = 'main';
+		repoOverrides.core.repo = UPSTREAM_FLARE_REPO_URL;
+		repoOverrides.core.branch = 'main';
 	}
 
 	function clearFlareOneRunOverrides() {
-		flareRepoUrlOverride = '';
-		flareBranchOverride = '';
-		flareRecipesRepoUrlOverride = '';
-		flareRecipesBranchOverride = '';
-		flareDiffusionRepoUrlOverride = '';
-		flareDiffusionBranchOverride = '';
+		for (const k of ['core', 'recipes', 'diffusion'] as const) {
+			repoOverrides[k].repo = '';
+			repoOverrides[k].branch = '';
+		}
 	}
 
 	function applyUpstreamMainDefault() {
@@ -154,12 +269,7 @@
 		};
 	}
 
-	let flareUpdateActive = $derived(
-		Boolean(
-			flareUpdateJob &&
-				['resolving', 'building', 'installing', 'verifying'].includes(flareUpdateJob.state)
-		)
-	);
+	let flareUpdateActive = $derived(isActiveFlareJob(flareUpdateJob));
 	let currentLogsKey = $derived(
 		flareUpdateJob ? `${flareUpdateJob.id}:${flareUpdateJob.state}` : ''
 	);
@@ -178,11 +288,28 @@
 			flareUpdateJob.order.find((n) => flareUpdateJob!.nodes[n]?.role === 'controller') ?? null
 		);
 	});
+	let activeNodeTab = $derived.by(() => {
+		if (!flareUpdateJob) return '';
+		if (flareActiveNodeTab && flareUpdateJob.nodes[flareActiveNodeTab]) {
+			return flareActiveNodeTab;
+		}
+		return flareUpdateJob.order[0] ?? '';
+	});
 
-	async function loadFlareUpdate(syncDraft = true) {
+	function invalidateParity() {
+		parityEpoch += 1;
+		flareParity = null;
+		flareParityIdentity = null;
+	}
+
+	async function loadFlareUpdate(syncDraft = true, options: { allowJobUpdate?: boolean } = {}) {
+		const seq = ++loadSeq;
+		const startSseEpoch = sseJobEpoch;
+		const startParityEpoch = parityEpoch;
 		const res = await apiGet<FlareUpdateSnapshot>('/api/flare-update', {
 			fallbackError: 'Loading Flare update state failed'
 		});
+		if (seq !== loadSeq) return;
 		if (!res.ok) {
 			flareUpdateError = res.error;
 			return;
@@ -190,16 +317,46 @@
 		flareUpdateError = null;
 		const data = res.data;
 		flareUpdateHelperInstalled = Boolean(data.helper_installed);
-		flareUpdateJob = data.job ?? null;
-		flareParity = data.parity ?? null;
+		let activeSettings = flareUpdateActiveSettings;
 		if (data.config) {
-			flareUpdateSaved = { ...data.config };
+			const normalized = normalizeSettings(data.config);
+			flareUpdateSaved = { ...normalized };
+			activeSettings = normalized;
 			if (syncDraft) {
-				flareUpdateDraft = { ...data.config };
+				flareUpdateDraft = { ...normalized };
 			}
 		}
-		if (flareUpdateJob && !flareActiveNodeTab && flareUpdateJob.order.length > 0) {
-			flareActiveNodeTab = flareUpdateJob.order[0];
+		const prevJob = flareUpdateJob;
+		const prevParity = flareParity;
+		const incomingJob = data.job ?? null;
+		let transitionedJob = false;
+		if (
+			shouldAcceptJobSnapshot(flareUpdateJob, incomingJob, {
+				startSseEpoch,
+				currentSseEpoch: sseJobEpoch,
+				lastSseJobId,
+				allowJobUpdate: options.allowJobUpdate
+			})
+		) {
+			transitionedJob = didFlareJobTransition(prevJob, incomingJob);
+			flareUpdateJob = incomingJob;
+		}
+		const parityUntouched = startParityEpoch === parityEpoch;
+		if (transitionedJob) {
+			invalidateParity();
+		}
+		const incomingParity = data.parity ?? null;
+		if (
+			incomingParity &&
+			shouldAcceptSnapshotParity(prevParity, incomingParity, flareUpdateJob, parityUntouched)
+		) {
+			flareParity = incomingParity;
+			flareParityIdentity = deriveParityIdentityFromSnapshot(
+				incomingParity,
+				activeSettings,
+				flareUpdateJob ?? incomingJob,
+				allClusterNodeNames
+			);
 		}
 	}
 
@@ -209,22 +366,27 @@
 			'/api/flare-update/stream',
 			() => flareUpdateJob,
 			(next) => {
+				const transitioned = didFlareJobTransition(flareUpdateJob, next);
+				sseJobEpoch += 1;
+				lastSseJobId = next.id;
 				flareUpdateJob = next;
+				if (transitioned) {
+					invalidateParity();
+				}
 			},
 			(job) => {
-				if (!flareActiveNodeTab && job.order.length > 0) {
-					flareActiveNodeTab = job.order[0];
-				}
 				if (job.state === 'succeeded' || job.state === 'failed') {
-					void loadFlareUpdate(false);
+					void loadFlareUpdate(false, { allowJobUpdate: false });
 				}
 			},
 			{
 				beforeReconnect: () => cluster.ensureSessionAlive(),
 				onOpen: (isReconnect) => {
-					if (isReconnect) void loadFlareUpdate(false);
+					if (isReconnect) void loadFlareUpdate(false, { allowJobUpdate: true });
 				},
 				onCleared: () => {
+					sseJobEpoch += 1;
+					lastSseJobId = null;
 					flareUpdateJob = null;
 					flareLogsChoice = null;
 					flareLogsAutoHidden = false;
@@ -256,6 +418,8 @@
 				cluster.pushToast('err', res.error);
 				return;
 			}
+			sseJobEpoch += 1;
+			lastSseJobId = null;
 			flareUpdateJob = null;
 			flareLogsChoice = null;
 			flareLogsAutoHidden = false;
@@ -267,22 +431,10 @@
 
 	function buildOverridePayload(base: Record<string, unknown>): Record<string, unknown> {
 		const payload: Record<string, unknown> = { ...base };
-		if (flareRepoUrlOverride.trim()) payload.core_repo_url = flareRepoUrlOverride.trim();
-		if (flareBranchOverride.trim()) payload.core_branch = flareBranchOverride.trim();
-		if (flareUpdateActiveSettings.update_recipes && flareRecipesRepoUrlOverride.trim()) {
-			payload.recipes_repo_url = flareRecipesRepoUrlOverride.trim();
-		}
-		if (flareUpdateActiveSettings.update_recipes && flareRecipesBranchOverride.trim()) {
-			payload.recipes_branch = flareRecipesBranchOverride.trim();
-		}
-		if (
-			flareUpdateActiveSettings.update_diffusion_recipes &&
-			flareDiffusionRepoUrlOverride.trim()
-		) {
-			payload.diffusion_recipes_repo_url = flareDiffusionRepoUrlOverride.trim();
-		}
-		if (flareUpdateActiveSettings.update_diffusion_recipes && flareDiffusionBranchOverride.trim()) {
-			payload.diffusion_recipes_branch = flareDiffusionBranchOverride.trim();
+		for (const t of repoOverrideTargets) {
+			if (!t.enabled) continue;
+			if (t.overrideRepo) payload[t.repoField] = t.overrideRepo;
+			if (t.overrideBranch) payload[t.branchField] = t.overrideBranch;
 		}
 		return payload;
 	}
@@ -290,9 +442,14 @@
 	async function saveFlareUpdateConfig() {
 		flareUpdateSaving = true;
 		try {
+			const payload: FlareUpdateSettings = {
+				...flareUpdateDraft,
+				channel: flareUpdateDraft.channel ?? 'source',
+				target_version: (flareUpdateDraft.target_version ?? '').trim() || null
+			};
 			const res = await apiPost<{ config?: FlareUpdateSettings }>(
 				'/api/flare-update/config',
-				flareUpdateDraft,
+				payload,
 				{ fallbackError: 'Save failed' }
 			);
 			if (!res.ok) {
@@ -300,14 +457,19 @@
 				return;
 			}
 			if (res.data.config) {
-				flareUpdateSaved = { ...res.data.config };
-				flareUpdateDraft = { ...res.data.config };
+				const normalized = normalizeSettings(res.data.config);
+				flareUpdateSaved = { ...normalized };
+				flareUpdateDraft = { ...normalized };
+				flareChannelOverride = null;
+				flareTargetVersionOverride = '';
 			}
 			flareUpdateShowSettings = false;
 			cluster.pushToast(
 				'ok',
 				flareUpdateDraft.enabled
-					? `Saved HyperFlare update defaults (${flareUpdateDraft.core_branch})`
+					? flareUpdateDraft.channel === 'release'
+						? `Saved HyperFlare update defaults (release${flareUpdateDraft.target_version ? ` ${flareUpdateDraft.target_version}` : ''})`
+						: `Saved HyperFlare update defaults (${flareUpdateDraft.core_branch})`
 					: 'Saved settings (Fleet HyperFlare updates disabled)'
 			);
 		} finally {
@@ -316,26 +478,48 @@
 	}
 
 	async function runFleetFlareVerify() {
+		if (flareUpdateVerifying || flareUpdateActive || flareUpdateBusy || flareUpdateDirty) return;
 		flareUpdateVerifying = true;
+		const epoch = ++parityEpoch;
+		const verifyingRelease = isReleaseChannel;
+		const verifiedIdentity = currentParityTargetIdentity;
 		try {
+			const verifyBody: Record<string, unknown> = verifyingRelease
+				? {
+						channel: 'release',
+						...(effectiveTargetVersion ? { target_version: effectiveTargetVersion } : {})
+					}
+				: buildOverridePayload({
+						channel: 'source',
+						check_remote: true,
+						...(effectiveNodeSubset.length > 0 ? { nodes: effectiveNodeSubset } : {})
+					});
 			const res = await apiPost<{ parity?: FlareParityReport }>(
 				'/api/flare-update/verify',
-				buildOverridePayload({ check_remote: true }),
+				verifyBody,
 				{ fallbackError: 'Parity check failed' }
 			);
+			if (epoch !== parityEpoch || flareUpdateActive || flareUpdateBusy) {
+				return;
+			}
 			if (!res.ok) {
 				cluster.pushToast('err', res.error);
 				return;
 			}
 			const parity = res.data.parity;
-			if (parity) flareParity = parity;
+			if (parity) {
+				flareParity = parity;
+				flareParityIdentity = verifiedIdentity;
+			}
 			const remoteUpdate = parity?.remote?.core_update_available === true;
 			cluster.pushToast(
 				parity?.parity_ok ? (remoteUpdate ? 'warn' : 'ok') : 'err',
 				parity?.parity_ok
-					? remoteUpdate
-						? `Fleet in parity — newer commit (${parity?.remote?.remote_core_sha}) available on ${parity?.remote?.core_branch}`
-						: 'Fleet parity verified — all Sparks match & up to date'
+					? parity.channel === 'release'
+						? 'Fleet parity verified — all Sparks report matching HyperFlare versions'
+						: remoteUpdate
+							? `Fleet in parity — newer commit (${parity?.remote?.remote_core_sha}) available on ${parity?.remote?.core_branch}`
+							: 'Fleet parity verified — all Sparks match & up to date'
 					: `Parity mismatch: ${parity?.mismatches[0] ?? 'check table'}`
 			);
 		} finally {
@@ -344,19 +528,48 @@
 	}
 
 	async function startFleetFlareUpdate() {
+		if (
+			flareUpdateBusy ||
+			flareUpdateVerifying ||
+			maintActive ||
+			!flareUpdateActiveSettings.enabled ||
+			flareUpdateDirty
+		) {
+			return;
+		}
 		flareUpdateBusy = true;
+		invalidateParity();
 		try {
-			const res = await apiPost<{ job?: FlareUpdateJob }>(
-				'/api/flare-update/start',
-				buildOverridePayload({ clean_dirty: flareCleanDirty, force: flareForce }),
-				{ fallbackError: 'Fleet Flare update refused' }
-			);
+			const startBody: Record<string, unknown> = isReleaseChannel
+				? {
+						channel: 'release',
+						...(effectiveTargetVersion ? { target_version: effectiveTargetVersion } : {}),
+						force: flareForce
+					}
+				: buildOverridePayload({
+						channel: 'source',
+						clean_dirty: flareCleanDirty,
+						force: flareForce,
+						...(effectiveNodeSubset.length > 0 ? { nodes: effectiveNodeSubset } : {})
+					});
+			const res = await apiPost<{ job?: FlareUpdateJob }>('/api/flare-update/start', startBody, {
+				fallbackError: 'Fleet Flare update refused'
+			});
 			if (!res.ok) {
 				cluster.pushToast('err', res.error);
 				return;
 			}
-			if (res.data.job) flareUpdateJob = res.data.job;
-			cluster.pushToast('ok', 'Started two-stage Fleet HyperFlare update');
+			if (res.data.job) {
+				sseJobEpoch += 1;
+				lastSseJobId = res.data.job.id;
+				flareUpdateJob = res.data.job;
+			}
+			cluster.pushToast(
+				'ok',
+				isReleaseChannel
+					? `Started HyperFlare release update${effectiveTargetVersion ? ` (${effectiveTargetVersion})` : ''}`
+					: 'Started two-stage Fleet HyperFlare update'
+			);
 		} finally {
 			flareUpdateBusy = false;
 		}
@@ -440,63 +653,143 @@
 						{flareUpdateJob.state.replaceAll('_', ' ')}
 					</StatusBadge>
 					{#if flareParity}
-						<span
-							class="font-mono text-[11px] font-semibold"
-							style="color: {flareParity.parity_ok ? 'var(--c-ok)' : 'var(--c-amber)'}"
-						>
-							· {flareParity.parity_ok ? 'Parity: MATCH' : 'Parity: DRIFT'}
-						</span>
+						{#if isParityStale}
+							<span class="font-mono text-[11px] font-semibold" style="color: var(--c-amber)">
+								· Parity: STALE
+							</span>
+						{:else}
+							<span
+								class="font-mono text-[11px] font-semibold"
+								style="color: {flareParity.parity_ok ? 'var(--c-ok)' : 'var(--c-amber)'}"
+							>
+								· {flareParity.parity_ok ? 'Parity: MATCH' : 'Parity: DRIFT'}
+							</span>
+						{/if}
 					{/if}
 				{:else if flareParity}
-					<StatusBadge tone={flareParity.parity_ok ? 'ok' : 'amber'} size="xs" mono>
-						{flareParity.parity_ok ? 'Fleet Parity: MATCH' : 'Fleet Parity: DRIFT'}
-					</StatusBadge>
+					{#if isParityStale}
+						<StatusBadge tone="amber" size="xs" mono>Fleet Parity: STALE</StatusBadge>
+					{:else}
+						<StatusBadge tone={flareParity.parity_ok ? 'ok' : 'amber'} size="xs" mono>
+							{flareParity.parity_ok ? 'Fleet Parity: MATCH' : 'Fleet Parity: DRIFT'}
+						</StatusBadge>
+					{/if}
 				{/if}
 			</div>
 			<p class="text-xs" style="color: var(--c-muted)">
-				Pins one commit SHA across all Sparks, compiles <code class="font-mono">flare</code>
-				{#if flareUpdateActiveSettings.build_selene}+ <code class="font-mono">selene</code>{/if}
-				{#if flareUpdateActiveSettings.update_recipes}+ <code class="font-mono">
-						hyperflare-recipes
-					</code>
-					({flareUpdateActiveSettings.recipes_nodes}){/if}
-				{#if flareUpdateActiveSettings.update_diffusion_recipes}+ <code class="font-mono">
-						hyperflare-diffusion-recipes
-					</code>
-					({flareUpdateActiveSettings.recipes_nodes}){/if}
-				in parallel, and installs <code class="font-mono">flare-agent</code> only if every Spark compiles
-				cleanly.
-			</p>
-			<div
-				class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px]"
-				style="color: var(--c-subtext)"
-			>
-				<span>
-					Core: {flareUpdateActiveSettings.core_repo_url.replace(/^https:\/\/github\.com\//, '')} @
-					<strong>{flareUpdateActiveSettings.core_branch}</strong>
-				</span>
-				{#if flareUpdateActiveSettings.update_recipes}
-					<span>
-						· Recipes: {flareUpdateActiveSettings.recipes_repo_url.replace(
-							/^https:\/\/github\.com\//,
-							''
-						)} @ <strong>{flareUpdateActiveSettings.recipes_branch}</strong>
-					</span>
+				{#if isReleaseChannel}
+					Upgrades <code class="font-mono">flare</code> and
+					<code class="font-mono">flare-agent</code>
+					across the cluster atomically via <code class="font-mono">flare orbit update</code> over
+					Orbit wire (requires HyperFlare v0.8.0+ agents with
+					<code class="font-mono">self_update</code>).
+				{:else}
+					Pins one commit SHA across all Sparks, compiles <code class="font-mono">flare</code>
+					{#if flareUpdateActiveSettings.build_selene}(includes <code class="font-mono">
+							flare selene
+						</code> on v0.8.0+){/if}
+					{#if flareUpdateActiveSettings.update_recipes}+ <code class="font-mono">
+							hyperflare-recipes
+						</code>
+						({flareUpdateActiveSettings.recipes_nodes}){/if}
+					{#if flareUpdateActiveSettings.update_diffusion_recipes}+ <code class="font-mono">
+							hyperflare-diffusion-recipes
+						</code>
+						({flareUpdateActiveSettings.recipes_nodes}){/if}
+					in parallel, and installs <code class="font-mono">flare-agent</code> only if every Spark compiles
+					cleanly.
 				{/if}
-				{#if flareUpdateActiveSettings.update_diffusion_recipes}
-					<span>
-						· Diffusion: {flareUpdateActiveSettings.diffusion_recipes_repo_url.replace(
-							/^https:\/\/github\.com\//,
-							''
-						)} @ <strong>{flareUpdateActiveSettings.diffusion_recipes_branch}</strong>
+			</p>
+			<!-- Flat hairline channel segmented toggle -->
+			<div
+				class="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-1 text-xs"
+				role="tablist"
+				aria-label="HyperFlare update channel"
+			>
+				<div
+					class="inline-flex items-center gap-3 border-b"
+					style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
+				>
+					<button
+						type="button"
+						role="tab"
+						aria-selected={!isReleaseChannel}
+						class="-mb-px border-b-2 pb-1 text-xs transition"
+						style="
+							border-color: {!isReleaseChannel ? 'var(--c-cyan)' : 'transparent'};
+							color: {!isReleaseChannel ? 'var(--c-text)' : 'var(--c-muted)'};
+							font-weight: {!isReleaseChannel ? 600 : 400};
+						"
+						onclick={() => selectChannel('source')}
+					>
+						Source Build
+					</button>
+					<button
+						type="button"
+						role="tab"
+						aria-selected={isReleaseChannel}
+						class="-mb-px border-b-2 pb-1 text-xs transition"
+						style="
+							border-color: {isReleaseChannel ? 'var(--c-cyan)' : 'transparent'};
+							color: {isReleaseChannel ? 'var(--c-text)' : 'var(--c-muted)'};
+							font-weight: {isReleaseChannel ? 600 : 400};
+						"
+						onclick={() => selectChannel('release')}
+					>
+						Release Binary
+					</button>
+				</div>
+				{#if isReleaseChannel}
+					<span class="font-mono text-[11px]" style="color: var(--c-subtext)">
+						Target: <strong>{effectiveTargetVersion || 'latest release'}</strong>
 					</span>
+				{:else}
+					<div
+						class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px]"
+						style="color: var(--c-subtext)"
+					>
+						<span>
+							Core: {flareUpdateActiveSettings.core_repo_url.replace(
+								/^https:\/\/github\.com\//,
+								''
+							)}
+							@ <strong>{flareUpdateActiveSettings.core_branch}</strong>
+						</span>
+						{#if flareUpdateActiveSettings.update_recipes}
+							<span>
+								· Recipes: {flareUpdateActiveSettings.recipes_repo_url.replace(
+									/^https:\/\/github\.com\//,
+									''
+								)} @ <strong>{flareUpdateActiveSettings.recipes_branch}</strong>
+							</span>
+						{/if}
+						{#if flareUpdateActiveSettings.update_diffusion_recipes}
+							<span>
+								· Diffusion: {flareUpdateActiveSettings.diffusion_recipes_repo_url.replace(
+									/^https:\/\/github\.com\//,
+									''
+								)} @ <strong>{flareUpdateActiveSettings.diffusion_recipes_branch}</strong>
+							</span>
+						{/if}
+					</div>
 				{/if}
 			</div>
+			{#if isReleaseChannel}
+				<p class="text-[11px]" style="color: var(--c-muted)">
+					Release Binary updates <code class="font-mono">flare</code> and
+					<code class="font-mono">flare-agent</code> without requiring
+					<code class="font-mono">chaldea-flare-update</code>;
+					<code class="font-mono">selene</code> and
+					<code class="font-mono">hyperflare-recipes</code> /
+					<code class="font-mono">heliopause</code>
+					stay on the <strong>Source Build</strong> channel.
+				</p>
+			{/if}
 			{#if flareUpdateDirty}
 				<div class="flex flex-wrap items-center gap-2 text-[11px]" style="color: var(--c-amber)">
 					<span>
-						Unsaved Fork &amp; Branch Settings changes — click <strong>Save Defaults</strong> before
-						checking parity or starting an update.
+						Unsaved Fork &amp; Branch Settings changes — click <strong>Save Defaults</strong> before checking
+						parity or starting an update.
 					</span>
 					<button
 						type="button"
@@ -517,7 +810,7 @@
 					</code>) — open <strong>Fork &amp; Branch Settings</strong> to enable.
 				</p>
 			{/if}
-			{#if !flareUpdateHelperInstalled}
+			{#if !flareUpdateHelperInstalled && !isReleaseChannel}
 				<p class="text-[11px]" style="color: var(--c-amber)">
 					Helper <code class="font-mono">~/.local/bin/chaldea-flare-update</code> not detected yet —
 					run <code class="font-mono">chaldea doctor --fix</code> on the controller to sync it to all
@@ -539,7 +832,7 @@
 				type="button"
 				class="inline-flex min-h-8 items-center gap-1.5 font-semibold transition hover:underline disabled:opacity-45"
 				style="color: var(--c-cyan)"
-				disabled={flareUpdateVerifying || flareUpdateActive || flareUpdateDirty}
+				disabled={flareUpdateVerifying || flareUpdateActive || flareUpdateBusy || flareUpdateDirty}
 				onclick={runFleetFlareVerify}
 			>
 				<ShieldCheck class="h-3.5 w-3.5" />
@@ -560,6 +853,7 @@
 					class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-3 font-semibold transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] disabled:opacity-45"
 					style="border-color: var(--c-cyan); color: var(--c-cyan)"
 					disabled={flareUpdateBusy ||
+						flareUpdateVerifying ||
 						maintActive ||
 						!flareUpdateActiveSettings.enabled ||
 						flareUpdateDirty}
@@ -577,117 +871,184 @@
 		class="space-y-2 border-t pt-3 text-xs"
 		style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent); color: var(--c-muted)"
 	>
-		<div class="flex flex-wrap items-center gap-2.5">
-			<label class="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none">
-				<span class="shrink-0">One-run core:</span>
-				<input
-					type="text"
-					placeholder={flareUpdateActiveSettings.core_repo_url}
-					bind:value={flareRepoUrlOverride}
-					class="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-xs sm:w-72 sm:flex-none"
-					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-				/>
-			</label>
-			<label class="flex items-center gap-1.5">
-				<span>Branch:</span>
-				<input
-					type="text"
-					placeholder={flareUpdateActiveSettings.core_branch}
-					bind:value={flareBranchOverride}
-					class="w-28 rounded-md border px-2 py-1 font-mono text-xs"
-					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-				/>
-			</label>
-			<button
-				type="button"
-				class="font-mono text-[11px] font-medium transition hover:underline"
-				style="color: var(--c-cyan)"
-				title="Fill one-run override with upstream NVIDIA/hyperflare-inference @ main"
-				onclick={applyUpstreamMainOneRun}
-			>
-				Preset: Upstream NVIDIA (main)
-			</button>
-			{#if hasFlareOneRunOverride}
-				<button
-					type="button"
-					class="text-[11px] transition hover:underline"
-					style="color: var(--c-subtext)"
-					onclick={clearFlareOneRunOverrides}
-				>
-					Clear override
-				</button>
-			{/if}
-		</div>
-		<div class="flex flex-wrap items-center gap-2.5">
-			<label
-				class="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none"
-				title={flareUpdateActiveSettings.update_recipes
-					? 'Override hyperflare-recipes repository for this run only'
-					: 'Enable "Update hyperflare-recipes" in Fork & Branch Settings to override recipes'}
-			>
-				<span class="shrink-0">One-run recipes:</span>
-				<input
-					type="text"
-					placeholder={flareUpdateActiveSettings.recipes_repo_url}
-					bind:value={flareRecipesRepoUrlOverride}
-					disabled={!flareUpdateActiveSettings.update_recipes}
-					class="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-xs disabled:opacity-45 sm:w-72 sm:flex-none"
-					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-				/>
-			</label>
-			<label
-				class="flex items-center gap-1.5"
-				title={flareUpdateActiveSettings.update_recipes
-					? 'Override hyperflare-recipes branch for this run only'
-					: 'Enable "Update hyperflare-recipes" in Fork & Branch Settings to override recipes'}
-			>
-				<span>Branch:</span>
-				<input
-					type="text"
-					placeholder={flareUpdateActiveSettings.recipes_branch}
-					bind:value={flareRecipesBranchOverride}
-					disabled={!flareUpdateActiveSettings.update_recipes}
-					class="w-28 rounded-md border px-2 py-1 font-mono text-xs disabled:opacity-45"
-					style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
-				/>
-			</label>
-			<label class="flex cursor-pointer items-center gap-1.5 select-none">
-				<input type="checkbox" bind:checked={flareCleanDirty} class="accent-[var(--c-amber)]" />
-				<span>Clean dirty trees</span>
-			</label>
-			<label class="flex cursor-pointer items-center gap-1.5 select-none">
-				<input type="checkbox" bind:checked={flareForce} class="accent-[var(--c-accent)]" />
-				<span>Force while serving</span>
-			</label>
-		</div>
-		{#if flareUpdateActiveSettings.update_diffusion_recipes}
-			<div class="flex flex-wrap items-center gap-2.5">
-				<label
-					class="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none"
-					title="Override hyperflare-diffusion-recipes repository for this run only"
-				>
-					<span class="shrink-0">One-run diffusion:</span>
+		{#if isReleaseChannel}
+			<div class="flex flex-wrap items-center gap-3">
+				<label class="flex items-center gap-1.5">
+					<span class="shrink-0">Target version:</span>
 					<input
 						type="text"
-						placeholder={flareUpdateActiveSettings.diffusion_recipes_repo_url}
-						bind:value={flareDiffusionRepoUrlOverride}
+						placeholder={flareUpdateActiveSettings.target_version || 'e.g. v0.8.0 (optional)'}
+						bind:value={flareTargetVersionOverride}
+						class="w-44 rounded-md border px-2 py-1 font-mono text-xs"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+					/>
+				</label>
+				{#if flareTargetVersionOverride.trim()}
+					<button
+						type="button"
+						class="text-[11px] transition hover:underline"
+						style="color: var(--c-subtext)"
+						onclick={() => (flareTargetVersionOverride = '')}
+					>
+						Use default
+					</button>
+				{/if}
+				<label class="flex cursor-pointer items-center gap-1.5 select-none">
+					<input type="checkbox" bind:checked={flareForce} class="accent-[var(--c-accent)]" />
+					<span>Force while serving</span>
+				</label>
+			</div>
+		{:else}
+			<div class="flex flex-wrap items-center gap-2.5">
+				<label class="flex w-full min-w-0 items-center gap-1.5 sm:w-auto sm:flex-none">
+					<span class="shrink-0">One-run core:</span>
+					<input
+						type="text"
+						placeholder={flareUpdateActiveSettings.core_repo_url}
+						bind:value={repoOverrides.core.repo}
 						class="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-xs sm:w-72 sm:flex-none"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+					/>
+				</label>
+				<label class="flex items-center gap-1.5">
+					<span>Branch:</span>
+					<input
+						type="text"
+						placeholder={flareUpdateActiveSettings.core_branch}
+						bind:value={repoOverrides.core.branch}
+						class="w-28 rounded-md border px-2 py-1 font-mono text-xs"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+					/>
+				</label>
+				<button
+					type="button"
+					class="font-mono text-[11px] font-medium transition hover:underline"
+					style="color: var(--c-cyan)"
+					title="Fill one-run override with upstream NVIDIA/hyperflare-inference @ main"
+					onclick={applyUpstreamMainOneRun}
+				>
+					Preset: Upstream NVIDIA (main)
+				</button>
+				{#if hasFlareOneRunOverride}
+					<button
+						type="button"
+						class="text-[11px] transition hover:underline"
+						style="color: var(--c-subtext)"
+						onclick={clearFlareOneRunOverrides}
+					>
+						Clear override
+					</button>
+				{/if}
+			</div>
+			<div class="flex flex-wrap items-center gap-2.5">
+				<label
+					class="flex w-full min-w-0 items-center gap-1.5 sm:w-auto sm:flex-none"
+					title={flareUpdateActiveSettings.update_recipes
+						? 'Override hyperflare-recipes repository for this run only'
+						: 'Enable "Update hyperflare-recipes" in Fork & Branch Settings to override recipes'}
+				>
+					<span class="shrink-0">One-run recipes:</span>
+					<input
+						type="text"
+						placeholder={flareUpdateActiveSettings.recipes_repo_url}
+						bind:value={repoOverrides.recipes.repo}
+						disabled={!flareUpdateActiveSettings.update_recipes}
+						class="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-xs disabled:opacity-45 sm:w-72 sm:flex-none"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
 				<label
 					class="flex items-center gap-1.5"
-					title="Override hyperflare-diffusion-recipes branch for this run only"
+					title={flareUpdateActiveSettings.update_recipes
+						? 'Override hyperflare-recipes branch for this run only'
+						: 'Enable "Update hyperflare-recipes" in Fork & Branch Settings to override recipes'}
 				>
 					<span>Branch:</span>
 					<input
 						type="text"
-						placeholder={flareUpdateActiveSettings.diffusion_recipes_branch}
-						bind:value={flareDiffusionBranchOverride}
-						class="w-28 rounded-md border px-2 py-1 font-mono text-xs"
+						placeholder={flareUpdateActiveSettings.recipes_branch}
+						bind:value={repoOverrides.recipes.branch}
+						disabled={!flareUpdateActiveSettings.update_recipes}
+						class="w-28 rounded-md border px-2 py-1 font-mono text-xs disabled:opacity-45"
 						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
 					/>
 				</label>
+				<label class="flex cursor-pointer items-center gap-1.5 select-none">
+					<input type="checkbox" bind:checked={flareCleanDirty} class="accent-[var(--c-amber)]" />
+					<span>Clean dirty trees</span>
+				</label>
+				<label class="flex cursor-pointer items-center gap-1.5 select-none">
+					<input type="checkbox" bind:checked={flareForce} class="accent-[var(--c-accent)]" />
+					<span>Force while serving</span>
+				</label>
+			</div>
+			{#if flareUpdateActiveSettings.update_diffusion_recipes}
+				<div class="flex flex-wrap items-center gap-2.5">
+					<label
+						class="flex w-full min-w-0 items-center gap-1.5 sm:w-auto sm:flex-none"
+						title="Override hyperflare-diffusion-recipes repository for this run only"
+					>
+						<span class="shrink-0">One-run diffusion:</span>
+						<input
+							type="text"
+							placeholder={flareUpdateActiveSettings.diffusion_recipes_repo_url}
+							bind:value={repoOverrides.diffusion.repo}
+							class="min-w-0 flex-1 rounded-md border px-2 py-1 font-mono text-xs sm:w-72 sm:flex-none"
+							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+						/>
+					</label>
+					<label
+						class="flex items-center gap-1.5"
+						title="Override hyperflare-diffusion-recipes branch for this run only"
+					>
+						<span>Branch:</span>
+						<input
+							type="text"
+							placeholder={flareUpdateActiveSettings.diffusion_recipes_branch}
+							bind:value={repoOverrides.diffusion.branch}
+							class="w-28 rounded-md border px-2 py-1 font-mono text-xs"
+							style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+						/>
+					</label>
+				</div>
+			{/if}
+		{/if}
+
+		{#if allClusterNodeNames.length > 1}
+			<div class="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[11px]">
+				<span style="color: var(--c-muted)">Target nodes:</span>
+				{#each targetNodeOptions as nodeOpt (nodeOpt.name)}
+					<label
+						class="inline-flex items-center gap-1 font-mono select-none {isReleaseChannel ||
+						nodeOpt.isLastSelected
+							? 'cursor-not-allowed opacity-50'
+							: 'cursor-pointer'}"
+						title={nodeOpt.isLastSelected ? 'At least one Spark must remain selected' : undefined}
+					>
+						<input
+							type="checkbox"
+							disabled={isReleaseChannel || nodeOpt.isLastSelected}
+							checked={nodeOpt.checked}
+							onchange={() => toggleSubsetNode(nodeOpt.name)}
+							class="accent-[var(--c-cyan)]"
+						/>
+						<span style="color: var(--c-subtext)">{nodeOpt.name}</span>
+					</label>
+				{/each}
+				{#if isReleaseChannel}
+					<span style="color: var(--c-muted)">
+						· <code class="font-mono">flare orbit update</code> upgrades the entire cluster atomically
+					</span>
+				{:else if effectiveNodeSubset.length > 0}
+					<button
+						type="button"
+						class="transition hover:underline"
+						style="color: var(--c-subtext)"
+						onclick={() => (flareExcludedNodes = [])}
+					>
+						All Sparks
+					</button>
+				{/if}
 			</div>
 		{/if}
 	</div>
@@ -712,6 +1073,33 @@
 				</button>
 			</div>
 			<div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+				<label class="space-y-1">
+					<span style="color: var(--c-muted)">Default Update Channel</span>
+					<select
+						bind:value={flareUpdateDraft.channel}
+						class="w-full rounded-md border px-2.5 py-1.5 text-xs"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+					>
+						<option value="source">Source Build (compile from git)</option>
+						<option value="release">Release Binary (flare orbit update)</option>
+					</select>
+				</label>
+				<label class="space-y-1">
+					<span style="color: var(--c-muted)">Default Target Version (Release)</span>
+					<input
+						type="text"
+						placeholder="latest (e.g. v0.8.0)"
+						value={flareUpdateDraft.target_version ?? ''}
+						oninput={(e) => {
+							const v = (e.currentTarget as HTMLInputElement).value;
+							flareUpdateDraft = { ...flareUpdateDraft, target_version: v || null };
+						}}
+						disabled={flareUpdateDraft.channel !== 'release'}
+						class="w-full rounded-md border px-2.5 py-1.5 font-mono text-xs disabled:opacity-45"
+						style="background: var(--c-bg); border-color: var(--c-border); color: var(--c-text)"
+					/>
+				</label>
+				<div class="hidden lg:block"></div>
 				<label class="space-y-1">
 					<span style="color: var(--c-muted)">Core Repo URL (NVIDIA or Fork)</span>
 					<input
@@ -814,13 +1202,16 @@
 						/>
 						<span>Enabled</span>
 					</label>
-					<label class="flex cursor-pointer items-center gap-1.5 select-none">
+					<label
+						class="flex cursor-pointer items-center gap-1.5 select-none"
+						title="Built into `flare selene` on HyperFlare v0.8.0+; compiles standalone selene-manager on older checkouts"
+					>
 						<input
 							type="checkbox"
 							bind:checked={flareUpdateDraft.build_selene}
 							class="accent-[var(--c-cyan)]"
 						/>
-						<span>Build selene-manager</span>
+						<span>Verify / build Selene</span>
 					</label>
 					<label class="flex cursor-pointer items-center gap-1.5 select-none">
 						<input
@@ -902,19 +1293,8 @@
 	{#if flareParity}
 		<FlareParityTable
 			parity={flareParity}
-			targetChangedSummary={[
-				!flareCoreTargetMatches
-					? `core ${effectiveFlareCoreRepo.replace(/^https:\/\/github\.com\//, '')}@${effectiveFlareCoreBranch}`
-					: null,
-				!flareRecipesTargetMatches
-					? `recipes ${effectiveFlareRecipesRepo.replace(/^https:\/\/github\.com\//, '')}@${effectiveFlareRecipesBranch}`
-					: null,
-				!flareDiffusionTargetMatches
-					? `diffusion ${effectiveFlareDiffusionRepo.replace(/^https:\/\/github\.com\//, '')}@${effectiveFlareDiffusionBranch}`
-					: null
-			]
-				.filter(Boolean)
-				.join(' · ')}
+			targetVersion={verifiedReleaseTargetVersion}
+			staleSummary={parityStaleSummary}
 			showDiffusionCol={flareUpdateActiveSettings.update_diffusion_recipes ||
 				Boolean(flareParity.remote?.diffusion_recipes_checked)}
 		/>
@@ -932,7 +1312,10 @@
 			>
 				<span class="tabular font-semibold uppercase">
 					Job #{flareUpdateJob.id} Logs
-					{#if flareUpdateJob.target.pinned_core_sha}
+					{#if flareUpdateJob.target.channel === 'release'}
+						· release
+						<code class="font-mono">{flareUpdateJob.target.target_version || 'latest'}</code>
+					{:else if flareUpdateJob.target.pinned_core_sha}
 						· pinned core <code class="font-mono">
 							{flareUpdateJob.target.pinned_core_sha.slice(0, 8)}
 						</code>
@@ -947,7 +1330,7 @@
 									type="button"
 									class="border-b-2 pb-0.5 font-mono text-[11px] transition"
 									style="
-										border-color: {flareActiveNodeTab === nodeName ? 'var(--c-cyan)' : 'transparent'};
+										border-color: {activeNodeTab === nodeName ? 'var(--c-cyan)' : 'transparent'};
 										color: {statusColor(ns?.status ?? 'pending')};
 									"
 									onclick={() => (flareActiveNodeTab = nodeName)}
@@ -1027,8 +1410,8 @@
 						{/each}
 					</div>
 				{/if}
-				{#if flareActiveNodeTab && flareUpdateJob.nodes[flareActiveNodeTab]}
-					{@const ns = flareUpdateJob.nodes[flareActiveNodeTab]}
+				{#if activeNodeTab && flareUpdateJob.nodes[activeNodeTab]}
+					{@const ns = flareUpdateJob.nodes[activeNodeTab]}
 					<div
 						class="border-t pt-2 lg:hidden"
 						style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"

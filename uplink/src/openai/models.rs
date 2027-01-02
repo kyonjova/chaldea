@@ -31,10 +31,10 @@ fn constant_time_key_matches(presented: &str, valid_keys: &[String]) -> bool {
     let presented_digest = Sha256::digest(presented.as_bytes());
     let mut matched = false;
     for candidate in valid_keys {
-        let cand_digest = Sha256::digest(candidate.as_bytes());
+        let candidate_digest = Sha256::digest(candidate.as_bytes());
         let mut diff = 0u8;
-        for (a, b) in presented_digest.iter().zip(cand_digest.iter()) {
-            diff |= a ^ b;
+        for (x, y) in presented_digest.iter().zip(candidate_digest.iter()) {
+            diff |= x ^ y;
         }
         if diff == 0 {
             matched = true;
@@ -85,25 +85,7 @@ pub(super) async fn authorize_openai(
             "OpenAI router requires authentication ([openai].require_auth = true) but no api_keys or api_key_env is configured",
         );
     }
-    let presented = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            let (scheme, token) = v.trim().split_once(|c: char| c.is_ascii_whitespace())?;
-            scheme
-                .eq_ignore_ascii_case("bearer")
-                .then_some(token.trim())
-                .filter(|t| !t.is_empty())
-        })
-        .or_else(|| {
-            request
-                .headers()
-                .get("x-api-key")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+    let presented = chaldea_prism::headers::extract_consistent_api_key(request.headers());
     if let Some(tok) = presented
         && constant_time_key_matches(tok, &valid_keys)
     {
@@ -158,9 +140,10 @@ fn select_canonical_meta<'a>(list: &[&'a RouteTarget]) -> Option<&'a ModelMetada
             (
                 has_explicit_mod,
                 usize::from(m.produces_media()),
+                usize::from(m.serves_embeddings() || m.serves_rerank()),
                 m.supported_endpoints().len(),
                 m.resolutions.len() + m.video_variants.len(),
-                usize::from(m.image_editing || m.video_i2v),
+                usize::from(m.image_editing || m.video_i2v || m.preview_images.is_some()),
                 usize::from(m.steps.is_some()),
                 usize::from(m.max_model_len.is_some()),
             )
@@ -185,7 +168,8 @@ fn attach_meta_fields(obj: &mut Value, meta: &ModelMetadata) {
             "output_modalities": meta.output_modalities,
         });
     }
-    if has_modality || meta.produces_media() {
+    let has_encode = meta.serves_embeddings() || meta.serves_rerank();
+    if has_modality || meta.produces_media() || has_encode || meta.preview_images.is_some() {
         let mut flare = serde_json::Map::new();
         if !meta.input_modalities.is_empty() {
             flare.insert("input_modalities".into(), json!(meta.input_modalities));
@@ -199,6 +183,9 @@ fn attach_meta_fields(obj: &mut Value, meta: &ModelMetadata) {
                 flare.insert("default_resolution".into(), json!(def_res));
             }
             flare.insert("image_editing".into(), json!(meta.image_editing));
+        }
+        if let Some(preview_images) = meta.preview_images {
+            flare.insert("preview_images".into(), json!(preview_images));
         }
         if meta.produces_video() {
             if !meta.video_variants.is_empty() {
@@ -214,6 +201,12 @@ fn attach_meta_fields(obj: &mut Value, meta: &ModelMetadata) {
         }
         if meta.produces_audio_speech() {
             flare.insert("audio_speech".into(), json!(true));
+        }
+        if let Some(dim) = meta.embedding_dim {
+            flare.insert("embedding_dim".into(), json!(dim));
+        }
+        if let Some(dim) = meta.score_dim {
+            flare.insert("score_dim".into(), json!(dim));
         }
         if let Some(ref steps) = meta.steps {
             flare.insert(
@@ -263,7 +256,7 @@ fn select_primary_active_target(targets: &[RouteTarget]) -> Option<&RouteTarget>
         let non_text = !t
             .model_meta
             .as_ref()
-            .is_none_or(ModelMetadata::produces_text);
+            .is_none_or(ModelMetadata::serves_chat_text);
         let is_media = t
             .model_meta
             .as_ref()
@@ -370,18 +363,28 @@ fn build_model_info_from_meta(
     };
     let supports_vision = meta.is_some_and(ModelMetadata::accepts_image);
     let supports_video_input = meta.is_some_and(ModelMetadata::accepts_video);
+    let supports_audio_input = meta.is_some_and(ModelMetadata::accepts_audio);
     let mut info = serde_json::Map::new();
     info.insert("mode".into(), json!(mode));
     info.insert("supported_endpoints".into(), json!(supported_endpoints));
     info.insert("supports_vision".into(), json!(supports_vision));
     info.insert("supports_video_input".into(), json!(supports_video_input));
+    info.insert("supports_audio_input".into(), json!(supports_audio_input));
     if let Some(st) = status {
         info.insert("chaldea_status".into(), json!(st));
     }
-    if meta.is_none_or(ModelMetadata::produces_text)
+    if meta.is_none_or(|m| m.produces_text() || m.serves_embeddings() || m.serves_rerank())
         && let Some(max_len) = max_input_tokens
     {
         info.insert("max_input_tokens".into(), json!(max_len));
+    }
+    if let Some(m) = meta {
+        if let Some(dim) = m.embedding_dim {
+            info.insert("embedding_dim".into(), json!(dim));
+        }
+        if let Some(dim) = m.score_dim {
+            info.insert("score_dim".into(), json!(dim));
+        }
     }
     if let Some(m) = meta
         && m.produces_image()
@@ -389,6 +392,9 @@ fn build_model_info_from_meta(
         info.insert("supported_sizes".into(), json!(m.resolutions));
         if let Some(ref def_res) = m.default_resolution {
             info.insert("default_size".into(), json!(def_res));
+        }
+        if let Some(preview_images) = m.preview_images {
+            info.insert("preview_images".into(), json!(preview_images));
         }
     }
     if let Some(m) = meta

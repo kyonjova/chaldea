@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { AlertTriangle, HardDrive, Network } from '@lucide/svelte';
-	import { fmtBytes, fmtGib } from '$lib/format';
+	import { fmtBytes, fmtGib, formatAgentTooltip, formatCliVersion } from '$lib/format';
 	import { formatRdmaLinkTooltip, summarizeNodeRdma } from '$lib/rdma';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import { rampTemp, rampUsage } from '$lib/themes';
@@ -33,6 +33,16 @@
 		(gpu?.throttle ?? []).filter((t) => !(gpuPct < 5 && t.toLowerCase().includes('idle')))
 	);
 
+	let agent = $derived(node.agent ?? null);
+	let agentVersionLabel = $derived(formatCliVersion(agent?.cli_version));
+	let agentSummary = $derived.by(() => {
+		const parts: string[] = [];
+		if (agentVersionLabel) parts.push(agentVersionLabel);
+		if (agent?.roce_transport) parts.push('RoCE');
+		return parts.join(' · ');
+	});
+	let agentTooltip = $derived(formatAgentTooltip(agent));
+
 	let theme = $derived(cluster.activeTheme);
 </script>
 
@@ -45,56 +55,70 @@
 			: 'color-mix(in srgb, var(--c-border) 50%, transparent)'}"
 >
 	<!-- Header -->
-	<div class="flex items-center justify-between gap-2">
-		<div class="flex min-w-0 items-center gap-2">
-			<span
-				class="h-2 w-2 shrink-0 rounded-full"
-				style="background: {!node.reachable
-					? 'var(--c-crimson)'
-					: rdma.warn
-						? 'var(--c-amber)'
-						: 'var(--c-ok)'}"
-				title={!node.reachable ? 'Offline' : rdma.warn ? 'RDMA warning' : 'Online'}
-			></span>
-			<h3 class="truncate text-sm font-bold tracking-wide" style="color: var(--c-text)">
-				{name}
-			</h3>
-			{#if gpu}
-				<span class="truncate text-xs" style="color: var(--c-muted)">
-					· {gpu.revision?.toUpperCase() || gpu.name.replace('NVIDIA ', '')}
-				</span>
-			{/if}
+	<div class="space-y-0.5">
+		<div class="flex items-center justify-between gap-2">
+			<div class="flex min-w-0 items-center gap-2">
+				<span
+					class="h-2 w-2 shrink-0 rounded-full"
+					style="background: {!node.reachable
+						? 'var(--c-crimson)'
+						: rdma.warn
+							? 'var(--c-amber)'
+							: 'var(--c-ok)'}"
+					title={!node.reachable ? 'Offline' : rdma.warn ? 'RDMA warning' : 'Online'}
+				></span>
+				<h3 class="truncate text-sm font-bold tracking-wide" style="color: var(--c-text)" title={name}>
+					{name}
+				</h3>
+			</div>
+
+			<div class="tabular flex shrink-0 items-center gap-1.5 font-mono text-[11px]">
+				{#if rdmaLinks.length > 0}
+					<span
+						class="inline-flex items-center gap-1 font-medium"
+						style="color: {rdma.warn ? 'var(--c-amber)' : 'var(--c-subtext)'}"
+						title={rdmaLinks.map(formatRdmaLinkTooltip).join('\n')}
+					>
+						<Network class="h-3 w-3" style="color: {rdma.warn ? 'var(--c-amber)' : 'var(--c-ok)'}" />
+						{rdma.active}/{rdma.total}×{rdmaLinks[0]?.rate_gbps ?? 200}G{rdma.badgeSuffix}
+					</span>
+				{/if}
+				{#if gpu?.pstate}
+					{#if rdmaLinks.length > 0}
+						<span style="color: var(--c-muted)">·</span>
+					{/if}
+					<span style="color: var(--c-muted)">{gpu.pstate}</span>
+				{/if}
+				{#if !node.reachable}
+					{#if rdmaLinks.length > 0 || gpu?.pstate}
+						<span style="color: var(--c-muted)">·</span>
+					{/if}
+					<span
+						class="inline-flex items-center gap-1 font-semibold"
+						style="color: var(--c-crimson)"
+					>
+						<AlertTriangle class="h-3 w-3" /> Offline
+					</span>
+				{/if}
+			</div>
 		</div>
 
-		<div class="tabular flex shrink-0 items-center gap-1.5 font-mono text-[11px]">
-			{#if rdmaLinks.length > 0}
-				<span
-					class="inline-flex items-center gap-1 font-medium"
-					style="color: {rdma.warn ? 'var(--c-amber)' : 'var(--c-subtext)'}"
-					title={rdmaLinks.map(formatRdmaLinkTooltip).join('\n')}
-				>
-					<Network class="h-3 w-3" style="color: {rdma.warn ? 'var(--c-amber)' : 'var(--c-ok)'}" />
-					{rdma.active}/{rdma.total}×{rdmaLinks[0]?.rate_gbps ?? 200}G{rdma.badgeSuffix}
-				</span>
-			{/if}
-			{#if gpu?.pstate}
-				{#if rdmaLinks.length > 0}
-					<span style="color: var(--c-muted)">·</span>
+		{#if gpu || agentSummary}
+			<div
+				class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 pl-4 font-mono text-[11px]"
+				style="color: var(--c-muted)"
+			>
+				{#if gpu}
+					<span>{gpu.revision?.toUpperCase() || gpu.name.replace('NVIDIA ', '')}</span>
 				{/if}
-				<span style="color: var(--c-muted)">{gpu.pstate}</span>
-			{/if}
-			{#if !node.reachable}
-				{#if rdmaLinks.length > 0 || gpu?.pstate}
-					<span style="color: var(--c-muted)">·</span>
+				{#if gpu && agentSummary}
+					<span aria-hidden="true">·</span>
 				{/if}
-				<span
-					class="inline-flex items-center gap-1 font-semibold"
-					style="color: var(--c-crimson)"
-				>
-					<AlertTriangle class="h-3 w-3" /> Offline
-				</span>
-			{/if}
-		</div>
+				{#if agentSummary}
+					<span title={agentTooltip}>{agentSummary}</span>
+				{/if}
+			</div>
+		{/if}
 	</div>
 
 	<!-- Metric Bars -->

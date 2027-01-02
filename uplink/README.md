@@ -17,8 +17,8 @@ groups, and streams a launch's log. Remaining work is in
 ## Build and run
 
 ```sh
-cargo build --release --manifest-path uplink/Cargo.toml
-install -Dm755 uplink/target/release/chaldea ~/.local/bin/chaldea
+cargo build --release -p chaldea-uplink
+install -Dm755 target/release/chaldea ~/.local/bin/chaldea
 chaldea init                                       # writes uplink.toml, API key, optional TLS & systemd
 chaldea doctor                                     # verifies Flare, Orbit, SSH, RDMA, TLS, storage
 chaldea uplink --detach
@@ -211,7 +211,7 @@ avoiding any meaningful impact on Spark unified memory / KV cache.
   # core_dir = "~/hyperflare/repos/hyperflare-inference"
   # core_repo_url = "https://github.com/NVIDIA/hyperflare-inference.git"  # or your fork
   # core_branch = "main"                  # e.g. "develop"
-  # build_selene = true                   # also build selene-manager sharing flare-cli/target
+  # build_selene = true                   # verify built-in `flare selene` (v0.8.0+) or build legacy selene-manager
   # install_agent = true                  # run `flare agent install` only after all Sparks build cleanly
   # update_recipes = true                 # also sync hyperflare-recipes + uv sync + heliopause/ignition overlay
   # recipes_nodes = "all"                 # "all" (for multi-node Ignition) or "controller"
@@ -306,7 +306,7 @@ since Uplink first saw it.
 groups can be started and stopped:
 
 ```sh
-cargo test --manifest-path uplink/Cargo.toml
+cargo test -p chaldea-uplink
 chaldea --config-dir /tmp/chaldea key new
 FAKE_FLARE_PERIOD=1 chaldea --config-dir /tmp/chaldea uplink --flare "$PWD/uplink/tests/fake-flare"
 ```

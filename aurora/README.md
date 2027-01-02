@@ -9,8 +9,7 @@ with all 9 Corona flight-deck color palettes and full desktop + mobile PWA suppo
 ```bash
 pnpm install
 pnpm dev:mock
-# Desktop: http://localhost:5173
-# Mobile viewport preview: http://localhost:5173/mobile
+# Open http://localhost:5173
 ```
 
 On first visit, Aurora opens `/setup` to register your single admin email and password
@@ -55,17 +54,25 @@ Flare-update log auto-hide using the mock server.
 2. Copy Uplink's CA certificate (`~/.config/chaldea/tls/ca.pem`) from the controller host to
    `aurora/certs/ca.pem` on your Docker host (`aurora/certs/*.pem` is gitignored and mounted
    read-only into `/certs` at runtime).
-3. Copy `.env.example` to `aurora/.env` and fill in your values:
+3. Change into `aurora/`, copy `.env.example` to `.env`, and fill in your values:
    ```bash
+   cd aurora
    cp .env.example .env
    ```
    At minimum, set `UPLINK_URL`, `UPLINK_API_KEY`, and `ORIGIN`.
-4. Build and start locally (or pull the prebuilt multi-arch `linux/arm64` + `linux/amd64` image published to `ghcr.io/<owner>/chaldea-aurora:latest` on GitHub releases):
+4. Pull the prebuilt multi-arch `linux/arm64` + `linux/amd64` image (`ghcr.io/kyonjova/chaldea-aurora:${CHALDEA_AURORA_TAG:-latest}`, setting `CHALDEA_AURORA_TAG` in `.env` or your shell to pin a release tag such as `1.5.0`) and start:
+   ```bash
+   docker compose pull
+   docker compose up -d
+   ```
+   Or build locally from the repository checkout:
    ```bash
    docker compose up -d --build
    ```
 5. In **Nginx Proxy Manager** (or Caddy/Traefik):
-   - Forward your HTTPS domain to `http://<docker-host>:3000` (or your configured `AURORA_PORT`).
+   - Forward your HTTPS domain `/` and `/api/*` to `http://<docker-host>:3000` (or your configured `AURORA_PORT`).
+   - When using the built-in inference gateway (`UPLINK_INFERENCE_URL` + `UPLINK_INFERENCE_KEY`), route `/v1/*`, `/tokenize`, `/v1/tokenize`, `/rerank`, `/models*`, `/model/info`, and HTTP/2 (`h2c` / `grpc_pass`) `/flare.continuations.v1.ContinuationService/*` to `127.0.0.1:3001` (`AURORA_INFERENCE_PORT`), keeping `:3001/metrics` internal-only. See [`docs/gateways.md`](../docs/gateways.md#2-aurora-inference-gateway-3001--reverse-proxy-split-routing) for full Caddy and Nginx templates.
+   - Manage virtual keys (`sk-chaldea-vk_...`), request logs, and KV prefix-reuse analytics in Aurora's **Gateway** page (`/gateway`).
    - Aurora sets `X-Accel-Buffering: no` and `Cache-Control: no-cache, no-transform` on all
      Server-Sent Event streams (`/api/*/stream`, `/api/*/logs`) so live telemetry, logs,
      downloads, benchmarks, and fleet maintenance stream without proxy buffering.
@@ -88,15 +95,30 @@ See [`.env.example`](.env.example) for a complete, ready-to-copy template.
 | `UPLINK_URL` | `http://127.0.0.1:7575` | Base URL of Chaldea Uplink |
 | `UPLINK_API_KEY` | *(required)* | Bearer API key (`chaldea key new aurora --scope admin`), server-side only |
 | `AURORA_PORT` | `3000` | Host port mapped to container port `3000` in `docker-compose.yml` |
+| `CHALDEA_AURORA_TAG` | `latest` | Image tag for `ghcr.io/kyonjova/chaldea-aurora:${CHALDEA_AURORA_TAG:-latest}` used by `docker compose pull` |
 | `NODE_EXTRA_CA_CERTS` | `/certs/ca.pem` (in Compose) | Path to Uplink's `ca.pem` for native LAN TLS |
 | `ORIGIN` | *(required in Compose)* | Exact browser-facing origin (`http://<lan-ip>:3000` for direct LAN HTTP or `https://aurora.example.com` behind TLS); never export empty `""` |
 | `PROTOCOL_HEADER` | *(empty)* | Set `x-forwarded-proto` **only** behind a trusted TLS-terminating reverse proxy (also gates `Secure` session cookie detection); leave empty for direct LAN HTTP |
 | `HOST_HEADER` | *(empty)* | Set `x-forwarded-host` **only** behind a trusted reverse proxy; leave empty for direct LAN HTTP |
 | `ADDRESS_HEADER` | *(empty)* | Set `x-forwarded-for` (with `XFF_DEPTH=1`) **only** when behind a trusted reverse proxy so login rate limiting keys on client IPs; leave empty for direct container access |
 | `XFF_DEPTH` | `1` | Number of trusted reverse-proxy hops when `ADDRESS_HEADER=x-forwarded-for` |
-| `AURORA_DATA_DIR` | `.data` (`/data` in Docker) | Persistent directory for `auth.json`, size-rotated `auth-audit.jsonl`, and optional `power.json` webhook config (mode `0600`) |
+| `AURORA_DATA_DIR` | `.data` (`/data` in Docker) | Persistent directory for `auth.json`, size-rotated `auth-audit.jsonl`, `gateway.db`, `gateway-logs.db`, `gateway-audit.jsonl`, and optional `power.json` webhook config (mode `0600`) |
 | `AURORA_DISABLE_AUTH` | `false` | Set `true` to disable built-in login behind external SSO/Tailscale |
-| `AURORA_MOCK` | *(empty)* | Set `1` for built-in 4-Spark GB10 simulator mode |
+| `AURORA_MOCK` | *(empty)* | Set `1` for built-in 4-Spark GB10 simulator mode (including simulated `/gateway` virtual keys & logs) |
+| `AURORA_INFERENCE_BIND` | `127.0.0.1` | Host bind address for the `:3001` inference gateway port mapping in `docker-compose.yml` |
+| `AURORA_INFERENCE_PORT` | `3001` | Host port mapped to container port `3001` for `chaldea-gateway` |
+| `UPLINK_INFERENCE_URL` | *(empty — standby)* | Upstream Uplink `:7979` inference URL (e.g. `https://192.0.2.10:7979`). Leaving this empty keeps `chaldea-gateway` in standby mode |
+| `UPLINK_INFERENCE_KEY` | *(empty)* | Dedicated inference-only Bearer key from `uplink.env` (must differ from `UPLINK_API_KEY`) |
+| `CHALDEA_GATEWAY_MODEL_PREFIX` | *(empty)* | Optional model ID prefix exposed by `:3001` (e.g. `spark/`); also accepts legacy `AURORA_GATEWAY_MODEL_PREFIX` |
+| `CHALDEA_GATEWAY_METRICS_TOKEN` | *(empty — disabled)* | Optional Bearer token enabling Prometheus scraping at internal `GET :3001/metrics` |
+| `CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS` | `30` | Detailed `request_logs` retention window in days (`0` disables pruning); also accepts legacy `AURORA_GATEWAY_REQUEST_RETENTION_DAYS` |
+| `CHALDEA_GATEWAY_USAGE_RETENTION_DAYS` | `365` | Hourly usage rollup (`usage_hourly`) retention window in days (`0` = unlimited, max `3650`; unrouted `4xx`/`5xx` failures without a served model are bucketed under `_unknown` in `usage_hourly`) |
+| `CHALDEA_GATEWAY_MAX_BODY_BYTES` | `33554432` | Max HTTP request body size in bytes (`32 MiB`) on `:3001` |
+| `CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES` | *(empty — `max(256 MiB, max_body_bytes)`)* | Optional upper bound in bytes for in-flight buffered bodies (HTTP requests/responses and gRPC frames) on `:3001` (must be `>= max(1 MiB, CHALDEA_GATEWAY_MAX_BODY_BYTES)` when set; leave empty in Compose so raising `CHALDEA_GATEWAY_MAX_BODY_BYTES` works without conflict) |
+| `CHALDEA_GATEWAY_MAX_CONNECTIONS` | *(empty — `512`)* | Optional global concurrent connection limit on `:3001` |
+| `CHALDEA_GATEWAY_CA_CERT` | `NODE_EXTRA_CA_CERTS` | Custom PEM CA bundle path for HTTPS `UPLINK_INFERENCE_URL` |
+| `CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS` | `25` | Graceful drain window in seconds (`1..=300`) for in-flight gateway HTTP/gRPC streams on `SIGTERM` (Aurora sends `SIGKILL` after `grace + 6s`) |
+| `SHUTDOWN_TIMEOUT` | `30` | Graceful drain timeout in seconds for Aurora `:3000` HTTP/SSE connections on `SIGTERM` (keep Docker `stop_grace_period` higher than both drain windows) |
 | `AURORA_NUT_HOST` | *(empty — disabled)* | Optional NUT `upsd` host IP (e.g. Raspberry Pi) for offline UPS status, **Wake Fleet**, and **Graceful Power-Cycle** |
 | `AURORA_NUT_PORT` | `3493` | NUT `upsd` TCP port |
 | `AURORA_NUT_UPS` | `cyberpower` | NUT UPS identifier (from `ups.conf`) |

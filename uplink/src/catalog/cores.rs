@@ -2,10 +2,10 @@ use super::*;
 
 // ---- Phase 2: Published FLARE Core Inspector & Catalog -----------------------------------------
 
-/// Known NVIDIA Flare GPU platform identifiers (Ampere `ga*` & Blackwell `gb*`).
+/// Known NVIDIA Flare GPU platform identifiers (Ampere `ga*`, Ada `ad*`, & Blackwell `gb*`).
 const FLARE_PLATFORMS: &[&str] = &[
     "gb300", "gb207", "gb206", "gb205", "gb203", "gb202", "gb120", "gb112", "gb102", "gb100",
-    "gb10b", "gb10", "ga10b", "ga107", "ga106", "ga104", "ga103", "ga102", "ga100",
+    "gb10b", "gb10", "ad102", "ga10b", "ga107", "ga106", "ga104", "ga103", "ga102", "ga100",
 ];
 
 /// Parse a Hugging Face link or shorthand into `(owner/repo, optional_revision)`.
@@ -94,28 +94,267 @@ pub fn classify_core_branch(branch: &str) -> Option<CoreBranchClass> {
     })
 }
 
+use crate::metrics::ClusterHardware;
+
+/// Read the cluster's GPU hardware revision (e.g. `"gb10"`), total GPU count, and reachable GPU
+/// node count directly from `Store`.
+pub(crate) fn detect_cluster_hardware_detail(store: &Store) -> ClusterHardware {
+    store.cluster_hardware()
+}
+
 /// Read the cluster's GPU hardware revision (e.g. `"gb10"`) and total GPU count from live metrics.
-pub fn detect_cluster_hardware(store: &Store) -> (Option<String>, usize) {
-    let live = store.live();
-    let Some(nodes) = live["nodes"].as_object() else {
-        return (None, 0);
-    };
-    let mut platform: Option<String> = None;
-    let mut gpus = 0usize;
-    for node in nodes.values() {
-        if let Some(arr) = node["gpus"].as_array() {
-            gpus += arr.len();
-            if platform.is_none() {
-                for g in arr {
-                    if let Some(rev) = g["revision"].as_str().filter(|s| !s.is_empty()) {
-                        platform = Some(rev.to_ascii_lowercase());
-                        break;
-                    }
-                }
-            }
-        }
+pub(crate) fn detect_cluster_hardware(store: &Store) -> (Option<String>, usize) {
+    let hw = detect_cluster_hardware_detail(store);
+    (hw.platform, hw.gpus)
+}
+
+const MODELS_SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_MODELS_SEARCH_BYTES: usize = 2 * 1024 * 1024;
+
+fn is_valid_search_platform(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 32
+        && !raw.starts_with('-')
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_missing_models_search_subcommand(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("unrecognized subcommand 'search'")
+        || lower.contains("unknown subcommand 'search'")
+        || lower.contains("unrecognized subcommand 'models'")
+        || lower.contains("unknown subcommand 'models'")
+        || lower.contains("no such subcommand")
+        || lower.contains("invalid choice: 'search'")
+        || lower.contains("unexpected argument 'search'")
+        || (lower.contains("unknown command")
+            && (lower.contains("search") || lower.contains("models")))
+}
+
+fn is_invalid_platform_cli_error(exit_code: Option<i32>, stderr: &str) -> bool {
+    if exit_code != Some(2) {
+        return false;
     }
-    (platform, gpus)
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("invalid value") && lower.contains("--platform")
+}
+
+fn sanitize_search_stderr(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .take(1024)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Search Hugging Face FLARE models via local `flare models search --json` (HyperFlare v0.8.0+)
+/// with automatic cluster hardware/TP/topology defaults and strict flag-injection isolation.
+pub async fn search_flare_models(
+    app: &App,
+    q: Option<&str>,
+    platform: Option<&str>,
+    tp: Option<u32>,
+    topology: Option<&str>,
+    all: bool,
+) -> Result<CatalogModelsSearchResponse, CatalogError> {
+    search_flare_models_with_timeout(app, q, platform, tp, topology, all, MODELS_SEARCH_TIMEOUT)
+        .await
+}
+
+pub(super) async fn search_flare_models_with_timeout(
+    app: &App,
+    q: Option<&str>,
+    platform: Option<&str>,
+    tp: Option<u32>,
+    topology: Option<&str>,
+    all: bool,
+    timeout: Duration,
+) -> Result<CatalogModelsSearchResponse, CatalogError> {
+    let q_trimmed = match q {
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                return Err(CatalogError::BadRequest(
+                    "search query must not contain control characters".into(),
+                ));
+            }
+            let t = raw.trim();
+            if t.chars().count() > 128 {
+                return Err(CatalogError::BadRequest(
+                    "search query must be at most 128 characters".into(),
+                ));
+            }
+            t
+        }
+        None => "",
+    };
+
+    let explicit_platform = match platform.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            if !is_valid_search_platform(p) {
+                return Err(CatalogError::BadRequest(format!(
+                    "invalid platform '{p}' (expected 1..=32 chars matching [A-Za-z0-9._-])"
+                )));
+            }
+            Some(p.to_owned())
+        }
+        None => None,
+    };
+
+    if let Some(t) = tp
+        && !(1..=64).contains(&t)
+    {
+        return Err(CatalogError::BadRequest(
+            "tp must be between 1 and 64".into(),
+        ));
+    }
+
+    let explicit_topology = match topology.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("single-host") => Some("single-host".to_owned()),
+        Some("multi-host") => Some("multi-host".to_owned()),
+        Some(other) => {
+            return Err(CatalogError::BadRequest(format!(
+                "invalid topology '{other}' (expected 'single-host' or 'multi-host')"
+            )));
+        }
+        None => None,
+    };
+
+    let hw = detect_cluster_hardware_detail(&app.store);
+    let effective_platform =
+        explicit_platform.or_else(|| hw.platform.filter(|p| is_valid_search_platform(p)));
+    if explicit_topology.as_deref() == Some("single-host")
+        && hw.max_node_gpus > 0
+        && let Some(t) = tp
+        && t > hw.max_node_gpus
+    {
+        return Err(CatalogError::BadRequest(format!(
+            "tp {t} exceeds maximum GPUs on any single reachable node ({}) for topology 'single-host'",
+            hw.max_node_gpus
+        )));
+    }
+    let effective_tp = match tp {
+        Some(t) => Some(t),
+        None if explicit_topology.as_deref() == Some("single-host") => {
+            Some(hw.max_node_gpus.clamp(1, 64))
+        }
+        None => (hw.gpus > 0).then(|| (hw.gpus as u32).min(64)),
+    };
+
+    if explicit_topology.as_deref() == Some("multi-host") && effective_tp.is_none_or(|t| t <= 1) {
+        return Err(CatalogError::BadRequest(
+            "topology 'multi-host' requires effective tp > 1".into(),
+        ));
+    }
+    if (tp.is_some() || explicit_topology.is_some()) && effective_platform.is_none() {
+        return Err(CatalogError::BadRequest(
+            "specifying 'tp' or 'topology' requires a GPU platform; pass 'platform' explicitly when no cluster GPUs are detected"
+                .into(),
+        ));
+    }
+
+    let effective_topology = match explicit_topology {
+        Some(t) => Some(t),
+        None => match effective_tp {
+            Some(t) if t > 1 && hw.reachable_gpu_nodes > 1 => Some("multi-host".to_owned()),
+            Some(_) => Some("single-host".to_owned()),
+            None => None,
+        },
+    };
+
+    let mut args = vec![
+        "models".to_owned(),
+        "search".to_owned(),
+        "--json".to_owned(),
+    ];
+    if let Some(ref plat) = effective_platform {
+        args.push("--platform".to_owned());
+        args.push(plat.clone());
+    }
+    if let Some(t) = effective_tp {
+        args.push("--tp".to_owned());
+        args.push(t.to_string());
+    }
+    if let Some(ref topo) = effective_topology {
+        args.push("--topology".to_owned());
+        args.push(topo.clone());
+    }
+    if all {
+        args.push("--all".to_owned());
+    }
+    if !q_trimmed.is_empty() {
+        args.push("--".to_owned());
+        args.push(q_trimmed.to_owned());
+    }
+
+    let mut cmd = Command::new(&app.flare.program);
+    cmd.args(&args);
+    cmd.envs(app.flare.environment.iter().cloned());
+
+    let out =
+        match crate::proc_runner::run_bounded_output(cmd, timeout, MAX_MODELS_SEARCH_BYTES).await {
+            Ok(crate::proc_runner::BoundedOutcome::Exited(out)) => out,
+            Ok(crate::proc_runner::BoundedOutcome::TimedOut) => {
+                return Err(CatalogError::GatewayTimeout(format!(
+                    "flare models search timed out after {}s",
+                    timeout.as_secs()
+                )));
+            }
+            Err(err) => {
+                return Err(CatalogError::BadGateway(format!(
+                    "cannot run flare models search: {err}"
+                )));
+            }
+        };
+
+    if !out.status.success() {
+        let stderr = sanitize_search_stderr(&out.stderr);
+        let fallback = if stderr.is_empty() {
+            sanitize_search_stderr(&out.stdout)
+        } else {
+            stderr
+        };
+        if is_missing_models_search_subcommand(&fallback) {
+            return Ok(CatalogModelsSearchResponse::unsupported());
+        }
+        if is_invalid_platform_cli_error(out.status.code(), &fallback) {
+            return Err(CatalogError::BadRequest(fallback));
+        }
+        let detail = if fallback.is_empty() {
+            format!(
+                "flare models search failed with exit status {}",
+                out.status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".into())
+            )
+        } else {
+            fallback
+        };
+        return Err(CatalogError::BadGateway(detail));
+    }
+
+    let parsed: UpstreamModelsSearchOutput =
+        serde_json::from_slice(&out.stdout).map_err(|err| {
+            CatalogError::BadGateway(format!("flare models search returned invalid JSON: {err}"))
+        })?;
+
+    Ok(CatalogModelsSearchResponse {
+        supported: true,
+        reason: None,
+        query: parsed.query,
+        platform: parsed.platform,
+        single_gpu_only: parsed.single_gpu_only,
+        tensor_parallel: parsed.tensor_parallel,
+        topology: parsed.topology,
+        filtered: Some(parsed.filtered),
+        metadata: parsed.metadata,
+        hidden: parsed.hidden,
+        models: parsed.models,
+    })
 }
 
 pub(super) fn evaluate_branch_compat(
@@ -205,6 +444,7 @@ pub(super) fn classify_core_local_status(
 
 /// Compute `local_status` for a core variant directory, reading the sidecar and (for
 /// downloads recorded before `commit` was stored there) HF's local-dir metadata.
+#[cfg(test)]
 pub(super) fn core_variant_local_status(
     target_dir: &Path,
     branch: &str,
@@ -668,26 +908,7 @@ pub(super) fn parse_flags_from_command(text: &str, flags: &mut RecommendedRunFla
 
 /// Find cluster nodes whose GPUs are currently free (not held by a running group), ordered by name.
 fn free_cluster_nodes(store: &Store) -> Vec<String> {
-    let live = store.live();
-    let Some(nodes) = live["nodes"].as_object() else {
-        return Vec::new();
-    };
-    let mut free = Vec::new();
-    for (name, node) in nodes {
-        if node["reachable"].as_bool() != Some(true) {
-            continue;
-        }
-        let gpus = node["gpus"].as_array();
-        let busy = gpus.is_some_and(|arr| {
-            arr.iter()
-                .any(|g| g["group"].as_str().is_some_and(|s| !s.is_empty()))
-        });
-        if !busy {
-            free.push(name.clone());
-        }
-    }
-    free.sort();
-    free
+    store.free_node_names()
 }
 
 /// Inspect any user-provided Hugging Face FLARE core link (or `owner/repo[@rev]`) dynamically,
@@ -1003,8 +1224,8 @@ pub async fn get_core_catalog(app: &App, force_refresh: bool) -> CoreCatalogResp
                 for entry in &mut repos {
                     for v in &mut entry.variants {
                         let target_dir = cdir_check.join(&v.dir_name);
-                        v.local_status =
-                            core_variant_local_status(&target_dir, &v.revision, &v.target_commit);
+                        (v.local_status, v.local_status_verified, v.local_commit) =
+                            core_variant_local_state(&target_dir, &v.revision, &v.target_commit);
                     }
                 }
                 repos

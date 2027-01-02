@@ -42,7 +42,6 @@ src/routes/+layout.svelte
 src/routes/+page.svelte
 src/routes/benchmarks/+page.svelte
 src/routes/catalog/+page.svelte
-src/routes/mobile/+page.svelte
 src/routes/services/+page.svelte
 src/routes/setup/+page.svelte
 src/routes/system/+page.svelte

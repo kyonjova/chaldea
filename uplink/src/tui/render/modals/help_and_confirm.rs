@@ -10,7 +10,7 @@ pub(super) fn render_help_modal(ctx: &RenderCtx<'_>, cols: usize) -> Vec<String>
         ("m", "Models & saved groups launcher / switcher"),
         ("v", "Aux services (←/→ node tab, ↑/↓ service, l logs)"),
         ("b", "Astrolabe benchmarks (1–0, s/t SPEED-Bench)"),
-        ("l", "Live logs for featured serving group"),
+        ("l", "Live logs for featured group (f follow, w wrap)"),
         ("s", "Stop featured group ([d] graceful drain in confirm)"),
         ("x", "Cancel running cluster op or benchmark"),
         (

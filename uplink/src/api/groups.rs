@@ -571,14 +571,25 @@ pub(super) async fn build_group_command(
     Ok(Json(json!(built)))
 }
 
-const FLARE_PLAN_TIMEOUT: Duration = Duration::from_secs(30);
+const FLARE_PLAN_LOCAL_TIMEOUT: Duration = Duration::from_secs(15);
+const FLARE_PLAN_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FLARE_PLAN_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+pub(super) fn flare_plan_timeout(remote_metadata: bool) -> Duration {
+    if remote_metadata {
+        FLARE_PLAN_REMOTE_TIMEOUT
+    } else {
+        FLARE_PLAN_LOCAL_TIMEOUT
+    }
+}
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub(super) struct GroupPlanRequest {
     pub node: Option<String>,
     pub gpus: Option<String>,
+    #[serde(default)]
+    pub allow_remote: bool,
     #[serde(flatten)]
     pub spec: OrbitRunSpec,
 }
@@ -644,6 +655,10 @@ struct GroupPlanResponse {
     concurrency_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    download_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    download_files: Option<u64>,
     raw: Value,
 }
 
@@ -772,6 +787,16 @@ fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> GroupP
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let download_bytes = raw
+        .get("source")
+        .and_then(|s| s.get("download_bytes"))
+        .and_then(Value::as_u64)
+        .or_else(|| raw.get("download_bytes").and_then(Value::as_u64));
+    let download_files = raw
+        .get("source")
+        .and_then(|s| s.get("download_files"))
+        .and_then(Value::as_u64)
+        .or_else(|| raw.get("download_files").and_then(Value::as_u64));
 
     let estimates = GroupPlanEstimates {
         pool_bytes,
@@ -788,20 +813,26 @@ fn parse_flare_plan_payload(node: String, command: String, raw: Value) -> GroupP
         estimates,
         concurrency_reason,
         memory_class,
+        download_bytes,
+        download_files,
         raw,
     }
 }
 
-/// Preview single-host serving deployment selection and memory/KV estimates via offline
-/// `flare plan <CORE> --offline --json` on the local controller or a selected single peer Spark.
+/// Preview single-host serving deployment selection and memory/KV estimates via
+/// `flare plan <CORE> [--offline] --json` on the local controller or a selected single peer Spark.
 pub(super) async fn plan_group(
     State(app): State<Arc<App>>,
     bytes: axum::body::Bytes,
 ) -> Result<Json, ApiError> {
     let mut req: GroupPlanRequest = required_body(&bytes)?;
-    let initial_plan =
-        control::build_flare_plan_args(&req.spec, req.node.as_deref(), req.gpus.as_deref())
-            .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+    let initial_plan = control::build_flare_plan_args(
+        &req.spec,
+        req.node.as_deref(),
+        req.gpus.as_deref(),
+        req.allow_remote,
+    )
+    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
 
     let local_node = app
         .config
@@ -854,28 +885,27 @@ pub(super) async fn plan_group(
     }
 
     req.spec.core = validated_core.clone();
-    let built = control::build_flare_plan_args(&req.spec, req.node.as_deref(), req.gpus.as_deref())
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+    let built = control::build_flare_plan_args(
+        &req.spec,
+        req.node.as_deref(),
+        req.gpus.as_deref(),
+        req.allow_remote,
+    )
+    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+    let plan_timeout = flare_plan_timeout(built.remote);
 
     let output = if run_locally {
         let mut cmd = tokio::process::Command::new(&app.flare.program);
         cmd.args(&built.args);
         cmd.envs(app.flare.environment.iter().cloned());
-        match crate::proc_runner::run_bounded_output(
-            cmd,
-            FLARE_PLAN_TIMEOUT,
-            MAX_FLARE_PLAN_OUTPUT_BYTES,
-        )
-        .await
+        match crate::proc_runner::run_bounded_output(cmd, plan_timeout, MAX_FLARE_PLAN_OUTPUT_BYTES)
+            .await
         {
             Ok(crate::proc_runner::BoundedOutcome::Exited(out)) => out,
             Ok(crate::proc_runner::BoundedOutcome::TimedOut) => {
                 return Err(ApiError(
                     StatusCode::GATEWAY_TIMEOUT,
-                    format!(
-                        "flare plan timed out after {}s",
-                        FLARE_PLAN_TIMEOUT.as_secs()
-                    ),
+                    format!("flare plan timed out after {}s", plan_timeout.as_secs()),
                 ));
             }
             Err(err) => {
@@ -910,7 +940,7 @@ pub(super) async fn plan_group(
             let cmd = crate::ssh::build_peer_ssh_command(target, &remote_cmd, 10, false);
             match crate::proc_runner::run_bounded_output(
                 cmd,
-                FLARE_PLAN_TIMEOUT,
+                plan_timeout,
                 MAX_FLARE_PLAN_OUTPUT_BYTES,
             )
             .await
@@ -928,7 +958,7 @@ pub(super) async fn plan_group(
                         StatusCode::GATEWAY_TIMEOUT,
                         format!(
                             "flare plan on '{target_node}' timed out after {}s",
-                            FLARE_PLAN_TIMEOUT.as_secs()
+                            plan_timeout.as_secs()
                         ),
                     ));
                 }

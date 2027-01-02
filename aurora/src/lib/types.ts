@@ -73,6 +73,15 @@ export interface NodeSeries {
 	temperature: (number | null)[];
 }
 
+export interface NodeAgentInfo {
+	cli_version?: string;
+	os?: string;
+	arch?: string;
+	instance_id?: string;
+	self_update: boolean;
+	roce_transport: boolean;
+}
+
 export interface NodeLive {
 	reachable: boolean;
 	error?: string | null;
@@ -83,6 +92,7 @@ export interface NodeLive {
 	temperature?: number | null;
 	disk_free?: number | null;
 	host?: HostSample | null;
+	agent?: NodeAgentInfo | null;
 	gpus: GpuReading[];
 	series?: NodeSeries;
 }
@@ -142,6 +152,12 @@ export interface DiffusionDetail {
 	decode_launches: number;
 }
 
+export interface EncodeDetail {
+	embeddings_total: number;
+	rerank_total: number;
+	encode_launches: number;
+}
+
 export interface HistogramSummary {
 	count: number;
 	sum: number;
@@ -172,6 +188,10 @@ export interface RequestMetricsDetail {
 	cache_reused_tokens_total: number;
 	prefix_cache_token_hit_rate?: number | null;
 	prefix_cache_live_token_hit_rate?: number | null;
+	host_cache_lookup_tokens_total?: number;
+	host_cache_reused_tokens_total?: number;
+	host_cache_token_hit_rate?: number | null;
+	host_cache_live_token_hit_rate?: number | null;
 	parked_requests: number;
 	admission_rejections?: Record<string, number>;
 	admission_rejections_total: number;
@@ -190,11 +210,14 @@ export interface FlareDetail {
 		resolutions?: string[];
 		default_resolution?: string | null;
 		image_editing?: boolean;
+		preview_images?: boolean | null;
 		video_variants?: VideoVariant[];
 		default_video_size?: string | null;
 		default_video_seconds?: string | null;
 		video_i2v?: boolean;
 		steps?: DiffusionSteps | null;
+		embedding_dim?: number | null;
+		score_dim?: number | null;
 	};
 	max_concurrency?: number | null;
 	cancelled: number;
@@ -217,6 +240,9 @@ export interface FlareDetail {
 	process_open_fds?: number | null;
 	process_max_fds?: number | null;
 	mtp_depths?: MtpDepthStat[];
+	mtp_accept_rate?: number | null;
+	mean_toks_per_step?: number | null;
+	draft_rounds?: number;
 	speculative_draft_tokens?: number | null;
 	swapped_requests?: number;
 	finish_reasons?: Record<string, number>;
@@ -224,6 +250,7 @@ export interface FlareDetail {
 	engram?: EngramDetail | null;
 	kv_codec?: KvCodecDetail | null;
 	diffusion?: DiffusionDetail | null;
+	encode?: EncodeDetail | null;
 	request_metrics?: RequestMetricsDetail | null;
 }
 
@@ -234,6 +261,8 @@ export interface GroupPoint {
 	verify_per_second: number;
 	reused_tps: number;
 	acceptance?: number | null;
+	mean_toks_per_step?: number | null;
+	accept_rate?: number | null;
 	depth?: number | null;
 	active: number;
 	pending: number;
@@ -257,6 +286,8 @@ export interface GroupSeries {
 	verify_per_second: number[];
 	reused_tps: number[];
 	acceptance: (number | null)[];
+	mean_toks_per_step?: (number | null)[];
+	accept_rate?: (number | null)[];
 	depth: (number | null)[];
 	active: number[];
 	pending: number[];
@@ -278,6 +309,7 @@ export interface GroupMetricsLive {
 	peaks?: {
 		prefill_tps?: Peak | null;
 		generation_tps?: Peak | null;
+		c1_generation_tps?: Peak | null;
 	};
 	detail?: FlareDetail | null;
 	series?: GroupSeries;
@@ -496,6 +528,10 @@ export interface OpenAiModelInfo {
 	supported_endpoints: string[];
 	supports_vision: boolean;
 	supports_video_input?: boolean;
+	supports_audio_input?: boolean;
+	preview_images?: boolean;
+	embedding_dim?: number;
+	score_dim?: number;
 	chaldea_status?: string;
 	max_input_tokens?: number;
 	supported_sizes?: string[];
@@ -678,12 +714,7 @@ export interface SettingsTableColumn {
 }
 
 export type SettingsStringFormat =
-	| 'hhmm'
-	| 'ups_name'
-	| 'url'
-	| 'ntfy_topic_url'
-	| 'bearer_token'
-	| 'absolute_path';
+	'hhmm' | 'ups_name' | 'url' | 'ntfy_topic_url' | 'bearer_token' | 'absolute_path';
 
 export interface SettingsFieldView {
 	key: string;
@@ -1009,11 +1040,14 @@ export interface OrbitRunSpec {
 	extra_args?: string[];
 }
 
-export interface GroupPlanRequest
-	extends Omit<OrbitRunSpec, 'nodes' | 'persistent' | 'dry_run' | 'read_in_place'> {
+export interface GroupPlanRequest extends Omit<
+	OrbitRunSpec,
+	'nodes' | 'persistent' | 'dry_run' | 'read_in_place'
+> {
 	nodes?: string[];
 	node?: string | null;
 	gpus?: string | null;
+	allow_remote?: boolean;
 	persistent?: boolean;
 	dry_run?: boolean;
 	read_in_place?: boolean;
@@ -1040,6 +1074,8 @@ export interface GroupPlanResponse {
 	estimates: GroupPlanEstimates;
 	concurrency_reason?: string | null;
 	memory_class?: string | null;
+	download_bytes?: number | null;
+	download_files?: number | null;
 	raw: Record<string, unknown>;
 }
 
@@ -1054,6 +1090,11 @@ export interface ReasoningEffortSpec {
 	default_value: string | null;
 }
 
+export interface CapturedDraftDepthSpec {
+	draft_tokens: number;
+	batch_capacities: number[];
+}
+
 export interface CoreDescribeResponse {
 	core: string;
 	node: string;
@@ -1062,6 +1103,7 @@ export interface CoreDescribeResponse {
 	reasoning: Record<string, unknown> | null;
 	reasoning_effort: ReasoningEffortSpec | null;
 	speech: Record<string, unknown> | null;
+	captured_draft_depths?: CapturedDraftDepthSpec[];
 	raw: Record<string, unknown>;
 }
 
@@ -1303,6 +1345,36 @@ export interface CoreCatalogResponse {
 	repos: CoreRepoEntry[];
 }
 
+export interface CatalogSearchModelItem {
+	id: string;
+	title?: string;
+	publisher?: string;
+	downloads?: number;
+	likes?: number;
+	last_modified?: string;
+	tags?: string[];
+	platforms?: string[];
+	deployments?: unknown[];
+	verified?: boolean;
+	gated?: boolean;
+	description?: string;
+	[key: string]: unknown;
+}
+
+export interface CatalogModelSearchResponse {
+	supported: boolean;
+	reason?: string;
+	query?: string;
+	platform?: string;
+	single_gpu_only?: boolean;
+	tensor_parallel?: number;
+	topology?: string;
+	filtered?: boolean;
+	metadata?: Record<string, unknown>;
+	hidden?: number;
+	models: CatalogSearchModelItem[];
+}
+
 export interface CoreInspectResponse {
 	cluster_platform?: string | null;
 	cluster_gpus: number;
@@ -1476,12 +1548,7 @@ export interface IgnitionValidateResponse {
 	cluster_platform?: string | null;
 	recommended_tp?: number | null;
 	fit_verdict:
-		| 'fits_single_node'
-		| 'fits_multi_node'
-		| 'tight'
-		| 'exceeds_cluster'
-		| 'unknown'
-		| string;
+		'fits_single_node' | 'fits_multi_node' | 'tight' | 'exceeds_cluster' | 'unknown' | string;
 	tp_estimates?: IgnitionTpEstimate[];
 	local_checkpoint_dir?: string | null;
 	models_dir_shared?: boolean;
@@ -1796,8 +1863,12 @@ export interface AuroraPowerStatus {
 
 export type FlareRecipesNodeScope = 'all' | 'controller';
 
+export type FlareUpdateChannel = 'source' | 'release';
+
 export interface FlareUpdateSettings {
 	enabled: boolean;
+	channel?: FlareUpdateChannel;
+	target_version?: string | null;
 	core_dir: string;
 	core_repo_url: string;
 	core_branch: string;
@@ -1847,6 +1918,8 @@ export interface NodeFlareState {
 }
 
 export interface FlareUpdateTarget {
+	channel?: FlareUpdateChannel;
+	target_version?: string | null;
 	core_dir: string;
 	core_repo_url: string;
 	core_branch: string;
@@ -1867,16 +1940,45 @@ export interface FlareUpdateTarget {
 	clean_dirty: boolean;
 }
 
+export interface StartFlareUpdateRequest {
+	channel?: FlareUpdateChannel;
+	target_version?: string | null;
+	core_repo_url?: string;
+	core_branch?: string;
+	core_dir?: string;
+	update_recipes?: boolean;
+	recipes_nodes?: FlareRecipesNodeScope;
+	recipes_repo_url?: string;
+	recipes_branch?: string;
+	recipes_dir?: string;
+	update_diffusion_recipes?: boolean;
+	diffusion_recipes_repo_url?: string;
+	diffusion_recipes_branch?: string;
+	diffusion_recipes_dir?: string;
+	build_selene?: boolean;
+	install_agent?: boolean;
+	clean_dirty?: boolean;
+	force?: boolean;
+	nodes?: string[];
+}
+
+export interface VerifyFlareRequest {
+	channel?: FlareUpdateChannel;
+	target_version?: string | null;
+	nodes?: string[];
+	check_remote?: boolean;
+	core_repo_url?: string;
+	core_branch?: string;
+	recipes_repo_url?: string;
+	recipes_branch?: string;
+	diffusion_recipes_repo_url?: string;
+	diffusion_recipes_branch?: string;
+}
+
 export interface FlareUpdateJob {
 	id: number;
 	state:
-		| 'resolving'
-		| 'building'
-		| 'installing'
-		| 'verifying'
-		| 'succeeded'
-		| 'failed'
-		| 'cancelled';
+		'resolving' | 'building' | 'installing' | 'verifying' | 'succeeded' | 'failed' | 'cancelled';
 	requested_by: string;
 	started_at: number;
 	finished_at?: number | null;
@@ -1917,6 +2019,7 @@ export interface FlareRemoteRevisionStatus {
 
 export interface FlareParityReport {
 	checked_at: number;
+	channel?: FlareUpdateChannel;
 	parity_ok: boolean;
 	mismatches: string[];
 	order: string[];
@@ -1929,4 +2032,138 @@ export interface FlareUpdateSnapshot {
 	helper_installed: boolean;
 	job: FlareUpdateJob | null;
 	parity: FlareParityReport | null;
+}
+
+export interface GatewayStatus {
+	state: 'running' | 'standby' | 'degraded' | 'shutting_down';
+	listen_addr: string | null;
+	model_prefix: string;
+	active_streams: number;
+	active_keys: number;
+	total_keys: number;
+	log_dropped_total: number;
+	store_errors_total: number;
+	parse_fallbacks_total: number;
+	retention_days: number;
+	usage_retention_days: number;
+	uptime_secs: number;
+	last_error?: string | null;
+	restart_count?: number;
+	next_retry_at?: number | null;
+}
+
+export interface VirtualKeyRecord {
+	id: string;
+	name: string;
+	key_prefix: string;
+	enabled: boolean;
+	notes: string;
+	created_at_ms: number;
+	updated_at_ms: number;
+	rotated_at_ms: number | null;
+	revoked_at_ms: number | null;
+	last_used_at_ms: number | null;
+}
+
+export interface VirtualKeySecretResponse {
+	key: VirtualKeyRecord;
+	secret: string;
+}
+
+export interface GatewayRequestLog {
+	id: number;
+	request_id: string;
+	cluster_id: string;
+	started_at_ms: number;
+	ended_at_ms: number;
+	duration_ms: number;
+	ttft_ms: number | null;
+	key_id: string;
+	key_name_snapshot: string | null;
+	endpoint: string;
+	protocol: string;
+	requested_model: string | null;
+	served_model: string | null;
+	chaldea_group: string | null;
+	streaming: boolean;
+	status: number;
+	error_code: string | null;
+	prompt_tokens: number | null;
+	completion_tokens: number | null;
+	total_tokens: number | null;
+	cached_tokens: number | null;
+	reasoning_tokens: number | null;
+	bytes_in: number;
+	bytes_out: number;
+	media_kind: string | null;
+	media_meta_json: string | null;
+}
+
+export interface GatewayRequestsPage {
+	requests: GatewayRequestLog[];
+	next_cursor: string | null;
+}
+
+export interface GatewayUsageTotals {
+	requests: number;
+	errors: number;
+	prompt_tokens: number;
+	completion_tokens: number;
+	cached_tokens: number;
+	reasoning_tokens: number;
+	total_tokens: number;
+	bytes_in: number;
+	bytes_out: number;
+	ttft_sum_ms: number;
+	ttft_count: number;
+	duration_sum_ms: number;
+}
+
+export interface GatewayUsageBucket {
+	hour_bucket_ms: number;
+	requests: number;
+	errors: number;
+	prompt_tokens: number;
+	completion_tokens: number;
+	cached_tokens: number;
+	reasoning_tokens: number;
+	total_tokens: number;
+	bytes_in: number;
+	bytes_out: number;
+	ttft_sum_ms: number;
+	ttft_count: number;
+	duration_sum_ms: number;
+}
+
+export interface GatewayUsageByModel {
+	model: string;
+	requests: number;
+	errors: number;
+	total_tokens: number;
+	cached_tokens: number;
+	bytes_out: number;
+	duration_sum_ms: number;
+}
+
+export interface GatewayUsageByKey {
+	key_id: string;
+	key_name: string | null;
+	key_prefix: string | null;
+	requests: number;
+	errors: number;
+	total_tokens: number;
+	cached_tokens: number;
+	bytes_out: number;
+	duration_sum_ms: number;
+}
+
+export interface GatewayUsageSummary {
+	from_ms: number;
+	to_ms: number;
+	effective_from_ms?: number;
+	effective_to_ms?: number;
+	totals: GatewayUsageTotals;
+	buckets: GatewayUsageBucket[];
+	top_models: GatewayUsageByModel[];
+	top_keys: GatewayUsageByKey[];
 }

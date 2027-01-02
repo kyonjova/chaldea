@@ -1046,6 +1046,12 @@ pub(crate) fn describe_configured_settings(table: &toml::Table) -> Vec<Configure
             fu.enabled.to_string(),
         );
     }
+    if fu.channel != dfu.channel {
+        push_setting(&mut out, "[flare_update]", "channel", fu.channel.as_str());
+    }
+    if let Some(ref ver) = fu.target_version {
+        push_setting(&mut out, "[flare_update]", "target_version", ver);
+    }
     if fu.core_repo_url != dfu.core_repo_url {
         push_setting(
             &mut out,

@@ -459,8 +459,8 @@
 					Validated Uplink Settings
 				</h2>
 				<p class="mt-0.5 max-w-[68ch] text-xs" style="color: var(--c-muted)">
-					Whitelisted <code class="font-mono">uplink.toml</code> fields validated before atomic mode
-					0600 write and applied on Uplink restart.
+					Whitelisted <code class="font-mono">uplink.toml</code> fields validated before atomic mode 0600
+					write and applied on Uplink restart.
 				</p>
 			</div>
 			{#if view}
@@ -654,9 +654,12 @@
 
 		<!-- Right pane: sticky action strip + banners + collapsible drawers -->
 		<div class="min-w-0">
-			<!-- Sticky compact action strip directly on canvas -->
+			<!-- Sticky compact action strip directly on canvas (sticky on mobile only with unsaved changes/errors) -->
 			<div
-				class="settings-action-bar sticky top-14 z-10 flex flex-wrap items-center justify-between gap-2 py-2.5"
+				class="settings-action-bar z-10 flex flex-wrap items-center justify-between gap-2 py-2.5 {changedCount >
+					0 || hasErrors
+					? 'sticky top-14'
+					: 'md:sticky md:top-14'}"
 			>
 				<div class="tabular flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
 					{#if hasErrors}

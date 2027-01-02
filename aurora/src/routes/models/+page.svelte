@@ -30,7 +30,7 @@
 	import StatusBadge from '$lib/components/StatusBadge.svelte';
 	import { apiDelete, apiPost, fetchJsonOrNull } from '$lib/api';
 	import { errorSignature, isSignatureDismissed } from '$lib/banners';
-	import { fmtTps } from '$lib/format';
+	import { classifyModelModalities, fmtTps } from '$lib/format';
 	import { idleUnloadLabel, idleUnloadOptions } from '$lib/idleUnload';
 	import { cluster } from '$lib/stores/cluster.svelte';
 	import type {
@@ -353,32 +353,6 @@
 		return cluster.sample?.groups[name] ?? null;
 	}
 
-	function modelInputModalities(name: string): string[] {
-		const model = liveStats(name)?.detail?.model;
-		if (!model) return [];
-		const raw = model.input_modalities ?? [];
-		if (raw.length > 0) return raw.map((m) => m.trim().toLowerCase()).filter(Boolean);
-		const arrow = model.modality ?? '';
-		const arrowIdx = arrow.indexOf('->');
-		if (arrowIdx <= 0) return [];
-		return arrow
-			.slice(0, arrowIdx)
-			.split('+')
-			.map((m) => m.trim().toLowerCase())
-			.filter(Boolean);
-	}
-
-	function modelAcceptsVideo(name: string): boolean {
-		return modelInputModalities(name).includes('video');
-	}
-
-	function modelAcceptsImage(name: string): boolean {
-		const model = liveStats(name)?.detail?.model;
-		const out = model?.output_modalities ?? [];
-		const pureDiffusion = (out.includes('image') || out.includes('video')) && !out.includes('text');
-		return !pureDiffusion && modelInputModalities(name).includes('image');
-	}
-
 	function hasOverlap(g: SavedGroup): boolean {
 		return cluster.groups.some(
 			(other) =>
@@ -432,7 +406,7 @@
 {#snippet pinButton(name: string)}
 	<button
 		type="button"
-		class="inline-flex h-6 w-6 shrink-0 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+		class="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] sm:min-h-7 sm:min-w-7"
 		style="color: {isPinned(name) ? 'var(--c-amber)' : 'var(--c-muted)'}"
 		title={isPinned(name) ? 'Unpin favorite' : 'Pin favorite to top'}
 		aria-label={isPinned(name) ? `Unpin ${name}` : `Pin ${name}`}
@@ -886,11 +860,12 @@
 			class="flex flex-wrap items-end justify-between gap-3 border-b pb-2.5 text-xs"
 			style="border-color: color-mix(in srgb, var(--c-border) 35%, transparent)"
 		>
-			<div class="flex flex-wrap items-center gap-4">
+			<div class="flex max-w-full flex-nowrap items-center gap-4 overflow-x-auto">
 				{#each [{ id: 'all', label: `All (${cluster.groups.length})` }, { id: 'running', label: `Running (${cluster.groups.filter((g) => g.state === 'running').length})` }, { id: 'stopped', label: `Stopped (${cluster.groups.filter((g) => g.state !== 'running').length})` }, ...(hotswapAllowedSet.size > 0 ? [{ id: 'hotswap', label: `Hotswap (${cluster.groups.filter((g) => hotswapAllowedSet.has(g.name)).length})` }] : [])] as chip (chip.id)}
 					<button
 						type="button"
-						class="tabular -mb-[11px] border-b-2 pb-2.5 font-medium transition"
+						aria-pressed={modelFilter === chip.id}
+						class="tabular shrink-0 border-b-2 pb-2 font-medium whitespace-nowrap transition"
 						style="
 							border-color: {modelFilter === chip.id ? 'var(--c-accent)' : 'transparent'};
 							color: {modelFilter === chip.id ? 'var(--c-accent)' : 'var(--c-muted)'};
@@ -954,8 +929,14 @@
 				{@const deletingIn = pendingDeletes[g.name]}
 				{@const allowsSleepLevel1 = sleepAllowsLevel1(g)}
 				{@const groupSleepLevel = sleepLevelFor(g)}
-				{@const hasVision = isRunning && modelAcceptsImage(g.name)}
-				{@const hasVideoIn = isRunning && modelAcceptsVideo(g.name)}
+				{@const mod = classifyModelModalities(live?.detail?.model)}
+				{@const hasAsr = isRunning && mod.isDedicatedAsr}
+				{@const hasAudioIn = isRunning && mod.acceptsAudio && !mod.isDedicatedAsr}
+				{@const hasAudioDiff = isRunning && mod.isAudioDiffusion}
+				{@const hasVision = isRunning && !mod.isPureDiffusion && mod.acceptsImage}
+				{@const hasVideoIn = isRunning && mod.acceptsVideo}
+				{@const hasPreviews =
+					isRunning && live?.detail?.model?.preview_images === true && !mod.isPureVideo}
 				{@const isHotswapEligible =
 					!isRunning &&
 					gateway?.openai?.enabled &&
@@ -998,7 +979,7 @@
 							{@render deleteControls(g.name, true)}
 							<button
 								type="button"
-								class="inline-flex h-7 w-7 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+								class="inline-flex min-h-9 min-w-9 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] sm:min-h-7 sm:min-w-7"
 								style="color: var(--c-muted)"
 								title="Show model card"
 								aria-label={`Show ${g.name}`}
@@ -1022,55 +1003,57 @@
 						<div class="flex min-w-0 flex-col justify-between gap-3 sm:flex-row sm:items-start">
 							<!-- Group Identity & Metadata -->
 							<div class="min-w-0 flex-1 space-y-1">
-								<div class="flex flex-wrap items-center gap-2">
-									{@render pinButton(g.name)}
-									<h2 class="text-base font-bold" style="color: var(--c-text)">{g.name}</h2>
+								<div class="flex items-start justify-between gap-2">
+									<div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+										{@render pinButton(g.name)}
+										<h2 class="text-base font-bold" style="color: var(--c-text)">{g.name}</h2>
 
-									<StatusBadge
-										tone={isSleeping ? 'cyan' : isServing ? 'ok' : isRunning ? 'amber' : 'muted'}
-									>
-										{isSleeping
-											? `Sleeping${sleepLevelLabel != null ? ` L${sleepLevelLabel}` : ''}`
-											: isServing
-												? 'Serving'
-												: isRunning
-													? 'Loading'
-													: 'Stopped'}
-									</StatusBadge>
-
-									{#if isHotswapEligible}
-										<span
-											class="font-mono text-[11px]"
-											style="color: var(--c-violet)"
-											title="Listed as dormant on /v1/models and auto-loaded on demand"
+										<StatusBadge
+											tone={isSleeping ? 'cyan' : isServing ? 'ok' : isRunning ? 'amber' : 'muted'}
 										>
-											· Hotswap
-										</span>
-									{/if}
+											{isSleeping
+												? `Sleeping${sleepLevelLabel != null ? ` L${sleepLevelLabel}` : ''}`
+												: isServing
+													? 'Serving'
+													: isRunning
+														? 'Loading'
+														: 'Stopped'}
+										</StatusBadge>
 
-									{#if isRunning && !isSleeping}
-										<span
-											class="tabular font-mono text-[11px] {isBusy ? 'font-semibold' : ''}"
-											style="color: {isBusy ? 'var(--c-amber)' : 'var(--c-muted)'}"
-										>
-											· {isBusy
-												? `ACTIVE ${activeReq} req${pendingReq > 0 ? ` + ${pendingReq} q` : ''}`
-												: 'idle'}
-										</span>
-									{/if}
+										{#if isHotswapEligible}
+											<span
+												class="font-mono text-[11px]"
+												style="color: var(--c-violet)"
+												title="Listed as dormant on /v1/models and auto-loaded on demand"
+											>
+												· Hotswap
+											</span>
+										{/if}
 
-									{#if isServing && !isSleeping && live?.latest}
-										<span
-											class="tabular font-mono text-xs font-semibold"
-											style="color: var(--c-accent)"
-										>
-											· {fmtTps(live.latest.generation_tps)} tok/s
-										</span>
-									{/if}
+										{#if isRunning && !isSleeping}
+											<span
+												class="tabular font-mono text-[11px] {isBusy ? 'font-semibold' : ''}"
+												style="color: {isBusy ? 'var(--c-amber)' : 'var(--c-muted)'}"
+											>
+												· {isBusy
+													? `ACTIVE ${activeReq} req${pendingReq > 0 ? ` + ${pendingReq} q` : ''}`
+													: 'idle'}
+											</span>
+										{/if}
+
+										{#if isServing && !isSleeping && live?.latest}
+											<span
+												class="tabular font-mono text-xs font-semibold"
+												style="color: var(--c-accent)"
+											>
+												· {fmtTps(live.latest.generation_tps)} tok/s
+											</span>
+										{/if}
+									</div>
 
 									<button
 										type="button"
-										class="inline-flex h-6 w-6 shrink-0 items-center justify-center transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)]"
+										class="inline-flex min-h-8 min-w-8 shrink-0 items-center justify-center rounded-md transition hover:bg-[color-mix(in_srgb,var(--c-text)_8%,transparent)] sm:min-h-7 sm:min-w-7"
 										style="color: {isHidden(g.name)
 											? 'var(--c-accent)'
 											: 'var(--c-muted)'}; opacity: {isHidden(g.name) ? 1 : 0.55}"
@@ -1105,6 +1088,24 @@
 										<span>·</span>
 										<span style="color: var(--c-subtext)">{g.nodes.join(', ')}</span>
 									{/if}
+									{#if hasAsr}
+										<span>·</span>
+										<span
+											style="color: var(--c-cyan)"
+											title="Dedicated audio transcription core (/v1/audio/transcriptions, /v1/audio/translations)"
+										>
+											ASR
+										</span>
+									{/if}
+									{#if hasAudioDiff}
+										<span>·</span>
+										<span
+											style="color: var(--c-violet)"
+											title="Standalone zero-KV audio diffusion core"
+										>
+											Audio Diff
+										</span>
+									{/if}
 									{#if hasVision}
 										<span>·</span>
 										<span title="Accepts image inputs (Vision)">Vision</span>
@@ -1116,6 +1117,24 @@
 											title="Accepts video_url inputs in multimodal chat requests"
 										>
 											Video-In
+										</span>
+									{/if}
+									{#if hasAudioIn}
+										<span>·</span>
+										<span
+											style="color: var(--c-cyan)"
+											title="Accepts audio inputs in multimodal chat and transcription requests"
+										>
+											Audio-In
+										</span>
+									{/if}
+									{#if hasPreviews}
+										<span>·</span>
+										<span
+											style="color: var(--c-cyan)"
+											title="Streams intermediate diffusion preview images during generation"
+										>
+											Previews
 										</span>
 									{/if}
 									{#if g.url}

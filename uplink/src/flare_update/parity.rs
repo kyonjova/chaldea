@@ -1,5 +1,54 @@
 use super::*;
 
+/// Parsed representation of `.chaldea-flare-built-sha` reported by `chaldea-flare-update verify`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BuiltCoreMarker<'a> {
+    CommitSha(&'a str),
+    Release(&'a str),
+    BinaryModified,
+    Missing,
+}
+
+/// Returns true if `raw` is a git commit SHA prefix/hash of at least 7 ASCII hex digits.
+pub(super) fn is_hex_sha(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() >= 7 && s.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Classify a node's `built_core_sha` marker into a typed sentinel or commit SHA.
+pub(super) fn parse_built_core_marker(raw: Option<&str>) -> BuiltCoreMarker<'_> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty() && *s != "-") else {
+        return BuiltCoreMarker::Missing;
+    };
+    if s == "binary-modified" {
+        return BuiltCoreMarker::BinaryModified;
+    }
+    if let Some(ver) = s.strip_prefix("release:") {
+        return BuiltCoreMarker::Release(ver);
+    }
+    if is_hex_sha(s) {
+        return BuiltCoreMarker::CommitSha(s);
+    }
+    BuiltCoreMarker::Missing
+}
+
+/// Resolve the git commit SHA representing a node's core build for remote revision comparison.
+/// Uses a `CommitSha` built-binary marker when present, otherwise falls back to a valid hex
+/// `core_sha` checkout revision — never passing `release:<ver>` or `binary-modified` sentinels
+/// into SHA comparison.
+pub(super) fn effective_node_core_sha(p: &FlareNodeParity) -> Option<&str> {
+    match parse_built_core_marker(p.built_core_sha.as_deref()) {
+        BuiltCoreMarker::CommitSha(sha) => Some(sha),
+        BuiltCoreMarker::Release(_)
+        | BuiltCoreMarker::BinaryModified
+        | BuiltCoreMarker::Missing => p
+            .core_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_hex_sha(s)),
+    }
+}
+
 /// Parse `CHALDEA_VERIFY_*=value` markers emitted by `chaldea-flare-update verify`.
 pub(super) fn parse_verify_output(lines: &[String]) -> FlareNodeParity {
     let mut p = FlareNodeParity::default();
@@ -49,19 +98,20 @@ pub(super) fn compute_fleet_parity(
                     .entry(sha.to_owned())
                     .or_default()
                     .push(name.clone());
-                if let Some(built) = p.built_core_sha.as_deref()
-                    && !built.is_empty()
-                    && !shas_match(built, sha)
-                {
-                    if built == "binary-modified" {
+                match parse_built_core_marker(p.built_core_sha.as_deref()) {
+                    BuiltCoreMarker::BinaryModified => {
                         mismatches.push(format!(
                             "{name}: installed flare binary changed outside Chaldea (binary-modified; repo at {sha}) — re-run `chaldea-flare-update install` or trigger a Fleet Flare Update to refresh"
                         ));
-                    } else {
+                    }
+                    BuiltCoreMarker::CommitSha(built) if !shas_match(built, sha) => {
                         mismatches.push(format!(
                             "{name}: installed flare binary ({built}) differs from checked-out repo ({sha}) — rebuild needed"
                         ));
                     }
+                    BuiltCoreMarker::CommitSha(_)
+                    | BuiltCoreMarker::Release(_)
+                    | BuiltCoreMarker::Missing => {}
                 }
             }
             _ => missing_core_nodes.push(name.clone()),
@@ -141,12 +191,13 @@ pub(super) fn compute_fleet_parity(
         );
     }
 
-    // 4. Selene binary presence (when enabled)
+    // 4. Selene availability (when enabled): accepts standalone `~/.local/bin/selene`
+    //    ("installed", HyperFlare < v0.8.0) or built-in `flare selene` ("builtin", v0.8.0+).
     if build_selene {
         for (name, _, p) in nodes {
-            if p.selene_status.as_deref() != Some("installed") {
+            if !matches!(p.selene_status.as_deref(), Some("installed" | "builtin")) {
                 mismatches.push(format!(
-                    "{name}: selene binary {}",
+                    "{name}: selene {}",
                     p.selene_status.as_deref().unwrap_or("missing")
                 ));
             }
@@ -163,6 +214,92 @@ pub(super) fn compute_fleet_parity(
                 ));
             }
         }
+    }
+
+    (mismatches.is_empty(), mismatches)
+}
+
+/// Normalize a reported `flare --version` / Orbit `cli_version` / release tag into its
+/// bare semver token using the same strict grammar as [`validate_target_version`] (stripping
+/// an optional leading `"flare "` prefix, trailing commit parenthetical, and optional leading
+/// lowercase `'v'`).
+pub(super) fn normalize_release_version(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() || s == "-" {
+        return None;
+    }
+    if let Some(rest) = s
+        .strip_prefix("flare ")
+        .or_else(|| s.strip_prefix("FLARE "))
+    {
+        s = rest.trim();
+    }
+    let tok = s.split_whitespace().next().unwrap_or("").trim();
+    types::parse_semver_tag(tok).map(str::to_owned)
+}
+
+/// Validate a single node's release parity (`agent_state == "active"`, non-empty normalized
+/// version, matching `expected_norm` when specified). Returns `Ok(normalized_version)` or
+/// `Err(reason)` describing the per-node failure.
+pub(super) fn check_release_node_parity(
+    p: &FlareNodeParity,
+    expected_norm: Option<&str>,
+) -> Result<String, String> {
+    if p.agent_state.as_deref() != Some("active") {
+        return Err(format!(
+            "flare-agent is {}",
+            p.agent_state.as_deref().unwrap_or("unknown")
+        ));
+    }
+    let Some(ver) = p
+        .flare_version
+        .as_deref()
+        .and_then(normalize_release_version)
+    else {
+        return Err("flare version missing or unreadable".to_owned());
+    };
+    if let Some(exp) = expected_norm
+        && !ver.eq_ignore_ascii_case(exp)
+    {
+        return Err(format!(
+            "installed flare version '{ver}' does not match target '{exp}'"
+        ));
+    }
+    Ok(ver)
+}
+
+/// Evaluate fleet-wide parity for the `release` channel (binary-only Spark installs):
+/// skips git `core_sha` / `built_core_sha` / `selene` / recipes checks and verifies every target
+/// node reports a non-empty, matching `flare_version` (matching `target_version` when specified)
+/// and `agent_state == "active"`.
+pub(super) fn compute_release_fleet_parity(
+    nodes: &[(String, MaintRole, FlareNodeParity)],
+    target_version: Option<&str>,
+) -> (bool, Vec<String>) {
+    let mut mismatches = Vec::new();
+    if nodes.is_empty() {
+        return (false, vec!["no nodes checked".into()]);
+    }
+
+    let expected_norm = target_version.and_then(normalize_release_version);
+    let mut normalized_vers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, _, p) in nodes {
+        match check_release_node_parity(p, expected_norm.as_deref()) {
+            Ok(ver) => {
+                normalized_vers.entry(ver).or_default().push(name.clone());
+            }
+            Err(err) => {
+                mismatches.push(format!("{name}: {err}"));
+            }
+        }
+    }
+    if normalized_vers.len() > 1 {
+        let detail = normalized_vers
+            .iter()
+            .map(|(ver, ns)| format!("'{ver}' ({})", ns.join(",")))
+            .collect::<Vec<_>>()
+            .join(" vs ");
+        mismatches.push(format!("flare version mismatch across fleet: {detail}"));
     }
 
     (mismatches.is_empty(), mismatches)
@@ -229,10 +366,7 @@ pub(super) fn short_sha(sha: &str) -> String {
 fn shas_match(a: &str, b: &str) -> bool {
     let a = a.trim();
     let b = b.trim();
-    if a.len() < 7 || b.len() < 7 {
-        return false;
-    }
-    if !a.bytes().all(|c| c.is_ascii_hexdigit()) || !b.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if !is_hex_sha(a) || !is_hex_sha(b) {
         return false;
     }
     let min_len = a.len().min(b.len());
@@ -318,10 +452,12 @@ pub(super) fn build_remote_revision_status(
         ..RemoteRevisionStatus::default()
     };
 
-    // Effective fleet core SHA per node: prefer the actual built-binary marker when present.
+    // Effective fleet core SHA per node: prefer a hex `CommitSha` built-binary marker when
+    // present, falling back to a valid hex `core_sha` checkout revision. Non-SHA markers
+    // (`release:<ver>`, `binary-modified`) are never compared as git commits.
     let node_core_shas: Vec<Option<&str>> = nodes
         .iter()
-        .map(|(_, _, p)| p.built_core_sha.as_deref().or(p.core_sha.as_deref()))
+        .map(|(_, _, p)| effective_node_core_sha(p))
         .collect();
 
     match remote_core {

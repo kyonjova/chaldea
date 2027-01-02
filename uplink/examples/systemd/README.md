@@ -7,7 +7,7 @@ reads `~/.config/chaldea/uplink.toml`, `~/.config/chaldea/keys.toml`, and
 ## Install
 
 ```sh
-install -m 0755 uplink/target/release/chaldea ~/.local/bin/chaldea
+install -m 0755 target/release/chaldea ~/.local/bin/chaldea
 mkdir -p ~/.config/systemd/user
 cp uplink/examples/systemd/chaldea-uplink.service ~/.config/systemd/user/
 systemctl --user daemon-reload

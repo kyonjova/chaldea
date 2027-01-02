@@ -1199,9 +1199,15 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                         .filter(|s| !s.trim().is_empty())
                 })
                 .unwrap_or("");
-            // Lifecycle gauges intentionally omit `model` so swapping models on a group updates a
-            // single stable series instead of leaving two competing series until Prometheus's
-            // staleness window expires.
+            // Label taxonomy for group telemetry:
+            // - `lifecycle_lbl` (`{group}` only): lifecycle gauges (`chaldea_cluster_group_running`,
+            //   `chaldea_cluster_group_serving`) and per-launch Flare request/cache histogram metrics
+            //   (`chaldea_flare_*`) omit `model` so hot-swapping models on a group updates one stable
+            //   series without leaving competing stale series across Prometheus's staleness window.
+            // - `glbl` (`{group, model}`): model-attributed throughput, KV, MTP, Engram, and runtime
+            //   gauges (`chaldea_cluster_group_*`) intentionally carry `model` so queries can compare
+            //   throughput and speculative acceptance across models served by the same group;
+            //   aggregations across model swaps should group by `{group, model}` or filter active series.
             let lifecycle_lbl = [("group", gname)];
             let glbl = [("group", gname), ("model", model)];
 
@@ -1310,13 +1316,32 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                 .or_else(|| {
                     group
                         .get("latest")
-                        .and_then(|l| l.get("acceptance"))
+                        .and_then(|l| l.get("accept_rate"))
                         .and_then(json_f64)
                 })
             {
                 b.gauge(
                     "chaldea_cluster_group_mtp_accept_ratio",
                     "Speculative decoding (MTP) draft token acceptance ratio (0..1).",
+                    &glbl,
+                    v,
+                );
+            }
+
+            if let Some(v) = group
+                .get("detail")
+                .and_then(|d| d.get("mean_toks_per_step"))
+                .and_then(json_f64)
+                .or_else(|| {
+                    group
+                        .get("latest")
+                        .and_then(|l| l.get("mean_toks_per_step"))
+                        .and_then(json_f64)
+                })
+            {
+                b.gauge(
+                    "chaldea_cluster_group_mtp_tokens_per_step",
+                    "Mean emitted tokens per speculative decode step.",
                     &glbl,
                     v,
                 );
@@ -1335,14 +1360,6 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                     b.gauge(
                         "chaldea_cluster_group_prefix_cache_hit_ratio",
                         "Prefix KV cache hit ratio (0..1).",
-                        &glbl,
-                        v,
-                    );
-                }
-                if let Some(v) = detail.get("mean_toks_per_step").and_then(json_f64) {
-                    b.gauge(
-                        "chaldea_cluster_group_mtp_tokens_per_step",
-                        "Mean emitted tokens per speculative decode step.",
                         &glbl,
                         v,
                     );
@@ -1489,6 +1506,41 @@ pub fn render_cluster_prometheus(live: &Value, ups: Option<&Value>, stream_alive
                             &lifecycle_lbl,
                             v,
                         );
+                    }
+                    let host_lookup = rm
+                        .get("host_cache_lookup_tokens_total")
+                        .and_then(json_f64)
+                        .filter(|v| *v >= 0.0);
+                    let host_reused = rm
+                        .get("host_cache_reused_tokens_total")
+                        .and_then(json_f64)
+                        .filter(|v| *v >= 0.0);
+                    let host_hit_rate = rm.get("host_cache_token_hit_rate").and_then(json_f64);
+                    let has_host_cache =
+                        host_lookup.is_some_and(|v| v > 0.0) || host_hit_rate.is_some();
+                    if has_host_cache {
+                        if let Some(v) = host_lookup {
+                            b.counter(
+                                "chaldea_flare_host_cache_lookup_tokens_total",
+                                "Total prompt tokens checked against the host-tier prefix KV cache.",
+                                &lifecycle_lbl,
+                                v,
+                            );
+                        }
+                        b.counter(
+                            "chaldea_flare_host_cache_reused_tokens_total",
+                            "Total prompt tokens reused from the host-tier prefix KV cache.",
+                            &lifecycle_lbl,
+                            host_reused.unwrap_or(0.0),
+                        );
+                        if let Some(v) = host_hit_rate {
+                            b.gauge(
+                                "chaldea_flare_host_cache_token_hit_rate",
+                                "Cumulative host-tier prefix KV cache token hit ratio (reused / lookup, 0..1).",
+                                &lifecycle_lbl,
+                                v,
+                            );
+                        }
                     }
                     if let Some(v) = rm.get("parked_requests").and_then(json_f64) {
                         b.gauge(
@@ -1953,7 +2005,18 @@ mod tests {
                     "running": true,
                     "serving": true,
                     "model": "mtp-model",
-                    "latest": { "acceptance": 0.625, "completed": -5, "failed": 1 }
+                    "latest": {
+                        "accept_rate": 0.625,
+                        "mean_toks_per_step": 2.48,
+                        "completed": -5,
+                        "failed": 1
+                    }
+                },
+                "legacy-acceptance-only": {
+                    "running": true,
+                    "serving": true,
+                    "model": "legacy-mtp",
+                    "latest": { "acceptance": 1.48 }
                 }
             }
         });
@@ -1988,8 +2051,16 @@ mod tests {
                 .contains("chaldea_cluster_group_generation_tokens_per_second{group=\"stopped-g\"")
         );
         assert!(!text.contains("chaldea_cluster_group_uptime_seconds{group=\"stopped-g\""));
-        // Running group without detail falls back to latest.acceptance and drops negative counters.
+        // Running group without detail falls back to latest.accept_rate & latest.mean_toks_per_step
+        // and drops negative counters; legacy mean-accepted-per-round `acceptance` (>1) is NOT
+        // emitted as the 0..1 `mtp_accept_ratio`.
         assert!(text.contains("chaldea_cluster_group_mtp_accept_ratio{group=\"active-no-detail\",model=\"mtp-model\"} 0.625\n"));
+        assert!(text.contains("chaldea_cluster_group_mtp_tokens_per_step{group=\"active-no-detail\",model=\"mtp-model\"} 2.48\n"));
+        assert!(
+            !text.contains(
+                "chaldea_cluster_group_mtp_accept_ratio{group=\"legacy-acceptance-only\""
+            )
+        );
         assert!(!text.contains("chaldea_cluster_group_completed_requests_total"));
         assert!(text.contains("chaldea_cluster_group_failed_requests_total{group=\"active-no-detail\",model=\"mtp-model\"} 1\n"));
         // Stale UPS reports reachable=0 and data_stale=1, omitting cached on_line / battery_charge.
@@ -2023,6 +2094,7 @@ mod tests {
                     integrated: Some(true),
                 }],
                 groups: vec![],
+                agent: None,
             }],
         });
         let text = render_cluster_prometheus(&store.live(), None, true);
@@ -2101,5 +2173,86 @@ mod tests {
         assert!(text.contains(
             "chaldea_flare_admission_rejections_total{group=\"qwen38\",reason=\"request_queue\"} 1\n"
         ));
+    }
+
+    #[test]
+    fn cluster_prometheus_emits_host_cache_reused_zero_baseline_and_omits_pre_v081() {
+        let live = json!({
+            "cluster": "sparks",
+            "at": 1_700_000_000_000u64,
+            "nodes": {},
+            "groups": {
+                // v0.8.1 with lookups > 0 and reused = 0 (omitted in serialized JSON via skip_serializing_if).
+                "v081-zero-hits": {
+                    "running": true,
+                    "serving": true,
+                    "model": "GLM-5.3",
+                    "detail": {
+                        "request_metrics": {
+                            "host_cache_lookup_tokens_total": 4096,
+                            "host_cache_token_hit_rate": 0.0
+                        }
+                    }
+                },
+                // v0.8.1 with non-zero reused tokens.
+                "v081-with-hits": {
+                    "running": true,
+                    "serving": true,
+                    "model": "GLM-5.3",
+                    "detail": {
+                        "request_metrics": {
+                            "host_cache_lookup_tokens_total": 8000,
+                            "host_cache_reused_tokens_total": 2000,
+                            "host_cache_token_hit_rate": 0.25
+                        }
+                    }
+                },
+                // Pre-v0.8.1 snapshot with zero lookup and no hit rate.
+                "pre-v081": {
+                    "running": true,
+                    "serving": true,
+                    "model": "Old-LLM",
+                    "detail": {
+                        "request_metrics": {
+                            "cache_lookup_tokens_total": 1000,
+                            "cache_reused_tokens_total": 500,
+                            "prefix_cache_token_hit_rate": 0.5,
+                            "host_cache_lookup_tokens_total": 0
+                        }
+                    }
+                }
+            }
+        });
+
+        let text = render_cluster_prometheus(&live, None, true);
+
+        // Zero-hit v0.8.1 emits all 3 series, including reused=0 for clean rate() baseline.
+        assert!(text.contains(
+            "chaldea_flare_host_cache_lookup_tokens_total{group=\"v081-zero-hits\"} 4096\n"
+        ));
+        assert!(text.contains(
+            "chaldea_flare_host_cache_reused_tokens_total{group=\"v081-zero-hits\"} 0\n"
+        ));
+        assert!(
+            text.contains("chaldea_flare_host_cache_token_hit_rate{group=\"v081-zero-hits\"} 0\n")
+        );
+
+        // Non-zero hits emits all 3 series with actual counts and hit rate.
+        assert!(text.contains(
+            "chaldea_flare_host_cache_lookup_tokens_total{group=\"v081-with-hits\"} 8000\n"
+        ));
+        assert!(text.contains(
+            "chaldea_flare_host_cache_reused_tokens_total{group=\"v081-with-hits\"} 2000\n"
+        ));
+        assert!(
+            text.contains(
+                "chaldea_flare_host_cache_token_hit_rate{group=\"v081-with-hits\"} 0.25\n"
+            )
+        );
+
+        // Pre-v0.8.1 snapshot omits all 3 host-cache series.
+        assert!(!text.contains("chaldea_flare_host_cache_lookup_tokens_total{group=\"pre-v081\"}"));
+        assert!(!text.contains("chaldea_flare_host_cache_reused_tokens_total{group=\"pre-v081\"}"));
+        assert!(!text.contains("chaldea_flare_host_cache_token_hit_rate{group=\"pre-v081\"}"));
     }
 }

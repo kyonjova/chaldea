@@ -9,10 +9,13 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 expand_home() {
   local p="$1"
   case "$p" in
-    "~") printf '%s\n' "$HOME" ;;
-    "~/"*) printf '%s/%s\n' "$HOME" "${p#\~/}" ;;
-    *) printf '%s\n' "$p" ;;
+    "~") p="$HOME" ;;
+    "~/"*) p="$HOME/${p#\~/}" ;;
   esac
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "$p"
 }
 
 validate_safe_dir() {
@@ -66,6 +69,15 @@ is_hex_sha() {
   [ "${#s}" -ge 7 ] && [ "${#s}" -le 40 ] || return 1
   case "$s" in
     *[!0-9a-fA-F]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+is_release_version() {
+  local s="$1"
+  [ -n "$s" ] && [ "${#s}" -le 64 ] || return 1
+  case "$s" in
+    -*|.*|*".."*|*[!0-9A-Za-z._-]*) return 1 ;;
     *) return 0 ;;
   esac
 }
@@ -197,6 +209,7 @@ DIFFUSION_RECIPES_URL="https://github.com/local-inference-lab/hyperflare-diffusi
 DIFFUSION_RECIPES_BRANCH="main"
 DIFFUSION_RECIPES_SHA=""
 CLEAN_DIRTY="0"
+RELEASE_VERSION=""
 
 require_arg() {
   if [ "$#" -lt 2 ]; then
@@ -224,9 +237,10 @@ while [ "$#" -gt 0 ]; do
     --diffusion-recipes-branch) require_arg "$@"; DIFFUSION_RECIPES_BRANCH="$2"; shift 2 ;;
     --diffusion-recipes-sha) require_arg "$@"; DIFFUSION_RECIPES_SHA="$2"; shift 2 ;;
     --clean-dirty) require_arg "$@"; CLEAN_DIRTY="$2"; shift 2 ;;
+    --version) require_arg "$@"; RELEASE_VERSION="$2"; shift 2 ;;
     *)
       echo "[flare-update] unknown flag: $1" >&2
-      exit 2
+      exit 64
       ;;
   esac
 done
@@ -280,12 +294,12 @@ case "$phase" in
     cargo build --locked --release --manifest-path "$CORE_ABS/flare-cli/Cargo.toml"
 
     if [ "$BUILD_SELENE" = "1" ]; then
-      if [ -f "$CORE_ABS/selene-manager/Cargo.toml" ]; then
-        echo "[flare-update] === Building selene-manager (shared target dir) ==="
+      if [ -f "$CORE_ABS/selene-manager/src/main.rs" ]; then
+        echo "[flare-update] === Building legacy standalone selene-manager (shared target dir) ==="
         cargo build --locked --release --manifest-path "$CORE_ABS/selene-manager/Cargo.toml" \
           --target-dir "$CORE_ABS/flare-cli/target"
       else
-        echo "[flare-update] selene-manager/Cargo.toml not found; skipping selene build"
+        echo "[flare-update] selene CLI is built into flare (\`flare selene\`); skipping standalone selene-manager build"
       fi
     fi
 
@@ -337,9 +351,15 @@ case "$phase" in
     fi
 
     if [ "$BUILD_SELENE" = "1" ]; then
-      if [ -x "$SELENE_BIN" ]; then
+      if [ -f "$CORE_ABS/selene-manager/src/main.rs" ] && [ -x "$SELENE_BIN" ]; then
         echo "[flare-update] === Installing ~/.local/bin/selene ==="
         ln -sfn "$SELENE_BIN" "$HOME/.local/bin/selene"
+      elif [ ! -f "$CORE_ABS/selene-manager/src/main.rs" ]; then
+        # HyperFlare v0.8.0+ folds selene into `flare selene`; remove any stale symlink into this checkout.
+        if [ -L "$HOME/.local/bin/selene" ] && [ "$(readlink "$HOME/.local/bin/selene" 2>/dev/null || true)" = "$SELENE_BIN" ]; then
+          rm -f "$HOME/.local/bin/selene"
+        fi
+        echo "[flare-update] selene CLI is built into ~/.local/bin/flare (\`flare selene\`)"
       else
         echo "[flare-update] warning: selene binary not found at $SELENE_BIN; skipping symlink"
       fi
@@ -376,6 +396,52 @@ case "$phase" in
     echo "[flare-update] install stage complete"
     ;;
 
+  mark-release)
+    ver="${RELEASE_VERSION#v}"
+    if [ -n "$ver" ] && ! is_release_version "$ver"; then
+      echo "[flare-update] error: invalid release version: $RELEASE_VERSION" >&2
+      exit 2
+    fi
+    bin="$HOME/.local/bin/flare"
+    marker="$HOME/.local/bin/.chaldea-flare-built-sha"
+    if [ -n "$ver" ] && [ -f "$bin" ]; then
+      if [ -d "$marker" ]; then
+        echo "[flare-update] error: release marker path is a directory: $marker" >&2
+        exit 1
+      fi
+      BIN_HASH="$(file_sha256 "$bin" || true)"
+      if [ -z "$BIN_HASH" ]; then
+        echo "[flare-update] error: failed to compute sha256 for $bin" >&2
+        exit 1
+      fi
+      if ! mkdir -p "$HOME/.local/bin"; then
+        echo "[flare-update] error: failed to create $HOME/.local/bin" >&2
+        exit 1
+      fi
+      TMP_SHA=""
+      if ! TMP_SHA="$(mktemp "$HOME/.local/bin/.chaldea-flare-built-sha.XXXXXX")"; then
+        echo "[flare-update] error: failed to create temporary release marker" >&2
+        exit 1
+      fi
+      if ! printf 'release:%s %s\n' "$ver" "$BIN_HASH" > "$TMP_SHA" || ! mv -f "$TMP_SHA" "$marker"; then
+        rm -f "$TMP_SHA"
+        echo "[flare-update] error: failed to write release marker $marker" >&2
+        exit 1
+      fi
+      echo "[flare-update] recorded release marker release:$ver"
+    else
+      if [ -d "$marker" ]; then
+        echo "[flare-update] error: release marker path is a directory: $marker" >&2
+        exit 1
+      fi
+      if ! rm -f "$marker"; then
+        echo "[flare-update] error: failed to remove stale marker $marker" >&2
+        exit 1
+      fi
+      echo "[flare-update] cleared stale source build marker"
+    fi
+    ;;
+
   verify)
     validate_safe_dir "core_dir" "$CORE_DIR"
     CORE_ABS="$(expand_home "$CORE_DIR")"
@@ -395,7 +461,21 @@ case "$phase" in
       read -r raw_sha raw_hash _ <<EOF
 $raw_line
 EOF
-      if is_hex_sha "$raw_sha"; then
+      marker_valid=0
+      case "$raw_sha" in
+        release:*)
+          rel_ver="${raw_sha#release:}"
+          if is_release_version "$rel_ver"; then
+            marker_valid=1
+          fi
+          ;;
+        *)
+          if is_hex_sha "$raw_sha"; then
+            marker_valid=1
+          fi
+          ;;
+      esac
+      if [ "$marker_valid" = "1" ]; then
         if [ -n "$raw_hash" ]; then
           if [ ! -f "$HOME/.local/bin/flare" ]; then
             built_core_sha="-"
@@ -435,16 +515,23 @@ EOF
       fi
     fi
 
-    flare_ver="-"
+    flare_bin=""
     if [ -x "$HOME/.local/bin/flare" ]; then
-      flare_ver="$("$HOME/.local/bin/flare" --version 2>/dev/null | head -n 1 | tr '\r\n' ' ' | sed 's/ *$//' || echo "-")"
+      flare_bin="$HOME/.local/bin/flare"
     elif command -v flare >/dev/null 2>&1; then
-      flare_ver="$(flare --version 2>/dev/null | head -n 1 | tr '\r\n' ' ' | sed 's/ *$//' || echo "-")"
+      flare_bin="$(command -v flare)"
+    fi
+
+    flare_ver="-"
+    if [ -n "$flare_bin" ]; then
+      flare_ver="$("$flare_bin" --version 2>/dev/null | head -n 1 | tr '\r\n' ' ' | sed 's/ *$//' || echo "-")"
     fi
 
     selene_state="skipped"
     if [ "$BUILD_SELENE" = "1" ]; then
-      if [ -x "$HOME/.local/bin/selene" ]; then
+      if [ -n "$flare_bin" ] && "$flare_bin" selene --help >/dev/null 2>&1; then
+        selene_state="builtin"
+      elif [ -x "$HOME/.local/bin/selene" ]; then
         selene_state="installed"
       else
         selene_state="missing"
@@ -474,7 +561,7 @@ EOF
     ;;
 
   *)
-    echo "usage: $0 {build|install|verify} [flags]" >&2
-    exit 2
+    echo "usage: $0 {build|install|verify|mark-release} [flags]" >&2
+    exit 64
     ;;
 esac

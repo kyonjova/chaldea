@@ -23,8 +23,8 @@ web cockpit in about ten minutes.
 From the repository root on `spark-0`:
 
 ```sh
-cargo build --release --manifest-path uplink/Cargo.toml
-install -Dm755 uplink/target/release/chaldea ~/.local/bin/chaldea
+cargo build --release -p chaldea-uplink
+install -Dm755 target/release/chaldea ~/.local/bin/chaldea
 ```
 
 Confirm `~/.local/bin` is on your `PATH`:

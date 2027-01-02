@@ -1,5 +1,6 @@
 import { browser } from '$app/env';
 import { apiGet, apiPost, fetchJsonOrNull } from '$lib/api';
+import { LOGS_WORD_WRAP_STORAGE_KEY, parseStoredWordWrap, serializeWordWrap } from '$lib/logsPrefs';
 import { createManagedEventSource, jsonEvent, subscribeJobStream, type SseHandle } from '$lib/sse';
 import { DEFAULT_THEME, getTheme, THEMES, type ThemeDef } from '$lib/themes';
 import { mergeDownloadSnapshot } from '$lib/downloadProgress';
@@ -99,6 +100,7 @@ class ClusterStore {
 	logsGroup = $state<string | null>(null);
 	logsServiceId = $state<string | null>(null);
 	logsDesktopWidth = $state(480);
+	logsWordWrap = $state(true);
 	groupLogLines = $state<string[]>([]);
 	operationLogClear = $state<OperationLogClear | null>(null);
 	logsConnected = $state(false);
@@ -172,6 +174,25 @@ class ClusterStore {
 			// Ignore storage errors
 		}
 		this.applyDomTheme(this.themeName);
+	}
+
+	initLogsPrefs() {
+		if (!browser) return;
+		try {
+			this.logsWordWrap = parseStoredWordWrap(localStorage.getItem(LOGS_WORD_WRAP_STORAGE_KEY));
+		} catch {
+			this.logsWordWrap = true;
+		}
+	}
+
+	setLogsWordWrap(enabled: boolean) {
+		this.logsWordWrap = enabled;
+		if (!browser) return;
+		try {
+			localStorage.setItem(LOGS_WORD_WRAP_STORAGE_KEY, serializeWordWrap(enabled));
+		} catch {
+			// Ignore storage errors
+		}
 	}
 
 	applyDomTheme(name: string) {
@@ -474,6 +495,8 @@ class ClusterStore {
 					verify_per_second: [],
 					reused_tps: [],
 					acceptance: [],
+					mean_toks_per_step: [],
+					accept_rate: [],
 					depth: [],
 					active: [],
 					pending: [],
@@ -490,6 +513,8 @@ class ClusterStore {
 			ser.verify_per_second.push(pt.verify_per_second);
 			ser.reused_tps.push(pt.reused_tps);
 			ser.acceptance.push(pt.acceptance ?? null);
+			ser.mean_toks_per_step?.push(pt.mean_toks_per_step ?? null);
+			ser.accept_rate?.push(pt.accept_rate ?? null);
 			ser.depth.push(pt.depth ?? null);
 			ser.active.push(pt.active);
 			ser.pending.push(pt.pending);
@@ -503,6 +528,8 @@ class ClusterStore {
 				ser.verify_per_second.shift();
 				ser.reused_tps.shift();
 				ser.acceptance.shift();
+				ser.mean_toks_per_step?.shift();
+				ser.accept_rate?.shift();
 				ser.depth.shift();
 				ser.active.shift();
 				ser.pending.shift();
@@ -992,13 +1019,43 @@ class ClusterStore {
 		this.pushToast('warn', 'Cancellation requested');
 	}
 
-	async copyText(text: string, label: string): Promise<void> {
-		try {
-			await navigator.clipboard.writeText(text);
-			this.pushToast('ok', label);
-		} catch {
-			this.pushToast('err', 'Clipboard copy failed');
+	async copyText(text: string, label: string): Promise<boolean> {
+		if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+			try {
+				await navigator.clipboard.writeText(text);
+				this.pushToast('ok', label);
+				return true;
+			} catch {
+				// Fall through to execCommand fallback on clipboard permission or focus errors.
+			}
 		}
+		if (typeof document !== 'undefined') {
+			const prevFocus =
+				document.activeElement instanceof HTMLElement ? document.activeElement : null;
+			const textarea = document.createElement('textarea');
+			textarea.value = text;
+			textarea.setAttribute('readonly', '');
+			textarea.style.position = 'fixed';
+			textarea.style.opacity = '0';
+			document.body.appendChild(textarea);
+			try {
+				textarea.focus();
+				textarea.select();
+				const ok = document.execCommand('copy');
+				if (ok) {
+					this.pushToast('ok', label);
+					return true;
+				}
+			} catch {
+				// Fall through to failure toast below.
+			} finally {
+				textarea.value = '';
+				textarea.remove();
+				if (prevFocus?.isConnected) prevFocus.focus();
+			}
+		}
+		this.pushToast('err', 'Clipboard copy failed — select and copy manually');
+		return false;
 	}
 
 	async purgeCaches() {

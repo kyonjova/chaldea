@@ -1,13 +1,19 @@
 services:
   aurora:
-    build: .
-    image: chaldea-aurora:latest
+    build:
+      context: ..
+      dockerfile: aurora/Dockerfile
+    image: ghcr.io/kyonjova/chaldea-aurora:${CHALDEA_AURORA_TAG:-latest}
     container_name: chaldea-aurora
     restart: unless-stopped
+    stop_grace_period: 40s
     ports:
       # Set AURORA_BIND=127.0.0.1 in .env when running behind a local reverse proxy
       # so clients cannot bypass the proxy and forge ADDRESS_HEADER.
       - "${AURORA_BIND:-0.0.0.0}:${AURORA_PORT:-3000}:3000"
+      # Inference gateway (:3001) binds 127.0.0.1 on the host by default; set
+      # AURORA_INFERENCE_BIND=0.0.0.0 only if LAN clients connect directly.
+      - "${AURORA_INFERENCE_BIND:-127.0.0.1}:${AURORA_INFERENCE_PORT:-3001}:3001"
     environment:
       # Uplink endpoint on your Orbit controller host (HTTPS recommended over LAN)
       UPLINK_URL: "${UPLINK_URL:-https://192.0.2.10:7575}"
@@ -29,7 +35,23 @@ services:
       # Set AURORA_DISABLE_AUTH=true only if Aurora is strictly gated by external SSO/Tailscale.
       AURORA_DATA_DIR: "/data"
       AURORA_DISABLE_AUTH: "${AURORA_DISABLE_AUTH:-false}"
+      AURORA_SESSION_SECRET: "${AURORA_SESSION_SECRET:-}"
+      AURORA_ADMIN_EMAIL: "${AURORA_ADMIN_EMAIL:-}"
+      AURORA_ADMIN_PASSWORD: "${AURORA_ADMIN_PASSWORD:-}"
       AURORA_MOCK: "${AURORA_MOCK:-}"
+      # Optional: Inference gateway (:3001) backed by chaldea-gateway (leave UPLINK_INFERENCE_URL blank for standby)
+      UPLINK_INFERENCE_URL: "${UPLINK_INFERENCE_URL:-}"
+      UPLINK_INFERENCE_KEY: "${UPLINK_INFERENCE_KEY:-}"
+      CHALDEA_GATEWAY_MODEL_PREFIX: "${CHALDEA_GATEWAY_MODEL_PREFIX:-}"
+      CHALDEA_GATEWAY_METRICS_TOKEN: "${CHALDEA_GATEWAY_METRICS_TOKEN:-}"
+      CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS: "${CHALDEA_GATEWAY_REQUEST_RETENTION_DAYS:-30}"
+      CHALDEA_GATEWAY_USAGE_RETENTION_DAYS: "${CHALDEA_GATEWAY_USAGE_RETENTION_DAYS:-365}"
+      CHALDEA_GATEWAY_MAX_BODY_BYTES: "${CHALDEA_GATEWAY_MAX_BODY_BYTES:-33554432}"
+      CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES: "${CHALDEA_GATEWAY_MAX_BUFFERED_BODY_BYTES:-}"
+      CHALDEA_GATEWAY_MAX_CONNECTIONS: "${CHALDEA_GATEWAY_MAX_CONNECTIONS:-}"
+      CHALDEA_GATEWAY_CA_CERT: "${CHALDEA_GATEWAY_CA_CERT:-}"
+      CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS: "${CHALDEA_GATEWAY_SHUTDOWN_GRACE_SECS:-25}"
+      SHUTDOWN_TIMEOUT: "${SHUTDOWN_TIMEOUT:-30}"
       # Optional: Aurora server-side NUT UPS connection for offline status, Wake Fleet, and Graceful Power-Cycle
       AURORA_NUT_HOST: "${AURORA_NUT_HOST:-}"
       AURORA_NUT_PORT: "${AURORA_NUT_PORT:-3493}"

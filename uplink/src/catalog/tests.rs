@@ -2229,3 +2229,503 @@ async fn describe_local_core_multi_deployment_fallback_passes_unverified_and_par
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn detect_cluster_hardware_detail_separates_gpu_count_from_reachable_node_count() {
+    let mk_gpu = |idx: u32, rev: &str| crate::flare::Gpu {
+        index: idx,
+        name: "NVIDIA GPU".into(),
+        revision: rev.into(),
+        memory_total: 128 << 30,
+        memory_free: 120 << 30,
+        utilization: Some(0),
+        memory_utilization: Some(0),
+        temperature: Some(40),
+        clock_mhz: Some(2000),
+        group: None,
+        integrated: None,
+    };
+
+    // 1-node 4-GPU host: total gpus = 4, reachable_gpu_nodes = 1 (single-host!).
+    let store_1x4 = Store::new();
+    store_1x4.ingest(&crate::flare::Sample {
+        cluster: "workstation".into(),
+        at: 1000,
+        nodes: vec![crate::flare::SampleNode {
+            name: "spark-0".into(),
+            reachable: true,
+            error: None,
+            gpus: (0..4).map(|i| mk_gpu(i, "gb202")).collect(),
+            groups: vec![],
+            agent: None,
+        }],
+    });
+    let hw = detect_cluster_hardware_detail(&store_1x4);
+    assert_eq!(hw.platform.as_deref(), Some("gb202"));
+    assert_eq!(hw.gpus, 4);
+    assert_eq!(hw.reachable_gpu_nodes, 1);
+
+    // 2-node 2-GPU cluster: total gpus = 2, reachable_gpu_nodes = 2 (multi-host).
+    let store_2x1 = Store::new();
+    store_2x1.ingest(&crate::flare::Sample {
+        cluster: "sparks".into(),
+        at: 1000,
+        nodes: vec![
+            crate::flare::SampleNode {
+                name: "spark-0".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![mk_gpu(0, "gb10")],
+                groups: vec![],
+                agent: None,
+            },
+            crate::flare::SampleNode {
+                name: "spark-1".into(),
+                reachable: true,
+                error: None,
+                gpus: vec![mk_gpu(0, "gb10")],
+                groups: vec![],
+                agent: None,
+            },
+        ],
+    });
+    let hw2 = detect_cluster_hardware_detail(&store_2x1);
+    assert_eq!(hw2.platform.as_deref(), Some("gb10"));
+    assert_eq!(hw2.gpus, 2);
+    assert_eq!(hw2.reachable_gpu_nodes, 2);
+
+    // Empty store: 0 GPUs, 0 reachable GPU nodes.
+    let empty = Store::new();
+    let hw0 = detect_cluster_hardware_detail(&empty);
+    assert_eq!(hw0.platform, None);
+    assert_eq!(hw0.gpus, 0);
+    assert_eq!(hw0.reachable_gpu_nodes, 0);
+}
+
+#[test]
+fn upstream_models_search_fixture_parses_cleanly() {
+    let fixture = r#"{
+        "query": "qwen",
+        "platform": "gb10",
+        "single_gpu_only": false,
+        "tensor_parallel": 2,
+        "topology": "multi-host",
+        "filtered": true,
+        "metadata": {"source": "hf", "fetched_at": 1795048030},
+        "hidden": 3,
+        "models": [
+            {
+                "id": "NVIDIA/Qwen3.8-Next-FLARE",
+                "title": "Qwen3.8-Next",
+                "publisher": "NVIDIA",
+                "downloads": 42100,
+                "likes": 215,
+                "platforms": ["gb10"],
+                "verified": true,
+                "gated": false,
+                "compatible": true
+            }
+        ]
+    }"#;
+    let parsed: UpstreamModelsSearchOutput = serde_json::from_str(fixture).unwrap();
+    assert_eq!(parsed.query.as_deref(), Some("qwen"));
+    assert_eq!(parsed.platform.as_deref(), Some("gb10"));
+    assert_eq!(parsed.tensor_parallel, Some(2));
+    assert_eq!(parsed.topology.as_deref(), Some("multi-host"));
+    assert!(parsed.filtered);
+    assert_eq!(parsed.models.len(), 1);
+    assert_eq!(parsed.models[0].id, "NVIDIA/Qwen3.8-Next-FLARE");
+    assert_eq!(parsed.models[0].extra["compatible"], json!(true));
+}
+
+#[tokio::test]
+async fn search_flare_models_returns_gateway_timeout_and_bad_gateway_on_invalid_json() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-search-errors-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let keys = crate::keys::Keys::open(&dir).unwrap();
+
+    // 1. Timeout returns CatalogError::GatewayTimeout (mapped to HTTP 504).
+    let slow_flare = dir.join("slow-flare.sh");
+    fs::write(&slow_flare, "#!/bin/sh\nsleep 5\n").unwrap();
+    fs::set_permissions(&slow_flare, fs::Permissions::from_mode(0o755)).unwrap();
+    let app_slow = Arc::new(App::new(
+        crate::config::Config::default(),
+        crate::flare::Flare::cli(slow_flare, None, vec![]),
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+    let err = search_flare_models_with_timeout(
+        &app_slow,
+        Some("qwen"),
+        None,
+        None,
+        None,
+        false,
+        Duration::from_millis(100),
+    )
+    .await
+    .expect_err("slow search must time out");
+    assert!(
+        matches!(err, CatalogError::GatewayTimeout(_)),
+        "expected GatewayTimeout, got {err:?}"
+    );
+
+    // 2. Corrupt JSON output returns CatalogError::BadGateway (mapped to HTTP 502, never supported=false).
+    let bad_json_flare = dir.join("bad-json-flare.sh");
+    fs::write(&bad_json_flare, "#!/bin/sh\necho 'not-valid-json'\n").unwrap();
+    fs::set_permissions(&bad_json_flare, fs::Permissions::from_mode(0o755)).unwrap();
+    let keys2 = crate::keys::Keys::open(&dir).unwrap();
+    let app_bad = Arc::new(App::new(
+        crate::config::Config::default(),
+        crate::flare::Flare::cli(bad_json_flare, None, vec![]),
+        Arc::new(Store::new()),
+        keys2,
+        None,
+        dir.join("state2"),
+    ));
+    let err2 = search_flare_models(&app_bad, Some("qwen"), None, None, None, false)
+        .await
+        .expect_err("corrupt JSON must return BadGateway");
+    assert!(
+        matches!(err2, CatalogError::BadGateway(_)),
+        "expected BadGateway, got {err2:?}"
+    );
+
+    // 3. clap exit code 2 for an invalid `--platform` value maps to BadRequest (HTTP 400).
+    let bad_plat_flare = dir.join("bad-plat-flare.sh");
+    fs::write(
+        &bad_plat_flare,
+        "#!/bin/sh\necho \"error: invalid value 'bogus' for '--platform <PLATFORM>'\" >&2\nexit 2\n",
+    )
+    .unwrap();
+    fs::set_permissions(&bad_plat_flare, fs::Permissions::from_mode(0o755)).unwrap();
+    let keys3 = crate::keys::Keys::open(&dir).unwrap();
+    let app_bad_plat = Arc::new(App::new(
+        crate::config::Config::default(),
+        crate::flare::Flare::cli(bad_plat_flare, None, vec![]),
+        Arc::new(Store::new()),
+        keys3,
+        None,
+        dir.join("state3"),
+    ));
+    let err3 = search_flare_models(
+        &app_bad_plat,
+        Some("qwen"),
+        Some("bogus"),
+        None,
+        None,
+        false,
+    )
+    .await
+    .expect_err("invalid --platform exit 2 must return BadRequest");
+    assert!(
+        matches!(err3, CatalogError::BadRequest(_)),
+        "expected BadRequest, got {err3:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn classify_core_branch_recognizes_ad102_variants() {
+    let ad1 = classify_core_branch("ad102").expect("ad102 branch must classify");
+    assert_eq!(ad1.platform, "ad102");
+    assert_eq!(ad1.tp_size, None);
+    assert!(!ad1.archive);
+
+    let ad2 = classify_core_branch("ad102-tp2").expect("ad102-tp2 branch must classify");
+    assert_eq!(ad2.platform, "ad102");
+    assert_eq!(ad2.tp_size, Some(2));
+    assert!(!ad2.archive);
+}
+
+#[tokio::test]
+async fn warm_core_cache_refreshes_local_status_verified_and_commit() {
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-core-cache-refresh-{}-{}",
+        std::process::id(),
+        crate::util::now_millis()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let cores_dir = dir.join("cores");
+    fs::create_dir_all(&cores_dir).unwrap();
+    let keys = crate::keys::Keys::open(&dir).unwrap();
+    let mut cfg = crate::config::Config::default();
+    cfg.catalog.cores_dir = Some(cores_dir.clone());
+    let app = Arc::new(App::new(
+        cfg,
+        crate::flare::Flare::cli(PathBuf::from("/nonexistent/flare"), None, vec![]),
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+
+    let dir_name = "test-core-gb10".to_owned();
+    let remote_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+    let variant = CoreBranchVariant {
+        revision: "gb10".into(),
+        platform: "gb10".into(),
+        tp_size: Some(1),
+        archive: false,
+        target_commit: remote_commit.clone(),
+        matches_cluster: true,
+        compat_note: None,
+        total_bytes: None,
+        file_count: None,
+        has_engram: None,
+        has_publisher_json: None,
+        dir_name: dir_name.clone(),
+        local_status: "not_downloaded",
+        local_status_verified: false,
+        local_commit: None,
+        cached_on_nodes: Vec::new(),
+        flare_command: String::new(),
+        hf_command: String::new(),
+    };
+    *app.catalog.core_cache.lock().await = Some(CachedCoreCatalog {
+        at: Instant::now(),
+        fetched_at: crate::util::now_millis(),
+        sources: Vec::new(),
+        repos: vec![CoreRepoEntry {
+            repository: "org/test-core".into(),
+            source_name: "test".into(),
+            requested_revision: None,
+            base_model: None,
+            license: None,
+            last_modified: None,
+            likes: 1,
+            gated: false,
+            tags: Vec::new(),
+            modality: None,
+            platforms: vec!["gb10".into()],
+            variants: vec![variant],
+        }],
+    });
+
+    // Write a downloaded directory with matching sidecar commit AFTER the cache was populated.
+    let variant_dir = cores_dir.join(&dir_name);
+    fs::create_dir_all(&variant_dir).unwrap();
+    let sidecar = DownloadSidecar {
+        repository: "org/test-core".into(),
+        revision: "gb10".into(),
+        commit: Some(remote_commit.clone()),
+        downloaded_at: crate::util::now_millis(),
+        source: Some("hf".into()),
+    };
+    fs::write(
+        variant_dir.join(SIDECAR_FILE),
+        serde_json::to_vec(&sidecar).unwrap(),
+    )
+    .unwrap();
+
+    let resp = get_core_catalog(&app, false).await;
+    let v = &resp.repos[0].variants[0];
+    assert_eq!(v.local_status, "up_to_date");
+    assert!(
+        v.local_status_verified,
+        "warm cache hit must update local_status_verified"
+    );
+    assert_eq!(
+        v.local_commit.as_deref(),
+        Some(remote_commit.as_str()),
+        "warm cache hit must update local_commit"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn describe_local_core_parses_captured_draft_depths_and_handles_absent_speculation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "chaldea-describe-mtp-depths-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let payload_file = dir.join("inspect-out.json");
+    let argv_log = dir.join("flare-argv.log");
+    let fake_flare = dir.join("fake-flare-mtp.sh");
+    fs::write(
+        &fake_flare,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             cat '{}'\n\
+             exit 0\n",
+            argv_log.display(),
+            payload_file.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_flare, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut keys = crate::keys::Keys::open(&dir).unwrap();
+    let _ = keys.create("ops").unwrap();
+    let mut cfg = crate::config::Config {
+        flare: fake_flare.clone(),
+        ..crate::config::Config::default()
+    };
+    cfg.topology.nodes = vec![crate::sys::hostname_short()];
+    let app = Arc::new(App::new(
+        cfg,
+        crate::flare::Flare::cli(fake_flare, None, Vec::new()),
+        Arc::new(Store::new()),
+        keys,
+        None,
+        dir.join("state"),
+    ));
+
+    // 1. Populated `speculation.captured_draft_depths` (including malformed entries ignored cleanly).
+    let with_depths = json!({
+        "deployment": "gb10-tp1",
+        "frontend": {
+            "reasoning": null,
+            "speech": null
+        },
+        "speculation": {
+            "widths": [4, 8],
+            "fixed_width": false,
+            "token_capacity": 8,
+            "captured_draft_depths": [
+                { "draft_tokens": 7, "batch_capacities": [1, 2] },
+                { "draft_tokens": 3, "batch_capacities": [4, 8, 16, 8] },
+                { "draft_tokens": 0, "batch_capacities": [1] },
+                { "draft_tokens": "bad" },
+                { "draft_tokens": 1 }
+            ]
+        }
+    });
+    fs::write(&payload_file, serde_json::to_string(&with_depths).unwrap()).unwrap();
+
+    let resp = describe_local_core(
+        &app,
+        CoreDescribeRequest {
+            core: "acme/mtp-core@gb10".into(),
+            node: None,
+            deployment: None,
+        },
+    )
+    .await
+    .expect("describe_local_core should succeed");
+
+    assert_eq!(
+        resp.captured_draft_depths,
+        vec![
+            CapturedDraftDepthSpec {
+                draft_tokens: 1,
+                batch_capacities: vec![],
+            },
+            CapturedDraftDepthSpec {
+                draft_tokens: 3,
+                batch_capacities: vec![4, 8, 16],
+            },
+            CapturedDraftDepthSpec {
+                draft_tokens: 7,
+                batch_capacities: vec![1, 2],
+            },
+        ]
+    );
+    // Single `flare inspect` call (no extra subprocess invocations).
+    let logged = fs::read_to_string(&argv_log).unwrap();
+    assert_eq!(logged.lines().count(), 1, "expected 1 call: {logged}");
+
+    // JSON round-trip preserves `captured_draft_depths`.
+    let serialized = serde_json::to_string(&resp).unwrap();
+    let roundtrip: CoreDescribeResponse = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(roundtrip.captured_draft_depths, resp.captured_draft_depths);
+
+    // 2. Missing `speculation` omits `captured_draft_depths` on serialization.
+    let without_spec = json!({
+        "deployment": "gb10-tp1",
+        "frontend": { "reasoning": null, "speech": null }
+    });
+    fs::write(&payload_file, serde_json::to_string(&without_spec).unwrap()).unwrap();
+
+    let resp_empty = describe_local_core(
+        &app,
+        CoreDescribeRequest {
+            core: "acme/plain-core@gb10".into(),
+            node: None,
+            deployment: None,
+        },
+    )
+    .await
+    .expect("describe_local_core without speculation should succeed");
+    assert!(resp_empty.captured_draft_depths.is_empty());
+    let serialized_empty = serde_json::to_value(&resp_empty).unwrap();
+    assert!(
+        serialized_empty.get("captured_draft_depths").is_none(),
+        "empty captured_draft_depths must be skipped in JSON: {serialized_empty}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_captured_draft_depths_falls_back_on_top_level_null_and_merges_duplicates() {
+    let raw = json!({
+        "speculation": {
+            "captured_draft_depths": null
+        },
+        "frontend": {
+            "speculation": {
+                "captured_draft_depths": [
+                    { "draft_tokens": 5, "batch_capacities": [8, 2] },
+                    { "draft_tokens": 3, "batch_capacities": [16, 4] },
+                    { "draft_tokens": 5, "batch_capacities": [4, 2, 0] },
+                    { "draft_tokens": 3, "batch_capacities": [1, 4] }
+                ]
+            }
+        }
+    });
+    let frontend = raw.get("frontend").unwrap();
+    let parsed = parse_captured_draft_depths(&raw, frontend);
+    assert_eq!(
+        parsed,
+        vec![
+            CapturedDraftDepthSpec {
+                draft_tokens: 3,
+                batch_capacities: vec![1, 4, 16],
+            },
+            CapturedDraftDepthSpec {
+                draft_tokens: 5,
+                batch_capacities: vec![2, 4, 8],
+            },
+        ]
+    );
+
+    // Top-level `speculation: null` also falls back cleanly to `frontend.speculation`.
+    let raw_null_spec = json!({
+        "speculation": null,
+        "frontend": {
+            "speculation": {
+                "captured_draft_depths": [
+                    { "draft_tokens": 2, "batch_capacities": [4, 1] }
+                ]
+            }
+        }
+    });
+    let parsed2 =
+        parse_captured_draft_depths(&raw_null_spec, raw_null_spec.get("frontend").unwrap());
+    assert_eq!(
+        parsed2,
+        vec![CapturedDraftDepthSpec {
+            draft_tokens: 2,
+            batch_capacities: vec![1, 4],
+        }]
+    );
+}

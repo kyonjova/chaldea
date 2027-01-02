@@ -26,7 +26,7 @@ use tokio::sync::{Semaphore, broadcast, watch};
 
 use crate::api::App;
 use crate::config::write_atomic_json_0600;
-use crate::maint::{MaintError, MaintRole, resolve_target_nodes};
+use crate::maint::{MaintError, MaintRole, plan_node_order, resolve_target_nodes};
 use crate::proc_runner::{RunError, RunOutcome, run_streaming_split};
 use crate::ssh::{candidate_targets, load_orbit_addresses};
 use crate::sys::hostname_short;
@@ -43,17 +43,19 @@ pub use self::runner::{start_update, verify_fleet_parity};
 pub use self::state::FlareUpdateManager;
 pub use self::types::{
     DEFAULT_CORE_BRANCH, DEFAULT_CORE_DIR, DEFAULT_CORE_REPO_URL, DEFAULT_RECIPES_BRANCH,
-    DEFAULT_RECIPES_DIR, DEFAULT_RECIPES_REPO_URL, FlareUpdateConfig, FlareUpdateSettings,
-    RecipesNodeScope, StartFlareUpdateRequest, VerifyFlareRequest, event_to_json,
-    validate_branch_name, validate_repo_url, validate_safe_dir, validate_settings,
+    DEFAULT_RECIPES_DIR, DEFAULT_RECIPES_REPO_URL, FlareUpdateChannel, FlareUpdateConfig,
+    FlareUpdateSettings, RecipesNodeScope, StartFlareUpdateRequest, VerifyFlareRequest,
+    event_to_json, validate_branch_name, validate_repo_url, validate_safe_dir, validate_settings,
+    validate_target_version,
 };
 pub(crate) use self::types::{FlareNodeStatus, FlareUpdateState};
 
 #[cfg(test)]
 use self::parity::short_sha;
 use self::parity::{
-    RemoteRepoProbe, build_remote_revision_status, compute_fleet_parity, parse_verify_output,
-    resolve_remote_sha, resolve_remote_sha_with_timeout,
+    RemoteRepoProbe, build_remote_revision_status, compute_fleet_parity,
+    compute_release_fleet_parity, parse_verify_output, resolve_remote_sha,
+    resolve_remote_sha_with_timeout,
 };
 #[cfg(test)]
 use self::runner::{VerifyPhaseSpec, build_phase_args, install_phase_args, verify_phase_args};

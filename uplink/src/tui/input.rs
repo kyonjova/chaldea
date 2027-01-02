@@ -3,7 +3,7 @@
 use tokio::sync::mpsc;
 
 use super::presets::BENCHMARK_PRESETS;
-use super::state::{ConfirmAction, Modal};
+use super::state::{ConfirmAction, LogsPane, Modal};
 use super::term::Key;
 use super::theme::{CapStyle, THEMES, find_theme, next_theme_name, persist_prefs};
 use super::{ActionReq, UiLoop};
@@ -287,7 +287,7 @@ impl UiLoop {
                     CapStyle::Round => CapStyle::Block,
                     CapStyle::Block => CapStyle::Round,
                 };
-                persist_prefs(self.theme.name, self.caps);
+                persist_prefs(self.theme.name, self.caps, self.logs_wrap);
                 self.modal = Some(Modal::Help);
             }
             Key::Char('r') | Key::Char('R') => {
@@ -344,7 +344,7 @@ impl UiLoop {
             Key::Enter => {
                 if let Some(t) = THEMES.get(selected) {
                     self.theme = t;
-                    persist_prefs(t.name, self.caps);
+                    persist_prefs(t.name, self.caps, self.logs_wrap);
                     self.set_toast(format!("Theme set to {}", t.name), false);
                 }
                 self.modal = Some(Modal::Help);
@@ -418,10 +418,18 @@ impl UiLoop {
         true
     }
 
+    fn logs_max_scroll(&self, log: &LogsPane) -> usize {
+        let vp = self.effective_logs_viewport();
+        let total_rows = super::ui::visual_log_row_count(&log.lines, log.wrap, vp.inner_w);
+        total_rows.saturating_sub(vp.visible_rows)
+    }
+
     fn scroll_logs(&mut self, delta: isize) {
+        let max_scroll = match &self.logs {
+            Some(log) => self.logs_max_scroll(log),
+            None => return,
+        };
         if let Some(log) = &mut self.logs {
-            let visible_rows = self.last_rows.saturating_sub(24).max(6);
-            let max_scroll = log.lines.len().saturating_sub(visible_rows);
             if log.follow {
                 log.scroll = max_scroll;
                 log.follow = false;
@@ -435,14 +443,37 @@ impl UiLoop {
     }
 
     fn toggle_log_follow(&mut self) {
+        let max_scroll = match &self.logs {
+            Some(log) => self.logs_max_scroll(log),
+            None => return,
+        };
         if let Some(log) = &mut self.logs {
-            let visible_rows = self.last_rows.saturating_sub(24).max(6);
-            let max_scroll = log.lines.len().saturating_sub(visible_rows);
             log.follow = !log.follow;
             if log.follow {
                 log.scroll = max_scroll;
             }
         }
+    }
+
+    fn toggle_log_wrap(&mut self) {
+        if let Some(log) = &mut self.logs {
+            log.wrap = !log.wrap;
+            self.logs_wrap = log.wrap;
+        } else {
+            return;
+        }
+        let max_scroll = match &self.logs {
+            Some(log) => self.logs_max_scroll(log),
+            None => return,
+        };
+        if let Some(log) = &mut self.logs {
+            if log.follow {
+                log.scroll = max_scroll;
+            } else {
+                log.scroll = log.scroll.min(max_scroll);
+            }
+        }
+        persist_prefs(self.theme.name, self.caps, self.logs_wrap);
     }
 
     fn handle_dashboard_key(&mut self, key: Key, tx: &mpsc::Sender<ActionReq>) -> bool {
@@ -451,6 +482,7 @@ impl UiLoop {
             Key::Esc => {
                 if self.logs.is_some() {
                     self.logs = None;
+                    self.last_logs_viewport = None;
                     let _ = tx.try_send(ActionReq::CloseLogs);
                     true
                 } else {
@@ -477,6 +509,10 @@ impl UiLoop {
                 self.toggle_log_follow();
                 true
             }
+            Key::Char('w') | Key::Char('W') if self.logs.is_some() => {
+                self.toggle_log_wrap();
+                true
+            }
             Key::Tab | Key::Char(']') => {
                 self.state.select_next_group();
                 true
@@ -493,7 +529,7 @@ impl UiLoop {
                 let nxt = next_theme_name(self.theme.name);
                 if let Some(t) = find_theme(nxt) {
                     self.theme = t;
-                    persist_prefs(t.name, self.caps);
+                    persist_prefs(t.name, self.caps, self.logs_wrap);
                 }
                 true
             }
@@ -502,7 +538,7 @@ impl UiLoop {
                     CapStyle::Round => CapStyle::Block,
                     CapStyle::Block => CapStyle::Round,
                 };
-                persist_prefs(self.theme.name, self.caps);
+                persist_prefs(self.theme.name, self.caps, self.logs_wrap);
                 true
             }
             Key::Char('r') | Key::Char('R') => {
@@ -557,6 +593,7 @@ impl UiLoop {
             Key::Char('l') | Key::Char('L') => {
                 if self.logs.is_some() {
                     self.logs = None;
+                    self.last_logs_viewport = None;
                     let _ = tx.try_send(ActionReq::CloseLogs);
                 } else if let Some((name, grp)) = self.state.featured_group() {
                     let group = name.to_owned();

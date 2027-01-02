@@ -40,25 +40,22 @@ pub(super) fn render_logs_card(
     lines: &[String],
     scroll: usize,
     follow: bool,
+    wrap: bool,
     ended: bool,
     w: usize,
     total_rows: usize,
     inlaid: bool,
 ) -> Vec<String> {
     let t = ctx.theme;
-    let inner = w.saturating_sub(4);
-    let visible_rows = total_rows.saturating_sub(3).max(3);
-    let max_scroll = lines.len().saturating_sub(visible_rows);
-    let offset = if follow {
-        max_scroll
-    } else {
-        scroll.min(max_scroll)
-    };
+    let vp = logs_card_viewport(w, total_rows);
+    let inner = vp.inner_w;
+    let visible_rows = vp.visible_rows;
     let mut body = Vec::with_capacity(visible_rows + 1);
     if lines.is_empty() {
         body.push(format!("{}Waiting for log lines…{}", fg(t.muted), RESET));
     } else {
-        for ln in lines.iter().skip(offset).take(visible_rows) {
+        let mut visual_rows: Vec<(Rgb, String)> = Vec::with_capacity(lines.len());
+        for ln in lines {
             let col = if ln.contains("FAILED") || ln.contains("Error:") {
                 t.crimson
             } else if ln.contains("[    OK    ]") {
@@ -68,7 +65,22 @@ pub(super) fn render_logs_card(
             } else {
                 t.subtext
             };
-            body.push(format!("{}{}{}", fg(col), clip_plain(ln, inner), RESET));
+            if wrap {
+                for seg in wrap_plain(ln, inner) {
+                    visual_rows.push((col, seg));
+                }
+            } else {
+                visual_rows.push((col, clip_plain(ln, inner)));
+            }
+        }
+        let max_scroll = visual_rows.len().saturating_sub(visible_rows);
+        let offset = if follow {
+            max_scroll
+        } else {
+            scroll.min(max_scroll)
+        };
+        for (col, text) in visual_rows.iter().skip(offset).take(visible_rows) {
+            body.push(format!("{}{}{}", fg(*col), text, RESET));
         }
     }
     while body.len() < visible_rows {
@@ -81,15 +93,33 @@ pub(super) fn render_logs_card(
     } else {
         "paused"
     };
-    body.push(format!(
-        "{}[↑/↓/PgUp/PgDn]{} scroll  {}[f]{} follow ({status_s})  {}[Esc/l]{} close",
-        fg(t.aqua),
-        fg(t.muted),
-        fg(t.aqua),
-        fg(t.muted),
-        fg(t.aqua),
-        fg(t.muted),
-    ));
+    let wrap_s = if wrap { "on" } else { "off" };
+    let footer = if inner >= 76 {
+        format!(
+            "{}[↑/↓/PgUp/PgDn]{} scroll  {}[f]{} follow ({status_s})  {}[w]{} wrap ({wrap_s})  {}[Esc/l]{} close",
+            fg(t.aqua),
+            fg(t.muted),
+            fg(t.aqua),
+            fg(t.muted),
+            fg(t.aqua),
+            fg(t.muted),
+            fg(t.aqua),
+            fg(t.muted),
+        )
+    } else {
+        format!(
+            "{}[↑/↓]{} scroll  {}[f]{} {status_s}  {}[w]{} wrap:{wrap_s}  {}[Esc]{} close",
+            fg(t.aqua),
+            fg(t.muted),
+            fg(t.aqua),
+            fg(t.muted),
+            fg(t.aqua),
+            fg(t.muted),
+            fg(t.aqua),
+            fg(t.muted),
+        )
+    };
+    body.push(footer);
     let title = format!(" {}{}✦ LOGS: {group}{} ", fg(t.aqua), BOLD, RESET);
     let max_launch = w.saturating_sub(visible_len(&title) + 6);
     let rtag = launch
